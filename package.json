@@ -1,0 +1,27 @@
+{
+  "name": "aegis",
+  "version": "1.0.0",
+  "description": "Multi-agent quality assurance and orchestration layer for Claude Code and Paseo",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "aegis": "bin/aegis.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "eslint src --ext .ts",
+    "smoke": "npx ts-node --esm src/static-audit.ts",
+    "cli": "node bin/aegis.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.4.0",
+    "vitest": "^1.6.0",
+    "eslint": "^9.0.0",
+    "@typescript-eslint/parser": "^7.0.0",
+    "@typescript-eslint/eslint-plugin": "^7.0.0"
+  }
+}

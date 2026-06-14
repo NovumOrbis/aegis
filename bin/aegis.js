@@ -1,0 +1,190 @@
+#!/usr/bin/env node
+/**
+ * Aegis CLI — thin bridge between the skill runtime and the verified engine.
+ *
+ * This is what makes P2 (deterministic scheduling) and P4 (HMAC audit chain)
+ * real at runtime: the `orchestrate` skill shells out to these commands instead
+ * of re-implementing the logic in prose.
+ *
+ * Commands:
+ *   aegis schedule <plan.yml>            print deterministic execution waves
+ *   aegis audit-append <event.json>      append one event to the audit log (HMAC)
+ *   aegis pattern-lookup <keywords>      query the pattern store for similar runs
+ *   aegis cost-summary <execution_id>    per-node token summary (estimated)
+ *
+ * Output is JSON on stdout for easy parsing by the skill. Errors go to stderr
+ * with a non-zero exit code.
+ *
+ * The compiled engine lives in ./dist (run `npm run build` once). If it is
+ * missing, every command prints a clear remediation hint.
+ */
+
+import { existsSync, readFileSync } from "fs";
+
+async function loadEngine() {
+  try {
+    const [decomposer, scheduler, auditLog, patternStore, replay] = await Promise.all([
+      import("../dist/decomposer.js"),
+      import("../dist/scheduler.js"),
+      import("../dist/audit-log.js"),
+      import("../dist/pattern-store.js"),
+      import("../dist/replay-engine.js"),
+    ]);
+    return { ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay };
+  } catch (err) {
+    fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
+  }
+}
+
+function fail(message, code = 1) {
+  console.error(`aegis: ${message}`);
+  process.exit(code);
+}
+
+function out(obj) {
+  process.stdout.write(JSON.stringify(obj, null, 2) + "\n");
+}
+
+function readJsonArg(arg) {
+  if (!arg) fail("missing JSON argument (path or inline JSON)");
+  const raw = existsSync(arg) ? readFileSync(arg, "utf8") : arg;
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    fail(`could not parse JSON: ${err?.message ?? err}`);
+  }
+}
+
+// ─── Commands ────────────────────────────────────────────────────────────────
+
+/** schedule <plan.yml> — compute deterministic execution waves (P2). */
+async function cmdSchedule(engine, args) {
+  const planPath = args[0];
+  if (!planPath || !existsSync(planPath)) fail(`plan file not found: ${planPath ?? "(none)"}`);
+
+  const plan = engine.loadPlanFromYaml(planPath);
+  const validation = engine.validateDAG(plan);
+  if (!validation.valid) {
+    fail(`invalid DAG:\n  - ${validation.errors.join("\n  - ")}`);
+  }
+
+  const nodes = plan.nodes.map((n) => ({ id: n.id, depends_on: n.depends_on }));
+  // maxConcurrency = node count so each wave surfaces *all* currently-ready nodes.
+  const sched = new engine.Scheduler(nodes, { maxConcurrency: nodes.length });
+
+  const waves = [];
+  while (!sched.isComplete()) {
+    const ready = sched.getReadyNodes();
+    if (ready.length === 0) break; // defensive — validateDAG already ruled out cycles
+    waves.push(ready);
+    for (const id of ready) {
+      sched.markStarted(id);
+      sched.markCompleted(id);
+    }
+  }
+
+  out({
+    goal: plan.goal,
+    risk_level: plan.risk_level,
+    node_count: plan.nodes.length,
+    topological_order: sched.topologicalOrder(),
+    execution_waves: waves,
+    max_parallelism: waves.reduce((m, w) => Math.max(m, w.length), 0),
+  });
+}
+
+/** audit-append <event.json> — append one HMAC-chained event (P4). */
+async function cmdAuditAppend(engine, args) {
+  const payload = readJsonArg(args[0]);
+  const { event, execution_id, fields, ...rest } = payload;
+  if (!event || !execution_id) fail('event JSON must include "event" and "execution_id"');
+
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const log = new engine.AuditLog(logPath);
+  const entry = log.append(event, execution_id, fields ?? rest ?? {});
+  out({ appended: true, seq: entry.seq, hmac: entry.hmac, entry });
+}
+
+/** pattern-lookup <keywords...> [--risk L2] — find similar past executions. */
+async function cmdPatternLookup(engine, args) {
+  let risk = "L2";
+  const riskIdx = args.indexOf("--risk");
+  if (riskIdx >= 0) {
+    risk = args[riskIdx + 1] ?? "L2";
+    args.splice(riskIdx, 2);
+  }
+  const keywords = args.join(" ").trim();
+  if (!keywords) fail("missing keywords");
+
+  const storePath = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
+  const store = new engine.PatternStore(storePath);
+  const matches = store.findSimilar(keywords, risk, 3);
+  const failures = store.findRelevantFailures(keywords, 3);
+
+  out({
+    query: keywords,
+    risk_level: risk,
+    best_match: matches[0] ?? null,
+    matches,
+    risk_warnings: failures.map((f) => ({
+      failure_type: f.failureType,
+      occurrences: f.occurrences,
+      mitigation: f.mitigation,
+    })),
+  });
+}
+
+/** cost-summary <execution_id> — per-node token summary (estimated, OBS-1). */
+async function cmdCostSummary(engine, args) {
+  const executionId = args[0];
+  if (!executionId) fail("missing execution_id");
+
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const log = new engine.AuditLog(logPath);
+  const snapshot = new engine.ReplayEngine(log).replay(executionId);
+
+  const perNode = [...snapshot.nodeStates.values()].map((s) => ({
+    node_id: s.nodeId,
+    state: s.state,
+    tokens_used: s.tokensUsed,
+  }));
+
+  out({
+    execution_id: executionId,
+    estimated: true, // OBS-1: token counts are not yet measured from model responses
+    note: "token counts are estimated, not billed — see OBS-1",
+    total_tokens: snapshot.totalTokens,
+    duration_seconds: snapshot.durationSeconds,
+    per_node: perNode,
+  });
+}
+
+// ─── Dispatch ────────────────────────────────────────────────────────────────
+
+const USAGE = `aegis <command> [args]
+
+Commands:
+  schedule <plan.yml>          print deterministic execution waves
+  audit-append <event.json>    append one HMAC-chained event to the audit log
+  pattern-lookup <keywords>    query the pattern store (--risk L2)
+  cost-summary <execution_id>  per-node token summary (estimated)`;
+
+async function main() {
+  const [command, ...args] = process.argv.slice(2);
+  if (!command || command === "--help" || command === "-h") {
+    console.log(USAGE);
+    process.exit(command ? 0 : 1);
+  }
+
+  const engine = await loadEngine();
+  switch (command) {
+    case "schedule": return cmdSchedule(engine, args);
+    case "audit-append": return cmdAuditAppend(engine, args);
+    case "pattern-lookup": return cmdPatternLookup(engine, args);
+    case "cost-summary": return cmdCostSummary(engine, args);
+    default:
+      fail(`unknown command "${command}"\n\n${USAGE}`);
+  }
+}
+
+main().catch((err) => fail(err?.stack ?? err?.message ?? String(err)));

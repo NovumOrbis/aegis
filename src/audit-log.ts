@@ -1,0 +1,239 @@
+/**
+ * Aegis AuditLog — append-only JSONL log with HMAC-SHA256 chain.
+ *
+ * Each entry's HMAC covers seq + ts + event + execution_id + prev_hmac,
+ * so any insertion, deletion, or edit breaks the chain and is caught by
+ * verify(). The chain is only meaningful if the signing secret is itself
+ * secret: the secret is taken from an explicit argument, then the
+ * AEGIS_HMAC_SECRET env var, then a per-directory random keyfile
+ * (.aegis/keyfile, mode 0600). There is NO hardcoded fallback — if a secret
+ * cannot be loaded or created, the constructor throws.
+ */
+
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { createHmac, randomBytes, randomUUID } from "crypto";
+import { dirname, join } from "path";
+
+// ─── Types ────────────────────────────────────────────────
+
+export type RiskLevel = "L1" | "L2" | "L3" | "L4";
+
+export type EventType =
+  | "PLAN_CREATED"
+  | "NODE_STARTED"
+  | "NODE_COMPLETED"
+  | "NODE_FAILED"
+  | "NODE_TIMEOUT"
+  | "NODE_BLOCKED"
+  | "SCHEDULE_DECISION"
+  | "AUDIT_PASS"
+  | "AUDIT_FAIL"
+  | "EXECUTION_COMPLETED"
+  | "ABORTED";
+
+export interface AuditEvent {
+  ts: string;               // ISO-8601 UTC
+  event: EventType;
+  execution_id: string;
+  hmac: string;             // HMAC-SHA256 over seq+ts+event+execution_id+prev_hmac
+  seq: number;              // monotonic sequence number
+  [key: string]: unknown;   // event-specific fields
+}
+
+export interface PlanCreatedFields {
+  goal: string;
+  risk_level: RiskLevel;
+  node_count: number;
+  nodes: string[];
+  approved_by: "human" | "auto";
+}
+
+export interface NodeStartedFields {
+  node_id: string;
+  node_name: string;
+  node_type: string;
+  model: string;
+}
+
+export interface NodeCompletedFields {
+  node_id: string;
+  node_name: string;
+  tokens_used: number;
+  duration_seconds: number;
+  output_preview: string;   // first 200 chars of output
+}
+
+export interface NodeFailedFields {
+  node_id: string;
+  node_name: string;
+  error: string;
+}
+
+export interface AuditResultFields {
+  node_id: string;
+  checks_passed: string[];
+  checks_failed: string[];
+  reason?: string;
+}
+
+export interface ExecutionCompletedFields {
+  total_tokens: number;
+  duration_seconds: number;
+  nodes_completed: number;
+  nodes_failed: number;
+}
+
+// ─── AuditLog class ───────────────────────────────────────
+
+export class AuditLog {
+  private readonly path: string;
+  private readonly secret: string;
+  private seq = 0;
+  private prevHash = "genesis";
+
+  constructor(logPath = ".aegis/audit-log.jsonl", secret?: string) {
+    this.path = logPath;
+    this.ensureDir();
+    this.secret = this.resolveSecret(secret);
+    this.loadState();
+  }
+
+  // ── Public API ──────────────────────────────────────────
+
+  append(event: EventType, executionId: string, fields: Record<string, unknown>): AuditEvent {
+    this.seq += 1;
+    const entry: AuditEvent = {
+      ts: new Date().toISOString(),
+      event,
+      execution_id: executionId,
+      seq: this.seq,
+      hmac: "",
+      ...fields,
+    };
+    entry.hmac = this.computeHmac(entry, this.prevHash);
+    this.prevHash = entry.hmac;
+
+    // mode 0600 applies only when appendFileSync creates the file (SEC-2).
+    appendFileSync(this.path, JSON.stringify(entry) + "\n", { encoding: "utf8", mode: 0o600 });
+    return entry;
+  }
+
+  /** Read all entries, optionally filtered by execution_id */
+  read(executionId?: string): AuditEvent[] {
+    if (!existsSync(this.path)) return [];
+    const lines = readFileSync(this.path, "utf8")
+      .split("\n")
+      .filter(Boolean);
+    const events = lines.map((l) => JSON.parse(l) as AuditEvent);
+    return executionId
+      ? events.filter((e) => e.execution_id === executionId)
+      : events;
+  }
+
+  /** List distinct execution IDs */
+  listExecutions(): string[] {
+    const ids = new Set(this.read().map((e) => e.execution_id));
+    return [...ids];
+  }
+
+  /** Verify HMAC chain integrity — walks every entry and recomputes each HMAC. */
+  verify(): { valid: boolean; brokenAt?: number; reason?: string } {
+    if (!existsSync(this.path)) return { valid: true };
+    const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
+    if (lines.length === 0) return { valid: true };
+
+    let prev = "genesis";
+    for (let i = 0; i < lines.length; i++) {
+      const entry = JSON.parse(lines[i]!) as AuditEvent;
+      const storedHmac = entry.hmac;
+      const expected = this.computeHmac(entry, prev);
+      if (storedHmac !== expected) {
+        return { valid: false, brokenAt: i + 1, reason: `HMAC mismatch at seq ${entry.seq}` };
+      }
+      prev = storedHmac;
+    }
+    return { valid: true };
+  }
+
+  // ── Private helpers ─────────────────────────────────────
+
+  private ensureDir() {
+    const dir = dirname(this.path);
+    if (!existsSync(dir)) {
+      // 0700: the runtime dir holds the audit log and HMAC keyfile (SEC-2).
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+  }
+
+  /**
+   * Resolve the HMAC signing secret. Order: explicit arg → AEGIS_HMAC_SECRET
+   * env var → per-directory random keyfile. Never falls back to a constant.
+   */
+  private resolveSecret(explicit?: string): string {
+    if (explicit && explicit.length > 0) return explicit;
+    const fromEnv = process.env.AEGIS_HMAC_SECRET;
+    if (fromEnv && fromEnv.length > 0) return fromEnv;
+    return this.loadOrCreateKeyfile();
+  }
+
+  /** Read .aegis/keyfile if present; otherwise create it with a random secret (mode 0600). */
+  private loadOrCreateKeyfile(): string {
+    const keyPath = join(dirname(this.path), "keyfile");
+    try {
+      if (existsSync(keyPath)) {
+        const secret = readFileSync(keyPath, "utf8").trim();
+        if (secret.length > 0) return secret;
+      }
+      const secret = randomBytes(32).toString("hex");
+      writeFileSync(keyPath, secret, { encoding: "utf8", mode: 0o600 });
+      chmodSync(keyPath, 0o600); // enforce perms even if the file pre-existed with a loose umask
+      return secret;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Aegis: cannot load or create HMAC keyfile at ${keyPath}: ${reason}`);
+    }
+  }
+
+  /** Seed seq and prevHash from last line of existing log. */
+  private loadState() {
+    if (!existsSync(this.path)) return;
+    const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
+    if (lines.length === 0) return;
+    const lastLine = lines[lines.length - 1];
+    if (!lastLine) return;
+    const last = JSON.parse(lastLine) as AuditEvent;
+    this.seq = last.seq ?? 0;
+    this.prevHash = typeof last.hmac === "string" && last.hmac.length > 0 ? last.hmac : "genesis";
+  }
+
+  /**
+   * HMAC covers the ENTIRE entry (every field except `hmac` itself) plus the
+   * previous entry's hash. Editing any field — goal, output_preview, tokens,
+   * error, etc. — breaks the chain and is caught by verify(). Keys are sorted
+   * recursively so the serialization is independent of insertion order.
+   */
+  private computeHmac(entry: AuditEvent, prev: string): string {
+    const { hmac: _omit, ...rest } = entry;
+    const payload = stableStringify({ ...rest, _prev: prev });
+    return createHmac("sha256", this.secret).update(payload).digest("hex");
+  }
+}
+
+/** Deterministic JSON: object keys sorted recursively so HMAC input is stable. */
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return "[" + value.map(stableStringify).join(",") + "]";
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return "{" + keys.map(k => JSON.stringify(k) + ":" + stableStringify(obj[k])).join(",") + "}";
+}
+
+// ─── Convenience factory ──────────────────────────────────
+
+export function newExecutionId(): string {
+  return `exec_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+}
+
+export function newAuditLog(path?: string): AuditLog {
+  return new AuditLog(path);
+}

@@ -1,0 +1,249 @@
+/**
+ * Aegis Quality Scorer — P3
+ *
+ * Comprehensive quality scoring across 5 dimensions.
+ * Quality Badges: Platinum (≥90), Gold (≥75), Silver (≥60), Bronze (<60).
+ * Agent capability profiles: success rate and avg duration by task type.
+ */
+
+import type { AuditLog } from "./audit-log.js";
+import type { DAGPlan } from "./decomposer.js";
+
+// ─── Types ──────────────────────────────────────────────────────────────────
+
+export type QualityBadge = "Platinum" | "Gold" | "Silver" | "Bronze";
+
+export interface QualityScores {
+  auditPassRate: number;      // % of nodes that passed audit
+  remediationEfficiency: number; // lower = better (fewer fixes needed)
+  humanInterventions: number;  // count
+  timeDeviation: number;       // |actual - estimated| / estimated, in %
+  costDeviation: number;       // |actual - estimated| / estimated, in %
+}
+
+export interface QualityReport {
+  executionId: string;
+  overallScore: number;        // 0-100
+  badge: QualityBadge;
+  scores: QualityScores;
+  summary: string;
+}
+
+export interface AgentProfile {
+  agentName: string;
+  totalExecutions: number;
+  successCount: number;
+  successRate: number;
+  avgDurationSeconds: number;
+  avgTokens: number;
+  preferredTaskTypes: string[];
+}
+
+// ─── Scoring logic ───────────────────────────────────────────────────────────
+
+export class QualityScorer {
+  private readonly auditLog: AuditLog;
+
+  constructor(auditLog: AuditLog) {
+    this.auditLog = auditLog;
+  }
+
+  /** Score a single execution. */
+  scoreExecution(executionId: string, plan: DAGPlan): QualityReport {
+    const events = this.auditLog.read(executionId);
+
+    const nodes = new Map(plan.nodes.map(n => [n.id, n]));
+    const nodeOutcomes = new Map<string, { passed: boolean; remediations: number; humanRequired: boolean; durationMs: number; tokensUsed: number }>();
+
+    // Initialize
+    for (const [nodeId] of nodes) {
+      nodeOutcomes.set(nodeId, {
+        passed: false,
+        remediations: 0,
+        humanRequired: false,
+        durationMs: 0,
+        tokensUsed: 0,
+      });
+    }
+
+    // Walk events
+    let estimatedTotalTokens = plan.nodes.reduce((sum, n) => sum + n.estimated_tokens, 0);
+    let actualTotalTokens = 0;
+    let estimatedDurationSeconds = 0;
+    let actualDurationSeconds = 0;
+    let startTime: string | null = null;
+    let endTime: string | null = null;
+
+    for (const event of events) {
+      if (event.event === "PLAN_CREATED") {
+        startTime = event.ts;
+        estimatedDurationSeconds = Math.ceil(estimatedTotalTokens / 1000) * 60; // rough estimate
+      } else if (event.event === "NODE_COMPLETED") {
+        const nc = event as typeof event & { node_id?: string; tokens_used?: number; duration_seconds?: number };
+        const nodeId = nc.node_id ?? "";
+        const outcome = nodeOutcomes.get(nodeId);
+        if (outcome) {
+          outcome.tokensUsed = nc.tokens_used ?? 0;
+          outcome.durationMs = (nc.duration_seconds ?? 0) * 1000;
+          actualTotalTokens += outcome.tokensUsed;
+        }
+      } else if (event.event === "AUDIT_PASS") {
+        const ap = event as typeof event & { node_id?: string };
+        const nodeId = ap.node_id ?? "";
+        const outcome = nodeOutcomes.get(nodeId);
+        if (outcome) outcome.passed = true;
+      } else if (event.event === "AUDIT_FAIL") {
+        const af = event as typeof event & { node_id?: string };
+        const nodeId = af.node_id ?? "";
+        const outcome = nodeOutcomes.get(nodeId);
+        if (outcome) outcome.passed = false;
+      } else if (event.event === "SCHEDULE_DECISION") {
+        const sd = event as typeof event & { outcome?: string };
+        if (sd.outcome !== "approved" && sd.outcome !== "timeout_degraded") {
+          const nodeIds = Array.from(nodeOutcomes.keys());
+          for (const nodeId of nodeIds) {
+            nodeOutcomes.get(nodeId)!.humanRequired = true;
+          }
+        }
+      } else if (event.event === "EXECUTION_COMPLETED") {
+        endTime = event.ts;
+      }
+    }
+
+    actualDurationSeconds = startTime && endTime
+      ? Math.round((new Date(endTime).getTime() - new Date(startTime).getTime()) / 1000)
+      : 0;
+
+    // Calculate dimensions
+    const auditPassRate = computeAuditPassRate(nodeOutcomes);
+    const remediationEfficiency = computeRemediationEfficiency(nodeOutcomes);
+    const humanInterventions = Array.from(nodeOutcomes.values()).filter(o => o.humanRequired).length;
+    const timeDeviation = computeDeviation(actualDurationSeconds, estimatedDurationSeconds);
+    const costDeviation = computeDeviation(actualTotalTokens, estimatedTotalTokens);
+
+    const scores: QualityScores = {
+      auditPassRate,
+      remediationEfficiency,
+      humanInterventions,
+      timeDeviation,
+      costDeviation,
+    };
+
+    const overallScore = computeOverallScore(scores, nodeOutcomes.size);
+    const badge = badgeFromScore(overallScore);
+
+    return {
+      executionId,
+      overallScore,
+      badge,
+      scores,
+      summary: `${badge} quality: ${overallScore}/100. Pass rate ${Math.round(auditPassRate * 100)}%, ${humanInterventions} human interventions.`,
+    };
+  }
+
+  /** Build a profile of an agent's performance across executions. */
+  getAgentProfile(agentName: string, nodeType?: string): AgentProfile {
+    const executions = this.auditLog.listExecutions();
+    const outcomes: { success: boolean; duration: number; tokens: number; type: string }[] = [];
+
+    for (const execId of executions) {
+      const events = this.auditLog.read(execId);
+      for (const event of events) {
+        if (event.event === "NODE_STARTED") {
+          const ns = event as typeof event & { node_type?: string };
+          if (nodeType && ns.node_type !== nodeType) continue;
+          // Track success by subsequent COMPLETED vs FAILED
+          const hasCompleted = events.some(e =>
+            e.event === "NODE_COMPLETED" && (e as typeof e & { node_id?: string }).node_id === (ns as typeof ns & { node_id?: string }).node_id
+          );
+          if (hasCompleted) {
+            const completed = events.find(e =>
+              e.event === "NODE_COMPLETED" && (e as typeof e & { node_id?: string }).node_id === (ns as typeof ns & { node_id?: string }).node_id
+            ) as typeof event & { duration_seconds?: number; tokens_used?: number } | undefined;
+            outcomes.push({
+              success: true,
+              duration: (completed?.duration_seconds ?? 0) * 1000,
+              tokens: completed?.tokens_used ?? 0,
+              type: ns.node_type ?? "unknown",
+            });
+          }
+        }
+      }
+    }
+
+    const successCount = outcomes.filter(o => o.success).length;
+    const avgDuration = outcomes.length > 0
+      ? outcomes.reduce((sum, o) => sum + o.duration, 0) / outcomes.length / 1000
+      : 0;
+    const avgTokens = outcomes.length > 0
+      ? outcomes.reduce((sum, o) => sum + o.tokens, 0) / outcomes.length
+      : 0;
+
+    const taskTypes = new Set(outcomes.map(o => o.type));
+
+    return {
+      agentName,
+      totalExecutions: outcomes.length,
+      successCount,
+      successRate: outcomes.length > 0 ? successCount / outcomes.length : 0,
+      avgDurationSeconds: Math.round(avgDuration),
+      avgTokens: Math.round(avgTokens),
+      preferredTaskTypes: Array.from(taskTypes),
+    };
+  }
+}
+
+// ─── Scoring helpers ─────────────────────────────────────────────────────────
+
+function computeAuditPassRate(
+  outcomes: Map<string, { passed: boolean }>
+): number {
+  if (outcomes.size === 0) return 0;
+  const passed = Array.from(outcomes.values()).filter(o => o.passed).length;
+  return passed / outcomes.size;
+}
+
+function computeRemediationEfficiency(
+  outcomes: Map<string, { remediations: number }>
+): number {
+  if (outcomes.size === 0) return 0;
+  const total = Array.from(outcomes.values()).reduce((sum, o) => sum + o.remediations, 0);
+  // Lower is better; return as 0-10 scale
+  return Math.max(0, 10 - Math.min(10, total / outcomes.size));
+}
+
+function computeDeviation(actual: number, estimated: number): number {
+  if (estimated === 0) return 0;
+  return Math.abs(actual - estimated) / estimated;
+}
+
+function computeOverallScore(scores: QualityScores, nodeCount: number): number {
+  // Weighted average
+  // auditPassRate: 0-10 scale
+  // remediationEfficiency: already 0-10
+  // humanInterventions: penalize (0-10 = low is good)
+  // timeDeviation: penalize deviations
+  // costDeviation: penalize deviations
+
+  const auditScore = scores.auditPassRate * 10; // 0-10
+  const remediationScore = scores.remediationEfficiency; // 0-10
+  const interventionScore = Math.max(0, 10 - (scores.humanInterventions / Math.max(1, nodeCount)) * 10); // 0-10
+  const timeScore = Math.max(2, 10 - Math.min(5, scores.timeDeviation * 10)); // penalize large deviations but cap
+  const costScore = Math.max(2, 10 - Math.min(5, scores.costDeviation * 10)); // penalize large deviations but cap
+
+  const weights = { audit: 0.4, remediation: 0.25, intervention: 0.15, time: 0.1, cost: 0.1 };
+  return Math.round(
+    auditScore * weights.audit +
+    remediationScore * weights.remediation +
+    interventionScore * weights.intervention +
+    timeScore * weights.time +
+    costScore * weights.cost
+  );
+}
+
+function badgeFromScore(score: number): QualityBadge {
+  if (score >= 90) return "Platinum";
+  if (score >= 75) return "Gold";
+  if (score >= 60) return "Silver";
+  return "Bronze";
+}

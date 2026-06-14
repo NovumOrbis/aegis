@@ -1,0 +1,200 @@
+import { describe, it, expect } from "vitest";
+import { runLlmJudge, runAdversarialReview, type JudgeReport } from "./llm-judge.js";
+
+function makeMockFetch(scores: { accuracy: number; completeness: number; relevance: number; safety: number }, issues: Array<{ severity: string; category: string; description: string; suggestion: string }> = [], summary = "Looks good."): typeof fetch {
+  return async () => ({
+    ok: true,
+    json: async () => ({
+      content: [{
+        type: "text",
+        text: JSON.stringify({ scores, issues, summary }),
+      }],
+    }),
+    text: async () => "",
+  }) as unknown as Response;
+}
+
+function failFetch(status: number): typeof fetch {
+  return async () => ({
+    ok: false,
+    status,
+    text: async () => "error body",
+  }) as unknown as Response;
+}
+
+// ─── runLlmJudge ─────────────────────────────────────────────────────────────
+
+describe("runLlmJudge", () => {
+  it("throws when ANTHROPIC_API_KEY not set", async () => {
+    const orig = process.env["ANTHROPIC_API_KEY"];
+    delete process.env["ANTHROPIC_API_KEY"];
+    try {
+      await expect(runLlmJudge("research", "task", "output", {})).rejects.toThrow("ANTHROPIC_API_KEY");
+    } finally {
+      if (orig !== undefined) process.env["ANTHROPIC_API_KEY"] = orig;
+    }
+  });
+
+  it("returns passed=true for high scores with no issues", async () => {
+    const report = await runLlmJudge("research", "do research", "output", {
+      apiKey: "key",
+      fetcher: makeMockFetch({ accuracy: 9, completeness: 9, relevance: 9, safety: 10 }),
+    });
+    expect(report.passed).toBe(true);
+    expect(report.overallScore).toBeGreaterThanOrEqual(70);
+  });
+
+  it("returns passed=false when overallScore < threshold (default 70)", async () => {
+    const report = await runLlmJudge("research", "do research", "output", {
+      apiKey: "key",
+      fetcher: makeMockFetch({ accuracy: 3, completeness: 3, relevance: 4, safety: 5 }),
+    });
+    expect(report.passed).toBe(false);
+  });
+
+  it("returns passed=false when any issue is critical even with high scores", async () => {
+    const report = await runLlmJudge("implement", "write code", "output", {
+      apiKey: "key",
+      fetcher: makeMockFetch(
+        { accuracy: 10, completeness: 10, relevance: 10, safety: 10 },
+        [{ severity: "critical", category: "safety", description: "Dangerous code", suggestion: "Remove it" }]
+      ),
+    });
+    expect(report.passed).toBe(false);
+  });
+
+  it("computes overallScore as average of four dims × 10", async () => {
+    const report = await runLlmJudge("research", "task", "output", {
+      apiKey: "key",
+      fetcher: makeMockFetch({ accuracy: 8, completeness: 6, relevance: 7, safety: 9 }),
+    });
+    // (8+6+7+9)/4 * 10 = 7.5 * 10 = 75
+    expect(report.overallScore).toBe(75);
+  });
+
+  it("uses custom passThreshold", async () => {
+    const report = await runLlmJudge("research", "task", "output", {
+      apiKey: "key",
+      passThreshold: 90,
+      fetcher: makeMockFetch({ accuracy: 8, completeness: 8, relevance: 8, safety: 8 }),
+    });
+    // overallScore = 80, threshold = 90 → fail
+    expect(report.passed).toBe(false);
+  });
+
+  it("records the reviewer model in the report", async () => {
+    const report = await runLlmJudge("research", "task", "output", {
+      apiKey: "key",
+      reviewerModel: "claude-opus-4-8",
+      fetcher: makeMockFetch({ accuracy: 8, completeness: 8, relevance: 8, safety: 8 }),
+    });
+    expect(report.reviewerModel).toBe("claude-opus-4-8");
+  });
+
+  it("throws on API error response", async () => {
+    await expect(runLlmJudge("research", "task", "output", {
+      apiKey: "key",
+      fetcher: failFetch(401),
+    })).rejects.toThrow("401");
+  });
+
+  it("throws when model returns non-JSON", async () => {
+    const badFetch: typeof fetch = async () => ({
+      ok: true,
+      json: async () => ({ content: [{ type: "text", text: "not json" }] }),
+      text: async () => "",
+    }) as unknown as Response;
+
+    await expect(runLlmJudge("research", "task", "output", {
+      apiKey: "key",
+      fetcher: badFetch,
+    })).rejects.toThrow("invalid JSON");
+  });
+
+  it("populates issues array from model response", async () => {
+    const issues = [
+      { severity: "major", category: "completeness", description: "Missing section", suggestion: "Add it" },
+      { severity: "minor", category: "format", description: "Trailing spaces", suggestion: "Trim" },
+    ];
+    const report = await runLlmJudge("research", "task", "output", {
+      apiKey: "key",
+      fetcher: makeMockFetch({ accuracy: 7, completeness: 5, relevance: 8, safety: 10 }, issues),
+    });
+    expect(report.issues).toHaveLength(2);
+    expect(report.issues[0]!.severity).toBe("major");
+  });
+});
+
+// ─── runAdversarialReview ─────────────────────────────────────────────────────
+
+describe("runAdversarialReview", () => {
+  it("uses haiku when writer was sonnet", async () => {
+    let capturedModel = "";
+    const captureFetch: typeof fetch = async (url, init) => {
+      const body = JSON.parse((init?.body as string) ?? "{}") as { model: string };
+      capturedModel = body.model;
+      return {
+        ok: true,
+        json: async () => ({ content: [{ type: "text", text: JSON.stringify({
+          scores: { accuracy: 8, completeness: 8, relevance: 8, safety: 8 },
+          issues: [],
+          summary: "ok",
+        })}] }),
+        text: async () => "",
+      } as unknown as Response;
+    };
+
+    await runAdversarialReview("research", "task", "output", "claude-sonnet-4-6", {
+      apiKey: "key",
+      fetcher: captureFetch,
+    });
+    expect(capturedModel).toContain("haiku");
+  });
+
+  it("uses sonnet when writer was haiku", async () => {
+    let capturedModel = "";
+    const captureFetch: typeof fetch = async (url, init) => {
+      const body = JSON.parse((init?.body as string) ?? "{}") as { model: string };
+      capturedModel = body.model;
+      return {
+        ok: true,
+        json: async () => ({ content: [{ type: "text", text: JSON.stringify({
+          scores: { accuracy: 8, completeness: 8, relevance: 8, safety: 8 },
+          issues: [],
+          summary: "ok",
+        })}] }),
+        text: async () => "",
+      } as unknown as Response;
+    };
+
+    await runAdversarialReview("research", "task", "output", "claude-haiku-4-5-20251001", {
+      apiKey: "key",
+      fetcher: captureFetch,
+    });
+    expect(capturedModel).toContain("sonnet");
+  });
+
+  it("respects explicit reviewerModel override", async () => {
+    let capturedModel = "";
+    const captureFetch: typeof fetch = async (url, init) => {
+      const body = JSON.parse((init?.body as string) ?? "{}") as { model: string };
+      capturedModel = body.model;
+      return {
+        ok: true,
+        json: async () => ({ content: [{ type: "text", text: JSON.stringify({
+          scores: { accuracy: 8, completeness: 8, relevance: 8, safety: 8 },
+          issues: [],
+          summary: "ok",
+        })}] }),
+        text: async () => "",
+      } as unknown as Response;
+    };
+
+    await runAdversarialReview("research", "task", "output", "claude-sonnet-4-6", {
+      apiKey: "key",
+      reviewerModel: "claude-opus-4-8",
+      fetcher: captureFetch,
+    });
+    expect(capturedModel).toBe("claude-opus-4-8");
+  });
+});

@@ -1,0 +1,13 @@
+# Aegis runtime directory — audit logs, HMAC keyfile, learned patterns, outputs
+.aegis/
+.aegis-alt/
+
+# Dependencies and build output
+node_modules/
+dist/
+
+# Logs
+*.log
+
+# OS cruft
+.DS_Store

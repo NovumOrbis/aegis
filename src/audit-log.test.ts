@@ -1,0 +1,288 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { existsSync, rmSync, readFileSync, writeFileSync, statSync } from "fs";
+import { AuditLog, newExecutionId } from "../src/audit-log.js";
+import { runStaticAudit } from "../src/static-audit.js";
+
+// ─── AuditLog tests ───────────────────────────────────────
+
+describe("AuditLog", () => {
+  const TEST_LOG = ".aegis/test-audit.jsonl";
+
+  beforeEach(() => {
+    if (existsSync(TEST_LOG)) rmSync(TEST_LOG);
+  });
+
+  afterEach(() => {
+    if (existsSync(TEST_LOG)) rmSync(TEST_LOG);
+  });
+
+  it("creates log file on first append", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, { goal: "test goal" });
+    expect(existsSync(TEST_LOG)).toBe(true);
+  });
+
+  it("appends entries as valid JSONL", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, { goal: "test" });
+    log.append("NODE_STARTED", id, { node_id: "n1" });
+
+    const lines = readFileSync(TEST_LOG, "utf8").split("\n").filter(Boolean);
+    expect(lines).toHaveLength(2);
+    const parsed = lines.map((l) => JSON.parse(l));
+    expect(parsed[0].event).toBe("PLAN_CREATED");
+    expect(parsed[1].event).toBe("NODE_STARTED");
+  });
+
+  it("assigns monotonically increasing seq numbers", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, {});
+    log.append("NODE_STARTED", id, {});
+    log.append("NODE_COMPLETED", id, {});
+
+    const events = log.read();
+    expect(events[0]!.seq).toBe(1);
+    expect(events[1]!.seq).toBe(2);
+    expect(events[2]!.seq).toBe(3);
+  });
+
+  it("never overwrites — always appends", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, { goal: "first" });
+
+    // Create second instance pointing to same file
+    const log2 = new AuditLog(TEST_LOG);
+    log2.append("PLAN_CREATED", id, { goal: "second" });
+
+    const events = log.read();
+    expect(events).toHaveLength(2);
+    expect(events[0]!.seq).toBe(1);
+    expect(events[1]!.seq).toBe(2);
+  });
+
+  it("filters by execution_id", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id1 = newExecutionId();
+    const id2 = newExecutionId();
+    log.append("PLAN_CREATED", id1, { goal: "first task" });
+    log.append("PLAN_CREATED", id2, { goal: "second task" });
+    log.append("NODE_STARTED", id1, { node_id: "n1" });
+
+    const events = log.read(id1);
+    expect(events).toHaveLength(2);
+    expect(events.every((e) => e.execution_id === id1)).toBe(true);
+  });
+
+  it("lists distinct execution IDs", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id1 = newExecutionId();
+    const id2 = newExecutionId();
+    log.append("PLAN_CREATED", id1, {});
+    log.append("PLAN_CREATED", id2, {});
+    log.append("NODE_STARTED", id1, {});
+
+    const ids = log.listExecutions();
+    expect(ids).toHaveLength(2);
+    expect(ids).toContain(id1);
+    expect(ids).toContain(id2);
+  });
+
+  it("verify() returns valid=true on an intact chain", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, {});
+    expect(log.verify().valid).toBe(true);
+  });
+
+  it("verify() detects a tampered entry", () => {
+    const log = new AuditLog(TEST_LOG, "explicit-secret");
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, { goal: "original" });
+    log.append("NODE_STARTED", id, { node_id: "n1" });
+
+    // Tamper: rewrite the goal in the first line, keep its (now-stale) hmac.
+    const lines = readFileSync(TEST_LOG, "utf8").split("\n").filter(Boolean);
+    const tampered = JSON.parse(lines[0]!);
+    tampered.goal = "forged";
+    writeFileSync(TEST_LOG, [JSON.stringify(tampered), lines[1]].join("\n") + "\n");
+
+    const verifier = new AuditLog(TEST_LOG, "explicit-secret");
+    const result = verifier.verify();
+    expect(result.valid).toBe(false);
+    expect(result.brokenAt).toBe(1);
+  });
+});
+
+// ─── SEC-1: HMAC keyfile (no hardcoded fallback) ──────────────
+
+describe("AuditLog HMAC keyfile", () => {
+  const KEY_LOG = ".aegis/test-keyfile-audit.jsonl";
+  const KEY_PATH = ".aegis/keyfile";
+
+  beforeEach(() => {
+    if (existsSync(KEY_LOG)) rmSync(KEY_LOG);
+    if (existsSync(KEY_PATH)) rmSync(KEY_PATH);
+  });
+  afterEach(() => {
+    if (existsSync(KEY_LOG)) rmSync(KEY_LOG);
+    if (existsSync(KEY_PATH)) rmSync(KEY_PATH);
+  });
+
+  it("creates a random keyfile on first run when no secret is supplied", () => {
+    delete process.env.AEGIS_HMAC_SECRET;
+    const log = new AuditLog(KEY_LOG);
+    log.append("PLAN_CREATED", newExecutionId(), {});
+    expect(existsSync(KEY_PATH)).toBe(true);
+    const secret = readFileSync(KEY_PATH, "utf8").trim();
+    expect(secret).toMatch(/^[0-9a-f]{64}$/); // 32 random bytes hex
+  });
+
+  it("writes the keyfile with 0600 permissions", () => {
+    delete process.env.AEGIS_HMAC_SECRET;
+    new AuditLog(KEY_LOG);
+    const mode = statSync(KEY_PATH).mode & 0o777;
+    expect(mode).toBe(0o600);
+  });
+
+  it("never signs with a hardcoded constant — two dirs get different secrets", () => {
+    delete process.env.AEGIS_HMAC_SECRET;
+    new AuditLog(KEY_LOG);
+    const secretA = readFileSync(KEY_PATH, "utf8").trim();
+
+    // A different runtime dir gets an independent keyfile.
+    const altLog = ".aegis-alt/test-audit.jsonl";
+    const altKey = ".aegis-alt/keyfile";
+    if (existsSync(".aegis-alt")) rmSync(".aegis-alt", { recursive: true });
+    new AuditLog(altLog);
+    const secretB = readFileSync(altKey, "utf8").trim();
+    expect(secretA).not.toBe(secretB);
+    rmSync(".aegis-alt", { recursive: true });
+  });
+
+  it("reuses an existing keyfile across instances (chain stays verifiable)", () => {
+    delete process.env.AEGIS_HMAC_SECRET;
+    const log1 = new AuditLog(KEY_LOG);
+    const id = newExecutionId();
+    log1.append("PLAN_CREATED", id, {});
+    const log2 = new AuditLog(KEY_LOG);
+    log2.append("NODE_STARTED", id, { node_id: "n1" });
+    expect(log2.verify().valid).toBe(true);
+  });
+
+  it("prefers AEGIS_HMAC_SECRET env var over the keyfile", () => {
+    process.env.AEGIS_HMAC_SECRET = "env-secret-value";
+    const log = new AuditLog(KEY_LOG);
+    log.append("PLAN_CREATED", newExecutionId(), {});
+    // No keyfile should be created when the env var supplies the secret.
+    expect(existsSync(KEY_PATH)).toBe(false);
+    delete process.env.AEGIS_HMAC_SECRET;
+  });
+
+  it("newExecutionId generates unique IDs", () => {
+    const ids = new Set(Array.from({ length: 100 }, () => newExecutionId()));
+    expect(ids.size).toBe(100);
+  });
+
+  it("execution_id starts with exec_", () => {
+    expect(newExecutionId().startsWith("exec_")).toBe(true);
+  });
+});
+
+// ─── Static Audit tests ───────────────────────────────────
+
+describe("runStaticAudit", () => {
+  const hasId = (ids: string[], id: string) =>
+    ids.some((s) => s.includes(id));
+
+  it("fails empty output", () => {
+    const r = runStaticAudit("", "research");
+    expect(r.passed).toBe(false);
+    expect(hasId(r.checks_failed, "non_empty")).toBe(true);
+  });
+
+  it("fails output under 50 chars", () => {
+    const r = runStaticAudit("short", "research");
+    expect(r.passed).toBe(false);
+    expect(hasId(r.checks_failed, "min_length")).toBe(true);
+  });
+
+  it("fails output containing raw Error:", () => {
+    const r = runStaticAudit(
+      "Error: Something went wrong in the process",
+      "research"
+    );
+    expect(r.passed).toBe(false);
+    expect(hasId(r.checks_failed, "no_errors")).toBe(true);
+  });
+
+  it("passes clean research output", () => {
+    const r = runStaticAudit(
+      "I researched the topic and found several important considerations that should be addressed.",
+      "research"
+    );
+    expect(r.passed).toBe(true);
+    expect(r.checks_failed).toHaveLength(0);
+  });
+
+  it("fails implement output with no file reference", () => {
+    const r = runStaticAudit(
+      "I made the changes you requested and everything should be working now.",
+      "implement"
+    );
+    expect(r.passed).toBe(false);
+    expect(hasId(r.checks_failed, "mentions_file")).toBe(true);
+  });
+
+  it("passes implement output with file reference", () => {
+    const r = runStaticAudit(
+      "Updated auth.ts to use JWT tokens. Also modified config.json and added tests.",
+      "implement"
+    );
+    expect(r.passed).toBe(true);
+  });
+
+  it("fails test output with no pass/fail indication", () => {
+    const r = runStaticAudit(
+      "I ran the tests and everything seemed to work correctly based on my analysis.",
+      "test"
+    );
+    expect(r.passed).toBe(false);
+    expect(hasId(r.checks_failed, "has_result")).toBe(true);
+  });
+
+  it("passes test output with pass indication", () => {
+    const r = runStaticAudit(
+      "Test suite completed: 42 tests passed successfully, 0 failed.",
+      "test"
+    );
+    expect(r.passed).toBe(true);
+  });
+
+  it("passes test output with fail indication (failure is still a valid result)", () => {
+    const r = runStaticAudit(
+      "3 tests failed: test_auth, test_login, test_session",
+      "test"
+    );
+    expect(r.passed).toBe(true);
+  });
+
+  it("passes review output with findings", () => {
+    const r = runStaticAudit(
+      "Found 2 security issues: SQL injection in query builder and XSS in input handler.",
+      "review"
+    );
+    expect(r.passed).toBe(true);
+  });
+
+  it("passes review output with explicit all-clear", () => {
+    const r = runStaticAudit(
+      "Looks good to me. No issues found in the reviewed code. LGTM.",
+      "review"
+    );
+    expect(r.passed).toBe(true);
+  });
+});
