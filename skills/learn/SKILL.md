@@ -84,6 +84,60 @@ Match 1 — similarity: 0.91
 
 ---
 
+## Reusable patterns (P4 learning loop)
+
+After any execution that scores **Gold or better (≥75)**, the sub-agent bridge
+automatically distils a *learned pattern* via `extractPattern()` and stores it
+with `PatternStore.save()`. Below-Gold runs are suppressed so the store is not
+polluted with low-quality DAGs.
+
+A learned pattern records the reusable `dag`, per-node `agentAssignments`, the
+`approvalStrategy` (which nodes needed human intervention), `qualityScore`, and
+`tokenCost`. Patterns are keyed by a keyword **fingerprint** (`fingerprintTask`)
+and deduplicated by **Jaccard similarity ≥ 0.6**: re-running a similar task
+updates the existing entry in place (keeping the higher-quality version) rather
+than inserting a duplicate.
+
+When a new goal matches a learned pattern (`aegis pattern-lookup <keywords>`
+surfaces it as `reusable_pattern`), the orchestrator can reuse the proven DAG
+and skip a fresh LLM decomposition entirely:
+
+```
+Reusable pattern — similarity: 75%
+  Goal:    refactor auth module to use JWT
+  Quality: 100/100  ·  reused 3×
+  DAG:     n1 research → n2 implement
+  Human intervention previously required on: (none)
+```
+
+---
+
+## Strategy adaptation (P4)
+
+Once a learned pattern has been reused enough (`reuseCount ≥ 3`) at high quality
+(`qualityScore ≥ 80`), Aegis automatically adapts future matching executions —
+no human configuration:
+
+- **Approval downgrade**: each node's risk level drops one step (L3→L2, L2→L1).
+  **L4 is never downgraded** (deploy/secrets keep human oversight), and L1 is the
+  floor.
+- **Agent preference**: each node type is assigned the model that produced the
+  Gold+ result in the learned pattern.
+
+The bridge applies this before execution starts and records a `STRATEGY_ADAPTED`
+audit event. Inspect the current adaptation for a goal with:
+
+```
+aegis strategy-status "<goal>"
+```
+
+**Convergence guard:** a downgrade is sticky — it persists across subsequent
+good runs and never oscillates. It only reverts when a *failure* occurs: a
+sub-Gold run (score < 75) on a matching task resets the pattern's reuse streak
+to 0, so it must re-earn three fresh Gold+ reuses before adaptation fires again.
+
+---
+
 ## Mode: calibrate (`/aegis:learn calibrate`)
 
 Show detailed cost calibration table:

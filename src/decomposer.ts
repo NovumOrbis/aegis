@@ -21,6 +21,11 @@ export interface DAGNode {
   depends_on: string[];
   risk_level: RiskLevel;
   estimated_tokens: number;
+  /**
+   * Preferred model hint set by the P4 strategy adapter from learned patterns.
+   * Optional and additive — absent on freshly decomposed plans.
+   */
+  preferredModel?: string;
 }
 
 export interface DAGPlan {
@@ -156,6 +161,24 @@ export function savePlanToYaml(plan: DAGPlan, path: string): void {
 export function loadPlanFromYaml(path: string): DAGPlan {
   if (!existsSync(path)) throw new Error(`Plan file not found: ${path}`);
   const content = readFileSync(path, "utf8");
+  // JSON is a subset of YAML, and callers routinely hand us a `.yml` file that
+  // actually holds JSON. Try the strict, lossless JSON path first; fall back to
+  // the line parser for genuine YAML.
+  const trimmed = content.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const obj = JSON.parse(trimmed) as Partial<DAGPlan>;
+      if (obj && typeof obj === "object" && Array.isArray(obj.nodes)) {
+        return {
+          goal: obj.goal ?? "",
+          risk_level: (obj.risk_level ?? "L2") as RiskLevel,
+          nodes: obj.nodes.map((n) => finishNode(n as Partial<DAGNode>)),
+        };
+      }
+    } catch {
+      // Not valid JSON after all — fall through to the YAML line parser.
+    }
+  }
   return parseYaml(content);
 }
 

@@ -44,6 +44,27 @@ Walk through events chronologically and print each one as it happened:
 Replay complete. 12 events reconstructed.
 ```
 
+### Parallel execution groups
+
+After the timeline, print the reconstructed execution "waves" from the
+snapshot's `parallelGroups` / `parallelSummary`. Each wave is a set of nodes
+whose `[startedAt, completedAt]` windows overlapped — singletons ran
+sequentially, multi-node waves ran in parallel:
+
+```
+Execution waves (parallelism reconstruction)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Wave 1: [n1]      sequential   ▓▓________
+Wave 2: [n2, n3]  parallel     __▓▓▓▓▓▓__
+Wave 3: [n4]      sequential   ________▓▓
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Wave 1: [n1] sequential | Wave 2: [n2,n3] parallel | Wave 3: [n4] sequential
+```
+
+The one-line form is exactly the snapshot's `parallelSummary`. Two nodes share
+a wave when their execution intervals overlap; touching boundaries (one starts
+exactly when another ends) count as sequential.
+
 ## Diff mode (two executions)
 
 When called with `diff <id1> <id2>`, show a structured comparison:

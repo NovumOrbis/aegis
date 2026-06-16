@@ -79,6 +79,24 @@ Aegis will:
 
 ---
 
+## CLI (`bin/aegis.js`)
+
+The skills shell out to a thin CLI that makes deterministic scheduling (P2) and
+the HMAC audit chain (P4) real at runtime. Run `npm run build` once first.
+
+| Command | Description |
+|---------|-------------|
+| `aegis schedule <plan.yml>` | Print deterministic execution waves (accepts YAML **or** JSON plans) |
+| `aegis audit-append <event.json>` | Append one HMAC-chained event to the audit log |
+| `aegis pattern-lookup <keywords>` | Query the pattern store for similar runs + reusable patterns |
+| `aegis cost-summary <execution_id>` | Per-node token summary, labeled `measured`/`estimated` |
+| `aegis quality-score <execution_id>` | Composite 0–100 quality score and badge |
+| `aegis strategy-status <goal>` | Show the adapted approval/agent strategy for a goal (P4) |
+| `aegis replay <execution_id>` | Reconstruct the execution snapshot + parallel waves |
+| `aegis verify-chain` | Verify the audit-log HMAC chain; exits non-zero if tampered |
+
+---
+
 ## Architecture
 
 ```
@@ -200,8 +218,9 @@ All 4 scenarios run as part of `npm test` — no real API calls, all I/O injecte
 ## Development
 
 ```bash
-npm install --legacy-peer-deps   # ESLint peer dep conflict, safe to ignore
-npm test                         # vitest — 254 tests
+npm install                      # bare install works (.npmrc sets legacy-peer-deps)
+npm run build                    # tsc → dist/ (required once for the bin CLI)
+npm test                         # vitest — 352 tests
 npm run typecheck                # tsc --noEmit — zero errors
 ```
 
@@ -214,7 +233,10 @@ npm run typecheck                # tsc --noEmit — zero errors
 | v0.3.0 | Audit | done — LLM Judge, consistency checker, remediation, approval gates |
 | v0.4.0 | Observe | done — cost ledger, replay engine, quality scoring |
 | v0.5.0 | Learn | done — pattern store, strategy adapter, delivery adapters |
-| **v1.0.0** | **Ship** | **done — plugin packaging, 4 skills, 4 E2E scenarios, full docs** |
+| v1.0.0 | Ship | done — plugin packaging, 4 skills, 4 E2E scenarios, full docs |
+| v1.1.0 | Audit pipeline | done — three-layer audit (Static → Judge → Consistency) wired into the bridge |
+| v1.2.0 | Observe | done — real token tracking, parallel-wave replay, quality badges |
+| **v2.0.0** | **Learn** | **done — pattern extractor, strategy adaptation, full CLI surface** |
 
 ---
 
@@ -222,14 +244,15 @@ npm run typecheck                # tsc --noEmit — zero errors
 
 Aegis is honest about what is and isn't wired up at runtime:
 
-- **Token costs are estimated, not measured (OBS-1).** The sub-agent bridge does
-  not yet capture real token usage from model responses, so all cost figures
-  derive from plan estimates and calibration. They are labeled "estimated"
-  everywhere they appear.
-- **The audit pipeline runs static checks automatically; LLM Judge, consistency,
-  and remediation are orchestrated by the skill, not chained inside the bridge.**
-  The modules are tested and callable, but the fully-automatic three-layer path
-  is driven by the `orchestrate` skill rather than a single engine call.
+- **Token counts are measured when the executor reports usage, estimated
+  otherwise.** The bridge records real input/output tokens from the executor;
+  when no usage metadata is available it falls back to a character-count
+  estimate, flagged per node (`cost-summary` labels each node `measured` or
+  `estimated`).
+- **Cross-model LLM Judge needs an API key.** The three-layer audit pipeline is
+  chained automatically inside the bridge, but the default LLM Judge layer only
+  runs when `ANTHROPIC_API_KEY` is set; without it that layer is skipped (static
+  and consistency still run).
 - **HMAC integrity requires a stable secret.** The signing secret is read from
   `AEGIS_HMAC_SECRET` or a per-directory `.aegis/keyfile` (created `0600` on
   first run). Back up or pin the secret if you need to verify logs across

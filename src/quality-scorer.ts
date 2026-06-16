@@ -13,6 +13,98 @@ import type { DAGPlan } from "./decomposer.js";
 
 export type QualityBadge = "Platinum" | "Gold" | "Silver" | "Bronze";
 
+/** Badge tier cutoffs (inclusive lower bound). */
+export const BADGE_THRESHOLDS = {
+  Platinum: 90,
+  Gold: 75,
+  Silver: 60,
+} as const;
+
+/**
+ * Flat quality score computed by the standalone scoreExecution() function.
+ * Distinct from QualityReport (produced by the QualityScorer class).
+ */
+export interface QualityScore {
+  executionId: string;
+  /** AUDIT_PASS / (AUDIT_PASS + AUDIT_FAIL) across all audit events (0–1). */
+  auditPassRate: number;
+  /** Number of AUDIT_FAIL events that carried a remediation_action. */
+  remediationCount: number;
+  /** Number of AUDIT_FAIL events with remediation_action === "human_required". */
+  humanInterventions: number;
+  /** |actual − estimated| / estimated (0 when no estimates are in the log). */
+  costVariance: number;
+  /** Composite score 0–100. */
+  score: number;
+  badge: QualityBadge;
+}
+
+// ─── Standalone scorer ────────────────────────────────────────────────────────
+
+/**
+ * Compute a QualityScore from the audit log for a single execution.
+ *
+ * Formula (all terms clamped to ≥0 individually, total clamped to [0, 100]):
+ *   base          = 50 + auditPassRate × 50        (0–100)
+ *   rem penalty   = 5  × remediationCount
+ *   human penalty = 10 × humanInterventions
+ *   var penalty   = 20 × costVariance
+ *   score         = clamp(base − penalties, 0, 100)
+ */
+export function scoreExecution(executionId: string, log: AuditLog): QualityScore {
+  const events = log.read(executionId);
+
+  let auditPass = 0;
+  let auditFail = 0;
+  let remediationCount = 0;
+  let humanInterventions = 0;
+  let estimatedTokens = 0;
+  let actualTokens = 0;
+
+  for (const event of events) {
+    if (event.event === "AUDIT_PASS") {
+      auditPass++;
+    } else if (event.event === "AUDIT_FAIL") {
+      auditFail++;
+      const action = (event as typeof event & { remediation_action?: string }).remediation_action;
+      if (action !== undefined) {
+        remediationCount++;
+        if (action === "human_required") humanInterventions++;
+      }
+    } else if (event.event === "NODE_COMPLETED") {
+      const tokens = (event as typeof event & { tokens_used?: number }).tokens_used ?? 0;
+      actualTokens += tokens;
+    } else if (event.event === "PLAN_CREATED") {
+      const est = (event as typeof event & { estimated_tokens?: number }).estimated_tokens;
+      if (est !== undefined) estimatedTokens += est;
+    }
+  }
+
+  const totalAuditEvents = auditPass + auditFail;
+  const auditPassRate = totalAuditEvents > 0 ? auditPass / totalAuditEvents : 1;
+  const costVariance = estimatedTokens > 0
+    ? Math.abs(actualTokens - estimatedTokens) / estimatedTokens
+    : 0;
+
+  const raw =
+    50 +
+    auditPassRate * 50 -
+    remediationCount * 5 -
+    humanInterventions * 10 -
+    costVariance * 20;
+  const score = Math.round(Math.max(0, Math.min(100, raw)));
+
+  return {
+    executionId,
+    auditPassRate,
+    remediationCount,
+    humanInterventions,
+    costVariance,
+    score,
+    badge: badgeFromScore(score),
+  };
+}
+
 export interface QualityScores {
   auditPassRate: number;      // % of nodes that passed audit
   remediationEfficiency: number; // lower = better (fewer fixes needed)

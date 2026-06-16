@@ -1,10 +1,11 @@
 /**
  * Aegis AuditLog — append-only JSONL log with HMAC-SHA256 chain.
  *
- * Each entry's HMAC covers seq + ts + event + execution_id + prev_hmac,
- * so any insertion, deletion, or edit breaks the chain and is caught by
- * verify(). The chain is only meaningful if the signing secret is itself
- * secret: the secret is taken from an explicit argument, then the
+ * Each entry's HMAC covers the ENTIRE entry (every field except `hmac`) plus
+ * the previous entry's hash, serialized through a canonical key-sorted
+ * stringifier, so any insertion, deletion, or edit to any field breaks the
+ * chain and is caught by verify(). The chain is only meaningful if the secret
+ * is itself secret: the secret is taken from an explicit argument, then the
  * AEGIS_HMAC_SECRET env var, then a per-directory random keyfile
  * (.aegis/keyfile, mode 0600). There is NO hardcoded fallback — if a secret
  * cannot be loaded or created, the constructor throws.
@@ -28,6 +29,7 @@ export type EventType =
   | "SCHEDULE_DECISION"
   | "AUDIT_PASS"
   | "AUDIT_FAIL"
+  | "STRATEGY_ADAPTED"
   | "EXECUTION_COMPLETED"
   | "ABORTED";
 
@@ -35,7 +37,7 @@ export interface AuditEvent {
   ts: string;               // ISO-8601 UTC
   event: EventType;
   execution_id: string;
-  hmac: string;             // HMAC-SHA256 over seq+ts+event+execution_id+prev_hmac
+  hmac: string;             // HMAC-SHA256 over the full entry (canonical key-sorted) + prev_hmac
   seq: number;              // monotonic sequence number
   [key: string]: unknown;   // event-specific fields
 }

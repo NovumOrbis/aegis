@@ -10,6 +10,7 @@ import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname } from "path";
 import type { RiskLevel, DAGPlan } from "./decomposer.js";
+import { jaccardSimilarity, fingerprintTask, SIMILARITY_THRESHOLD, type Pattern } from "./pattern-extractor.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -49,7 +50,15 @@ export interface FailurePattern {
   tags: string[];
 }
 
-export type StoredPattern = ExecutionPattern | FailurePattern;
+export type StoredPattern = ExecutionPattern | FailurePattern | Pattern;
+
+/** Outcome of saving a learned pattern through the dedup logic. */
+export interface SaveResult {
+  /** "inserted" — new entry; "updated" — replaced a similar lower-quality one;
+   *  "reinforced" — a similar entry already existed with ≥ quality, kept as-is. */
+  action: "inserted" | "updated" | "reinforced";
+  pattern: Pattern;
+}
 
 export interface PatternMatch {
   pattern: ExecutionPattern;
@@ -130,6 +139,72 @@ export class PatternStore {
 
     this.append(pattern);
     return pattern;
+  }
+
+  /**
+   * Save a learned (P4) pattern with Jaccard deduplication. If a learned
+   * pattern with fingerprint similarity ≥ SIMILARITY_THRESHOLD already exists,
+   * update it in place rather than inserting a duplicate — keeping whichever
+   * version has the higher quality score and bumping its reuse counter.
+   */
+  save(pattern: Pattern): SaveResult {
+    const existing = this.patterns.find(
+      (p): p is Pattern =>
+        p.type === "learned_pattern" &&
+        jaccardSimilarity(p.fingerprint, pattern.fingerprint) >= SIMILARITY_THRESHOLD
+    );
+
+    if (existing) {
+      if (pattern.qualityScore > existing.qualityScore) {
+        // New run is better — replace, preserving the accumulated reuse count.
+        const replacement: Pattern = { ...pattern, reuseCount: existing.reuseCount + 1 };
+        this.patterns[this.patterns.indexOf(existing)] = replacement;
+        this.persist();
+        return { action: "updated", pattern: replacement };
+      }
+      // Existing run is as good or better — keep it, record the recurrence.
+      existing.reuseCount += 1;
+      this.persist();
+      return { action: "reinforced", pattern: existing };
+    }
+
+    this.append(pattern);
+    return { action: "inserted", pattern };
+  }
+
+  /** All learned (P4) patterns. */
+  getLearnedPatterns(): Pattern[] {
+    return this.patterns.filter((p): p is Pattern => p.type === "learned_pattern");
+  }
+
+  /**
+   * Convergence guard for P4 strategy adaptation: when a task matching a learned
+   * pattern regresses (a sub-Gold run — the kind the learning loop refuses to
+   * save), reset that pattern's reuse streak to 0 so any adapted approval
+   * downgrade reverts. The pattern must re-earn MIN_REUSE_FOR_ADAPTATION fresh
+   * Gold+ reuses before adaptation fires again, preventing oscillation.
+   * Returns true if a matching pattern was reset.
+   */
+  resetAdaptation(goal: string): boolean {
+    const match = this.findLearnedPattern(goal);
+    if (!match) return false;
+    match.pattern.reuseCount = 0;
+    match.pattern.lastFailureAt = new Date().toISOString();
+    this.persist();
+    return true;
+  }
+
+  /** Best learned pattern whose fingerprint matches the goal (Jaccard ≥ threshold). */
+  findLearnedPattern(goal: string): { pattern: Pattern; similarity: number } | null {
+    const fp = fingerprintTask(goal);
+    let best: { pattern: Pattern; similarity: number } | null = null;
+    for (const pattern of this.getLearnedPatterns()) {
+      const similarity = jaccardSimilarity(fp, pattern.fingerprint);
+      if (similarity >= SIMILARITY_THRESHOLD && (!best || similarity > best.similarity)) {
+        best = { pattern, similarity };
+      }
+    }
+    return best;
   }
 
   /** Record a failure pattern (merges with existing same-fingerprint failures). */
@@ -248,6 +323,16 @@ export class PatternStore {
   private load(): void {
     if (!existsSync(this.path)) return;
     const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
-    this.patterns = lines.map(l => JSON.parse(l) as StoredPattern);
+    // A single malformed line must never take down the whole store — skip it
+    // with a warning and keep every well-formed pattern around it.
+    this.patterns = [];
+    lines.forEach((line, i) => {
+      try {
+        this.patterns.push(JSON.parse(line) as StoredPattern);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`[aegis] PatternStore: skipping corrupt line ${i + 1}: ${reason}\n`);
+      }
+    });
   }
 }

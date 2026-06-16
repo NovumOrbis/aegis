@@ -10,6 +10,114 @@ import type { DAGPlan, RiskLevel } from "./decomposer.js";
 import type { PatternStore, ExecutionPattern } from "./pattern-store.js";
 import type { AgentProfile } from "./quality-scorer.js";
 
+// ─── P4 learned-pattern strategy adaptation ──────────────────────────────────
+
+/**
+ * Minimum number of reinforcing Gold+ reuses before a learned pattern is
+ * trusted enough to relax oversight. 3 is the smallest count that distinguishes
+ * a durable pattern from coincidence: 1 is an anecdote, 2 could be luck, 3 is a
+ * trend. (Note: PatternStore.reuseCount counts reinforcements *after* the first
+ * insert, so reuseCount ≥ 3 means ≥ 4 independent Gold+ runs.)
+ */
+export const MIN_REUSE_FOR_ADAPTATION = 3;
+
+/**
+ * Quality floor for relaxing approval. Gold starts at 75; we require 80 so only
+ * patterns comfortably inside Gold (not borderline ones that could regress to
+ * Silver) earn a downgrade. PatternStore retains the highest-scoring version of
+ * a pattern, so this is the best observed quality — a conservative proxy for
+ * "consistently high quality" given every contributing run was already ≥ Gold.
+ */
+export const ADAPTATION_QUALITY_FLOOR = 80;
+
+/** An adapted execution strategy derived from a trusted learned pattern. */
+export interface AdaptedStrategy {
+  goal: string;
+  patternId: string;
+  similarity: number;
+  reuseCount: number;
+  qualityScore: number;
+  /** Map of original node risk level → adapted (downgraded) level. */
+  approvalOverrides: Partial<Record<RiskLevel, RiskLevel>>;
+  /** Map of node type → preferred model, learned from the pattern's run. */
+  agentPreferences: Record<string, string>;
+  reason: string;
+}
+
+/** Downgrade a risk level by one step. L4 and L1 are floors/ceilings — unchanged. */
+function downgradeLevel(level: RiskLevel): RiskLevel {
+  switch (level) {
+    case "L3": return "L2";
+    case "L2": return "L1";
+    default: return level; // L1 (floor) and L4 (never relaxed) are untouched
+  }
+}
+
+/**
+ * Derive an adapted strategy for `goal` from the best matching learned pattern.
+ *
+ * Returns null when there is no matching pattern, or when the match has not been
+ * reused enough (reuseCount < MIN_REUSE_FOR_ADAPTATION). When a trusted match
+ * exists, approval downgrades are included only if its quality clears
+ * ADAPTATION_QUALITY_FLOOR; L4 nodes are never downgraded. Agent preferences are
+ * taken from the pattern's recorded per-node assignments (all of which produced
+ * the Gold+ result that earned the pattern).
+ */
+export function adaptStrategy(
+  goal: string,
+  dag: DAGPlan,
+  patternStore: PatternStore,
+): AdaptedStrategy | null {
+  const match = patternStore.findLearnedPattern(goal);
+  if (!match) return null;
+
+  const pattern = match.pattern;
+  if (pattern.reuseCount < MIN_REUSE_FOR_ADAPTATION) return null;
+
+  // Approval downgrades — gated on quality, and only for levels present in the DAG.
+  const approvalOverrides: Partial<Record<RiskLevel, RiskLevel>> = {};
+  if (pattern.qualityScore >= ADAPTATION_QUALITY_FLOOR) {
+    for (const level of new Set(dag.nodes.map(n => n.risk_level))) {
+      const downgraded = downgradeLevel(level);
+      if (downgraded !== level) approvalOverrides[level] = downgraded;
+    }
+  }
+
+  // Agent preferences — first model seen per node type in the pattern's run.
+  const agentPreferences: Record<string, string> = {};
+  for (const assignment of Object.values(pattern.agentAssignments)) {
+    if (assignment.model && assignment.model !== "unknown" && !(assignment.type in agentPreferences)) {
+      agentPreferences[assignment.type] = assignment.model;
+    }
+  }
+
+  return {
+    goal,
+    patternId: pattern.id,
+    similarity: match.similarity,
+    reuseCount: pattern.reuseCount,
+    qualityScore: pattern.qualityScore,
+    approvalOverrides,
+    agentPreferences,
+    reason: `Pattern ${pattern.id} reused ${pattern.reuseCount}× at quality ${pattern.qualityScore} (${Math.round(match.similarity * 100)}% match).`,
+  };
+}
+
+/**
+ * Apply an adapted strategy to a DAG in place: downgrade matching node risk
+ * levels and set per-node preferredModel hints. Returns the same plan for
+ * chaining. Nodes whose risk level has no override (e.g. L4, L1) are untouched.
+ */
+export function applyAdaptedStrategy(dag: DAGPlan, strategy: AdaptedStrategy): DAGPlan {
+  for (const node of dag.nodes) {
+    const override = strategy.approvalOverrides[node.risk_level];
+    if (override) node.risk_level = override;
+    const model = strategy.agentPreferences[node.type];
+    if (model) node.preferredModel = model;
+  }
+  return dag;
+}
+
 // ─── Types ──────────────────────────────────────────────────────────────────
 
 export type AdaptationSource = "pattern_match" | "agent_profile" | "threshold_calibration" | "cost_calibration";

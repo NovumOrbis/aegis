@@ -23,14 +23,16 @@ import { existsSync, readFileSync } from "fs";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
       import("../dist/pattern-store.js"),
       import("../dist/replay-engine.js"),
+      import("../dist/quality-scorer.js"),
+      import("../dist/strategy-adapter.js"),
     ]);
-    return { ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay };
+    return { ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay, ...qualityScorer, ...strategyAdapter };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
   }
@@ -121,11 +123,26 @@ async function cmdPatternLookup(engine, args) {
   const matches = store.findSimilar(keywords, risk, 3);
   const failures = store.findRelevantFailures(keywords, 3);
 
+  // P4 learning loop: a learned pattern carries a reusable DAG that lets the
+  // orchestrator skip a fresh LLM decomposition for a sufficiently similar task.
+  const learned = store.findLearnedPattern(keywords);
+
   out({
     query: keywords,
     risk_level: risk,
     best_match: matches[0] ?? null,
     matches,
+    reusable_pattern: learned
+      ? {
+          similarity: Math.round(learned.similarity * 100) + "%",
+          goal: learned.pattern.goal,
+          quality_score: learned.pattern.qualityScore,
+          reuse_count: learned.pattern.reuseCount,
+          dag: learned.pattern.dag ?? null,
+          agent_assignments: learned.pattern.agentAssignments ?? {},
+          human_required_nodes: learned.pattern.approvalStrategy?.humanRequiredNodes ?? [],
+        }
+      : null,
     risk_warnings: failures.map((f) => ({
       failure_type: f.failureType,
       occurrences: f.occurrences,
@@ -134,7 +151,71 @@ async function cmdPatternLookup(engine, args) {
   });
 }
 
-/** cost-summary <execution_id> — per-node token summary (estimated, OBS-1). */
+/** quality-score <execution_id> — print badge and composite score. */
+async function cmdQualityScore(engine, args) {
+  const executionId = args[0];
+  if (!executionId) fail("missing execution_id");
+
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const log = new engine.AuditLog(logPath);
+  const result = engine.scoreExecution(executionId, log);
+
+  const BADGE_ICONS = { Platinum: "🏆", Gold: "🥇", Silver: "🥈", Bronze: "🥉" };
+  const icon = BADGE_ICONS[result.badge] ?? "•";
+
+  out({
+    execution_id: executionId,
+    badge: result.badge,
+    score: result.score,
+    icon,
+    audit_pass_rate: Math.round(result.auditPassRate * 100) + "%",
+    remediation_count: result.remediationCount,
+    human_interventions: result.humanInterventions,
+    cost_variance: Math.round(result.costVariance * 100) + "%",
+    summary: `${icon} ${result.badge} — ${result.score}/100`,
+  });
+}
+
+/** strategy-status <goal> — show the adapted strategy for a goal, if any (P4). */
+async function cmdStrategyStatus(engine, args) {
+  const goal = args.join(" ").trim();
+  if (!goal) fail("missing goal");
+
+  const storePath = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
+  const store = new engine.PatternStore(storePath);
+  const match = store.findLearnedPattern(goal);
+
+  if (!match) {
+    out({ goal, adapted: false, reason: "no matching learned pattern" });
+    return;
+  }
+
+  // Use the matched pattern's own DAG to determine which risk levels are present.
+  const strategy = engine.adaptStrategy(goal, match.pattern.dag, store);
+  if (!strategy) {
+    out({
+      goal,
+      adapted: false,
+      reuse_count: match.pattern.reuseCount,
+      reason: `pattern reused ${match.pattern.reuseCount}× (< 3 needed to adapt)`,
+    });
+    return;
+  }
+
+  out({
+    goal,
+    adapted: true,
+    pattern_id: strategy.patternId,
+    similarity: Math.round(strategy.similarity * 100) + "%",
+    reuse_count: strategy.reuseCount,
+    quality_score: strategy.qualityScore,
+    approval_overrides: strategy.approvalOverrides,
+    agent_preferences: strategy.agentPreferences,
+    reason: strategy.reason,
+  });
+}
+
+/** cost-summary <execution_id> — per-node token summary, labeled measured/estimated. */
 async function cmdCostSummary(engine, args) {
   const executionId = args[0];
   if (!executionId) fail("missing execution_id");
@@ -147,15 +228,60 @@ async function cmdCostSummary(engine, args) {
     node_id: s.nodeId,
     state: s.state,
     tokens_used: s.tokensUsed,
+    // Each node carries its own provenance: real usage from the executor, or a
+    // character-count estimate when the executor surfaced no usage metadata.
+    token_source: s.tokensEstimated ? "estimated" : "measured",
   }));
+
+  const anyEstimated = perNode.some((n) => n.token_source === "estimated" && n.tokens_used > 0);
 
   out({
     execution_id: executionId,
-    estimated: true, // OBS-1: token counts are not yet measured from model responses
-    note: "token counts are estimated, not billed — see OBS-1",
     total_tokens: snapshot.totalTokens,
     duration_seconds: snapshot.durationSeconds,
+    any_estimated: anyEstimated,
+    note: anyEstimated
+      ? "some node token counts are character-estimated (no executor usage metadata)"
+      : "all node token counts are measured from executor usage",
     per_node: perNode,
+  });
+}
+
+/** verify-chain — verify the HMAC chain integrity of the audit log (P4). */
+async function cmdVerifyChain(engine) {
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const log = new engine.AuditLog(logPath);
+  const result = log.verify();
+  out(result);
+  if (!result.valid) process.exit(1);
+}
+
+/** replay <execution_id> — reconstruct the execution snapshot, incl. parallel waves. */
+async function cmdReplay(engine, args) {
+  const executionId = args[0];
+  if (!executionId) fail("missing execution_id");
+
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const log = new engine.AuditLog(logPath);
+  const snapshot = new engine.ReplayEngine(log).replay(executionId);
+
+  out({
+    execution_id: snapshot.executionId,
+    plan: snapshot.plan,
+    completed_at: snapshot.completedAt,
+    total_tokens: snapshot.totalTokens,
+    duration_seconds: snapshot.durationSeconds,
+    parallel_groups: snapshot.parallelGroups,
+    parallel_summary: snapshot.parallelSummary,
+    // nodeStates is a Map — serialize as a snake_case array for JSON output.
+    node_states: [...snapshot.nodeStates.values()].map((s) => ({
+      node_id: s.nodeId,
+      state: s.state,
+      started_at: s.startedAt,
+      completed_at: s.completedAt,
+      tokens_used: s.tokensUsed,
+      token_source: s.tokensEstimated ? "estimated" : "measured",
+    })),
   });
 }
 
@@ -164,10 +290,14 @@ async function cmdCostSummary(engine, args) {
 const USAGE = `aegis <command> [args]
 
 Commands:
-  schedule <plan.yml>          print deterministic execution waves
-  audit-append <event.json>    append one HMAC-chained event to the audit log
-  pattern-lookup <keywords>    query the pattern store (--risk L2)
-  cost-summary <execution_id>  per-node token summary (estimated)`;
+  schedule <plan.yml>             print deterministic execution waves
+  audit-append <event.json>       append one HMAC-chained event to the audit log
+  pattern-lookup <keywords>       query the pattern store (--risk L2)
+  cost-summary <execution_id>     per-node token summary (measured/estimated)
+  quality-score <execution_id>    print badge and quality score (0-100)
+  strategy-status <goal>          show the adapted strategy for a goal (P4)
+  replay <execution_id>           reconstruct snapshot + parallel waves
+  verify-chain                    verify the audit log HMAC chain (P4)`;
 
 async function main() {
   const [command, ...args] = process.argv.slice(2);
@@ -182,6 +312,10 @@ async function main() {
     case "audit-append": return cmdAuditAppend(engine, args);
     case "pattern-lookup": return cmdPatternLookup(engine, args);
     case "cost-summary": return cmdCostSummary(engine, args);
+    case "quality-score": return cmdQualityScore(engine, args);
+    case "strategy-status": return cmdStrategyStatus(engine, args);
+    case "replay": return cmdReplay(engine, args);
+    case "verify-chain": return cmdVerifyChain(engine, args);
     default:
       fail(`unknown command "${command}"\n\n${USAGE}`);
   }

@@ -22,6 +22,14 @@ export interface ExecutionSnapshot {
   completedAt: string | null;
   totalTokens: number;
   durationSeconds: number;
+  /**
+   * Nodes grouped into execution "waves": each inner array holds node IDs whose
+   * [startedAt, completedAt] windows overlap (transitively). Singletons ran
+   * sequentially; multi-node groups ran in parallel.
+   */
+  parallelGroups: string[][];
+  /** Human-readable summary of parallelGroups, e.g. "Wave 1: [n1,n2] parallel | Wave 2: [n3] sequential". */
+  parallelSummary: string;
 }
 
 export interface NodeReplayState {
@@ -30,6 +38,8 @@ export interface NodeReplayState {
   startedAt: string | null;
   completedAt: string | null;
   tokensUsed: number;
+  /** True when tokensUsed came from the character estimator, not the executor. */
+  tokensEstimated: boolean;
   error: string | null;
 }
 
@@ -80,29 +90,32 @@ export class ReplayEngine {
             startedAt: null,
             completedAt: null,
             tokensUsed: 0,
+            tokensEstimated: true,
             error: null,
           });
         }
       } else if (event.event === "NODE_STARTED") {
         const ns = event as AuditEvent & { node_id?: string; ts?: string };
         const nodeId = ns.node_id ?? "";
-        const state = nodeStates.get(nodeId) ?? { nodeId, state: "PENDING" as const, startedAt: null, completedAt: null, tokensUsed: 0, error: null };
+        const state = nodeStates.get(nodeId) ?? { nodeId, state: "PENDING" as const, startedAt: null, completedAt: null, tokensUsed: 0, tokensEstimated: true, error: null };
         state.state = "RUNNING";
         state.startedAt = ns.ts ?? null;
         nodeStates.set(nodeId, state);
       } else if (event.event === "NODE_COMPLETED") {
-        const nc = event as AuditEvent & { node_id?: string; ts?: string; tokens_used?: number };
+        const nc = event as AuditEvent & { node_id?: string; ts?: string; tokens_used?: number; tokens_estimated?: boolean };
         const nodeId = nc.node_id ?? "";
-        const state = nodeStates.get(nodeId) ?? { nodeId, state: "PENDING" as const, startedAt: null, completedAt: null, tokensUsed: 0, error: null };
+        const state = nodeStates.get(nodeId) ?? { nodeId, state: "PENDING" as const, startedAt: null, completedAt: null, tokensUsed: 0, tokensEstimated: true, error: null };
         state.state = "COMPLETED";
         state.completedAt = nc.ts ?? null;
         state.tokensUsed = nc.tokens_used ?? 0;
+        // A recorded count with no explicit estimated flag is a real measured value.
+        state.tokensEstimated = nc.tokens_estimated ?? false;
         totalTokens += state.tokensUsed;
         nodeStates.set(nodeId, state);
       } else if (event.event === "NODE_FAILED") {
         const nf = event as AuditEvent & { node_id?: string; ts?: string; error?: string };
         const nodeId = nf.node_id ?? "";
-        const state = nodeStates.get(nodeId) ?? { nodeId, state: "PENDING" as const, startedAt: null, completedAt: null, tokensUsed: 0, error: null };
+        const state = nodeStates.get(nodeId) ?? { nodeId, state: "PENDING" as const, startedAt: null, completedAt: null, tokensUsed: 0, tokensEstimated: true, error: null };
         state.state = "FAILED";
         state.completedAt = nf.ts ?? null;
         state.error = nf.error ?? null;
@@ -110,13 +123,13 @@ export class ReplayEngine {
       } else if (event.event === "NODE_BLOCKED") {
         const nb = event as AuditEvent & { node_id?: string };
         const nodeId = nb.node_id ?? "";
-        const state = nodeStates.get(nodeId) ?? { nodeId, state: "PENDING" as const, startedAt: null, completedAt: null, tokensUsed: 0, error: null };
+        const state = nodeStates.get(nodeId) ?? { nodeId, state: "PENDING" as const, startedAt: null, completedAt: null, tokensUsed: 0, tokensEstimated: true, error: null };
         state.state = "BLOCKED";
         nodeStates.set(nodeId, state);
       } else if (event.event === "NODE_TIMEOUT") {
         const nt = event as AuditEvent & { node_id?: string };
         const nodeId = nt.node_id ?? "";
-        const state = nodeStates.get(nodeId) ?? { nodeId, state: "PENDING" as const, startedAt: null, completedAt: null, tokensUsed: 0, error: null };
+        const state = nodeStates.get(nodeId) ?? { nodeId, state: "PENDING" as const, startedAt: null, completedAt: null, tokensUsed: 0, tokensEstimated: true, error: null };
         state.state = "TIMED_OUT";
         nodeStates.set(nodeId, state);
       } else if (event.event === "EXECUTION_COMPLETED") {
@@ -128,6 +141,9 @@ export class ReplayEngine {
       ? Math.round((new Date(events[events.length - 1]!.ts).getTime() - new Date(events[0]!.ts).getTime()) / 1000)
       : 0;
 
+    const parallelGroups = computeParallelGroups(nodeStates);
+    const parallelSummary = summarizeParallelGroups(parallelGroups);
+
     return {
       executionId,
       plan,
@@ -136,6 +152,8 @@ export class ReplayEngine {
       completedAt,
       totalTokens,
       durationSeconds,
+      parallelGroups,
+      parallelSummary,
     };
   }
 
@@ -168,6 +186,61 @@ export class ReplayEngine {
       tokenDifference: snapshotB.totalTokens - snapshotA.totalTokens,
     };
   }
+}
+
+// ─── Parallel group reconstruction ──────────────────────────────────────────
+
+/**
+ * Reconstruct execution "waves" by merging nodes whose [startedAt, completedAt]
+ * windows overlap. Algorithm (interval-sweep / merge-overlapping-intervals):
+ *
+ *  1. Keep only nodes that actually started; window end defaults to startedAt
+ *     when a node has no completedAt (still running / no recorded end).
+ *  2. Sort by startedAt (ties broken by nodeId for determinism).
+ *  3. Sweep: a node joins the current wave iff it starts strictly before the
+ *     wave's running max-end (overlap). Touching boundaries (start == prevEnd)
+ *     are treated as sequential, not parallel.
+ *
+ * Returns an array of node-ID groups in chronological wave order; node IDs
+ * within each group are sorted by start time then ID.
+ */
+export function computeParallelGroups(nodeStates: Map<string, NodeReplayState>): string[][] {
+  const intervals = [...nodeStates.values()]
+    .filter(s => s.startedAt !== null)
+    .map(s => {
+      const start = new Date(s.startedAt as string).getTime();
+      const end = s.completedAt !== null ? new Date(s.completedAt).getTime() : start;
+      return { nodeId: s.nodeId, start, end };
+    })
+    .sort((a, b) => (a.start - b.start) || a.nodeId.localeCompare(b.nodeId));
+
+  const groups: string[][] = [];
+  let current: typeof intervals = [];
+  let groupEnd = -Infinity;
+
+  for (const iv of intervals) {
+    if (current.length > 0 && iv.start < groupEnd) {
+      // Overlaps the current wave — extend it.
+      current.push(iv);
+      groupEnd = Math.max(groupEnd, iv.end);
+    } else {
+      // No overlap — close the current wave and start a new one.
+      if (current.length > 0) groups.push(current.map(i => i.nodeId));
+      current = [iv];
+      groupEnd = iv.end;
+    }
+  }
+  if (current.length > 0) groups.push(current.map(i => i.nodeId));
+
+  return groups;
+}
+
+/** Render parallelGroups as "Wave 1: [n1,n2] parallel | Wave 2: [n3] sequential". */
+export function summarizeParallelGroups(groups: string[][]): string {
+  if (groups.length === 0) return "No execution windows recorded.";
+  return groups
+    .map((g, i) => `Wave ${i + 1}: [${g.join(",")}] ${g.length > 1 ? "parallel" : "sequential"}`)
+    .join(" | ");
 }
 
 // ─── Dry-run mode (planning only, no actual execution) ──────────────────────

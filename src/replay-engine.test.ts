@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { ReplayEngine, dryRun, type ExecutionSnapshot } from "./replay-engine.js";
+import { ReplayEngine, dryRun, computeParallelGroups, summarizeParallelGroups, type ExecutionSnapshot, type NodeReplayState } from "./replay-engine.js";
 import type { AuditLog, AuditEvent } from "./audit-log.js";
 
 function makeMockLog(events: AuditEvent[]): AuditLog {
@@ -247,6 +247,124 @@ describe("ReplayEngine.diff", () => {
     const engine = new ReplayEngine(mockCombined);
     const diff = engine.diff("execA", "execB");
     expect(diff.tokenDifference).toBe(200); // execB 1200 - execA 1000
+  });
+});
+
+// ─── Parallel group reconstruction ────────────────────────────────────────────
+
+describe("ReplayEngine parallel groups", () => {
+  /** Build an event stream for nodes with [startSec, endSec] windows (minute 10). */
+  function makeTimedEvents(
+    windows: Array<{ id: string; start: number; end: number }>
+  ): AuditEvent[] {
+    const iso = (sec: number) =>
+      `2026-01-01T10:${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}Z`;
+    const events: AuditEvent[] = [
+      {
+        ts: iso(0),
+        event: "PLAN_CREATED",
+        execution_id: "exec_p",
+        hmac: "h",
+        seq: 1,
+        goal: "g",
+        risk_level: "L1",
+        node_count: windows.length,
+        nodes: windows.map(w => w.id),
+      },
+    ];
+    let seq = 2;
+    // Emit all STARTED then all COMPLETED so chronological order doesn't matter to the grouper.
+    for (const w of windows) {
+      events.push({ ts: iso(w.start), event: "NODE_STARTED", execution_id: "exec_p", hmac: "h", seq: seq++, node_id: w.id });
+    }
+    for (const w of windows) {
+      events.push({ ts: iso(w.end), event: "NODE_COMPLETED", execution_id: "exec_p", hmac: "h", seq: seq++, node_id: w.id, tokens_used: 100 });
+    }
+    return events;
+  }
+
+  function replayWindows(windows: Array<{ id: string; start: number; end: number }>): ExecutionSnapshot {
+    const engine = new ReplayEngine(makeMockLog(makeTimedEvents(windows)));
+    return engine.replay("exec_p");
+  }
+
+  it("pure sequential — each node in its own group", () => {
+    const snap = replayWindows([
+      { id: "n1", start: 0, end: 5 },
+      { id: "n2", start: 5, end: 10 },
+      { id: "n3", start: 10, end: 15 },
+    ]);
+    expect(snap.parallelGroups).toEqual([["n1"], ["n2"], ["n3"]]);
+    expect(snap.parallelSummary).toBe(
+      "Wave 1: [n1] sequential | Wave 2: [n2] sequential | Wave 3: [n3] sequential"
+    );
+  });
+
+  it("pure parallel — all overlapping nodes in one group", () => {
+    const snap = replayWindows([
+      { id: "n1", start: 0, end: 10 },
+      { id: "n2", start: 0, end: 10 },
+      { id: "n3", start: 0, end: 10 },
+    ]);
+    expect(snap.parallelGroups).toEqual([["n1", "n2", "n3"]]);
+    expect(snap.parallelSummary).toBe("Wave 1: [n1,n2,n3] parallel");
+  });
+
+  it("mixed diamond DAG — [[n1],[n2,n3],[n4]]", () => {
+    const snap = replayWindows([
+      { id: "n1", start: 0, end: 10 },
+      { id: "n2", start: 10, end: 20 },
+      { id: "n3", start: 10, end: 18 },
+      { id: "n4", start: 20, end: 30 },
+    ]);
+    expect(snap.parallelGroups).toEqual([["n1"], ["n2", "n3"], ["n4"]]);
+    expect(snap.parallelSummary).toBe(
+      "Wave 1: [n1] sequential | Wave 2: [n2,n3] parallel | Wave 3: [n4] sequential"
+    );
+  });
+
+  it("excludes nodes that never started", () => {
+    const snap = replayWindows([{ id: "n1", start: 0, end: 5 }]);
+    // n2 exists in plan but has no NODE_STARTED → not in any group
+    expect(snap.parallelGroups.flat()).not.toContain("n2");
+  });
+});
+
+describe("computeParallelGroups (unit)", () => {
+  function state(nodeId: string, startedAt: string | null, completedAt: string | null): NodeReplayState {
+    return { nodeId, state: "COMPLETED", startedAt, completedAt, tokensUsed: 0, tokensEstimated: false, error: null };
+  }
+
+  it("treats touching boundaries as non-overlapping", () => {
+    const states = new Map([
+      ["n1", state("n1", "2026-01-01T10:00:00Z", "2026-01-01T10:00:10Z")],
+      ["n2", state("n2", "2026-01-01T10:00:10Z", "2026-01-01T10:00:20Z")],
+    ]);
+    expect(computeParallelGroups(states)).toEqual([["n1"], ["n2"]]);
+  });
+
+  it("merges chained overlaps transitively", () => {
+    const states = new Map([
+      ["a", state("a", "2026-01-01T10:00:00Z", "2026-01-01T10:00:10Z")],
+      ["b", state("b", "2026-01-01T10:00:05Z", "2026-01-01T10:00:30Z")],
+      ["c", state("c", "2026-01-01T10:00:15Z", "2026-01-01T10:00:20Z")],
+    ]);
+    expect(computeParallelGroups(states)).toEqual([["a", "b", "c"]]);
+  });
+
+  it("skips nodes without a startedAt", () => {
+    const states = new Map([
+      ["n1", state("n1", "2026-01-01T10:00:00Z", "2026-01-01T10:00:05Z")],
+      ["n2", state("n2", null, null)],
+    ]);
+    expect(computeParallelGroups(states)).toEqual([["n1"]]);
+  });
+
+  it("summarizeParallelGroups labels singletons sequential and multi parallel", () => {
+    expect(summarizeParallelGroups([["n1"], ["n2", "n3"]])).toBe(
+      "Wave 1: [n1] sequential | Wave 2: [n2,n3] parallel"
+    );
+    expect(summarizeParallelGroups([])).toBe("No execution windows recorded.");
   });
 });
 
