@@ -105,12 +105,12 @@ export class AuditLog {
   append(event: EventType, executionId: string, fields: Record<string, unknown>): AuditEvent {
     this.seq += 1;
     const entry: AuditEvent = {
+      ...fields,
       ts: new Date().toISOString(),
       event,
       execution_id: executionId,
       seq: this.seq,
       hmac: "",
-      ...fields,
     };
     entry.hmac = this.computeHmac(entry, this.prevHash);
     this.prevHash = entry.hmac;
@@ -126,7 +126,14 @@ export class AuditLog {
     const lines = readFileSync(this.path, "utf8")
       .split("\n")
       .filter(Boolean);
-    const events = lines.map((l) => JSON.parse(l) as AuditEvent);
+    const events: AuditEvent[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      try {
+        events.push(JSON.parse(lines[i]!) as AuditEvent);
+      } catch {
+        process.stderr.write(`[aegis] audit-log: skipping malformed line ${i + 1}\n`);
+      }
+    }
     return executionId
       ? events.filter((e) => e.execution_id === executionId)
       : events;
@@ -146,7 +153,12 @@ export class AuditLog {
 
     let prev = "genesis";
     for (let i = 0; i < lines.length; i++) {
-      const entry = JSON.parse(lines[i]!) as AuditEvent;
+      let entry: AuditEvent;
+      try {
+        entry = JSON.parse(lines[i]!) as AuditEvent;
+      } catch {
+        return { valid: false, brokenAt: i + 1, reason: "malformed JSON" };
+      }
       const storedHmac = entry.hmac;
       const expected = this.computeHmac(entry, prev);
       if (storedHmac !== expected) {
@@ -203,7 +215,12 @@ export class AuditLog {
     if (lines.length === 0) return;
     const lastLine = lines[lines.length - 1];
     if (!lastLine) return;
-    const last = JSON.parse(lastLine) as AuditEvent;
+    let last: AuditEvent;
+    try {
+      last = JSON.parse(lastLine) as AuditEvent;
+    } catch {
+      return;
+    }
     this.seq = last.seq ?? 0;
     this.prevHash = typeof last.hmac === "string" && last.hmac.length > 0 ? last.hmac : "genesis";
   }
@@ -222,12 +239,15 @@ export class AuditLog {
 }
 
 /** Deterministic JSON: object keys sorted recursively so HMAC input is stable. */
-function stableStringify(value: unknown): string {
+function stableStringify(value: unknown, depth = 0): string {
+  if (depth > 10) throw new Error("Aegis: stableStringify exceeded max depth (10) — possible circular reference");
+  if (value === undefined) return "null";
+  if (value instanceof Date) return JSON.stringify(value.toISOString());
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return "[" + value.map(stableStringify).join(",") + "]";
+  if (Array.isArray(value)) return "[" + value.map(v => stableStringify(v, depth + 1)).join(",") + "]";
   const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
-  return "{" + keys.map(k => JSON.stringify(k) + ":" + stableStringify(obj[k])).join(",") + "}";
+  const keys = Object.keys(obj).filter(k => obj[k] !== undefined).sort();
+  return "{" + keys.map(k => JSON.stringify(k) + ":" + stableStringify(obj[k], depth + 1)).join(",") + "}";
 }
 
 // ─── Convenience factory ──────────────────────────────────

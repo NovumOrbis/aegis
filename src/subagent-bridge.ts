@@ -9,7 +9,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { join } from "path";
+import { join, resolve } from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { AuditLog } from "./audit-log.js";
@@ -234,6 +234,9 @@ export class SubAgentBridge {
   private readonly completedOutputs: NodeOutput[] = [];
 
   constructor(executionId: string, options: BridgeOptions = {}) {
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(executionId)) {
+      throw new Error(`Invalid executionId: ${executionId}`);
+    }
     this.outputDir = options.outputDir ?? join(".aegis", "outputs", executionId);
     this.model = options.model ?? "claude-sonnet-4-6";
     this.executor = options.executor ?? claudeCliExecutor;
@@ -540,7 +543,12 @@ export class SubAgentBridge {
   }
 
   getOutputPath(nodeId: string): string {
-    return join(this.outputDir, `${nodeId}.txt`);
+    const base = resolve(this.outputDir);
+    const safe = resolve(base, `${nodeId}.txt`);
+    if (!safe.startsWith(base + "/") && safe !== base) {
+      throw new Error(`Invalid nodeId: ${nodeId}`);
+    }
+    return safe;
   }
 
   // ── Private ────────────────────────────────────────────────────────────────

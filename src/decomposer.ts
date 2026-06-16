@@ -85,6 +85,12 @@ export function validateDAG(plan: DAGPlan): ValidationResult {
     if (nodeIds.has(node.id)) errors.push(`Duplicate node id: ${node.id}`);
     nodeIds.add(node.id);
 
+    // Node IDs are joined into filesystem paths downstream (sub-agent output
+    // files); reject anything that could escape the output directory (SEC-3).
+    if (!/^[a-zA-Z0-9_-]{1,32}$/.test(node.id)) {
+      errors.push(`Node id "${node.id}" contains invalid characters`);
+    }
+
     // Enum validation: a malformed type would yield an undefined tool allowlist
     // in the sub-agent bridge, so reject it here (COR-1).
     if (!VALID_NODE_TYPES.has(node.type)) {

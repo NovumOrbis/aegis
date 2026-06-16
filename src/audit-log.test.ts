@@ -115,6 +115,79 @@ describe("AuditLog", () => {
     expect(result.valid).toBe(false);
     expect(result.brokenAt).toBe(1);
   });
+
+  // ─── C1: trusted fields cannot be overridden by caller-supplied fields ──
+
+  it("does not let forged fields override seq/ts/event/execution_id", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, {
+      seq: 999,
+      ts: "1970-01-01T00:00:00.000Z",
+      event: "ABORTED",
+      execution_id: "forged",
+      goal: "real goal",
+    });
+
+    const [entry] = log.read();
+    expect(entry!.seq).toBe(1);
+    expect(entry!.event).toBe("PLAN_CREATED");
+    expect(entry!.execution_id).toBe(id);
+    expect(entry!.ts).not.toBe("1970-01-01T00:00:00.000Z");
+    expect(entry!.goal).toBe("real goal");
+    expect(log.verify().valid).toBe(true);
+  });
+
+  // ─── H1: stableStringify handles undefined and Date consistently ──────
+
+  it("produces a verifiable HMAC for entries containing undefined fields and a Date", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("NODE_COMPLETED", id, {
+      node_id: "n1",
+      output_preview: "ok",
+      reason: undefined,
+      finishedAt: new Date("2026-01-01T00:00:00.000Z"),
+    });
+
+    expect(log.verify().valid).toBe(true);
+
+    // Re-opening a fresh AuditLog instance against the same file must also verify —
+    // proves the HMAC is reproducible, not just self-consistent within one process.
+    const reopened = new AuditLog(TEST_LOG);
+    expect(reopened.verify().valid).toBe(true);
+  });
+
+  // ─── H2: malformed lines don't crash read()/verify() ───────────────────
+
+  it("read() skips a malformed line instead of throwing", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, {});
+    log.append("NODE_STARTED", id, { node_id: "n1" });
+
+    const lines = readFileSync(TEST_LOG, "utf8").split("\n").filter(Boolean);
+    writeFileSync(TEST_LOG, [lines[0], "{not valid json", lines[1]].join("\n") + "\n");
+
+    expect(() => log.read()).not.toThrow();
+    const events = log.read();
+    expect(events).toHaveLength(2);
+  });
+
+  it("verify() reports malformed JSON as a broken chain instead of throwing", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, {});
+
+    const lines = readFileSync(TEST_LOG, "utf8").split("\n").filter(Boolean);
+    writeFileSync(TEST_LOG, [lines[0], "{not valid json"].join("\n") + "\n");
+
+    let result;
+    expect(() => { result = log.verify(); }).not.toThrow();
+    expect(result!.valid).toBe(false);
+    expect(result!.brokenAt).toBe(2);
+    expect(result!.reason).toBe("malformed JSON");
+  });
 });
 
 // ─── SEC-1: HMAC keyfile (no hardcoded fallback) ──────────────

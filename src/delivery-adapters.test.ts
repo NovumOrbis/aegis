@@ -71,6 +71,30 @@ describe("deliver — file", () => {
     });
     expect(events).toContain("EXECUTION_COMPLETED");
   });
+
+  // ─── F1: path traversal ───────────────────────────────────────────────
+
+  it("rejects a filename containing ../ path traversal", async () => {
+    const malicious: FileDeliveryConfig = {
+      method: "file",
+      outputDir: OUTPUT_DIR,
+      files: [{ name: "../../../etc/passwd", content: "pwned" }],
+    };
+    const result = await deliver(malicious, EXEC_ID);
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/path traversal/i);
+  });
+
+  it("rejects an absolute path as filename", async () => {
+    const malicious: FileDeliveryConfig = {
+      method: "file",
+      outputDir: OUTPUT_DIR,
+      files: [{ name: "/absolute/path", content: "pwned" }],
+    };
+    const result = await deliver(malicious, EXEC_ID);
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/path traversal/i);
+  });
 });
 
 // ─── Callback Adapter ─────────────────────────────────────────────────────────
@@ -248,5 +272,45 @@ describe("deliver — git", () => {
 
     await deliver(config, EXEC_ID, { shellExec: mockExec });
     expect(commitMessages[0]).toBe("feat: my custom commit");
+  });
+
+  // ─── F2: path traversal / command injection ────────────────────────────
+
+  it("rejects a file path that escapes the repo root", async () => {
+    const mockExec = async (cmd: string, args: string[]) => {
+      if (args[0] === "rev-parse") return "/repo/root";
+      if (args[0] === "branch") return "";
+      if (args[0] === "commit") return "abc123 msg\n";
+      return "";
+    };
+
+    const config: GitDeliveryConfig = {
+      method: "git",
+      branch: "main",
+      files: [{ path: "../../outside/repo/evil.txt", content: "pwned" }],
+    };
+
+    const result = await deliver(config, EXEC_ID, { shellExec: mockExec });
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/path traversal/i);
+  });
+
+  it("rejects a branch name containing shell metacharacters", async () => {
+    const mockExec = async (cmd: string, args: string[]) => {
+      if (args[0] === "rev-parse") return "/repo/root";
+      if (args[0] === "branch") return "";
+      if (args[0] === "commit") return "abc123 msg\n";
+      return "";
+    };
+
+    const config: GitDeliveryConfig = {
+      method: "git",
+      branch: "main; rm -rf /",
+      files: [{ path: join(OUTPUT_DIR, "out.txt"), content: "content" }],
+    };
+
+    const result = await deliver(config, EXEC_ID, { shellExec: mockExec });
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/invalid branch name/i);
   });
 });

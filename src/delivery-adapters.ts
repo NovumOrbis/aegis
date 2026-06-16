@@ -10,10 +10,32 @@
  */
 
 import { existsSync, mkdirSync, writeFileSync } from "fs";
-import { join } from "path";
+import { dirname, isAbsolute, resolve } from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import type { AuditLog } from "./audit-log.js";
+
+const BRANCH_NAME_RE = /^[a-zA-Z0-9/_.-]+$/;
+
+/**
+ * Resolve `fileName` against `baseDir` and reject the result unless it stays
+ * inside `baseDir` — blocks `..` segments, absolute paths, and symlink-style
+ * escapes regardless of how the path string is spelled (SEC-3).
+ */
+function safePath(baseDir: string, fileName: string): string {
+  if (!fileName || fileName.trim().length === 0) {
+    throw new Error("Path traversal detected: empty filename");
+  }
+  if (fileName.includes("..") || isAbsolute(fileName)) {
+    throw new Error(`Path traversal detected: ${fileName}`);
+  }
+  const base = resolve(baseDir);
+  const full = resolve(base, fileName);
+  if (full !== base && !full.startsWith(base + "/")) {
+    throw new Error(`Path traversal detected: ${fileName}`);
+  }
+  return full;
+}
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -73,6 +95,12 @@ async function deliverGit(
   const message = config.commitMessage ?? `aegis: deliver execution ${executionId}`;
 
   try {
+    if (!BRANCH_NAME_RE.test(config.branch)) {
+      throw new Error(`Invalid branch name: ${config.branch}`);
+    }
+
+    const repoRoot = (await exec("git", ["rev-parse", "--show-toplevel"])).trim();
+
     // Ensure branch exists
     const branches = await exec("git", ["branch", "--list", config.branch]);
     if (!branches.includes(config.branch)) {
@@ -83,10 +111,11 @@ async function deliverGit(
 
     // Write files
     for (const file of config.files) {
-      const dir = join(file.path, "..");
+      const fullPath = safePath(repoRoot, file.path);
+      const dir = dirname(fullPath);
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      writeFileSync(file.path, file.content, "utf8");
-      await exec("git", ["add", file.path]);
+      writeFileSync(fullPath, file.content, "utf8");
+      await exec("git", ["add", "--", fullPath]);
     }
 
     const commitOut = await exec("git", ["commit", "-m", message]);
@@ -121,7 +150,7 @@ async function deliverFile(
 
     const written: string[] = [];
     for (const file of config.files) {
-      const fullPath = join(config.outputDir, file.name);
+      const fullPath = safePath(config.outputDir, file.name);
       writeFileSync(fullPath, file.content, "utf8");
       written.push(fullPath);
     }

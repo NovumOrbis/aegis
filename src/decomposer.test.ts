@@ -68,6 +68,32 @@ describe("validateDAG", () => {
     expect(r.errors.some(e => e.includes("invalid risk_level"))).toBe(true);
   });
 
+  it("rejects a node id containing path traversal characters (SEC-3)", () => {
+    const plan = {
+      ...VALID_PLAN,
+      nodes: [
+        { ...VALID_PLAN.nodes[0]!, id: "../evil" },
+        { ...VALID_PLAN.nodes[1]!, depends_on: [] },
+      ],
+    };
+    const r = validateDAG(plan);
+    expect(r.valid).toBe(false);
+    expect(r.errors.some(e => e.includes("invalid characters"))).toBe(true);
+  });
+
+  it("rejects a node id containing a slash (SEC-3)", () => {
+    const plan = {
+      ...VALID_PLAN,
+      nodes: [
+        { ...VALID_PLAN.nodes[0]!, id: "n1/n2" },
+        { ...VALID_PLAN.nodes[1]!, depends_on: [] },
+      ],
+    };
+    const r = validateDAG(plan);
+    expect(r.valid).toBe(false);
+    expect(r.errors.some(e => e.includes("invalid characters"))).toBe(true);
+  });
+
   it("rejects an invalid plan-level risk_level (COR-1)", () => {
     const plan = { ...VALID_PLAN, risk_level: "high" as unknown as DAGPlan["risk_level"] };
     const r = validateDAG(plan);
