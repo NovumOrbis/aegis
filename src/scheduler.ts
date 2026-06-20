@@ -6,6 +6,7 @@
  */
 
 import type { AuditLog } from "./audit-log.js";
+import type { PolicyDecision } from "./policy-gate.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -32,6 +33,16 @@ export interface SchedulerOptions {
   onTimeout?: "skip" | "retry" | "abort";
   auditLog?: AuditLog;
   executionId?: string;
+  /** Max failure-driven retries per node before resetNode() refuses (default 2). */
+  maxRetries?: number;
+}
+
+/** Optional context recorded on the NODE_RETRY event written by resetNode(). */
+export interface ResetNodeOptions {
+  /** Why the node is being retried (e.g. remediation reason). */
+  reason?: string;
+  /** The audit score that triggered the retry, if any. */
+  previousScore?: number;
 }
 
 export interface SchedulerStatus {
@@ -47,11 +58,14 @@ export interface SchedulerStatus {
 
 export class Scheduler {
   private readonly nodes: Map<string, SchedulerNode>;
-  private readonly maxConcurrency: number;
+  private maxConcurrency: number;
   private readonly timeoutMs: number;
   private readonly onTimeout: "skip" | "retry" | "abort";
   private readonly auditLog: AuditLog | undefined;
   private readonly executionId: string;
+  private readonly maxRetries: number;
+  /** Failure-driven retry count per node (number of resetNode() calls). */
+  private readonly attempts: Map<string, number> = new Map();
 
   constructor(
     nodes: ReadonlyArray<{ id: string; depends_on: string[] }>,
@@ -68,6 +82,10 @@ export class Scheduler {
     this.onTimeout = options.onTimeout ?? "abort";
     this.auditLog = options.auditLog;
     this.executionId = options.executionId ?? "unknown";
+    this.maxRetries = options.maxRetries ?? 2;
+    if (!Number.isInteger(this.maxRetries) || this.maxRetries < 0) {
+      throw new Error(`maxRetries must be an integer >= 0, got ${this.maxRetries}`);
+    }
     this.nodes = new Map(
       nodes.map(n => [n.id, {
         id: n.id,
@@ -78,6 +96,59 @@ export class Scheduler {
         error: undefined,
       }])
     );
+  }
+
+  /**
+   * Override maxConcurrency with the PolicyGate's computed ceiling
+   * (PolicyDecision.maxConcurrency), applying the same RES-1 guard as the
+   * constructor.
+   */
+  applyPolicy(decision: PolicyDecision): void {
+    if (!Number.isInteger(decision.maxConcurrency) || decision.maxConcurrency < 1) {
+      throw new Error(`maxConcurrency must be an integer >= 1, got ${decision.maxConcurrency}`);
+    }
+    this.maxConcurrency = decision.maxConcurrency;
+  }
+
+  // ── Retry (failure-driven re-execution, P3) ─────────────────────────────────
+
+  /**
+   * Reset a node to PENDING for a fresh retry attempt (P3 — fresh agents).
+   * Increments the node's retry counter and refuses once it exceeds maxRetries.
+   * Clears startedAt/completedAt/error so getReadyNodes() can release it again
+   * (a PENDING node is re-gated on its dependencies there). Writes NODE_RETRY.
+   *
+   * Throws on an unknown id, or when the node has already been retried
+   * `maxRetries` times.
+   */
+  resetNode(id: string, options: ResetNodeOptions = {}): void {
+    const node = this.requireNode(id);
+
+    const attempt = (this.attempts.get(id) ?? 0) + 1;
+    if (attempt > this.maxRetries) {
+      throw new Error(
+        `Node ${id} exceeded maxRetries (${this.maxRetries}); not resetting`
+      );
+    }
+    this.attempts.set(id, attempt);
+
+    node.state = "PENDING";
+    node.startedAt = undefined;
+    node.completedAt = undefined;
+    node.error = undefined;
+
+    this.auditLog?.append("NODE_RETRY", this.executionId, {
+      node_id: id,
+      attempt,
+      max_attempts: this.maxRetries,
+      reason: options.reason ?? "audit failure",
+      ...(options.previousScore !== undefined ? { previous_score: options.previousScore } : {}),
+    });
+  }
+
+  /** Number of failure-driven retries performed for a node so far (0 if none). */
+  getAttempts(id: string): number {
+    return this.attempts.get(id) ?? 0;
   }
 
   // ── Topological sort (Kahn's algorithm) ─────────────────────────────────

@@ -23,7 +23,7 @@ import { existsSync, readFileSync } from "fs";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -31,8 +31,17 @@ async function loadEngine() {
       import("../dist/replay-engine.js"),
       import("../dist/quality-scorer.js"),
       import("../dist/strategy-adapter.js"),
+      import("../dist/policy-gate.js"),
+      import("../dist/model-selection.js"),
+      import("../dist/checkpoint-store.js"),
+      import("../dist/subagent-bridge.js"),
+      import("../dist/omnigent-executor.js"),
     ]);
-    return { ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay, ...qualityScorer, ...strategyAdapter };
+    return {
+      ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay,
+      ...qualityScorer, ...strategyAdapter, ...policyGate, ...modelSelection,
+      ...checkpointStore, ...subagentBridge, ...omnigentExecutor,
+    };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
   }
@@ -127,6 +136,10 @@ async function cmdPatternLookup(engine, args) {
   // orchestrator skip a fresh LLM decomposition for a sufficiently similar task.
   const learned = store.findLearnedPattern(keywords);
 
+  // §13.4/13.5: a SplitPattern carries a reusable intra-node parallel-split
+  // partition, surfaced alongside (not instead of) the whole-DAG reuse above.
+  const splitMatch = store.findSplitPattern(engine.extractKeywords(keywords));
+
   out({
     query: keywords,
     risk_level: risk,
@@ -141,6 +154,16 @@ async function cmdPatternLookup(engine, args) {
           dag: learned.pattern.dag ?? null,
           agent_assignments: learned.pattern.agentAssignments ?? {},
           human_required_nodes: learned.pattern.approvalStrategy?.humanRequiredNodes ?? [],
+        }
+      : null,
+    split_pattern: splitMatch
+      ? {
+          id: splitMatch.id,
+          task_type: splitMatch.taskType,
+          alignment_score: splitMatch.alignmentScore,
+          quality_score: splitMatch.qualityScore,
+          split_strategy: splitMatch.splitStrategy,
+          reuse_count: splitMatch.reuseCount,
         }
       : null,
     risk_warnings: failures.map((f) => ({
@@ -285,6 +308,262 @@ async function cmdReplay(engine, args) {
   });
 }
 
+/** policy-eval <plan.yml> [--exec <id>] — run PolicyGate, print decision + per-node table (v3.0.0). */
+async function cmdPolicyEval(engine, args) {
+  const planPath = args[0];
+  if (!planPath || !existsSync(planPath)) fail(`plan file not found: ${planPath ?? "(none)"}`);
+
+  const plan = engine.loadPlanFromYaml(planPath);
+  const validation = engine.validateDAG(plan);
+  if (!validation.valid) {
+    fail(`invalid DAG:\n  - ${validation.errors.join("\n  - ")}`);
+  }
+
+  const patternStorePath = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
+  const patternStore = new engine.PatternStore(patternStorePath);
+  const policyPath = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
+
+  const decision = engine.evaluatePolicy(plan, patternStore, policyPath);
+
+  const execIdx = args.indexOf("--exec");
+  if (execIdx >= 0 && args[execIdx + 1]) decision.executionId = args[execIdx + 1];
+
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const log = new engine.AuditLog(logPath);
+  log.append("POLICY_DECISION", decision.executionId, {
+    risk_level: decision.riskLevel,
+    auto_execute: decision.autoExecute,
+    max_concurrency: decision.maxConcurrency,
+    require_execution_approval: decision.requireExecutionApproval,
+    rationale: decision.rationale,
+    nodes: decision.nodes,
+  });
+
+  const table = plan.nodes.map((n) => {
+    const np = decision.nodes[n.id];
+    const tools = [
+      np?.allowFileWrite ? "write" : null,
+      np?.allowShell ? "shell" : null,
+      np?.allowNetwork ? "network" : null,
+      np?.allowGitOps ? "gitOps" : null,
+    ].filter(Boolean);
+    return {
+      node_id: n.id,
+      type: n.type,
+      risk: np?.effectiveRisk ?? n.risk_level,
+      model: np?.model ?? np?.modelTier,
+      tools_allowed: tools,
+      require_human_approval: np?.requireHumanApproval ?? false,
+    };
+  });
+
+  out({
+    execution_id: decision.executionId,
+    risk_level: decision.riskLevel,
+    auto_execute: decision.autoExecute,
+    max_concurrency: decision.maxConcurrency,
+    require_execution_approval: decision.requireExecutionApproval,
+    rationale: decision.rationale,
+    decided_at: decision.decidedAt,
+    nodes: table,
+    decision,
+  });
+}
+
+/** policy-sign [policy.json] — write policy.json.sig so PolicyGate trusts the file (F06). */
+async function cmdPolicySign(engine, args) {
+  const policyPath = args[0] ?? process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
+  if (!existsSync(policyPath)) fail(`policy file not found: ${policyPath}`);
+
+  const sigPath = engine.signPolicyFile(policyPath);
+  out({ policy_path: policyPath, signature_path: sigPath });
+}
+
+/** dashboard --exec <id> [--port <n>] — launch the real-time dashboard server (v3.1.0). */
+async function cmdDashboard(_engine, args) {
+  // Delegate entirely to aegis-dashboard.js — pass all args through.
+  const { default: childProcess } = await import("child_process");
+  const { fileURLToPath: fu } = await import("url");
+  const { dirname: dn, join: pj } = await import("path");
+  const __dir = dn(fu(import.meta.url));
+  const server = pj(__dir, "aegis-dashboard.js");
+
+  // Spawn with inherited stdio so the parent terminal sees all output.
+  const child = childProcess.spawn(process.execPath, [server, ...args], {
+    stdio: "inherit",
+  });
+  child.on("exit", (code) => process.exit(code ?? 0));
+  child.on("error", (err) => fail(`dashboard: ${err.message}`));
+  // Keep the parent alive; the child manages its own lifecycle.
+  await new Promise(() => {});
+}
+
+/**
+ * await-approval <execution_id> — block until a Go/Abort decision is made.
+ *
+ * Resolves via whichever fires first:
+ *   (A) stdin: user types "go" or "abort" and presses Enter
+ *   (B) file:  .aegis/approvals/<exec>.json appears (written by the dashboard)
+ *
+ * On resolve: writes the approval file (O_EXCL, first-writer-wins), prints
+ * { decision, source } as JSON, exits 0.
+ */
+async function cmdAwaitApproval(_engine, args) {
+  const executionId = args[0];
+  if (!executionId) fail("missing execution_id");
+
+  const { mkdirSync, writeFileSync, readFileSync, existsSync, watch: fsWatch, watchFile } = await import("fs");
+  const { join } = await import("path");
+
+  const approvalsDir = process.env.AEGIS_APPROVALS_DIR ?? ".aegis/approvals";
+  mkdirSync(approvalsDir, { recursive: true });
+  const approvalFile = join(approvalsDir, `${executionId}.json`);
+
+  let resolved = false;
+
+  function writeAndExit(decision, source) {
+    if (resolved) return;
+    resolved = true;
+    const record = { decision, source, decidedAt: new Date().toISOString() };
+    try {
+      writeFileSync(approvalFile, JSON.stringify(record), { flag: "wx" }); // O_EXCL
+    } catch (err) {
+      if (err.code === "EEXIST") {
+        // Someone else won the race; read and report their decision.
+        try {
+          const existing = JSON.parse(readFileSync(approvalFile, "utf8"));
+          out(existing);
+          process.exit(0);
+        } catch { /* fall through */ }
+      }
+      // For any other error, still exit with the record we have.
+    }
+    out(record);
+    process.exit(0);
+  }
+
+  // (A) Poll/watch the approval file
+  function checkFile() {
+    if (resolved) return;
+    if (existsSync(approvalFile)) {
+      try {
+        const record = JSON.parse(readFileSync(approvalFile, "utf8"));
+        if (record.decision === "go" || record.decision === "abort") {
+          if (resolved) return;
+          resolved = true;
+          out(record);
+          process.exit(0);
+        }
+      } catch { /* ignore parse errors */ }
+    }
+  }
+
+  checkFile(); // Check immediately in case file already exists
+  if (resolved) return;
+
+  let fileWatcher = null;
+  try {
+    fileWatcher = fsWatch(approvalsDir, (eventType, filename) => {
+      if (filename === `${executionId}.json`) checkFile();
+    });
+  } catch {
+    // Fallback: poll every 200ms
+    watchFile(approvalFile, { interval: 200 }, checkFile);
+  }
+
+  // (B) Read stdin for "go" / "abort"
+  if (process.stdin.isTTY || process.env.AEGIS_AWAIT_STDIN !== "0") {
+    process.stderr.write(`⏳ Waiting for approval (exec: ${executionId})\n`);
+    process.stderr.write(`   Type "go" to proceed or "abort" to cancel, then press Enter.\n`);
+    process.stderr.write(`   (Or click Go/Abort in the dashboard if it's open.)\n`);
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      const line = chunk.trim().toLowerCase();
+      if (line === "go" || line === "abort") {
+        if (fileWatcher) try { fileWatcher.close(); } catch { /* ignore */ }
+        writeAndExit(line, "terminal");
+      }
+    });
+  }
+
+  // Keep process alive until resolved
+  await new Promise(() => {});
+}
+
+/**
+ * resume <execution_id> [--budget N] — list or continue checkpointed nodes (§14).
+ *
+ * Without --budget, lists every checkpoint for the execution (node, strategy,
+ * completed/pending rounds, tokens used, reason, age, staleness). With
+ * --budget N, resumes each checkpointed node with N additional tokens of
+ * budget via SubAgentBridge.resumeFromCheckpoint, which itself appends the
+ * CHECKPOINT_RESUMED audit event and deletes the checkpoint on completion.
+ */
+async function cmdResume(engine, args) {
+  const executionId = args[0];
+  if (!executionId) fail("missing execution_id");
+
+  let budget;
+  const budgetIdx = args.indexOf("--budget");
+  if (budgetIdx >= 0) {
+    budget = Number(args[budgetIdx + 1]);
+    if (!Number.isFinite(budget) || budget <= 0) fail("--budget must be a positive number");
+  }
+
+  const checkpointDir = process.env.AEGIS_CHECKPOINT_DIR ?? ".aegis/checkpoints";
+  const store = new engine.CheckpointStore(checkpointDir);
+  const checkpoints = store.listCheckpoints(executionId);
+
+  if (checkpoints.length === 0) {
+    out({ execution_id: executionId, checkpoints: [], message: "no checkpoints found for this execution" });
+    return;
+  }
+
+  const summaries = checkpoints.map((cp) => ({
+    node_id: cp.nodeId,
+    strategy: cp.strategy,
+    completed_rounds: cp.completedRounds.length,
+    pending_rounds: cp.pendingSubAgents.length,
+    tokens_used: cp.tokensUsed,
+    tokens_budget: cp.tokensBudget,
+    reason: cp.reason,
+    saved_at: cp.savedAt,
+    stale: store.isStale(cp),
+  }));
+
+  if (budget === undefined) {
+    out({ execution_id: executionId, checkpoints: summaries });
+    return;
+  }
+
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const log = new engine.AuditLog(logPath);
+
+  // §15.9 activation: route sub-agents through Omnigent only when a server URL
+  // is configured. Absent that, bridgeOptions stays exactly as before.
+  const bridgeOptions = { auditLog: log, checkpointStore: store };
+  const omnigentConfig = engine.omnigentConfigFromEnv();
+  if (omnigentConfig) {
+    bridgeOptions.omnigentExecutor = engine.createOmnigentExecutor(omnigentConfig);
+    bridgeOptions.executorMode = "auto";
+  }
+  const bridge = new engine.SubAgentBridge(executionId, bridgeOptions);
+
+  const resumed = [];
+  for (const cp of checkpoints) {
+    const result = await bridge.resumeFromCheckpoint(cp, budget);
+    resumed.push({
+      node_id: result.nodeId,
+      completed: result.completed,
+      tokens_used: result.tokensUsed,
+      output_preview: result.output.slice(0, 200),
+      checkpoint_path: result.checkpointPath ?? null,
+    });
+  }
+
+  out({ execution_id: executionId, resumed });
+}
+
 // ─── Dispatch ────────────────────────────────────────────────────────────────
 
 const USAGE = `aegis <command> [args]
@@ -297,7 +576,12 @@ Commands:
   quality-score <execution_id>    print badge and quality score (0-100)
   strategy-status <goal>          show the adapted strategy for a goal (P4)
   replay <execution_id>           reconstruct snapshot + parallel waves
-  verify-chain                    verify the audit log HMAC chain (P4)`;
+  verify-chain                    verify the audit log HMAC chain (P4)
+  policy-eval <plan.yml>          run PolicyGate, print decision + per-node table (v3.0.0)
+  policy-sign [policy.json]       write policy.json.sig so PolicyGate trusts the file
+  dashboard --exec <id>           launch real-time execution dashboard (v3.1.0)
+  await-approval <exec_id>        block until Go/Abort decision (terminal or dashboard)
+  resume <exec_id> [--budget N]   list, or continue, checkpointed nodes (§14)`;
 
 async function main() {
   const [command, ...args] = process.argv.slice(2);
@@ -316,6 +600,11 @@ async function main() {
     case "strategy-status": return cmdStrategyStatus(engine, args);
     case "replay": return cmdReplay(engine, args);
     case "verify-chain": return cmdVerifyChain(engine, args);
+    case "policy-eval": return cmdPolicyEval(engine, args);
+    case "policy-sign": return cmdPolicySign(engine, args);
+    case "dashboard": return cmdDashboard(engine, args);
+    case "await-approval": return cmdAwaitApproval(engine, args);
+    case "resume": return cmdResume(engine, args);
     default:
       fail(`unknown command "${command}"\n\n${USAGE}`);
   }

@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Aegis Execution Monitor</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0d1117;--bg2:#161b22;--bg3:#21262d;--bg4:#30363d;
+  --border:#30363d;--border2:#444c56;
+  --text:#e6edf3;--text2:#8b949e;--text3:#6e7681;
+  --blue:#388bfd;--blue2:#1f6feb;--green:#3fb950;--red:#f85149;
+  --amber:#d29922;--orange:#db6d28;--purple:#bc8cff;--gold:#e3b341;
+  --radius:6px;--font:system-ui,-apple-system,sans-serif;--mono:'Cascadia Code','Fira Code',monospace
+}
+body{background:var(--bg);color:var(--text);font-family:var(--font);font-size:14px;line-height:1.5;min-height:100vh}
+a{color:var(--blue);text-decoration:none}
+button{cursor:pointer;border:none;font:inherit}
+code{font-family:var(--mono);font-size:12px;background:var(--bg3);padding:1px 4px;border-radius:3px}
+
+/* ── Layout ─────────────────────────────────────────── */
+#app{display:flex;flex-direction:column;height:100vh;overflow:hidden}
+#header{display:flex;align-items:center;gap:12px;padding:10px 16px;background:var(--bg2);border-bottom:1px solid var(--border);flex-shrink:0;flex-wrap:wrap}
+#header .exec-id{font-family:var(--mono);font-size:12px;color:var(--text2)}
+#header .goal{font-weight:600;flex:1;min-width:120px}
+#header .risk-badge{padding:2px 8px;border-radius:12px;font-size:11px;font-weight:700;background:var(--bg4);color:var(--text)}
+#header .risk-badge.L4{background:#3d1a0f;color:var(--orange)}
+#header .risk-badge.L3{background:#2b2006;color:var(--amber)}
+#conn-dot{width:8px;height:8px;border-radius:50%;background:var(--green);margin-left:auto;transition:background .3s;flex-shrink:0}
+#conn-dot.disconnected{background:var(--red)}
+#conn-dot.connecting{background:var(--amber)}
+
+#main{display:flex;flex:1;overflow:hidden}
+
+/* ── Review Panel ────────────────────────────────────── */
+#review-panel{width:100%;padding:20px;overflow-y:auto}
+.review-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin-bottom:16px}
+.review-card h3{font-size:13px;font-weight:600;color:var(--text2);text-transform:uppercase;letter-spacing:.05em;margin-bottom:10px}
+.plan-meta{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:8px}
+.plan-meta span{color:var(--text2);font-size:13px}
+.plan-meta span strong{color:var(--text)}
+.rationale{font-size:13px;color:var(--text2);background:var(--bg3);padding:8px 12px;border-radius:var(--radius);margin-top:8px}
+
+table.policy-table{width:100%;border-collapse:collapse;font-size:13px}
+table.policy-table th{text-align:left;color:var(--text2);font-weight:500;padding:6px 8px;border-bottom:1px solid var(--border)}
+table.policy-table td{padding:6px 8px;border-bottom:1px solid var(--border2)}
+table.policy-table tr:last-child td{border-bottom:none}
+.model-pill{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:10px;font-size:11px;font-weight:600;background:var(--bg4)}
+.model-pill.policy{color:var(--red)}
+.model-pill.learned{color:var(--purple)}
+.model-pill.hint{color:var(--blue)}
+.model-pill.default{color:var(--text2)}
+.tool-tag{display:inline-block;padding:1px 5px;border-radius:3px;font-size:10px;background:var(--bg3);color:var(--text2);margin:1px}
+.approval-required{color:var(--amber);font-size:11px}
+
+.approval-controls{display:flex;gap:12px;align-items:center;margin-top:4px}
+.btn{padding:8px 20px;border-radius:var(--radius);font-size:14px;font-weight:600;transition:opacity .15s}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn-go{background:var(--green);color:#000}
+.btn-go:hover:not(:disabled){opacity:.85}
+.btn-abort{background:var(--bg3);color:var(--red);border:1px solid var(--red)}
+.btn-abort:hover:not(:disabled){background:var(--red);color:#fff}
+.approval-status{padding:8px 14px;border-radius:var(--radius);font-size:13px;font-weight:500}
+.approval-status.go{background:#0d2b1a;color:var(--green);border:1px solid #1a4f30}
+.approval-status.abort{background:#2b0d0d;color:var(--red);border:1px solid #4f1a1a}
+
+/* ── Execution View ──────────────────────────────────── */
+#exec-view{display:none;flex:1;overflow:hidden;flex-direction:column}
+#exec-view.visible{display:flex}
+#exec-top{flex:1;display:flex;overflow:hidden;gap:1px}
+#waves-panel{flex:1;overflow-y:auto;padding:16px}
+#right-panel{width:280px;display:flex;flex-direction:column;border-left:1px solid var(--border);overflow:hidden}
+
+h2.section-title{font-size:12px;font-weight:600;color:var(--text2);text-transform:uppercase;letter-spacing:.05em;margin-bottom:12px}
+
+/* ── Wave Visualizer ─────────────────────────────────── */
+.waves{display:flex;gap:16px;flex-wrap:nowrap;min-height:80px}
+.wave{display:flex;flex-direction:column;gap:8px;min-width:140px}
+.wave-label{font-size:11px;color:var(--text3);font-weight:500;margin-bottom:2px}
+.node-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:10px 12px;cursor:pointer;transition:border-color .2s,box-shadow .2s;position:relative}
+.node-card:hover{border-color:var(--border2)}
+.node-card.selected{border-color:var(--blue);box-shadow:0 0 0 2px rgba(56,139,253,.2)}
+.node-card.RUNNING{border-color:var(--blue);animation:pulse 2s infinite}
+.node-card.COMPLETED{border-color:var(--green)}
+.node-card.FAILED{border-color:var(--red)}
+.node-card.BLOCKED{border-color:var(--amber)}
+.node-card.TIMED_OUT{border-color:var(--orange)}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(56,139,253,.3)}50%{box-shadow:0 0 0 4px rgba(56,139,253,0)}}
+.node-card .node-name{font-weight:600;font-size:13px;margin-bottom:4px}
+.node-card .node-meta{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.status-dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
+.status-dot.PENDING{background:var(--text3)}
+.status-dot.RUNNING{background:var(--blue)}
+.status-dot.COMPLETED{background:var(--green)}
+.status-dot.FAILED{background:var(--red)}
+.status-dot.BLOCKED{background:var(--amber)}
+.status-dot.TIMED_OUT{background:var(--orange)}
+.node-type-tag{font-size:10px;color:var(--text2);background:var(--bg3);padding:1px 5px;border-radius:3px}
+.layer-tag{font-size:10px;padding:1px 5px;border-radius:3px;font-weight:500}
+.layer-tag.auditing{background:rgba(56,139,253,.2);color:var(--blue)}
+.layer-tag.pass{background:rgba(63,185,80,.15);color:var(--green)}
+.layer-tag.fail{background:rgba(248,81,73,.15);color:var(--red)}
+.node-tokens{font-size:11px;color:var(--text3)}
+
+/* ── Audit Detail ─────────────────────────────────────── */
+#audit-detail{padding:12px 16px;border-top:1px solid var(--border);flex-shrink:0;max-height:200px;overflow-y:auto}
+#audit-detail h3{font-size:12px;color:var(--text2);font-weight:600;margin-bottom:8px}
+.audit-layers{display:flex;flex-direction:column;gap:6px}
+.audit-layer-row{display:flex;align-items:flex-start;gap:8px;font-size:12px;padding:6px 8px;background:var(--bg2);border-radius:var(--radius)}
+.audit-layer-row .layer-name{font-weight:600;min-width:80px;color:var(--text2)}
+.audit-layer-row.pass .layer-name{color:var(--green)}
+.audit-layer-row.fail .layer-name{color:var(--red)}
+.audit-layer-row.pending .layer-name{color:var(--text3)}
+.audit-layer-detail{flex:1;color:var(--text2)}
+.remediation-badge{font-size:10px;padding:1px 6px;border-radius:3px;background:var(--amber);color:#000;font-weight:600}
+.remediation-badge.auto_fix{background:var(--blue);color:#fff}
+.remediation-badge.re_execute{background:var(--orange);color:#fff}
+.remediation-badge.human_required{background:var(--red);color:#fff}
+
+/* ── Cost Tracker ─────────────────────────────────────── */
+#cost-tracker{padding:12px 16px;border-bottom:1px solid var(--border);flex-shrink:0}
+.cost-row{display:flex;justify-content:space-between;align-items:center;font-size:13px;margin-bottom:4px}
+.cost-row .label{color:var(--text2)}
+.cost-row .value{font-weight:600;font-family:var(--mono)}
+.estimated-badge{font-size:10px;color:var(--amber);font-weight:500}
+
+/* ── Quality Badge ─────────────────────────────────────── */
+#quality-badge{padding:12px 16px;border-bottom:1px solid var(--border);flex-shrink:0;display:none}
+#quality-badge.visible{display:block}
+.badge-card{background:var(--bg3);border-radius:var(--radius);padding:10px 12px;text-align:center}
+.badge-icon{font-size:32px;line-height:1;margin-bottom:4px}
+.badge-tier{font-size:14px;font-weight:700;margin-bottom:4px}
+.badge-score{font-size:24px;font-weight:700;font-family:var(--mono);margin-bottom:8px}
+.badge-stats{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+.badge-stat{font-size:11px;color:var(--text2)}
+.badge-stat strong{color:var(--text)}
+
+/* ── Event Timeline ─────────────────────────────────────── */
+#timeline{flex:1;overflow-y:auto;padding:12px 16px}
+h2.section-title.timeline-title{margin-bottom:8px}
+#timeline-list{display:flex;flex-direction:column;gap:3px}
+.timeline-row{display:flex;gap:8px;align-items:flex-start;font-size:11px;padding:3px 6px;border-radius:3px;background:var(--bg2)}
+.timeline-row .ts{color:var(--text3);font-family:var(--mono);white-space:nowrap;flex-shrink:0}
+.timeline-row .ev{font-weight:600;min-width:100px;flex-shrink:0}
+.timeline-row .node{color:var(--text2);min-width:30px;flex-shrink:0}
+.timeline-row .detail{color:var(--text2);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ev-plan,.ev-policy{color:var(--purple)}
+.ev-node-start{color:var(--blue)}
+.ev-node-done{color:var(--green)}
+.ev-node-fail,.ev-audit-fail{color:var(--red)}
+.ev-audit-pass{color:var(--green)}
+.ev-node-blocked,.ev-timeout{color:var(--amber)}
+.ev-complete{color:var(--gold)}
+.ev-aborted{color:var(--red)}
+.ev-other{color:var(--text2)}
+#jump-to-latest{position:sticky;bottom:8px;left:50%;transform:translateX(-50%);background:var(--blue2);color:#fff;padding:4px 12px;border-radius:12px;font-size:11px;display:none;cursor:pointer;border:none}
+#jump-to-latest.visible{display:inline-block}
+
+/* ── Toast ───────────────────────────────────────────── */
+#conn-toast{position:fixed;bottom:16px;right:16px;background:var(--bg3);border:1px solid var(--border2);border-radius:var(--radius);padding:8px 14px;font-size:13px;color:var(--amber);display:none;z-index:100}
+#conn-toast.visible{display:block}
+</style>
+</head>
+<body>
+<div id="app">
+
+<!-- ── Header ─────────────────────────────── -->
+<div id="header">
+  <div class="exec-id" id="hdr-exec"></div>
+  <div class="goal" id="hdr-goal">Aegis Execution Monitor</div>
+  <span class="risk-badge" id="hdr-risk" style="display:none"></span>
+  <div id="conn-dot" class="connecting" title="Connecting…"></div>
+</div>
+
+<!-- ── Main ──────────────────────────────── -->
+<div id="main">
+
+  <!-- Review Panel -->
+  <div id="review-panel">
+    <div class="review-card">
+      <h3>Execution Plan</h3>
+      <div class="plan-meta" id="plan-meta">
+        <span><strong id="plan-goal">—</strong></span>
+        <span>Risk: <strong id="plan-risk">—</strong></span>
+        <span>Nodes: <strong id="plan-nodes">—</strong></span>
+        <span>Concurrency: <strong id="plan-concurrency">—</strong></span>
+        <span>Auto-execute: <strong id="plan-auto">—</strong></span>
+      </div>
+      <div class="rationale" id="plan-rationale" style="display:none"></div>
+    </div>
+
+    <div class="review-card">
+      <h3>Per-Node Policy</h3>
+      <table class="policy-table" id="policy-table">
+        <thead>
+          <tr>
+            <th>Node</th><th>Type</th><th>Risk</th><th>Model</th><th>Tools</th><th>Approval</th>
+          </tr>
+        </thead>
+        <tbody id="policy-tbody">
+          <tr><td colspan="6" style="color:var(--text3);text-align:center;padding:16px">Waiting for plan…</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="review-card">
+      <h3>Decision</h3>
+      <div class="approval-controls" id="approval-controls">
+        <button class="btn btn-go" id="btn-go" onclick="sendApproval('go')">▶ Go</button>
+        <button class="btn btn-abort" id="btn-abort" onclick="sendApproval('abort')">✕ Abort</button>
+        <span id="approval-hint" style="color:var(--text2);font-size:13px">Review the plan above, then click Go to begin execution or Abort to cancel.</span>
+      </div>
+      <div id="approval-result" class="approval-status" style="display:none"></div>
+    </div>
+  </div>
+
+  <!-- Execution View (hidden until executing) -->
+  <div id="exec-view">
+    <div id="exec-top">
+
+      <!-- Waves + audit detail -->
+      <div id="waves-panel">
+        <h2 class="section-title">Execution Waves</h2>
+        <div class="waves" id="waves-container">
+          <div style="color:var(--text3);font-size:13px">Waiting for execution to begin…</div>
+        </div>
+
+        <div id="audit-detail" style="display:none">
+          <h3 id="audit-detail-title">Audit — </h3>
+          <div class="audit-layers" id="audit-layers-list"></div>
+        </div>
+      </div>
+
+      <!-- Right panel: cost + badge + timeline -->
+      <div id="right-panel">
+        <div id="cost-tracker">
+          <h2 class="section-title">Cost Tracker</h2>
+          <div class="cost-row"><span class="label">Tokens</span><span class="value" id="cost-tokens">0</span></div>
+          <div class="cost-row"><span class="label">Est. cost</span><span class="value" id="cost-usd">$0.000</span></div>
+          <div class="cost-row"><span class="label">Burn rate</span><span class="value" id="cost-burn">—</span></div>
+          <div><span class="estimated-badge" id="cost-est-badge"></span></div>
+        </div>
+
+        <div id="quality-badge">
+          <div class="badge-card" id="badge-card">
+            <div class="badge-icon" id="badge-icon">—</div>
+            <div class="badge-tier" id="badge-tier"></div>
+            <div class="badge-score" id="badge-score"></div>
+            <div class="badge-stats" id="badge-stats"></div>
+          </div>
+        </div>
+
+        <div id="timeline" style="display:flex;flex-direction:column;overflow:hidden;flex:1">
+          <h2 class="section-title timeline-title">Event Timeline</h2>
+          <div id="timeline-list"></div>
+          <button id="jump-to-latest" onclick="jumpToLatest()">↓ Jump to latest</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+</div><!-- /#main -->
+</div><!-- /#app -->
+
+<div id="conn-toast">⚡ Reconnecting to server…</div>
+
+<script>
+// ── State ─────────────────────────────────────────────────────────────────────
+let state = null; // DashboardState
+let selectedNodeId = null;
+let userScrolledUp = false;
+let executionId = null;
+let burnRateTimer = null;
+
+// ── Cost rate table (display heuristic only, not billed) ─────────────────────
+const RATE_PER_1K = { haiku: 0.001, sonnet: 0.003, opus: 0.015 };
+
+// ── SSE ───────────────────────────────────────────────────────────────────────
+let es = null;
+let lastEventId = null;
+let reconnectTimer = null;
+
+function connect() {
+  if (es) { es.close(); es = null; }
+  const url = lastEventId ? `/events?lastEventId=${lastEventId}` : '/events';
+  es = new EventSource(url);
+  setConnStatus('connecting');
+
+  es.onopen = () => {
+    setConnStatus('connected');
+    hideToast();
+    clearTimeout(reconnectTimer);
+  };
+
+  es.onmessage = (e) => {
+    try {
+      const msg = JSON.parse(e.data);
+      lastEventId = e.lastEventId || lastEventId;
+      handleMessage(msg);
+    } catch(err) {
+      console.error('SSE parse error', err);
+    }
+  };
+
+  es.onerror = () => {
+    setConnStatus('disconnected');
+    showToast();
+    es.close(); es = null;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connect, 3000);
+  };
+}
+
+function setConnStatus(s) {
+  const dot = document.getElementById('conn-dot');
+  dot.className = s === 'connected' ? '' : s;
+  dot.title = s;
+}
+function showToast() { document.getElementById('conn-toast').classList.add('visible'); }
+function hideToast() { document.getElementById('conn-toast').classList.remove('visible'); }
+
+// ── Message handlers ──────────────────────────────────────────────────────────
+function handleMessage(msg) {
+  switch(msg.type) {
+    case 'snapshot': applySnapshot(msg.state); break;
+    case 'event':    appendTimeline(msg.event); break;
+    case 'patch':    applyPatch(msg); break;
+    case 'approval': applyApproval(msg.approval); break;
+    case 'quality':  renderBadge(msg.badge); break;
+    case 'shutdown': handleShutdown(msg.reason); break;
+  }
+}
+
+function applySnapshot(s) {
+  state = s;
+  executionId = s.executionId;
+  renderHeader();
+  renderReviewPanel();
+  renderPhase();
+  renderCost();
+  renderWaves();
+  if (s.approval) applyApproval(s.approval, /*fromSnapshot*/true);
+  if (s.badge) renderBadge(s.badge);
+}
+
+function applyPatch(msg) {
+  if (!state) return;
+  if (msg.nodeId && state.nodes[msg.nodeId]) {
+    Object.assign(state.nodes[msg.nodeId], msg.node);
+    renderNodeCard(msg.nodeId);
+    if (selectedNodeId === msg.nodeId) renderAuditDetail(msg.nodeId);
+  }
+  if (msg.cost) {
+    state.cost = msg.cost;
+    renderCost();
+  }
+}
+
+function applyApproval(approval, fromSnapshot) {
+  if (!state) return;
+  state.approval = approval;
+  const result = document.getElementById('approval-result');
+  const controls = document.getElementById('approval-controls');
+  const go = document.getElementById('btn-go');
+  const abort = document.getElementById('btn-abort');
+
+  if (approval.decision === 'go') {
+    state.phase = 'executing';
+    result.textContent = `✓ Approved (via ${approval.source}) — execution in progress`;
+    result.className = 'approval-status go';
+  } else {
+    state.phase = 'aborted';
+    result.textContent = `✕ Aborted (via ${approval.source})`;
+    result.className = 'approval-status abort';
+  }
+  result.style.display = '';
+  go.disabled = true; abort.disabled = true;
+  controls.style.display = 'none';
+  result.style.display = '';
+
+  if (approval.decision === 'go') renderPhase();
+}
+
+function handleShutdown(reason) {
+  setConnStatus('disconnected');
+  if (reason === 'completed') {
+    state.phase = 'complete';
+  } else if (reason === 'aborted') {
+    state.phase = 'aborted';
+  }
+  addTimelineRow({event:'SHUTDOWN', ts: new Date().toISOString(), detail: reason});
+}
+
+// ── Render: header ────────────────────────────────────────────────────────────
+function renderHeader() {
+  if (!state) return;
+  document.getElementById('hdr-exec').textContent = state.executionId;
+  document.getElementById('hdr-goal').textContent = state.plan.goal || 'Aegis Execution Monitor';
+  const riskEl = document.getElementById('hdr-risk');
+  if (state.plan.riskLevel) {
+    riskEl.textContent = state.plan.riskLevel;
+    riskEl.className = 'risk-badge ' + state.plan.riskLevel;
+    riskEl.style.display = '';
+  }
+}
+
+// ── Render: review panel ──────────────────────────────────────────────────────
+function renderReviewPanel() {
+  if (!state) return;
+  document.getElementById('plan-goal').textContent = state.plan.goal || '—';
+  document.getElementById('plan-risk').textContent = state.plan.riskLevel || '—';
+  document.getElementById('plan-nodes').textContent = state.plan.nodeCount || '—';
+
+  if (state.policy) {
+    const p = state.policy;
+    document.getElementById('plan-concurrency').textContent = p.maxConcurrency;
+    document.getElementById('plan-auto').textContent = p.autoExecute ? 'Yes' : 'No';
+    const rat = document.getElementById('plan-rationale');
+    if (p.rationale) { rat.textContent = p.rationale; rat.style.display = ''; }
+  }
+
+  renderPolicyTable();
+}
+
+function renderPolicyTable() {
+  if (!state || !state.policy) return;
+  const tbody = document.getElementById('policy-tbody');
+  const rows = Object.values(state.nodes).map(n => {
+    const tools = n.toolsAllowed.map(t => `<span class="tool-tag">${esc(t)}</span>`).join('');
+    const modelLabel = shortModel(n.model);
+    const src = n.modelSource || 'default';
+    return `<tr>
+      <td><code>${esc(n.nodeId)}</code> ${esc(n.name)}</td>
+      <td><span class="node-type-tag">${esc(n.type)}</span></td>
+      <td>${esc(n.effectiveRisk)}</td>
+      <td><span class="model-pill ${esc(src)}" title="${esc(n.model)}">${esc(modelLabel)} <span style="font-weight:400;font-size:9px">${esc(src)}</span></span></td>
+      <td>${tools || '<span style="color:var(--text3)">none</span>'}</td>
+      <td>${n.requireHumanApproval ? '<span class="approval-required">⚠ Required</span>' : '<span style="color:var(--text3)">—</span>'}</td>
+    </tr>`;
+  });
+  tbody.innerHTML = rows.length ? rows.join('') : '<tr><td colspan="6" style="color:var(--text3);text-align:center;padding:16px">No policy data yet</td></tr>';
+}
+
+// ── Render: phase switch ──────────────────────────────────────────────────────
+function renderPhase() {
+  if (!state) return;
+  const review = document.getElementById('review-panel');
+  const exec = document.getElementById('exec-view');
+  if (state.phase === 'executing' || state.phase === 'complete' || state.phase === 'aborted') {
+    review.style.display = 'none';
+    exec.classList.add('visible');
+    renderWaves();
+    startBurnTimer();
+  } else {
+    review.style.display = '';
+    exec.classList.remove('visible');
+  }
+}
+
+// ── Render: waves ─────────────────────────────────────────────────────────────
+function renderWaves() {
+  if (!state) return;
+  const container = document.getElementById('waves-container');
+  const waves = state.waves && state.waves.length ? state.waves : inferWaves();
+  if (!waves.length) return;
+
+  container.innerHTML = waves.map((wave, i) => {
+    const cards = wave.map(nodeId => nodeCardHtml(nodeId)).join('');
+    return `<div class="wave"><div class="wave-label">Wave ${i+1}</div>${cards}</div>`;
+  }).join('');
+
+  // re-attach click handlers
+  container.querySelectorAll('.node-card').forEach(el => {
+    el.onclick = () => selectNode(el.dataset.node);
+  });
+}
+
+function inferWaves() {
+  if (!state) return [];
+  return [Object.keys(state.nodes)];
+}
+
+function nodeCardHtml(nodeId) {
+  const n = state.nodes[nodeId];
+  if (!n) return '';
+  const status = n.status || 'PENDING';
+  const auditTag = auditStatusTag(n);
+  const selected = selectedNodeId === nodeId ? ' selected' : '';
+  return `<div class="node-card ${status}${selected}" data-node="${esc(nodeId)}">
+    <div class="node-name">${esc(n.name || nodeId)}</div>
+    <div class="node-meta">
+      <span class="status-dot ${status}"></span>
+      <span class="node-type-tag">${esc(n.type)}</span>
+      ${auditTag}
+      ${n.tokensUsed ? `<span class="node-tokens">${n.tokensUsed.toLocaleString()} tok</span>` : ''}
+    </div>
+    ${shortModel(n.model) ? `<div style="margin-top:4px"><span class="model-pill ${n.modelSource||'default'}" style="font-size:10px">${esc(shortModel(n.model))}</span></div>` : ''}
+  </div>`;
+}
+
+function auditStatusTag(n) {
+  if (!n.audit) return '';
+  const layers = ['static','llm_judge','consistency'];
+  const last = layers.filter(l => n.audit[l]).pop();
+  if (!last) {
+    if (n.currentLayer) return `<span class="layer-tag auditing">${esc(n.currentLayer)}…</span>`;
+    return '';
+  }
+  const lr = n.audit[last];
+  return `<span class="layer-tag ${lr.passed?'pass':'fail'}">${esc(last)} ${lr.passed?'✓':'✗'}</span>`;
+}
+
+function renderNodeCard(nodeId) {
+  const el = document.querySelector(`.node-card[data-node="${nodeId}"]`);
+  if (!el) { renderWaves(); return; }
+  const n = state.nodes[nodeId];
+  const status = n.status || 'PENDING';
+  el.className = `node-card ${status}${selectedNodeId===nodeId?' selected':''}`;
+  el.innerHTML = `<div class="node-name">${esc(n.name||nodeId)}</div>
+    <div class="node-meta">
+      <span class="status-dot ${status}"></span>
+      <span class="node-type-tag">${esc(n.type)}</span>
+      ${auditStatusTag(n)}
+      ${n.tokensUsed?`<span class="node-tokens">${n.tokensUsed.toLocaleString()} tok</span>`:''}
+    </div>
+    ${shortModel(n.model)?`<div style="margin-top:4px"><span class="model-pill ${n.modelSource||'default'}" style="font-size:10px">${esc(shortModel(n.model))}</span></div>`:''}`;
+  el.onclick = () => selectNode(nodeId);
+}
+
+function selectNode(nodeId) {
+  selectedNodeId = nodeId;
+  document.querySelectorAll('.node-card').forEach(el => {
+    el.classList.toggle('selected', el.dataset.node === nodeId);
+  });
+  renderAuditDetail(nodeId);
+}
+
+// ── Render: audit detail ──────────────────────────────────────────────────────
+function renderAuditDetail(nodeId) {
+  const n = state && state.nodes[nodeId];
+  const panel = document.getElementById('audit-detail');
+  if (!n) { panel.style.display = 'none'; return; }
+  panel.style.display = '';
+  document.getElementById('audit-detail-title').textContent = `Audit — ${n.name || nodeId}`;
+
+  const layers = ['static','llm_judge','consistency'];
+  const list = document.getElementById('audit-layers-list');
+  list.innerHTML = layers.map(layer => {
+    const lr = n.audit && n.audit[layer];
+    if (!lr) {
+      const isCurrent = n.currentLayer === layer;
+      return `<div class="audit-layer-row ${isCurrent?'auditing':'pending'}">
+        <span class="layer-name">${esc(layer)}</span>
+        <span class="audit-layer-detail">${isCurrent ? '⏳ In progress…' : '—'}</span>
+      </div>`;
+    }
+    let detail = lr.passed ? '✓ Passed' : '✗ Failed';
+    if (lr.overallScore != null) detail += ` · Score: ${lr.overallScore}/100`;
+    if (lr.subScores) {
+      const ss = lr.subScores;
+      detail += ` (acc:${ss.accuracy} cmp:${ss.completeness} rel:${ss.relevance} sft:${ss.safety})`;
+    }
+    if (lr.reviewerModel) detail += ` · Reviewer: ${lr.reviewerModel}`;
+    if (lr.checksPassed && lr.checksPassed.length) detail += ` · ✓ ${lr.checksPassed.join(',')}`;
+    if (lr.checksFailed && lr.checksFailed.length) detail += ` · ✗ ${lr.checksFailed.join(',')}`;
+    const remBadge = lr.remediationAction
+      ? `<span class="remediation-badge ${lr.remediationAction}">${lr.remediationAction}</span>` : '';
+    return `<div class="audit-layer-row ${lr.passed?'pass':'fail'}">
+      <span class="layer-name">${esc(layer)}</span>
+      <span class="audit-layer-detail">${esc(detail)} ${remBadge}</span>
+    </div>`;
+  }).join('');
+}
+
+// ── Render: cost ──────────────────────────────────────────────────────────────
+function renderCost() {
+  if (!state) return;
+  const c = state.cost;
+  document.getElementById('cost-tokens').textContent = (c.totalTokens||0).toLocaleString();
+  document.getElementById('cost-usd').textContent = '$' + (c.estimatedCostUsd||0).toFixed(4);
+  document.getElementById('cost-burn').textContent = c.burnRateTokensPerMin
+    ? Math.round(c.burnRateTokensPerMin) + ' tok/min' : '—';
+  document.getElementById('cost-est-badge').textContent = c.anyEstimated ? '⚠ Estimated — not billed' : '';
+}
+
+function startBurnTimer() {
+  if (burnRateTimer) return;
+  burnRateTimer = setInterval(() => {
+    if (!state || !state.cost || !state.cost.firstStartedAt) return;
+    const elapsed = (Date.now() - new Date(state.cost.firstStartedAt).getTime()) / 60000;
+    if (elapsed > 0 && state.cost.totalTokens > 0) {
+      state.cost.burnRateTokensPerMin = state.cost.totalTokens / elapsed;
+      document.getElementById('cost-burn').textContent = Math.round(state.cost.burnRateTokensPerMin) + ' tok/min';
+    }
+  }, 1000);
+}
+
+// ── Render: quality badge ─────────────────────────────────────────────────────
+const BADGE_ICONS = { Platinum:'🏆', Gold:'🥇', Silver:'🥈', Bronze:'🥉' };
+
+function renderBadge(badge) {
+  if (!badge) return;
+  document.getElementById('quality-badge').classList.add('visible');
+  document.getElementById('badge-icon').textContent = BADGE_ICONS[badge.badge] || '•';
+  document.getElementById('badge-tier').textContent = badge.badge;
+  document.getElementById('badge-score').textContent = badge.score + '/100';
+  document.getElementById('badge-stats').innerHTML = [
+    `<span class="badge-stat">Pass rate: <strong>${Math.round(badge.auditPassRate*100)}%</strong></span>`,
+    `<span class="badge-stat">Remediations: <strong>${badge.remediationCount}</strong></span>`,
+    `<span class="badge-stat">Human: <strong>${badge.humanInterventions}</strong></span>`,
+  ].join('');
+}
+
+// ── Render: timeline ─────────────────────────────────────────────────────────
+const EV_CLASS = {
+  PLAN_CREATED:'ev-plan', POLICY_DECISION:'ev-policy',
+  NODE_STARTED:'ev-node-start', NODE_COMPLETED:'ev-node-done',
+  NODE_FAILED:'ev-node-fail', NODE_BLOCKED:'ev-node-blocked', NODE_TIMEOUT:'ev-timeout',
+  AUDIT_PASS:'ev-audit-pass', AUDIT_FAIL:'ev-audit-fail',
+  EXECUTION_COMPLETED:'ev-complete', ABORTED:'ev-aborted', SHUTDOWN:'ev-aborted',
+};
+
+function appendTimeline(event) {
+  addTimelineRow(event);
+}
+
+function addTimelineRow(event) {
+  const list = document.getElementById('timeline-list');
+  const cls = EV_CLASS[event.event] || 'ev-other';
+  const ts = event.ts ? new Date(event.ts).toLocaleTimeString() : '';
+  const nodeId = event.node_id || '';
+  let detail = '';
+  if (event.audit_layer) detail += `[${event.audit_layer}] `;
+  if (event.reason) detail += event.reason;
+  if (event.error) detail += event.error;
+  if (event.tokens_used != null) detail += `${event.tokens_used} tokens`;
+  const row = document.createElement('div');
+  row.className = 'timeline-row';
+  row.innerHTML = `<span class="ts">${esc(ts)}</span><span class="ev ${cls}">${esc(event.event)}</span><span class="node">${esc(nodeId)}</span><span class="detail">${esc(detail)}</span>`;
+  list.appendChild(row);
+  autoScroll();
+}
+
+function autoScroll() {
+  const tl = document.getElementById('timeline');
+  if (!userScrolledUp) tl.scrollTop = tl.scrollHeight;
+}
+
+function jumpToLatest() {
+  const tl = document.getElementById('timeline');
+  tl.scrollTop = tl.scrollHeight;
+  userScrolledUp = false;
+  document.getElementById('jump-to-latest').classList.remove('visible');
+}
+
+document.getElementById('timeline').addEventListener('scroll', function() {
+  const el = this;
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  userScrolledUp = !atBottom;
+  document.getElementById('jump-to-latest').classList.toggle('visible', userScrolledUp);
+});
+
+// ── Approval ─────────────────────────────────────────────────────────────────
+async function sendApproval(decision) {
+  if (!executionId) return;
+  document.getElementById('btn-go').disabled = true;
+  document.getElementById('btn-abort').disabled = true;
+  try {
+    const resp = await fetch('/approve', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ executionId, decision }),
+    });
+    if (resp.status === 409) {
+      const body = await resp.json();
+      showApprovalResult(body.existing || body);
+    } else if (resp.ok) {
+      const body = await resp.json();
+      showApprovalResult({ decision, source:'dashboard', decidedAt: new Date().toISOString() });
+    } else {
+      alert('Approval request failed: ' + resp.status);
+      document.getElementById('btn-go').disabled = false;
+      document.getElementById('btn-abort').disabled = false;
+    }
+  } catch(err) {
+    alert('Network error: ' + err.message);
+    document.getElementById('btn-go').disabled = false;
+    document.getElementById('btn-abort').disabled = false;
+  }
+}
+
+function showApprovalResult(approval) {
+  applyApproval(approval);
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+function esc(s) {
+  if (s == null) return '';
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function shortModel(model) {
+  if (!model) return '';
+  if (model.includes('haiku')) return 'Haiku';
+  if (model.includes('sonnet')) return 'Sonnet';
+  if (model.includes('opus')) return 'Opus';
+  return model.split('-').slice(-1)[0];
+}
+
+// ── Boot ──────────────────────────────────────────────────────────────────────
+connect();
+</script>
+</body>
+</html>

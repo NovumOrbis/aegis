@@ -1,0 +1,619 @@
+/**
+ * Aegis Dashboard State — pure reducer module.
+ *
+ * buildDashboardState(events, opts) — pure function, no side effects.
+ * toSseMessages(event, prevState, nextState) — produces SSE patches from a single new event.
+ */
+
+import type { AuditEvent, RiskLevel } from "./audit-log.js";
+import type { PolicyDecision, NodePolicy, ModelSource, ModelTier } from "./policy-gate.js";
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+export type DashboardPhase = "review" | "executing" | "complete" | "aborted";
+export type CurrentLayer = "static" | "llm_judge" | "consistency" | null;
+
+export interface LayerResult {
+  layer: "static" | "llm_judge" | "consistency";
+  passed: boolean;
+  overallScore?: number;
+  subScores?: { accuracy: number; completeness: number; relevance: number; safety: number };
+  reviewerModel?: string;
+  checksPassed?: string[];
+  checksFailed?: string[];
+  issues?: unknown[];
+  reason?: string;
+  remediationAction?: "auto_fix" | "re_execute" | "human_required";
+  remediationReason?: string;
+}
+
+export interface DashboardNodeState {
+  nodeId: string;
+  name: string;
+  description: string;
+  type: string;
+  dependsOn: string[];
+  effectiveRisk: RiskLevel;
+  status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "BLOCKED" | "TIMED_OUT";
+  startedAt: string | null;
+  completedAt: string | null;
+  error: string | null;
+  model: string;
+  modelTier: ModelTier;
+  modelSource: ModelSource;
+  toolsAllowed: string[];
+  requireHumanApproval: boolean;
+  provenance: NodePolicy["provenance"];
+  currentLayer: CurrentLayer;
+  audit: { static?: LayerResult; llm_judge?: LayerResult; consistency?: LayerResult };
+  tokensUsed: number;
+  tokensEstimated: boolean;
+}
+
+export interface CostState {
+  totalTokens: number;
+  anyEstimated: boolean;
+  estimatedCostUsd: number;
+  burnRateTokensPerMin: number;
+  firstStartedAt: string | null;
+}
+
+export interface ApprovalRecord {
+  decision: "go" | "abort";
+  source: "dashboard" | "terminal";
+  decidedAt: string;
+}
+
+export interface QualityBadgeState {
+  badge: "Platinum" | "Gold" | "Silver" | "Bronze";
+  score: number;
+  auditPassRate: number;
+  remediationCount: number;
+  humanInterventions: number;
+  costVariance: number;
+}
+
+export interface PlanSummary {
+  goal: string;
+  riskLevel: RiskLevel;
+  nodeCount: number;
+  nodes: Array<{
+    id: string;
+    name: string;
+    description: string;
+    type: string;
+    dependsOn: string[];
+    riskLevel: RiskLevel;
+    estimatedTokens: number;
+  }>;
+}
+
+export interface DashboardState {
+  executionId: string;
+  phase: DashboardPhase;
+  plan: { goal: string; riskLevel: RiskLevel; nodeCount: number };
+  policy: PolicyDecision | null;
+  nodes: Record<string, DashboardNodeState>;
+  waves: string[][];
+  cost: CostState;
+  approval: ApprovalRecord | null;
+  badge: QualityBadgeState | null;
+  lastSeq: number;
+  updatedAt: string;
+}
+
+export type SseMessage =
+  | { type: "snapshot"; state: DashboardState }
+  | { type: "event"; event: AuditEvent }
+  | { type: "patch"; nodeId: string; node: Partial<DashboardNodeState>; cost?: CostState }
+  | { type: "approval"; approval: ApprovalRecord }
+  | { type: "quality"; badge: QualityBadgeState }
+  | { type: "shutdown"; reason: "completed" | "aborted" | "signal" };
+
+export interface ApproveRequest { executionId: string; decision: "go" | "abort"; }
+export interface ApproveResponse { accepted: boolean; decision: "go" | "abort"; source: "dashboard"; }
+
+export interface DashboardServerOptions {
+  executionId: string;
+  port?: number;
+  auditLogPath?: string;
+  planPath?: string;
+  approvalsDir?: string;
+  htmlPath?: string;
+  urlFilePath?: string;
+  lingerMs?: number;
+  browserIdleGraceMs?: number;
+}
+
+// ─── Cost rate table ──────────────────────────────────────────────────────────
+
+const COST_PER_1K: Record<string, number> = {
+  haiku: 0.001,
+  sonnet: 0.003,
+  opus: 0.015,
+};
+
+/** Derive toolsAllowed list from a NodePolicy. */
+function toolsAllowedFromPolicy(policy: NodePolicy): string[] {
+  const tools: string[] = [];
+  if (policy.allowFileWrite) {
+    tools.push("Read", "Write", "Edit");
+  }
+  if (policy.allowShell) {
+    tools.push("Bash");
+  }
+  if (policy.allowNetwork) {
+    tools.push("WebSearch", "WebFetch");
+  }
+  if (policy.allowGitOps) {
+    tools.push("GitOps");
+  }
+  return tools;
+}
+
+/** Build a default (blank-slate) DashboardNodeState for a plan node. */
+function blankNodeState(nodeId: string): DashboardNodeState {
+  return {
+    nodeId,
+    name: "",
+    description: "",
+    type: "",
+    dependsOn: [],
+    effectiveRisk: "L1",
+    status: "PENDING",
+    startedAt: null,
+    completedAt: null,
+    error: null,
+    model: "",
+    modelTier: "sonnet",
+    modelSource: "default",
+    toolsAllowed: [],
+    requireHumanApproval: false,
+    provenance: {},
+    currentLayer: null,
+    audit: {},
+    tokensUsed: 0,
+    tokensEstimated: false,
+  };
+}
+
+/** Compute estimated cost in USD from token counts and tiers used across nodes. */
+function computeEstimatedCostUsd(
+  nodes: Record<string, DashboardNodeState>,
+  totalTokens: number
+): number {
+  // Collect per-tier token breakdown from completed nodes
+  const tierTokens: Record<string, number> = {};
+  let accountedTokens = 0;
+
+  for (const node of Object.values(nodes)) {
+    if (node.tokensUsed > 0) {
+      const tier = node.modelTier;
+      tierTokens[tier] = (tierTokens[tier] ?? 0) + node.tokensUsed;
+      accountedTokens += node.tokensUsed;
+    }
+  }
+
+  if (accountedTokens === 0) return 0;
+
+  // Weighted average cost rate from accounted tokens
+  let weightedCost = 0;
+  for (const [tier, tokens] of Object.entries(tierTokens)) {
+    const rate = COST_PER_1K[tier] ?? COST_PER_1K["sonnet"]!;
+    weightedCost += (tokens / accountedTokens) * rate;
+  }
+
+  return (totalTokens / 1000) * weightedCost;
+}
+
+/** Compute burn rate: tokens / minute since firstStartedAt. */
+function computeBurnRate(totalTokens: number, firstStartedAt: string | null): number {
+  if (!firstStartedAt || totalTokens === 0) return 0;
+  const elapsed = (Date.now() - new Date(firstStartedAt).getTime()) / 1000 / 60;
+  if (elapsed <= 0) return 0;
+  return totalTokens / elapsed;
+}
+
+// ─── Helpers to pull typed fields from AuditEvent ────────────────────────────
+
+type Ev = AuditEvent & Record<string, unknown>;
+
+function str(e: Ev, key: string): string {
+  const v = e[key];
+  return typeof v === "string" ? v : "";
+}
+
+function num(e: Ev, key: string): number {
+  const v = e[key];
+  return typeof v === "number" ? v : 0;
+}
+
+function strArr(e: Ev, key: string): string[] {
+  const v = e[key];
+  return Array.isArray(v) ? (v as unknown[]).map(String) : [];
+}
+
+function strOrUndef(e: Ev, key: string): string | undefined {
+  const v = e[key];
+  return typeof v === "string" ? v : undefined;
+}
+
+function numOrUndef(e: Ev, key: string): number | undefined {
+  const v = e[key];
+  return typeof v === "number" ? v : undefined;
+}
+
+// ─── buildDashboardState ──────────────────────────────────────────────────────
+
+export function buildDashboardState(
+  events: AuditEvent[],
+  opts: {
+    plan?: PlanSummary;
+    policy?: PolicyDecision;
+    approval?: ApprovalRecord;
+    waves?: string[][];
+    badge?: QualityBadgeState;
+    executionId?: string;
+  } = {}
+): DashboardState {
+  // ── Seed initial state ──
+
+  let executionId = opts.executionId ?? "";
+  let planGoal = opts.plan?.goal ?? "";
+  let planRiskLevel: RiskLevel = opts.plan?.riskLevel ?? "L1";
+  let planNodeCount = opts.plan?.nodeCount ?? 0;
+  const policy: PolicyDecision | null = opts.policy ?? null;
+
+  // Seed nodes from plan
+  const nodes: Record<string, DashboardNodeState> = {};
+
+  if (opts.plan) {
+    for (const pn of opts.plan.nodes) {
+      const nodeState = blankNodeState(pn.id);
+      nodeState.name = pn.name;
+      nodeState.description = pn.description;
+      nodeState.type = pn.type;
+      nodeState.dependsOn = pn.dependsOn;
+      nodeState.effectiveRisk = pn.riskLevel;
+
+      // Overlay policy if available
+      const nodePolicy = opts.policy?.nodes[pn.id];
+      if (nodePolicy) {
+        nodeState.modelTier = nodePolicy.modelTier;
+        nodeState.model = nodePolicy.model ?? nodePolicy.modelTier;
+        nodeState.modelSource = "policy";
+        nodeState.toolsAllowed = toolsAllowedFromPolicy(nodePolicy);
+        nodeState.requireHumanApproval = nodePolicy.requireHumanApproval;
+        nodeState.provenance = nodePolicy.provenance;
+        nodeState.effectiveRisk = nodePolicy.effectiveRisk;
+      }
+
+      nodes[pn.id] = nodeState;
+    }
+  }
+
+  const cost: CostState = {
+    totalTokens: 0,
+    anyEstimated: false,
+    estimatedCostUsd: 0,
+    burnRateTokensPerMin: 0,
+    firstStartedAt: null,
+  };
+
+  let lastSeq = 0;
+  let hasAborted = false;
+  let hasCompleted = false;
+  let updatedAt = new Date().toISOString();
+
+  // ── Walk events ──
+
+  for (const rawEvent of events) {
+    const e = rawEvent as Ev;
+    if (e.seq > lastSeq) lastSeq = e.seq;
+    updatedAt = e.ts;
+
+    switch (e.event) {
+      case "PLAN_CREATED": {
+        planGoal = str(e, "goal");
+        const rl = str(e, "risk_level");
+        if (rl === "L1" || rl === "L2" || rl === "L3" || rl === "L4") {
+          planRiskLevel = rl;
+        }
+        planNodeCount = num(e, "node_count");
+        if (e.execution_id) executionId = e.execution_id;
+        break;
+      }
+
+      case "POLICY_DECISION": {
+        // Extract executionId if not yet set
+        if (!executionId && e.execution_id) executionId = e.execution_id;
+        break;
+      }
+
+      case "NODE_STARTED": {
+        const nodeId = str(e, "node_id");
+        if (!nodeId) break;
+
+        // Ensure node exists
+        if (!nodes[nodeId]) {
+          nodes[nodeId] = blankNodeState(nodeId);
+        }
+        const node = nodes[nodeId]!;
+
+        node.status = "RUNNING";
+        node.startedAt = e.ts;
+        node.currentLayer = null;
+
+        const modelVal = str(e, "model");
+        if (modelVal) node.model = modelVal;
+
+        const modelSource = str(e, "model_source");
+        if (
+          modelSource === "policy" ||
+          modelSource === "learned" ||
+          modelSource === "hint" ||
+          modelSource === "default"
+        ) {
+          node.modelSource = modelSource;
+        }
+
+        // Also populate name/type from event if not yet set
+        const nodeName = str(e, "node_name");
+        if (nodeName && !node.name) node.name = nodeName;
+        const nodeType = str(e, "node_type");
+        if (nodeType && !node.type) node.type = nodeType;
+
+        if (!cost.firstStartedAt) {
+          cost.firstStartedAt = e.ts;
+        }
+        break;
+      }
+
+      case "NODE_COMPLETED": {
+        const nodeId = str(e, "node_id");
+        if (!nodeId) break;
+
+        if (!nodes[nodeId]) nodes[nodeId] = blankNodeState(nodeId);
+        const node = nodes[nodeId]!;
+
+        node.status = "COMPLETED";
+        node.completedAt = e.ts;
+
+        const tokensUsed = num(e, "tokens_used");
+        node.tokensUsed = tokensUsed;
+        cost.totalTokens += tokensUsed;
+        cost.estimatedCostUsd = computeEstimatedCostUsd(nodes, cost.totalTokens);
+        cost.burnRateTokensPerMin = computeBurnRate(cost.totalTokens, cost.firstStartedAt);
+        break;
+      }
+
+      case "NODE_FAILED": {
+        const nodeId = str(e, "node_id");
+        if (!nodeId) break;
+
+        if (!nodes[nodeId]) nodes[nodeId] = blankNodeState(nodeId);
+        const node = nodes[nodeId]!;
+
+        node.status = "FAILED";
+        node.error = str(e, "error");
+        break;
+      }
+
+      case "NODE_BLOCKED": {
+        const nodeId = str(e, "node_id");
+        if (!nodeId) break;
+
+        if (!nodes[nodeId]) nodes[nodeId] = blankNodeState(nodeId);
+        nodes[nodeId]!.status = "BLOCKED";
+        break;
+      }
+
+      case "NODE_TIMEOUT": {
+        const nodeId = str(e, "node_id");
+        if (!nodeId) break;
+
+        if (!nodes[nodeId]) nodes[nodeId] = blankNodeState(nodeId);
+        nodes[nodeId]!.status = "TIMED_OUT";
+        break;
+      }
+
+      case "AUDIT_PASS":
+      case "AUDIT_FAIL": {
+        const nodeId = str(e, "node_id");
+        if (!nodeId) break;
+
+        if (!nodes[nodeId]) nodes[nodeId] = blankNodeState(nodeId);
+        const node = nodes[nodeId]!;
+
+        const auditLayer = str(e, "audit_layer");
+        if (
+          auditLayer !== "static" &&
+          auditLayer !== "llm_judge" &&
+          auditLayer !== "consistency"
+        ) {
+          break;
+        }
+
+        node.currentLayer = auditLayer;
+
+        const passed = e.event === "AUDIT_PASS";
+
+        const layerResult: LayerResult = {
+          layer: auditLayer,
+          passed,
+        };
+
+        const overallScore = numOrUndef(e, "overall_score");
+        if (overallScore !== undefined) layerResult.overallScore = overallScore;
+
+        // sub_scores
+        const subScoresRaw = e["sub_scores"];
+        if (
+          subScoresRaw !== null &&
+          typeof subScoresRaw === "object" &&
+          !Array.isArray(subScoresRaw)
+        ) {
+          const ss = subScoresRaw as Record<string, unknown>;
+          layerResult.subScores = {
+            accuracy: typeof ss["accuracy"] === "number" ? ss["accuracy"] : 0,
+            completeness: typeof ss["completeness"] === "number" ? ss["completeness"] : 0,
+            relevance: typeof ss["relevance"] === "number" ? ss["relevance"] : 0,
+            safety: typeof ss["safety"] === "number" ? ss["safety"] : 0,
+          };
+        }
+
+        const reviewerModel = strOrUndef(e, "reviewer_model");
+        if (reviewerModel !== undefined) layerResult.reviewerModel = reviewerModel;
+
+        const checksPassed = strArr(e, "checks_passed");
+        if (checksPassed.length > 0) layerResult.checksPassed = checksPassed;
+
+        const checksFailed = strArr(e, "checks_failed");
+        if (checksFailed.length > 0) layerResult.checksFailed = checksFailed;
+
+        const issuesRaw = e["issues"];
+        if (Array.isArray(issuesRaw)) layerResult.issues = issuesRaw;
+
+        const reason = strOrUndef(e, "reason");
+        if (reason !== undefined) layerResult.reason = reason;
+
+        const remediationAction = str(e, "remediation_action");
+        if (
+          remediationAction === "auto_fix" ||
+          remediationAction === "re_execute" ||
+          remediationAction === "human_required"
+        ) {
+          layerResult.remediationAction = remediationAction;
+        }
+
+        const remediationReason = strOrUndef(e, "remediation_reason");
+        if (remediationReason !== undefined) layerResult.remediationReason = remediationReason;
+
+        node.audit[auditLayer] = layerResult;
+        break;
+      }
+
+      case "EXECUTION_COMPLETED": {
+        hasCompleted = true;
+        break;
+      }
+
+      case "ABORTED": {
+        hasAborted = true;
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  // ── Derive phase ──
+
+  let phase: DashboardPhase;
+  if (opts.approval?.decision === "abort") {
+    phase = "aborted";
+  } else if (hasAborted) {
+    phase = "aborted";
+  } else if (hasCompleted) {
+    phase = "complete";
+  } else if (opts.approval?.decision === "go") {
+    phase = "executing";
+  } else {
+    phase = "review";
+  }
+
+  // ── Final cost recalc ──
+
+  cost.estimatedCostUsd = computeEstimatedCostUsd(nodes, cost.totalTokens);
+  cost.burnRateTokensPerMin = computeBurnRate(cost.totalTokens, cost.firstStartedAt);
+
+  return {
+    executionId,
+    phase,
+    plan: {
+      goal: planGoal,
+      riskLevel: planRiskLevel,
+      nodeCount: planNodeCount,
+    },
+    policy,
+    nodes,
+    waves: opts.waves ?? [],
+    cost,
+    approval: opts.approval ?? null,
+    badge: opts.badge ?? null,
+    lastSeq,
+    updatedAt,
+  };
+}
+
+// ─── toSseMessages ────────────────────────────────────────────────────────────
+
+/** Events that carry a node_id and affect node state. */
+const NODE_EVENTS = new Set<string>([
+  "NODE_STARTED",
+  "NODE_COMPLETED",
+  "NODE_FAILED",
+  "NODE_BLOCKED",
+  "NODE_TIMEOUT",
+  "AUDIT_PASS",
+  "AUDIT_FAIL",
+]);
+
+export function toSseMessages(
+  event: AuditEvent,
+  prevState: DashboardState,
+  nextState: DashboardState
+): SseMessage[] {
+  const messages: SseMessage[] = [{ type: "event", event }];
+
+  if (NODE_EVENTS.has(event.event)) {
+    const nodeId = (event as Ev)["node_id"];
+    if (typeof nodeId === "string" && nodeId) {
+      const prevNode = prevState.nodes[nodeId];
+      const nextNode = nextState.nodes[nodeId];
+
+      if (nextNode) {
+        // Compute the diff (fields that changed)
+        const patch: Partial<DashboardNodeState> = {};
+
+        if (!prevNode || prevNode.status !== nextNode.status) patch.status = nextNode.status;
+        if (!prevNode || prevNode.startedAt !== nextNode.startedAt) patch.startedAt = nextNode.startedAt;
+        if (!prevNode || prevNode.completedAt !== nextNode.completedAt) patch.completedAt = nextNode.completedAt;
+        if (!prevNode || prevNode.error !== nextNode.error) patch.error = nextNode.error;
+        if (!prevNode || prevNode.model !== nextNode.model) patch.model = nextNode.model;
+        if (!prevNode || prevNode.modelTier !== nextNode.modelTier) patch.modelTier = nextNode.modelTier;
+        if (!prevNode || prevNode.modelSource !== nextNode.modelSource) patch.modelSource = nextNode.modelSource;
+        if (!prevNode || prevNode.currentLayer !== nextNode.currentLayer) patch.currentLayer = nextNode.currentLayer;
+        if (!prevNode || prevNode.tokensUsed !== nextNode.tokensUsed) patch.tokensUsed = nextNode.tokensUsed;
+
+        // Always include audit if changed
+        if (!prevNode || JSON.stringify(prevNode.audit) !== JSON.stringify(nextNode.audit)) {
+          patch.audit = nextNode.audit;
+        }
+
+        // Include cost on NODE_COMPLETED
+        const costChanged =
+          prevState.cost.totalTokens !== nextState.cost.totalTokens ||
+          prevState.cost.estimatedCostUsd !== nextState.cost.estimatedCostUsd;
+
+        const patchMsg: SseMessage = {
+          type: "patch",
+          nodeId,
+          node: patch,
+          ...(costChanged ? { cost: nextState.cost } : {}),
+        };
+
+        messages.push(patchMsg);
+      }
+    }
+  }
+
+  if (event.event === "EXECUTION_COMPLETED") {
+    messages.push({ type: "shutdown", reason: "completed" });
+  } else if (event.event === "ABORTED") {
+    messages.push({ type: "shutdown", reason: "aborted" });
+  }
+
+  return messages;
+}

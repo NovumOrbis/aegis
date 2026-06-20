@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
 import { rmSync, existsSync, readFileSync } from "fs";
 import {
   validateDAG,
@@ -332,3 +332,97 @@ describe("decomposeTask", () => {
     }
   });
 });
+
+// ─── v3.2: executionPlan annotation ──────────────────────────────────────────
+
+describe("validateDAG — executionPlan annotation", () => {
+  function planWith(execAnnotation: NonNullable<DAGPlan["nodes"][number]["executionPlan"]>): DAGPlan {
+    return {
+      goal: "annotated plan",
+      risk_level: "L2",
+      nodes: [
+        { id: "n1", name: "A", description: "do a", type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 20000, executionPlan: execAnnotation },
+        { id: "n2", name: "B", description: "do b", type: "deliver", depends_on: ["n1"], risk_level: "L1", estimated_tokens: 500 },
+      ],
+    };
+  }
+
+  it("accepts a valid strategy-only annotation", () => {
+    expect(validateDAG(planWith({ strategy: "single" })).valid).toBe(true);
+  });
+
+  it("accepts a valid parallel-split annotation with non-empty subTasks", () => {
+    const r = validateDAG(planWith({
+      strategy: "parallel-split",
+      subTasks: [{ subId: "n1.a", scope: ["src/a"], role: "worker", description: "a" }],
+    }));
+    expect(r.valid).toBe(true);
+  });
+
+  it("rejects an invalid strategy enum", () => {
+    const r = validateDAG(planWith({ strategy: "telepathy" as never }));
+    expect(r.valid).toBe(false);
+    expect(r.errors.join(" ")).toMatch(/strategy is invalid/);
+  });
+
+  it("rejects an invalid mergeStrategy enum", () => {
+    const r = validateDAG(planWith({ strategy: "single", mergeStrategy: "average" as never }));
+    expect(r.valid).toBe(false);
+    expect(r.errors.join(" ")).toMatch(/mergeStrategy is invalid/);
+  });
+
+  it("rejects rounds < 1", () => {
+    const r = validateDAG(planWith({ strategy: "sequential-pipeline", rounds: 0 }));
+    expect(r.valid).toBe(false);
+    expect(r.errors.join(" ")).toMatch(/rounds must be an integer >= 1/);
+  });
+
+  it("rejects parallel-split with an empty subTasks array", () => {
+    const r = validateDAG(planWith({ strategy: "parallel-split", subTasks: [] }));
+    expect(r.valid).toBe(false);
+    expect(r.errors.join(" ")).toMatch(/parallel-split requires a non-empty subTasks/);
+  });
+
+  it("rejects a non-integer maxConcurrency", () => {
+    const r = validateDAG(planWith({ strategy: "single", maxConcurrency: 2.5 }));
+    expect(r.valid).toBe(false);
+    expect(r.errors.join(" ")).toMatch(/maxConcurrency must be an integer >= 1/);
+  });
+
+  it("a plan with no annotation is still valid (backward compatible)", () => {
+    expect(validateDAG(VALID_PLAN).valid).toBe(true);
+  });
+});
+
+describe("savePlanToYaml / loadPlanFromYaml — executionPlan round-trip", () => {
+  const TMP = ".aegis/test-exec-annotation.yml";
+  afterEachCleanup(TMP);
+
+  it("round-trips a strategy + rounds + merge_strategy annotation through YAML", () => {
+    const plan: DAGPlan = {
+      goal: "round-trip annotation",
+      risk_level: "L2",
+      nodes: [
+        {
+          id: "n1", name: "A", description: "do a", type: "review", depends_on: [], risk_level: "L3", estimated_tokens: 4000,
+          executionPlan: { strategy: "debate", rounds: 3, mergeStrategy: "synthesize" },
+        },
+        { id: "n2", name: "B", description: "do b", type: "deliver", depends_on: ["n1"], risk_level: "L1", estimated_tokens: 500 },
+      ],
+    };
+    savePlanToYaml(plan, TMP);
+    const text = readFileSync(TMP, "utf8");
+    expect(text).toContain("strategy: debate");
+    expect(text).toContain("rounds: 3");
+    expect(text).toContain("merge_strategy: synthesize");
+
+    const loaded = loadPlanFromYaml(TMP);
+    expect(loaded.nodes[0]!.executionPlan).toEqual({ strategy: "debate", rounds: 3, mergeStrategy: "synthesize" });
+    // Unannotated node has no executionPlan.
+    expect(loaded.nodes[1]!.executionPlan).toBeUndefined();
+  });
+});
+
+function afterEachCleanup(path: string): void {
+  afterEach(() => { if (existsSync(path)) rmSync(path); });
+}

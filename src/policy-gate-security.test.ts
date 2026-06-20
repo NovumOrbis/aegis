@@ -1,0 +1,296 @@
+/**
+ * PolicyGate security regression tests — fixes for findings F01-F06 from the
+ * security audit of src/policy-gate.ts.
+ *
+ *   F01 — no schema validation on the policy config (loadPolicyConfig trusted
+ *         JSON.parse blindly)
+ *   F02 — modelTierByRisk could downgrade a node's model below its risk floor
+ *   F03 — failureThreshold bypass via an out-of-range value
+ *   F04 — harness accepted arbitrary strings
+ *   F05 — severityOf returned undefined for unknown risk levels (fail open)
+ *   F06 — no integrity check on the policy file (tamper-without-detection)
+ */
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { existsSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "fs";
+import { join } from "path";
+import {
+  evaluatePolicy,
+  loadPolicyConfig,
+  POLICY_DEFAULTS,
+  signPolicyFile,
+  policySignaturePath,
+  riskCap,
+} from "./policy-gate.js";
+import type { DAGPlan, RiskLevel } from "./decomposer.js";
+
+const TMP = ".aegis-test-policy-gate-security";
+
+function plan(overrides: Partial<DAGPlan> = {}): DAGPlan {
+  return {
+    goal: "refactor the auth module",
+    risk_level: "L2",
+    nodes: [
+      { id: "n1", name: "Research", description: "research auth", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 1000 },
+      { id: "n2", name: "Implement", description: "implement auth", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 2000 },
+    ],
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  if (existsSync(TMP)) rmSync(TMP, { recursive: true, force: true });
+  mkdirSync(TMP, { recursive: true });
+  vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+});
+
+afterEach(() => {
+  if (existsSync(TMP)) rmSync(TMP, { recursive: true, force: true });
+  vi.restoreAllMocks();
+});
+
+// ─── F01 — schema validation ──────────────────────────────────────────────────
+
+describe("F01 — policy config schema validation", () => {
+  it("rejects a non-numeric maxConcurrency and falls back to the default", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: "many" }), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config.maxConcurrency).toBeUndefined();
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.maxConcurrency).toBe(POLICY_DEFAULTS.maxConcurrency);
+  });
+
+  it("rejects a maxConcurrency above the 10-node ceiling and falls back to the default", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 999 }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.maxConcurrency).toBe(POLICY_DEFAULTS.maxConcurrency);
+  });
+
+  it("rejects an invalid l4ModelFloor and falls back to opus", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ l4ModelFloor: "haiku" }), "utf8");
+    const decision = evaluatePolicy(
+      plan({ risk_level: "L4", nodes: [{ id: "n1", name: "Deploy", description: "x", type: "deliver", depends_on: [], risk_level: "L4", estimated_tokens: 500 }] }),
+      undefined,
+      policyPath,
+    );
+    expect(decision.nodes["n1"]!.modelTier).toBe("opus");
+  });
+
+  it("rejects an invalid executor value and falls back to auto", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ executor: "gpt4" }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.executor).toBe("auto");
+  });
+
+  it("ignores unknown top-level keys without throwing, keeping valid sibling fields", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ totallyUnknownField: { nested: true }, maxConcurrency: 2 }), "utf8");
+    expect(() => loadPolicyConfig(policyPath)).not.toThrow();
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.maxConcurrency).toBe(2);
+  });
+
+  it("falls back to defaults instead of crashing on malformed JSON", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, "{ not valid json", "utf8");
+    expect(() => loadPolicyConfig(policyPath)).not.toThrow();
+    const config = loadPolicyConfig(policyPath);
+    expect(config).toEqual({});
+  });
+
+  it("rejects a non-object policy file (e.g. a bare JSON array) and falls back to defaults", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify(["not", "an", "object"]), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config).toEqual({});
+  });
+
+  it("logs a warning to stderr when a field is rejected", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: -5 }), "utf8");
+    loadPolicyConfig(policyPath);
+    const calls = (process.stderr.write as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+    const warned = calls.some((c) => String(c[0]).includes("[aegis] policy: ignoring invalid config"));
+    expect(warned).toBe(true);
+  });
+});
+
+// ─── F02 — model tier floor enforcement ──────────────────────────────────────
+
+describe("F02 — modelTierByRisk cannot downgrade below the risk floor", () => {
+  it("ignores an L2 override that downgrades to haiku, keeping the sonnet baseline", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ modelTierByRisk: { L2: "haiku" } }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n2"]!.modelTier).toBe("sonnet");
+    expect(decision.nodes["n2"]!.model).toBeUndefined();
+  });
+
+  it("ignores an L3 override that downgrades to haiku, keeping the sonnet baseline", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ modelTierByRisk: { L3: "haiku" } }), "utf8");
+    const decision = evaluatePolicy(
+      plan({ risk_level: "L3", nodes: [{ id: "n1", name: "Test", description: "x", type: "test", depends_on: [], risk_level: "L3", estimated_tokens: 500 }] }),
+      undefined,
+      policyPath,
+    );
+    expect(decision.nodes["n1"]!.modelTier).toBe("sonnet");
+  });
+
+  it("allows an L2 override that upgrades to opus (at or above the floor)", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ modelTierByRisk: { L2: "opus" } }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n2"]!.modelTier).toBe("opus");
+    expect(decision.nodes["n2"]!.model).toBe("opus");
+  });
+
+  it("allows an L1 override to downgrade to haiku — L1 has no floor", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ modelTierByRisk: { L1: "haiku" } }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n1"]!.modelTier).toBe("haiku");
+    expect(decision.nodes["n1"]!.model).toBe("haiku");
+  });
+
+  it("never lets a modelTierByRisk override touch the hard-locked L4 floor", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ modelTierByRisk: { L1: "haiku", L2: "haiku", L3: "haiku" } }), "utf8");
+    const decision = evaluatePolicy(
+      plan({ risk_level: "L4", nodes: [{ id: "n1", name: "Deploy", description: "x", type: "deliver", depends_on: [], risk_level: "L4", estimated_tokens: 500 }] }),
+      undefined,
+      policyPath,
+    );
+    expect(decision.nodes["n1"]!.modelTier).toBe("opus");
+  });
+});
+
+// ─── F03 — failureThreshold bypass ────────────────────────────────────────────
+
+describe("F03 — failureThreshold cannot be set out of range", () => {
+  it("rejects failureThreshold: 999 at the schema layer and falls back to the default (2)", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ failureThreshold: 999 }), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config.failureThreshold).toBeUndefined();
+  });
+
+  it("still tightens at the default threshold (2) even when the file tries to set 999", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ failureThreshold: 999 }), "utf8");
+
+    // Build a minimal PatternStore stub with 2 occurrences of a tightening failure.
+    const failures = [{ failureType: "timeout", occurrences: 2 } as never];
+    const patternStore = { findRelevantFailures: () => failures } as never;
+
+    const decision = evaluatePolicy(plan(), patternStore, policyPath);
+    expect(decision.nodes["n2"]!.allowShell).toBe(false);
+    expect(decision.nodes["n2"]!.requireHumanApproval).toBe(true);
+  });
+});
+
+// ─── F04 — harness validation ─────────────────────────────────────────────────
+
+describe("F04 — harness must match the safe identifier regex", () => {
+  it("rejects a harness with shell metacharacters and leaves it unset", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ harness: "claude; rm -rf /" }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n1"]!.harness).toBeUndefined();
+    expect(decision.nodes["n2"]!.harness).toBeUndefined();
+  });
+
+  it("rejects an overlong harness string", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ harness: "x".repeat(64) }), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config.harness).toBeUndefined();
+  });
+
+  it("accepts a harness matching the safe identifier regex", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ harness: "codex-v2" }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n1"]!.harness).toBe("codex-v2");
+  });
+});
+
+// ─── F05 — fail-closed severity ───────────────────────────────────────────────
+
+describe("F05 — unknown risk levels fail closed (treated as most severe)", () => {
+  it("caps maxConcurrency at the L4 ceiling when an unrecognized risk level is present", () => {
+    const tampered = plan({
+      risk_level: "L2",
+      nodes: [
+        { id: "n1", name: "Mystery", description: "x", type: "research", depends_on: [], risk_level: "L9" as RiskLevel, estimated_tokens: 500 },
+      ],
+    });
+    const decision = evaluatePolicy(tampered, undefined, join(TMP, "missing.json"));
+    expect(decision.maxConcurrency).toBe(riskCap("L4", POLICY_DEFAULTS.maxConcurrency));
+  });
+});
+
+// ─── F06 — policy file integrity (HMAC signature) ────────────────────────────
+
+describe("F06 — policy file integrity via detached HMAC signature", () => {
+  it("accepts an unsigned policy file for backward compatibility", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 1 }), "utf8");
+    expect(existsSync(policySignaturePath(policyPath))).toBe(false);
+    const config = loadPolicyConfig(policyPath);
+    expect(config.maxConcurrency).toBe(1);
+  });
+
+  it("accepts a policy file whose signature matches its content", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 1 }), "utf8");
+    const sigPath = signPolicyFile(policyPath);
+    expect(existsSync(sigPath)).toBe(true);
+    const config = loadPolicyConfig(policyPath);
+    expect(config.maxConcurrency).toBe(1);
+  });
+
+  it("rejects a signed policy file whose content was tampered with after signing", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 1 }), "utf8");
+    signPolicyFile(policyPath);
+
+    // Tamper with the content without re-signing.
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 10 }), "utf8");
+
+    const config = loadPolicyConfig(policyPath);
+    expect(config).toEqual({});
+  });
+
+  it("rejects a policy file whose .sig file contains garbage", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 1 }), "utf8");
+    writeFileSync(policySignaturePath(policyPath), "not-a-real-signature", "utf8");
+
+    const config = loadPolicyConfig(policyPath);
+    expect(config).toEqual({});
+  });
+
+  it("re-signing after a legitimate edit makes the new content trusted again", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 1 }), "utf8");
+    signPolicyFile(policyPath);
+
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 5 }), "utf8");
+    signPolicyFile(policyPath);
+
+    const config = loadPolicyConfig(policyPath);
+    expect(config.maxConcurrency).toBe(5);
+  });
+
+  it("signPolicyFile writes a signature derived from the actual file content", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 2 }), "utf8");
+    const sigPath = signPolicyFile(policyPath);
+    const sig = readFileSync(sigPath, "utf8").trim();
+    expect(sig).toMatch(/^[0-9a-f]{64}$/);
+  });
+});

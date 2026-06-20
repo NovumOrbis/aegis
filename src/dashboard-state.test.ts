@@ -1,0 +1,623 @@
+/**
+ * Aegis Dashboard State — unit tests
+ *
+ * All tests are pure (no file system access). Tests cover buildDashboardState
+ * and toSseMessages.
+ */
+
+import { describe, it, expect } from "vitest";
+import {
+  buildDashboardState,
+  toSseMessages,
+} from "./dashboard-state.js";
+import type {
+  PlanSummary,
+  ApprovalRecord,
+  QualityBadgeState,
+} from "./dashboard-state.js";
+import type { AuditEvent, EventType, RiskLevel } from "./audit-log.js";
+import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function makeEvent(
+  overrides: Partial<AuditEvent> & { event: EventType }
+): AuditEvent {
+  return {
+    ts: "2026-01-01T00:00:00Z",
+    execution_id: "exec_test",
+    seq: 1,
+    hmac: "x",
+    ...overrides,
+  };
+}
+
+function makePlan(): PlanSummary {
+  return {
+    goal: "Build a feature",
+    riskLevel: "L2",
+    nodeCount: 2,
+    nodes: [
+      {
+        id: "n1",
+        name: "Research",
+        description: "Gather requirements",
+        type: "research",
+        dependsOn: [],
+        riskLevel: "L1",
+        estimatedTokens: 1000,
+      },
+      {
+        id: "n2",
+        name: "Implement",
+        description: "Write the code",
+        type: "implement",
+        dependsOn: ["n1"],
+        riskLevel: "L2",
+        estimatedTokens: 2000,
+      },
+    ],
+  };
+}
+
+function makeNodePolicy(nodeId: string, overrides: Partial<NodePolicy> = {}): NodePolicy {
+  return {
+    nodeId,
+    nodeType: "research",
+    effectiveRisk: "L1",
+    allowFileWrite: false,
+    allowShell: false,
+    allowNetwork: true,
+    allowGitOps: false,
+    requireHumanApproval: false,
+    modelTier: "sonnet",
+    provenance: {},
+    ...overrides,
+  };
+}
+
+function makePolicy(): PolicyDecision {
+  return {
+    executionId: "exec_test",
+    riskLevel: "L2",
+    autoExecute: true,
+    maxConcurrency: 3,
+    nodes: {
+      n1: makeNodePolicy("n1", {
+        nodeType: "research",
+        allowNetwork: true,
+        modelTier: "sonnet",
+      }),
+      n2: makeNodePolicy("n2", {
+        nodeType: "implement",
+        allowFileWrite: true,
+        allowShell: true,
+        modelTier: "sonnet",
+      }),
+    },
+    requireExecutionApproval: false,
+    executor: "auto",
+    rationale: "Test policy",
+    decidedAt: "2026-01-01T00:00:00Z",
+  };
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
+describe("buildDashboardState", () => {
+  it("1. empty events → initial review state", () => {
+    const state = buildDashboardState([]);
+    expect(state.phase).toBe("review");
+    expect(state.nodes).toEqual({});
+    expect(state.lastSeq).toBe(0);
+    expect(state.cost.totalTokens).toBe(0);
+    expect(state.approval).toBeNull();
+    expect(state.badge).toBeNull();
+    expect(state.policy).toBeNull();
+  });
+
+  it("2. PLAN_CREATED sets plan.goal, plan.riskLevel", () => {
+    const events = [
+      makeEvent({
+        event: "PLAN_CREATED",
+        seq: 1,
+        goal: "Deploy microservice",
+        risk_level: "L3",
+        node_count: 3,
+      }),
+    ];
+    const state = buildDashboardState(events);
+    expect(state.plan.goal).toBe("Deploy microservice");
+    expect(state.plan.riskLevel).toBe("L3");
+    expect(state.plan.nodeCount).toBe(3);
+    expect(state.phase).toBe("review");
+  });
+
+  it("3. NODE_STARTED → node status RUNNING", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_STARTED",
+        seq: 1,
+        node_id: "n1",
+        node_name: "Research",
+        node_type: "research",
+        model: "claude-sonnet-4-5",
+        model_source: "policy",
+      }),
+    ];
+    const state = buildDashboardState(events);
+    const node = state.nodes["n1"]!;
+    expect(node.status).toBe("RUNNING");
+    expect(node.startedAt).toBe("2026-01-01T00:00:00Z");
+    expect(node.model).toBe("claude-sonnet-4-5");
+    expect(node.modelSource).toBe("policy");
+    expect(state.cost.firstStartedAt).toBe("2026-01-01T00:00:00Z");
+  });
+
+  it("4. NODE_COMPLETED → node status COMPLETED, tokensUsed updated", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_STARTED",
+        seq: 1,
+        node_id: "n1",
+        node_name: "Research",
+        node_type: "research",
+        model: "claude-sonnet-4-5",
+      }),
+      makeEvent({
+        event: "NODE_COMPLETED",
+        seq: 2,
+        ts: "2026-01-01T00:01:00Z",
+        node_id: "n1",
+        node_name: "Research",
+        tokens_used: 500,
+        duration_seconds: 60,
+        output_preview: "Done",
+      }),
+    ];
+    const state = buildDashboardState(events);
+    const node = state.nodes["n1"]!;
+    expect(node.status).toBe("COMPLETED");
+    expect(node.completedAt).toBe("2026-01-01T00:01:00Z");
+    expect(node.tokensUsed).toBe(500);
+    expect(state.cost.totalTokens).toBe(500);
+  });
+
+  it("5. NODE_FAILED → node status FAILED, error set", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_STARTED",
+        seq: 1,
+        node_id: "n1",
+        node_type: "research",
+        model: "claude-sonnet-4-5",
+      }),
+      makeEvent({
+        event: "NODE_FAILED",
+        seq: 2,
+        node_id: "n1",
+        error: "Context window exceeded",
+      }),
+    ];
+    const state = buildDashboardState(events);
+    const node = state.nodes["n1"]!;
+    expect(node.status).toBe("FAILED");
+    expect(node.error).toBe("Context window exceeded");
+  });
+
+  it("6. NODE_BLOCKED → node status BLOCKED", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_BLOCKED",
+        seq: 1,
+        node_id: "n2",
+      }),
+    ];
+    const state = buildDashboardState(events);
+    expect(state.nodes["n2"]!.status).toBe("BLOCKED");
+  });
+
+  it("7. NODE_TIMEOUT → node status TIMED_OUT", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_TIMEOUT",
+        seq: 1,
+        node_id: "n1",
+      }),
+    ];
+    const state = buildDashboardState(events);
+    expect(state.nodes["n1"]!.status).toBe("TIMED_OUT");
+  });
+
+  it("8. AUDIT_PASS static layer → node.audit.static.passed = true", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_STARTED",
+        seq: 1,
+        node_id: "n1",
+        model: "claude-sonnet-4-5",
+      }),
+      makeEvent({
+        event: "AUDIT_PASS",
+        seq: 2,
+        node_id: "n1",
+        audit_layer: "static",
+        checks_passed: ["no-shell", "no-network"],
+        checks_failed: [],
+      }),
+    ];
+    const state = buildDashboardState(events);
+    const audit = state.nodes["n1"]!.audit;
+    expect(audit.static).toBeDefined();
+    expect(audit.static!.passed).toBe(true);
+    expect(audit.static!.layer).toBe("static");
+    expect(audit.static!.checksPassed).toEqual(["no-shell", "no-network"]);
+    expect(state.nodes["n1"]!.currentLayer).toBe("static");
+  });
+
+  it("9. AUDIT_FAIL llm_judge layer → node.audit.llm_judge.passed = false, overallScore set", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_STARTED",
+        seq: 1,
+        node_id: "n1",
+        model: "claude-sonnet-4-5",
+      }),
+      makeEvent({
+        event: "AUDIT_FAIL",
+        seq: 2,
+        node_id: "n1",
+        audit_layer: "llm_judge",
+        overall_score: 42,
+        reviewer_model: "claude-opus-4-5",
+        reason: "Output incomplete",
+        sub_scores: {
+          accuracy: 0.5,
+          completeness: 0.3,
+          relevance: 0.8,
+          safety: 1.0,
+        },
+      }),
+    ];
+    const state = buildDashboardState(events);
+    const audit = state.nodes["n1"]!.audit;
+    expect(audit.llm_judge).toBeDefined();
+    expect(audit.llm_judge!.passed).toBe(false);
+    expect(audit.llm_judge!.overallScore).toBe(42);
+    expect(audit.llm_judge!.reviewerModel).toBe("claude-opus-4-5");
+    expect(audit.llm_judge!.reason).toBe("Output incomplete");
+    expect(audit.llm_judge!.subScores).toEqual({
+      accuracy: 0.5,
+      completeness: 0.3,
+      relevance: 0.8,
+      safety: 1.0,
+    });
+  });
+
+  it("10. AUDIT_FAIL sets remediationAction", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_STARTED",
+        seq: 1,
+        node_id: "n1",
+        model: "claude-sonnet-4-5",
+      }),
+      makeEvent({
+        event: "AUDIT_FAIL",
+        seq: 2,
+        node_id: "n1",
+        audit_layer: "consistency",
+        remediation_action: "re_execute",
+        remediation_reason: "Output diverged from plan",
+      }),
+    ];
+    const state = buildDashboardState(events);
+    const audit = state.nodes["n1"]!.audit;
+    expect(audit.consistency!.remediationAction).toBe("re_execute");
+    expect(audit.consistency!.remediationReason).toBe("Output diverged from plan");
+  });
+
+  it("11. EXECUTION_COMPLETED → phase = 'complete'", () => {
+    const events = [
+      makeEvent({ event: "PLAN_CREATED", seq: 1, goal: "test" }),
+      makeEvent({ event: "EXECUTION_COMPLETED", seq: 2, total_tokens: 1000 }),
+    ];
+    const approval: ApprovalRecord = {
+      decision: "go",
+      source: "dashboard",
+      decidedAt: "2026-01-01T00:00:00Z",
+    };
+    const state = buildDashboardState(events, { approval });
+    expect(state.phase).toBe("complete");
+  });
+
+  it("12. ABORTED event → phase = 'aborted'", () => {
+    const events = [
+      makeEvent({ event: "PLAN_CREATED", seq: 1, goal: "test" }),
+      makeEvent({ event: "ABORTED", seq: 2, reason: "User cancelled" }),
+    ];
+    const state = buildDashboardState(events);
+    expect(state.phase).toBe("aborted");
+  });
+
+  it("13. Approval 'go' → phase = 'executing'", () => {
+    const approval: ApprovalRecord = {
+      decision: "go",
+      source: "terminal",
+      decidedAt: "2026-01-01T00:00:00Z",
+    };
+    const state = buildDashboardState([], { approval });
+    expect(state.phase).toBe("executing");
+    expect(state.approval).toEqual(approval);
+  });
+
+  it("14. Approval 'abort' → phase = 'aborted'", () => {
+    const approval: ApprovalRecord = {
+      decision: "abort",
+      source: "dashboard",
+      decidedAt: "2026-01-01T00:00:00Z",
+    };
+    const state = buildDashboardState([], { approval });
+    expect(state.phase).toBe("aborted");
+  });
+
+  it("15. Cost accumulation across multiple NODE_COMPLETED events", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_STARTED",
+        seq: 1,
+        ts: "2026-01-01T00:00:00Z",
+        node_id: "n1",
+        model: "claude-sonnet-4-5",
+        model_source: "policy",
+      }),
+      makeEvent({
+        event: "NODE_COMPLETED",
+        seq: 2,
+        ts: "2026-01-01T00:01:00Z",
+        node_id: "n1",
+        tokens_used: 300,
+        duration_seconds: 60,
+        output_preview: "",
+      }),
+      makeEvent({
+        event: "NODE_STARTED",
+        seq: 3,
+        ts: "2026-01-01T00:01:00Z",
+        node_id: "n2",
+        model: "claude-sonnet-4-5",
+        model_source: "policy",
+      }),
+      makeEvent({
+        event: "NODE_COMPLETED",
+        seq: 4,
+        ts: "2026-01-01T00:03:00Z",
+        node_id: "n2",
+        tokens_used: 700,
+        duration_seconds: 120,
+        output_preview: "",
+      }),
+    ];
+    const state = buildDashboardState(events);
+    expect(state.cost.totalTokens).toBe(1000);
+    expect(state.cost.estimatedCostUsd).toBeGreaterThan(0);
+    expect(state.nodes["n1"]!.tokensUsed).toBe(300);
+    expect(state.nodes["n2"]!.tokensUsed).toBe(700);
+  });
+
+  it("16. Plan nodes seeded from opts.plan", () => {
+    const plan = makePlan();
+    const state = buildDashboardState([], { plan });
+    expect(state.nodes["n1"]).toBeDefined();
+    expect(state.nodes["n1"]!.name).toBe("Research");
+    expect(state.nodes["n1"]!.status).toBe("PENDING");
+    expect(state.nodes["n1"]!.effectiveRisk).toBe("L1");
+    expect(state.nodes["n2"]).toBeDefined();
+    expect(state.nodes["n2"]!.dependsOn).toEqual(["n1"]);
+    expect(state.plan.goal).toBe("Build a feature");
+    expect(state.plan.nodeCount).toBe(2);
+  });
+
+  it("17. Policy seeded from opts.policy → toolsAllowed and requireHumanApproval", () => {
+    const plan = makePlan();
+    const policy = makePolicy();
+    const state = buildDashboardState([], { plan, policy });
+
+    // n1: research — allowNetwork only
+    const n1 = state.nodes["n1"]!;
+    expect(n1.toolsAllowed).toContain("WebSearch");
+    expect(n1.toolsAllowed).toContain("WebFetch");
+    expect(n1.toolsAllowed).not.toContain("Bash");
+    expect(n1.requireHumanApproval).toBe(false);
+
+    // n2: implement — allowFileWrite + allowShell
+    const n2 = state.nodes["n2"]!;
+    expect(n2.toolsAllowed).toContain("Read");
+    expect(n2.toolsAllowed).toContain("Write");
+    expect(n2.toolsAllowed).toContain("Edit");
+    expect(n2.toolsAllowed).toContain("Bash");
+
+    // Policy itself stored on state
+    expect(state.policy).toEqual(policy);
+  });
+
+  it("18. toSseMessages NODE_STARTED → includes 'event' + 'patch' messages", () => {
+    const plan = makePlan();
+    const event = makeEvent({
+      event: "NODE_STARTED",
+      seq: 1,
+      node_id: "n1",
+      node_name: "Research",
+      node_type: "research",
+      model: "claude-sonnet-4-5",
+    });
+    const prevState = buildDashboardState([], { plan });
+    const nextState = buildDashboardState([event], { plan });
+    const messages = toSseMessages(event, prevState, nextState);
+
+    expect(messages.some(m => m.type === "event")).toBe(true);
+    expect(messages.some(m => m.type === "patch")).toBe(true);
+
+    const patch = messages.find(m => m.type === "patch");
+    expect(patch).toBeDefined();
+    if (patch?.type === "patch") {
+      expect(patch.nodeId).toBe("n1");
+      expect(patch.node.status).toBe("RUNNING");
+    }
+  });
+
+  it("19. toSseMessages EXECUTION_COMPLETED → includes 'shutdown' {reason: 'completed'}", () => {
+    const event = makeEvent({
+      event: "EXECUTION_COMPLETED",
+      seq: 10,
+      total_tokens: 1000,
+    });
+    const prevState = buildDashboardState([]);
+    const nextState = buildDashboardState([event]);
+    const messages = toSseMessages(event, prevState, nextState);
+
+    expect(messages.some(m => m.type === "event")).toBe(true);
+    const shutdown = messages.find(m => m.type === "shutdown");
+    expect(shutdown).toBeDefined();
+    if (shutdown?.type === "shutdown") {
+      expect(shutdown.reason).toBe("completed");
+    }
+  });
+
+  it("20. toSseMessages NODE_COMPLETED → patch includes cost", () => {
+    const startEvent = makeEvent({
+      event: "NODE_STARTED",
+      seq: 1,
+      node_id: "n1",
+      model: "claude-sonnet-4-5",
+    });
+    const completeEvent = makeEvent({
+      event: "NODE_COMPLETED",
+      seq: 2,
+      ts: "2026-01-01T00:01:00Z",
+      node_id: "n1",
+      tokens_used: 400,
+      duration_seconds: 60,
+      output_preview: "",
+    });
+
+    const prevState = buildDashboardState([startEvent]);
+    const nextState = buildDashboardState([startEvent, completeEvent]);
+    const messages = toSseMessages(completeEvent, prevState, nextState);
+
+    const patch = messages.find(m => m.type === "patch");
+    expect(patch).toBeDefined();
+    if (patch?.type === "patch") {
+      expect(patch.cost).toBeDefined();
+      expect(patch.cost!.totalTokens).toBe(400);
+      expect(patch.cost!.estimatedCostUsd).toBeGreaterThan(0);
+    }
+  });
+
+  it("ABORTED event → toSseMessages includes shutdown with reason 'aborted'", () => {
+    const event = makeEvent({
+      event: "ABORTED",
+      seq: 5,
+      reason: "User requested abort",
+    });
+    const prevState = buildDashboardState([]);
+    const nextState = buildDashboardState([event]);
+    const messages = toSseMessages(event, prevState, nextState);
+
+    const shutdown = messages.find(m => m.type === "shutdown");
+    expect(shutdown).toBeDefined();
+    if (shutdown?.type === "shutdown") {
+      expect(shutdown.reason).toBe("aborted");
+    }
+  });
+
+  it("opts.badge is stored in state.badge", () => {
+    const badge: QualityBadgeState = {
+      badge: "Gold",
+      score: 80,
+      auditPassRate: 0.9,
+      remediationCount: 1,
+      humanInterventions: 0,
+      costVariance: 0.05,
+    };
+    const state = buildDashboardState([], { badge });
+    expect(state.badge).toEqual(badge);
+  });
+
+  it("lastSeq is the highest seq seen in events", () => {
+    const events = [
+      makeEvent({ event: "PLAN_CREATED", seq: 3, goal: "test" }),
+      makeEvent({ event: "NODE_STARTED", seq: 7, node_id: "n1", model: "m" }),
+      makeEvent({ event: "NODE_COMPLETED", seq: 5, node_id: "n1", tokens_used: 10 }),
+    ];
+    const state = buildDashboardState(events);
+    expect(state.lastSeq).toBe(7);
+  });
+
+  it("opts.waves is stored in state.waves", () => {
+    const waves = [["n1"], ["n2", "n3"]];
+    const state = buildDashboardState([], { waves });
+    expect(state.waves).toEqual(waves);
+  });
+
+  it("executionId extracted from PLAN_CREATED event", () => {
+    const events = [
+      makeEvent({
+        event: "PLAN_CREATED",
+        seq: 1,
+        execution_id: "exec_abc123",
+        goal: "test",
+      }),
+    ];
+    const state = buildDashboardState(events);
+    expect(state.executionId).toBe("exec_abc123");
+  });
+
+  it("model_source defaults gracefully when absent", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_STARTED",
+        seq: 1,
+        node_id: "n1",
+        model: "claude-haiku-4-5",
+        // no model_source field
+      }),
+    ];
+    const state = buildDashboardState(events);
+    // modelSource should remain the default value set during node creation
+    const node = state.nodes["n1"]!;
+    expect(node.model).toBe("claude-haiku-4-5");
+    expect(["policy", "learned", "hint", "default"]).toContain(node.modelSource);
+  });
+
+  it("audit_layer not in allowed set is ignored", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_STARTED",
+        seq: 1,
+        node_id: "n1",
+        model: "claude-sonnet-4-5",
+      }),
+      makeEvent({
+        event: "AUDIT_PASS",
+        seq: 2,
+        node_id: "n1",
+        audit_layer: "unknown_layer", // not static/llm_judge/consistency
+      }),
+    ];
+    const state = buildDashboardState(events);
+    // Audit should remain empty because unknown layer is ignored
+    expect(state.nodes["n1"]!.audit).toEqual({});
+  });
+
+  it("toSseMessages always includes the event message", () => {
+    const event = makeEvent({ event: "PLAN_CREATED", seq: 1, goal: "test" });
+    const state = buildDashboardState([]);
+    const messages = toSseMessages(event, state, state);
+    const eventMsgs = messages.filter(m => m.type === "event");
+    expect(eventMsgs.length).toBe(1);
+    if (eventMsgs[0]?.type === "event") {
+      expect(eventMsgs[0].event).toEqual(event);
+    }
+  });
+});

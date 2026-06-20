@@ -7,11 +7,21 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname } from "path";
+import type { NodeExecutionPlan } from "./node-execution-plan.js";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
 export type NodeType = "research" | "implement" | "review" | "test" | "deliver";
 export type RiskLevel = "L1" | "L2" | "L3" | "L4";
+
+/**
+ * Optional intra-node execution annotation (v3.2). A user or the decomposer LLM
+ * may set just `strategy` (and optionally rounds / split / mergeStrategy); the
+ * rule-based `buildNodeExecutionPlan` fills the rest deterministically (P2). It
+ * is a Partial because a node hint is inherently partial — naming a strategy
+ * must not force the author to specify tokenBudget, handoff, etc.
+ */
+export type NodeExecutionAnnotation = Partial<NodeExecutionPlan>;
 
 export interface DAGNode {
   id: string;
@@ -26,6 +36,11 @@ export interface DAGNode {
    * Optional and additive — absent on freshly decomposed plans.
    */
   preferredModel?: string;
+  /**
+   * Optional intra-node execution plan annotation (v3.2 multi-agent). Absent on
+   * legacy plans, which therefore behave exactly as before (strategy "single").
+   */
+  executionPlan?: NodeExecutionAnnotation;
 }
 
 export interface DAGPlan {
@@ -66,6 +81,34 @@ Respond with ONLY valid JSON, no markdown fences, no explanation:
 
 const VALID_NODE_TYPES: ReadonlySet<string> = new Set<NodeType>(["research", "implement", "review", "test", "deliver"]);
 const VALID_RISK_LEVELS: ReadonlySet<string> = new Set<RiskLevel>(["L1", "L2", "L3", "L4"]);
+const VALID_STRATEGIES: ReadonlySet<string> = new Set(["single", "parallel-split", "sequential-pipeline", "debate"]);
+const VALID_MERGE_STRATEGIES: ReadonlySet<string> = new Set(["concat", "synthesize", "vote"]);
+
+/**
+ * Validate an optional intra-node executionPlan annotation (v3.2). Returns the
+ * list of errors (empty when valid or absent). Kept standalone so validateDAG
+ * stays readable.
+ */
+function validateExecutionPlan(nodeId: string, plan: NodeExecutionAnnotation): string[] {
+  const errors: string[] = [];
+  if (plan.strategy !== undefined && !VALID_STRATEGIES.has(plan.strategy)) {
+    errors.push(`Node ${nodeId} executionPlan.strategy is invalid: "${String(plan.strategy)}"`);
+  }
+  if (plan.mergeStrategy !== undefined && !VALID_MERGE_STRATEGIES.has(plan.mergeStrategy)) {
+    errors.push(`Node ${nodeId} executionPlan.mergeStrategy is invalid: "${String(plan.mergeStrategy)}"`);
+  }
+  if (plan.rounds !== undefined && (!Number.isInteger(plan.rounds) || plan.rounds < 1)) {
+    errors.push(`Node ${nodeId} executionPlan.rounds must be an integer >= 1, got ${String(plan.rounds)}`);
+  }
+  if (plan.maxConcurrency !== undefined && (!Number.isInteger(plan.maxConcurrency) || plan.maxConcurrency < 1)) {
+    errors.push(`Node ${nodeId} executionPlan.maxConcurrency must be an integer >= 1, got ${String(plan.maxConcurrency)}`);
+  }
+  // parallel-split must declare the slices to fan out into.
+  if (plan.strategy === "parallel-split" && (!Array.isArray(plan.subTasks) || plan.subTasks.length === 0)) {
+    errors.push(`Node ${nodeId} executionPlan: parallel-split requires a non-empty subTasks array`);
+  }
+  return errors;
+}
 
 export function validateDAG(plan: DAGPlan): ValidationResult {
   const errors: string[] = [];
@@ -98,6 +141,11 @@ export function validateDAG(plan: DAGPlan): ValidationResult {
     }
     if (!VALID_RISK_LEVELS.has(node.risk_level)) {
       errors.push(`Node ${node.id} has invalid risk_level "${String(node.risk_level)}" (expected L1|L2|L3|L4)`);
+    }
+
+    // v3.2: validate the optional intra-node execution annotation if present.
+    if (node.executionPlan !== undefined) {
+      errors.push(...validateExecutionPlan(node.id, node.executionPlan));
     }
   }
 
@@ -160,6 +208,10 @@ export function savePlanToYaml(plan: DAGPlan, path: string): void {
     lines.push(`    depends_on: [${n.depends_on.join(", ")}]`);
     lines.push(`    risk_level: ${n.risk_level}`);
     lines.push(`    estimated_tokens: ${n.estimated_tokens}`);
+    // v3.2: round-trip the optional intra-node execution annotation.
+    if (n.executionPlan?.strategy !== undefined) lines.push(`    strategy: ${n.executionPlan.strategy}`);
+    if (n.executionPlan?.rounds !== undefined) lines.push(`    rounds: ${n.executionPlan.rounds}`);
+    if (n.executionPlan?.mergeStrategy !== undefined) lines.push(`    merge_strategy: ${n.executionPlan.mergeStrategy}`);
   }
   writeFileSync(path, lines.join("\n") + "\n", "utf8");
 }
@@ -226,6 +278,16 @@ function parseYaml(content: string): DAGPlan {
         cur.risk_level = line.slice("risk_level:".length).trim() as RiskLevel;
       } else if (line.startsWith("estimated_tokens:")) {
         cur.estimated_tokens = parseInt(line.slice("estimated_tokens:".length).trim(), 10);
+      } else if (line.startsWith("strategy:")) {
+        // v3.2 intra-node execution annotation (additive, optional).
+        const v = line.slice("strategy:".length).trim();
+        cur.executionPlan = { ...(cur.executionPlan ?? {}), strategy: v as NodeExecutionPlan["strategy"] };
+      } else if (line.startsWith("rounds:")) {
+        const v = parseInt(line.slice("rounds:".length).trim(), 10);
+        cur.executionPlan = { ...(cur.executionPlan ?? {}), rounds: v };
+      } else if (line.startsWith("merge_strategy:")) {
+        const v = line.slice("merge_strategy:".length).trim();
+        cur.executionPlan = { ...(cur.executionPlan ?? {}), mergeStrategy: v as NodeExecutionPlan["mergeStrategy"] };
       }
     }
   }
@@ -242,6 +304,10 @@ function finishNode(p: Partial<DAGNode>): DAGNode {
     depends_on: p.depends_on ?? [],
     risk_level: p.risk_level ?? "L1",
     estimated_tokens: p.estimated_tokens ?? 1000,
+    // Preserve an optional v3.2 execution annotation when present (omit the key
+    // entirely otherwise — exactOptionalPropertyTypes).
+    ...(p.executionPlan !== undefined ? { executionPlan: p.executionPlan } : {}),
+    ...(p.preferredModel !== undefined ? { preferredModel: p.preferredModel } : {}),
   };
 }
 

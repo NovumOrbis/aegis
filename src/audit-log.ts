@@ -31,7 +31,18 @@ export type EventType =
   | "AUDIT_FAIL"
   | "STRATEGY_ADAPTED"
   | "EXECUTION_COMPLETED"
-  | "ABORTED";
+  | "ABORTED"
+  | "POLICY_DECISION"
+  // ── v3.2 multi-agent intra-node execution ──
+  | "NODE_ROUND_STARTED"      // a deliberate round (pipeline/debate) began
+  | "NODE_ROUND_COMPLETED"    // a deliberate round finished
+  | "NODE_RETRY"              // failure-driven re-execution of a whole node
+  | "BUDGET_EXCEEDED"         // node passed its tokenBudget mid-run → stop + merge
+  // ── v3.2.x checkpoint & resume (design §14) ──
+  | "CHECKPOINT_SAVED"        // a node's partial state was persisted for later resume
+  | "CHECKPOINT_RESUMED"      // a saved checkpoint was loaded and execution continued
+  // ── v3.2.x SplitPattern learning (design §13) ──
+  | "SPLIT_PATTERN_SAVED";    // a high-quality, well-aligned parallel-split was learned
 
 export interface AuditEvent {
   ts: string;               // ISO-8601 UTC
@@ -55,6 +66,10 @@ export interface NodeStartedFields {
   node_name: string;
   node_type: string;
   model: string;
+  /** Why this model was chosen (v3.0.0 PolicyGate / model-selection). */
+  model_source?: "policy" | "learned" | "hint" | "default";
+  /** Which executor backend ran this node (§15 Omnigent integration). */
+  executor_type?: "claude" | "omnigent";
 }
 
 export interface NodeCompletedFields {
@@ -83,6 +98,73 @@ export interface ExecutionCompletedFields {
   duration_seconds: number;
   nodes_completed: number;
   nodes_failed: number;
+}
+
+// ── v3.2 multi-agent intra-node execution field shapes ──
+// Audit payloads are snake_case by convention (design §4); the in-memory
+// NodeExecutionPlan / SubTaskSpec camelCase shapes serialize to these.
+
+export interface NodeRoundStartedFields {
+  node_id: string;
+  round: number;
+  total_rounds: number;
+  role: string;             // SubAgentRole
+  /** Which executor backend ran this round (§15 Omnigent integration). */
+  executor_type?: "claude" | "omnigent";
+}
+
+export interface NodeRoundCompletedFields {
+  node_id: string;
+  round: number;
+  output_size: number;      // characters in this round's output
+  tokens_used: number;
+}
+
+export interface NodeRetryFields {
+  node_id: string;
+  attempt: number;          // 1-based attempt number being entered
+  max_attempts: number;     // retry ceiling (Scheduler maxRetries)
+  reason: string;
+  previous_score?: number;  // the audit score that triggered the retry, if any
+}
+
+export interface BudgetExceededFields {
+  node_id: string;
+  budget_tokens: number;
+  used_tokens: number;
+  completed_rounds: number;
+  planned_rounds: number;
+  action: "merge_and_continue";
+}
+
+// ── v3.2.x checkpoint & resume field shapes (design §14) ──
+
+export interface CheckpointSavedFields {
+  node_id: string;
+  execution_id: string;
+  reason: "budget_exhausted" | "user_pause" | "signal";
+  completed_rounds: number;
+  pending_rounds: number;
+  checkpoint_path: string;
+}
+
+export interface CheckpointResumedFields {
+  node_id: string;
+  execution_id: string;
+  resumed_from_round: number;
+  previous_tokens_used: number;
+  additional_budget: number;
+}
+
+// ── v3.2.x SplitPattern learning field shapes (design §13) ──
+
+export interface SplitPatternSavedFields {
+  pattern_id: string;
+  alignment_score: number;
+  quality_score: number;
+  task_type: string;
+  sub_agent_count: number;
+  execution_id: string;
 }
 
 // ─── AuditLog class ───────────────────────────────────────
@@ -184,28 +266,7 @@ export class AuditLog {
    * env var → per-directory random keyfile. Never falls back to a constant.
    */
   private resolveSecret(explicit?: string): string {
-    if (explicit && explicit.length > 0) return explicit;
-    const fromEnv = process.env.AEGIS_HMAC_SECRET;
-    if (fromEnv && fromEnv.length > 0) return fromEnv;
-    return this.loadOrCreateKeyfile();
-  }
-
-  /** Read .aegis/keyfile if present; otherwise create it with a random secret (mode 0600). */
-  private loadOrCreateKeyfile(): string {
-    const keyPath = join(dirname(this.path), "keyfile");
-    try {
-      if (existsSync(keyPath)) {
-        const secret = readFileSync(keyPath, "utf8").trim();
-        if (secret.length > 0) return secret;
-      }
-      const secret = randomBytes(32).toString("hex");
-      writeFileSync(keyPath, secret, { encoding: "utf8", mode: 0o600 });
-      chmodSync(keyPath, 0o600); // enforce perms even if the file pre-existed with a loose umask
-      return secret;
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      throw new Error(`Aegis: cannot load or create HMAC keyfile at ${keyPath}: ${reason}`);
-    }
+    return resolveHmacSecret(dirname(this.path), explicit);
   }
 
   /** Seed seq and prevHash from last line of existing log. */
@@ -235,6 +296,39 @@ export class AuditLog {
     const { hmac: _omit, ...rest } = entry;
     const payload = stableStringify({ ...rest, _prev: prev });
     return createHmac("sha256", this.secret).update(payload).digest("hex");
+  }
+}
+
+/**
+ * Resolve the HMAC signing secret shared by the audit log and any other
+ * Aegis component that needs to sign/verify against the same keyfile (e.g.
+ * PolicyGate's policy.json.sig, design §F06). Order: explicit arg →
+ * AEGIS_HMAC_SECRET env var → per-directory random keyfile. Never falls back
+ * to a constant.
+ */
+export function resolveHmacSecret(dir = ".aegis", explicit?: string): string {
+  if (explicit && explicit.length > 0) return explicit;
+  const fromEnv = process.env.AEGIS_HMAC_SECRET;
+  if (fromEnv && fromEnv.length > 0) return fromEnv;
+  return loadOrCreateKeyfile(dir);
+}
+
+/** Read `${dir}/keyfile` if present; otherwise create it with a random secret (mode 0600). */
+function loadOrCreateKeyfile(dir: string): string {
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const keyPath = join(dir, "keyfile");
+  try {
+    if (existsSync(keyPath)) {
+      const secret = readFileSync(keyPath, "utf8").trim();
+      if (secret.length > 0) return secret;
+    }
+    const secret = randomBytes(32).toString("hex");
+    writeFileSync(keyPath, secret, { encoding: "utf8", mode: 0o600 });
+    chmodSync(keyPath, 0o600); // enforce perms even if the file pre-existed with a loose umask
+    return secret;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new Error(`Aegis: cannot load or create HMAC keyfile at ${keyPath}: ${reason}`);
   }
 }
 

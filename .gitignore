@@ -1,6 +1,11 @@
 # Aegis runtime directory — audit logs, HMAC keyfile, learned patterns, outputs
 .aegis/
 .aegis-alt/
+# Dashboard runtime artifacts
+.aegis/dashboard.url
+.aegis/approvals/
+# Checkpoint & resume runtime artifacts (design §14)
+.aegis/checkpoints/
 
 # Dependencies and build output
 node_modules/
@@ -11,3 +16,6 @@ dist/
 
 # OS cruft
 .DS_Store
+
+# Claude Code harness artifacts (agent worktrees, etc.)
+.claude/worktrees/

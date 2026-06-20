@@ -89,31 +89,90 @@ Validation rules:
 
 ---
 
-## Step 4 — Show plan and get approval
+## Step 3.5 — PolicyGate evaluation, dashboard launch, and approval (v3.0.0/v3.1.0)
 
-Print the DAG as a table:
+Before showing the plan, run the deterministic PolicyGate over
+`.aegis/current-plan.yml`. This is the only source of truth for what each node
+is allowed to do — capability grants, model, concurrency ceiling, and whether
+human approval is required — derived from risk baseline → `.aegis/policy.json`
+→ failure history (most-restrictive-wins, never loosened):
 
-```
-Node  Name              Type        Depends      Risk  Est. Tokens
-────  ────────────────  ──────────  ───────      ────  ───────────
-n1    Security scan     review      —            L2    ~1,500
-n2    Perf analysis     review      —            L2    ~1,500
-n3    Style check       review      —            L1    ~800
-n4    Aggregate report  deliver     n1, n2, n3   L2    ~500
-Total estimated: ~4,300 tokens  ·  Est. cost: ~$0.013
+```bash
+node bin/aegis.js policy-eval .aegis/current-plan.yml --exec <exec_id>
 ```
 
-Then ask:
+This call also appends the `POLICY_DECISION` event to the HMAC chain (P4), so
+do **not** hand-write it separately. Parse the JSON result and print the
+per-node policy table from `nodes`:
+
+```
+Node  Type        Risk  Model    Tools allowed         Human approval
+────  ──────────  ────  ───────  ────────────────────  ───────────────
+n1    research    L2    sonnet   network                no
+n2    deliver     L4    opus     write, gitOps           YES
+```
+
+**Dashboard (v3.1.0) — preferred approval surface:**
+
+After `policy-eval`, launch the real-time dashboard in the background. The
+dashboard renders the `PolicyDecision` as a graphical review gate (D5), streams
+live execution progress, and lets the user click **Go** or **Abort**:
+
+```bash
+# Launch dashboard (background, self-terminating on EXECUTION_COMPLETED)
+node bin/aegis.js dashboard --exec <exec_id> &
+# Capture the URL line it prints on stdout, show it to the user:
+# {"url":"http://127.0.0.1:7432","port":7432,"executionId":"..."}
+```
+
+Print the URL for the user:
+```
+🔍 Review the plan → http://127.0.0.1:7432
+```
+
+On macOS, best-effort open the browser (`open http://127.0.0.1:7432`; ignore failures).
+
+If the dashboard cannot start (`AEGIS_NO_DASHBOARD=1`, all ports busy, or the
+CLI prints an error), skip and fall back to the CLI table + prompt below.
+
+**Await the decision (both paths at once):**
+
+```bash
+node bin/aegis.js await-approval <exec_id>
+```
+
+This command blocks and resolves from whichever fires first:
+- **(A)** The user clicks **Go**/**Abort** in the dashboard → dashboard writes
+  `.aegis/approvals/<exec_id>.json` → `await-approval` detects the file
+- **(B)** The user types `go` or `abort` in the terminal → `await-approval`
+  writes the file itself (O_EXCL, first-writer-wins)
+
+On resolve, `await-approval` prints `{ decision, source }` as JSON. Proceed
+based on `decision`:
+
+- **"abort"** → write ABORTED event, stop
+- **"go"** → proceed to Step 5, carrying the `PolicyDecision` forward
+
+**CLI fallback** (when dashboard is unavailable): show the plan table and ask:
 > "Does this plan look right? Type **go** to execute, **edit** to modify
 > `.aegis/current-plan.yml` and reload, or **abort** to cancel."
 
-- **abort** → write ABORTED event, stop
-- **edit** → wait for save, re-read, re-display
-- **go** → proceed to Step 5
+- **edit** → wait for save, re-read, re-run `policy-eval`, re-display
 
-**L4 additional gate** — after "go", add:
-> "⚠ This is a high-risk task (L4). Type **CONFIRM L4** to proceed."
-> If timeout (5 min): execution pauses — never auto-approve L4.
+If `require_execution_approval` is `true` (any node has `require_human_approval`),
+require an explicit **CONFIRM** after "go" (never auto-approve; never timeout to yes).
+
+This step fully replaces the old text-only, risk-level-only approval gate:
+approval is now driven per-node by the `PolicyDecision`, not by a single
+plan-wide L4 check.
+
+---
+
+## Step 4 — Show plan
+
+The plan table and approval flow now live in Step 3.5, driven by the
+`PolicyDecision`. This step is kept only as a label for downstream references
+to "the approved plan" — there is nothing further to do here.
 
 ---
 
@@ -142,7 +201,8 @@ node bin/aegis.js schedule .aegis/current-plan.yml
 
 This returns `execution_waves` — an ordered list of node-ID groups where each
 group can run in parallel. Drive Step 6 from these waves. Cap real parallel
-dispatch at 3 sub-agents for L1/L2 and 1 for L4 regardless of wave width.
+dispatch at the `PolicyDecision.maxConcurrency` from Step 3.5 (already
+risk-capped: L4→1, L3→2), regardless of wave width.
 
 ---
 
@@ -159,15 +219,10 @@ COMPLETED are "ready" and can run in parallel up to `maxConcurrency`.
    ```bash
    node bin/aegis.js audit-append '{"event":"NODE_STARTED","execution_id":"<exec_id>","fields":{"node_id":"n1","node_name":"Security scan","node_type":"review","model":"claude-sonnet-4-6"}}'
    ```
-3. Spawn sub-agents via the Task tool (one per node), using tool allowlist:
-
-```
-research  → WebSearch, Read
-implement → Read, Write, Edit, Bash
-review    → Read, WebSearch
-test      → Read, Bash
-deliver   → Read, Write
-```
+3. Spawn sub-agents via the Task tool (one per node), using the model and
+   tools granted in that node's `NodePolicy` from Step 3.5's `PolicyDecision`
+   (`tools_allowed` and `model`) — not a fixed per-type table. A node with
+   `allowShell:false` never gets Bash even if its type is normally allowed to.
 
 4. Collect outputs as each agent completes
 5. For each completed node: run the full audit pipeline (Step 7), then write the
@@ -290,6 +345,7 @@ If a `deliver` node exists in the plan:
 
 Event types:
 - `PLAN_CREATED` — after human approval (includes goal, risk_level, nodes)
+- `POLICY_DECISION` — PolicyGate evaluation (v3.0.0; includes risk_level, auto_execute, max_concurrency, require_execution_approval, rationale, per-node policy)
 - `NODE_STARTED` — when sub-agent spawns (includes model, allowed_tools)
 - `NODE_COMPLETED` — when sub-agent finishes (includes tokens_used, output_preview: first 200 chars)
 - `NODE_FAILED` — on error (includes error message)

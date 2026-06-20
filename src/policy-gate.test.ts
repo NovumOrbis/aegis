@@ -1,0 +1,299 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { join } from "path";
+import { evaluatePolicy, POLICY_DEFAULTS, riskCap } from "./policy-gate.js";
+import { PatternStore } from "./pattern-store.js";
+import type { DAGPlan } from "./decomposer.js";
+
+const TMP = ".aegis-test-policy-gate";
+
+function plan(overrides: Partial<DAGPlan> = {}): DAGPlan {
+  return {
+    goal: "refactor the auth module",
+    risk_level: "L2",
+    nodes: [
+      { id: "n1", name: "Research", description: "research auth", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 1000 },
+      { id: "n2", name: "Implement", description: "implement auth", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 2000 },
+    ],
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  if (existsSync(TMP)) rmSync(TMP, { recursive: true, force: true });
+  mkdirSync(TMP, { recursive: true });
+});
+
+afterEach(() => {
+  if (existsSync(TMP)) rmSync(TMP, { recursive: true, force: true });
+});
+
+describe("POLICY_DEFAULTS", () => {
+  it("has the documented defaults", () => {
+    expect(POLICY_DEFAULTS.maxConcurrency).toBe(3);
+    expect(POLICY_DEFAULTS.l4ModelFloor).toBe("opus");
+    expect(POLICY_DEFAULTS.failureThreshold).toBe(2);
+  });
+});
+
+describe("riskCap", () => {
+  it("caps L4 at 1", () => {
+    expect(riskCap("L4", 3)).toBe(1);
+  });
+  it("caps L3 at 2", () => {
+    expect(riskCap("L3", 3)).toBe(2);
+  });
+  it("falls back to maxConcurrency for L1/L2", () => {
+    expect(riskCap("L1", 5)).toBe(5);
+    expect(riskCap("L2", 5)).toBe(5);
+  });
+  it("never raises the cap above maxConcurrency even at low risk", () => {
+    expect(riskCap("L3", 1)).toBe(1);
+  });
+});
+
+describe("evaluatePolicy — L1 permissive baseline", () => {
+  it("grants full capabilities and auto-executes when no policy file exists", () => {
+    const decision = evaluatePolicy(plan({ risk_level: "L1", nodes: [
+      { id: "n1", name: "Implement", description: "x", type: "implement", depends_on: [], risk_level: "L1", estimated_tokens: 500 },
+    ] }), undefined, join(TMP, "missing-policy.json"));
+
+    expect(decision.autoExecute).toBe(true);
+    expect(decision.requireExecutionApproval).toBe(false);
+    expect(decision.maxConcurrency).toBe(POLICY_DEFAULTS.maxConcurrency);
+    const n1 = decision.nodes["n1"]!;
+    expect(n1.allowFileWrite).toBe(true);
+    expect(n1.allowShell).toBe(true);
+    expect(n1.allowNetwork).toBe(false); // implement is not a network-relevant type
+    expect(n1.requireHumanApproval).toBe(false);
+    expect(n1.modelTier).toBe("sonnet");
+    expect(n1.model).toBeUndefined();
+  });
+
+  it("never grants gitOps at L1 baseline", () => {
+    const decision = evaluatePolicy(plan({
+      risk_level: "L1",
+      nodes: [{ id: "n1", name: "Deliver", description: "ship it", type: "deliver", depends_on: [], risk_level: "L1", estimated_tokens: 500 }],
+    }), undefined, join(TMP, "missing.json"));
+    expect(decision.nodes["n1"]!.allowGitOps).toBe(false);
+  });
+});
+
+describe("evaluatePolicy — L4 lockdown", () => {
+  const l4Plan = plan({
+    risk_level: "L4",
+    nodes: [
+      { id: "n1", name: "Research", description: "x", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 500 },
+      { id: "n2", name: "Deploy", description: "deploy to prod", type: "deliver", depends_on: ["n1"], risk_level: "L4", estimated_tokens: 1000 },
+    ],
+  });
+
+  it("forces autoExecute false and requireHumanApproval true on L4 nodes", () => {
+    const decision = evaluatePolicy(l4Plan, undefined, join(TMP, "missing.json"));
+    const n2 = decision.nodes["n2"]!;
+    expect(n2.requireHumanApproval).toBe(true);
+    expect(decision.autoExecute).toBe(false);
+    expect(decision.requireExecutionApproval).toBe(true);
+  });
+
+  it("pins the L4 node's model to l4ModelFloor (default opus)", () => {
+    const decision = evaluatePolicy(l4Plan, undefined, join(TMP, "missing.json"));
+    const n2 = decision.nodes["n2"]!;
+    expect(n2.modelTier).toBe("opus");
+    expect(n2.model).toBe("opus");
+  });
+
+  it("caps concurrency at 1 when an L4 node is present", () => {
+    const decision = evaluatePolicy(l4Plan, undefined, join(TMP, "missing.json"));
+    expect(decision.maxConcurrency).toBe(1);
+  });
+
+  it("does not lock down sibling L1 nodes' execution flag", () => {
+    const decision = evaluatePolicy(l4Plan, undefined, join(TMP, "missing.json"));
+    expect(decision.nodes["n1"]!.requireHumanApproval).toBe(false);
+  });
+});
+
+describe("evaluatePolicy — l4ModelFloor override (D1)", () => {
+  it("respects a relaxed l4ModelFloor of sonnet from the policy file", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ l4ModelFloor: "sonnet" }), "utf8");
+    const decision = evaluatePolicy(plan({
+      risk_level: "L4",
+      nodes: [{ id: "n1", name: "Deploy", description: "x", type: "deliver", depends_on: [], risk_level: "L4", estimated_tokens: 500 }],
+    }), undefined, policyPath);
+    expect(decision.nodes["n1"]!.modelTier).toBe("sonnet");
+    expect(decision.nodes["n1"]!.model).toBe("sonnet");
+  });
+});
+
+describe("evaluatePolicy — policy file tightening", () => {
+  it("removes a capability the baseline would otherwise grant", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ capabilities: { shell: false } }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n2"]!.allowShell).toBe(false);
+  });
+
+  it("cannot loosen a capability the baseline withholds (gitOps stays false at L2)", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ capabilities: { gitOps: true } }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n2"]!.allowGitOps).toBe(false);
+  });
+
+  it("forces approval for node types listed in requireApprovalForTypes", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ requireApprovalForTypes: ["implement"] }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n2"]!.requireHumanApproval).toBe(true);
+    expect(decision.nodes["n1"]!.requireHumanApproval).toBe(false);
+  });
+
+  it("tightens maxConcurrency from the policy file", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 1 }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.maxConcurrency).toBe(1);
+  });
+
+  it("ignores a missing policy file and falls back to permissive defaults", () => {
+    const decision = evaluatePolicy(plan(), undefined, join(TMP, "does-not-exist.json"));
+    expect(decision.maxConcurrency).toBe(POLICY_DEFAULTS.maxConcurrency);
+  });
+
+  it("applies modelTierByRisk overrides for non-L4 risk levels (upgrade, at-or-above the floor)", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ modelTierByRisk: { L2: "opus" } }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n2"]!.modelTier).toBe("opus");
+    expect(decision.nodes["n2"]!.model).toBe("opus");
+  });
+});
+
+describe("evaluatePolicy — failure history tightening (D2, threshold default 2)", () => {
+  function storeWithFailures(occurrences: number): PatternStore {
+    const storePath = join(TMP, "patterns.jsonl");
+    const store = new PatternStore(storePath);
+    for (let i = 0; i < occurrences; i++) {
+      store.recordFailure(`exec_${i}`, "refactor the auth module", "L2", "timeout", "agent stalled", "increase timeout", ["implement"]);
+    }
+    return store;
+  }
+
+  it("does not tighten below the failure threshold", () => {
+    const store = storeWithFailures(1);
+    const decision = evaluatePolicy(plan(), store, join(TMP, "missing.json"));
+    expect(decision.nodes["n2"]!.allowShell).toBe(true);
+    expect(decision.nodes["n2"]!.requireHumanApproval).toBe(false);
+  });
+
+  it("drops allowShell and forces approval once occurrences meet the threshold", () => {
+    const store = storeWithFailures(2);
+    const decision = evaluatePolicy(plan(), store, join(TMP, "missing.json"));
+    expect(decision.nodes["n2"]!.allowShell).toBe(false);
+    expect(decision.nodes["n2"]!.requireHumanApproval).toBe(true);
+  });
+
+  it("does not drop a capability for static_audit/consistency failures, only forces approval", () => {
+    const storePath = join(TMP, "patterns2.jsonl");
+    const store = new PatternStore(storePath);
+    store.recordFailure("exec_0", "refactor the auth module", "L2", "static_audit", "bad output", "review more carefully", ["implement"]);
+    store.recordFailure("exec_1", "refactor the auth module", "L2", "static_audit", "bad output", "review more carefully", ["implement"]);
+    const decision = evaluatePolicy(plan(), store, join(TMP, "missing.json"));
+    expect(decision.nodes["n2"]!.allowShell).toBe(true);
+    expect(decision.nodes["n2"]!.requireHumanApproval).toBe(true);
+  });
+
+  it("respects a configured failureThreshold of 1", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ failureThreshold: 1 }), "utf8");
+    const store = storeWithFailures(1);
+    const decision = evaluatePolicy(plan(), store, policyPath);
+    expect(decision.nodes["n2"]!.allowShell).toBe(false);
+  });
+
+  it("only surfaces a warning (no tightening) when no patternStore is supplied", () => {
+    const decision = evaluatePolicy(plan(), undefined, join(TMP, "missing.json"));
+    expect(decision.nodes["n2"]!.allowShell).toBe(true);
+    expect(decision.rationale).toBeTruthy();
+  });
+});
+
+describe("evaluatePolicy — general shape", () => {
+  it("stamps decidedAt as an ISO timestamp and assigns an executionId", () => {
+    const decision = evaluatePolicy(plan(), undefined, join(TMP, "missing.json"));
+    expect(() => new Date(decision.decidedAt).toISOString()).not.toThrow();
+    expect(decision.executionId.length).toBeGreaterThan(0);
+  });
+
+  it("keys nodes by nodeId and includes nodeType + effectiveRisk", () => {
+    const decision = evaluatePolicy(plan(), undefined, join(TMP, "missing.json"));
+    expect(decision.nodes["n1"]!.nodeType).toBe("research");
+    expect(decision.nodes["n1"]!.effectiveRisk).toBe("L1");
+    expect(decision.nodes["n2"]!.effectiveRisk).toBe("L2");
+  });
+
+  it("masks allowGitOps to false for non-deliver node types regardless of config", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({}), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n2"]!.allowGitOps).toBe(false); // n2 is "implement", not "deliver"
+  });
+});
+
+// ─── Omnigent integration (design §15.7) ─────────────────────────────────────
+
+describe("evaluatePolicy — executor backend (§15.7)", () => {
+  it("defaults the executor to \"auto\" when the policy file omits it", () => {
+    const decision = evaluatePolicy(plan(), undefined, join(TMP, "missing.json"));
+    expect(decision.executor).toBe("auto");
+  });
+
+  it("reads the executor field from the policy config", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ executor: "omnigent" }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.executor).toBe("omnigent");
+  });
+
+  it("accepts executor: \"claude\" from the policy config", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ executor: "claude" }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.executor).toBe("claude");
+  });
+});
+
+describe("evaluatePolicy — harness selection (§15.7)", () => {
+  const l4Plan = plan({
+    risk_level: "L4",
+    nodes: [{ id: "n1", name: "Deliver", description: "ship it", type: "deliver", depends_on: [], risk_level: "L4", estimated_tokens: 1000 }],
+  });
+
+  it("defaults an L4 node's harness to \"claude\" when no override is given", () => {
+    const decision = evaluatePolicy(l4Plan, undefined, join(TMP, "missing.json"));
+    expect(decision.nodes["n1"]!.harness).toBe("claude");
+  });
+
+  it("leaves the harness unset for non-L4 nodes with no override", () => {
+    const decision = evaluatePolicy(plan(), undefined, join(TMP, "missing.json"));
+    expect(decision.nodes["n1"]!.harness).toBeUndefined();
+    expect(decision.nodes["n2"]!.harness).toBeUndefined();
+  });
+
+  it("an explicit harness override wins, even for L4 nodes", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ harness: "codex" }), "utf8");
+    const decision = evaluatePolicy(l4Plan, undefined, policyPath);
+    expect(decision.nodes["n1"]!.harness).toBe("codex");
+  });
+
+  it("applies an explicit harness override to lower-risk nodes too", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ harness: "pi" }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n1"]!.harness).toBe("pi");
+    expect(decision.nodes["n2"]!.harness).toBe("pi");
+  });
+});

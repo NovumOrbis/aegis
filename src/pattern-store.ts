@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname } from "path";
 import type { RiskLevel, DAGPlan } from "./decomposer.js";
 import { jaccardSimilarity, fingerprintTask, SIMILARITY_THRESHOLD, type Pattern } from "./pattern-extractor.js";
+import type { SubAgentRole } from "./node-execution-plan.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -50,7 +51,33 @@ export interface FailurePattern {
   tags: string[];
 }
 
-export type StoredPattern = ExecutionPattern | FailurePattern | Pattern;
+/**
+ * A learned, reusable intra-node `parallel-split` partition (design §13). Distilled
+ * from a `parallel-split` node that finished with both a high alignment score
+ * (§13.2) and a Gold-or-better quality badge — a misaligned or low-quality split
+ * is never learned from.
+ */
+export interface SplitPattern {
+  type: "split_pattern";
+  id: string;
+  taskType: string; // NodeType
+  /** Keyword list from extractKeywords() — Jaccard-matched against future tasks. */
+  goalFingerprint: string[];
+  splitStrategy: {
+    subId: string;
+    scope: string[];
+    role: SubAgentRole;
+    description: string;
+  }[];
+  alignmentScore: number; // 0-100 (§13.2)
+  qualityScore: number; // from scoreExecution()
+  tokenCost: number;
+  reuseCount: number;
+  extractedAt: string;
+  executionId: string;
+}
+
+export type StoredPattern = ExecutionPattern | FailurePattern | Pattern | SplitPattern;
 
 /** Outcome of saving a learned pattern through the dedup logic. */
 export interface SaveResult {
@@ -79,7 +106,7 @@ export function computeFingerprint(
   return createHash("sha256").update(payload).digest("hex").slice(0, 16);
 }
 
-function extractKeywords(text: string): string[] {
+export function extractKeywords(text: string): string[] {
   const stopWords = new Set(["a", "an", "the", "to", "for", "and", "or", "in", "of", "with", "on", "at"]);
   return text
     .toLowerCase()
@@ -304,6 +331,51 @@ export class PatternStore {
 
   getFailurePatterns(): FailurePattern[] {
     return this.patterns.filter((p): p is FailurePattern => p.type === "failure_pattern");
+  }
+
+  /**
+   * Save a SplitPattern with Jaccard dedup on `goalFingerprint` (design §13.3):
+   * a match ≥ SIMILARITY_THRESHOLD is treated as the same split — keep whichever
+   * version has the higher qualityScore and bump the reuse counter. Otherwise
+   * insert a new entry.
+   */
+  saveSplitPattern(pattern: SplitPattern): void {
+    const idx = this.patterns.findIndex(
+      (p): p is SplitPattern =>
+        p.type === "split_pattern" &&
+        jaccardSimilarity(p.goalFingerprint, pattern.goalFingerprint) >= SIMILARITY_THRESHOLD
+    );
+
+    if (idx >= 0) {
+      const existing = this.patterns[idx] as SplitPattern;
+      const reuseCount = existing.reuseCount + 1;
+      this.patterns[idx] = existing.qualityScore >= pattern.qualityScore
+        ? { ...existing, reuseCount }
+        : { ...pattern, reuseCount };
+      this.persist();
+      return;
+    }
+
+    this.append(pattern);
+  }
+
+  /** Best SplitPattern whose goalFingerprint Jaccard-matches `keywords` (§13.4). */
+  findSplitPattern(keywords: string[]): SplitPattern | null {
+    let best: SplitPattern | null = null;
+    let bestSimilarity = 0;
+    for (const pattern of this.listSplitPatterns()) {
+      const similarity = jaccardSimilarity(keywords, pattern.goalFingerprint);
+      if (similarity >= SIMILARITY_THRESHOLD && similarity > bestSimilarity) {
+        best = pattern;
+        bestSimilarity = similarity;
+      }
+    }
+    return best;
+  }
+
+  /** All stored split patterns. */
+  listSplitPatterns(): SplitPattern[] {
+    return this.patterns.filter((p): p is SplitPattern => p.type === "split_pattern");
   }
 
   // ── Private ────────────────────────────────────────────────────────────────

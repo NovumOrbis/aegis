@@ -88,3 +88,73 @@ describe("aegis CLI: verify-chain + replay", () => {
     expect(snap.node_states.map((n: { node_id: string }) => n.node_id).sort()).toEqual(["n1", "n2"]);
   });
 });
+
+describe("aegis CLI: policy-eval", () => {
+  let dir: string;
+  let logPath: string;
+  let planPath: string;
+
+  beforeAll(() => {
+    execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "ignore" });
+  }, 120000);
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "aegis-cli-policy-"));
+    logPath = join(dir, "audit-log.jsonl");
+    planPath = join(dir, "plan.yml");
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  function writePlan(plan: unknown): void {
+    writeFileSync(planPath, JSON.stringify(plan), "utf8");
+  }
+
+  it("prints a permissive decision for an L1/L2 plan and logs POLICY_DECISION", () => {
+    writePlan({
+      goal: "fix a typo",
+      risk_level: "L2",
+      nodes: [
+        { id: "n1", name: "research", description: "look at the file", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100 },
+        { id: "n2", name: "implement", description: "fix it", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100 },
+      ],
+    });
+
+    const r = runCli(["policy-eval", planPath], logPath);
+    expect(r.code).toBe(0);
+    const decision = JSON.parse(r.stdout);
+    expect(decision.auto_execute).toBe(true);
+    expect(decision.require_execution_approval).toBe(false);
+    expect(decision.nodes).toHaveLength(2);
+
+    const logged = readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    expect(logged.some((e) => e.event === "POLICY_DECISION")).toBe(true);
+  });
+
+  it("locks down an L4 node: autoExecute false, requireHumanApproval true, model opus", () => {
+    writePlan({
+      goal: "deploy to production",
+      risk_level: "L4",
+      nodes: [
+        { id: "n1", name: "research", description: "plan the deploy", type: "research", depends_on: [], risk_level: "L2", estimated_tokens: 100 },
+        { id: "n2", name: "deploy", description: "deploy to prod with secrets", type: "deliver", depends_on: ["n1"], risk_level: "L4", estimated_tokens: 100 },
+      ],
+    });
+
+    const r = runCli(["policy-eval", planPath], logPath);
+    expect(r.code).toBe(0);
+    const decision = JSON.parse(r.stdout);
+    expect(decision.require_execution_approval).toBe(true);
+
+    const n2 = decision.nodes.find((n: { node_id: string }) => n.node_id === "n2");
+    expect(n2.require_human_approval).toBe(true);
+    expect(n2.model).toBe("opus");
+    expect(decision.decision.autoExecute).toBe(false);
+  });
+
+  it("fails with a clear error on an invalid DAG", () => {
+    writePlan({ goal: "bad plan", risk_level: "L2", nodes: [{ id: "n1", name: "x", description: "x", type: "research", depends_on: ["ghost"], risk_level: "L1", estimated_tokens: 1 }] });
+    const r = runCli(["policy-eval", planPath], logPath);
+    expect(r.code).not.toBe(0);
+    expect(r.stderr).toMatch(/invalid DAG/);
+  });
+});

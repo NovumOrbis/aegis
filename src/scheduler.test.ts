@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { Scheduler, type SchedulerOptions } from "./scheduler.js";
+import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
 
 // 5-node DAG:  n1, n2 (parallel roots) → n3 → n4; n5 depends on n3
 //
@@ -275,5 +276,152 @@ describe("audit log integration", () => {
     s.handleStalled("n1");
     const calls = mockLog.append.mock.calls.map((c: unknown[]) => c[0]);
     expect(calls).toContain("NODE_TIMEOUT");
+  });
+});
+
+// ─── PolicyGate integration: applyPolicy ─────────────────────────────────────
+
+function makeDecision(maxConcurrency: number): PolicyDecision {
+  const nodePolicy: NodePolicy = {
+    nodeId: "n1",
+    nodeType: "implement",
+    effectiveRisk: "L2",
+    allowFileWrite: true,
+    allowShell: true,
+    allowNetwork: false,
+    allowGitOps: false,
+    requireHumanApproval: false,
+    modelTier: "sonnet",
+    provenance: {},
+  };
+  return {
+    executionId: "exec_test",
+    riskLevel: "L2",
+    autoExecute: true,
+    maxConcurrency,
+    nodes: { n1: nodePolicy },
+    requireExecutionApproval: false,
+    executor: "auto",
+    rationale: "test",
+    decidedAt: new Date().toISOString(),
+  };
+}
+
+describe("Scheduler.applyPolicy", () => {
+  it("overrides the constructor's maxConcurrency with the decision's value", () => {
+    const s = makeScheduler({ maxConcurrency: 5 });
+    s.applyPolicy(makeDecision(1));
+    s.markStarted("n1");
+    s.markStarted("n2");
+    // Only 1 concurrent slot now — no further nodes can start until n1/n2 free up.
+    expect(s.getReadyNodes()).toHaveLength(0);
+  });
+
+  it("a PolicyDecision with a higher maxConcurrency than the constructor widens the ceiling", () => {
+    const s = makeScheduler({ maxConcurrency: 1 });
+    s.applyPolicy(makeDecision(5));
+    expect(s.getReadyNodes()).toEqual(["n1", "n2"]);
+  });
+
+  it("rejects an invalid maxConcurrency from the decision the same way the constructor does", () => {
+    const s = makeScheduler({ maxConcurrency: 3 });
+    expect(() => s.applyPolicy(makeDecision(0))).toThrow(/maxConcurrency must be an integer >= 1/);
+  });
+});
+
+// ─── Retry: resetNode (v3.2 multi-agent) ─────────────────────────────────────
+
+describe("Scheduler.resetNode", () => {
+  it("resets a completed node back to PENDING so it can be released again", () => {
+    const s = makeScheduler();
+    s.markStarted("n1");
+    s.markCompleted("n1");
+    expect(s.getNodeState("n1")).toBe("COMPLETED");
+
+    s.resetNode("n1");
+    expect(s.getNodeState("n1")).toBe("PENDING");
+    // A PENDING root node with no deps is immediately ready again.
+    expect(s.getReadyNodes()).toContain("n1");
+  });
+
+  it("clears startedAt/completedAt/error on reset", () => {
+    const s = makeScheduler();
+    s.markStarted("n1");
+    s.markFailed("n1", "boom");
+    expect(s.getNodeState("n1")).toBe("FAILED");
+
+    s.resetNode("n1");
+    expect(s.getNodeState("n1")).toBe("PENDING");
+    // No longer stalled/failed — a fresh attempt.
+    expect(s.getStalledNodes()).not.toContain("n1");
+  });
+
+  it("increments the per-node attempts counter on each reset", () => {
+    const s = makeScheduler({ maxRetries: 5 });
+    expect(s.getAttempts("n1")).toBe(0);
+    s.resetNode("n1");
+    expect(s.getAttempts("n1")).toBe(1);
+    s.resetNode("n1");
+    expect(s.getAttempts("n1")).toBe(2);
+  });
+
+  it("throws once the node exceeds maxRetries", () => {
+    const s = makeScheduler({ maxRetries: 2 });
+    s.resetNode("n1"); // attempt 1
+    s.resetNode("n1"); // attempt 2
+    expect(() => s.resetNode("n1")).toThrow(/exceeded maxRetries \(2\)/);
+    // The failed reset did not change the recorded attempt count beyond the cap.
+    expect(s.getAttempts("n1")).toBe(2);
+  });
+
+  it("tracks attempts independently per node", () => {
+    const s = makeScheduler({ maxRetries: 3 });
+    s.resetNode("n1");
+    s.resetNode("n1");
+    s.resetNode("n2");
+    expect(s.getAttempts("n1")).toBe(2);
+    expect(s.getAttempts("n2")).toBe(1);
+  });
+
+  it("throws on an unknown node id", () => {
+    const s = makeScheduler();
+    expect(() => s.resetNode("ghost")).toThrow(/Unknown node/);
+  });
+
+  it("with maxRetries=0, the first reset throws (no retries allowed)", () => {
+    const s = makeScheduler({ maxRetries: 0 });
+    expect(() => s.resetNode("n1")).toThrow(/exceeded maxRetries \(0\)/);
+  });
+
+  it("writes a NODE_RETRY audit event with attempt, max_attempts, reason, and previous_score", () => {
+    const mockLog = { append: vi.fn() };
+    const s = new Scheduler(NODES, {
+      auditLog: mockLog as unknown as import("./audit-log.js").AuditLog,
+      executionId: "exec_test",
+      maxRetries: 2,
+    });
+    s.resetNode("n3", { reason: "llm_judge failed", previousScore: 42 });
+
+    const retryCall = mockLog.append.mock.calls.find((c: unknown[]) => c[0] === "NODE_RETRY");
+    expect(retryCall).toBeDefined();
+    const fields = retryCall![2] as Record<string, unknown>;
+    expect(fields.node_id).toBe("n3");
+    expect(fields.attempt).toBe(1);
+    expect(fields.max_attempts).toBe(2);
+    expect(fields.reason).toBe("llm_judge failed");
+    expect(fields.previous_score).toBe(42);
+  });
+
+  it("omits previous_score from the event when not supplied", () => {
+    const mockLog = { append: vi.fn() };
+    const s = new Scheduler(NODES, {
+      auditLog: mockLog as unknown as import("./audit-log.js").AuditLog,
+      executionId: "exec_test",
+    });
+    s.resetNode("n1");
+    const retryCall = mockLog.append.mock.calls.find((c: unknown[]) => c[0] === "NODE_RETRY");
+    const fields = retryCall![2] as Record<string, unknown>;
+    expect(fields.previous_score).toBeUndefined();
+    expect(fields.reason).toBe("audit failure"); // default reason
   });
 });

@@ -14,6 +14,7 @@
     "lint": "eslint src --ext .ts",
     "smoke": "npx ts-node --esm src/static-audit.ts",
     "cli": "node bin/aegis.js",
+    "dashboard": "node bin/aegis-dashboard.js",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

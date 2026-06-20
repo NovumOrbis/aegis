@@ -24,9 +24,25 @@ import { remediate, type RemediationDecision } from "./remediation.js";
 import { CostLedger } from "./cost-ledger.js";
 import { scoreExecution, BADGE_THRESHOLDS, type QualityScore } from "./quality-scorer.js";
 import { extractPattern } from "./pattern-extractor.js";
-import { PatternStore, type SaveResult } from "./pattern-store.js";
+import { PatternStore, extractKeywords, type SaveResult, type SplitPattern } from "./pattern-store.js";
+import { scoreAlignment } from "./alignment-scorer.js";
 import { adaptStrategy, applyAdaptedStrategy, type AdaptedStrategy } from "./strategy-adapter.js";
-import type { NodeType, DAGPlan } from "./decomposer.js";
+import type { NodeType, DAGPlan, DAGNode } from "./decomposer.js";
+import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
+import { resolveModel } from "./model-selection.js";
+import {
+  type NodeExecutionPlan,
+  type SubTaskSpec,
+  type SubAgentRole,
+  type RoundHandoff,
+} from "./node-execution-plan.js";
+import { verifyDisjointScopes } from "./scope-validator.js";
+import { mergeOutputs, type SubAgentOutput, type CandidateScorer } from "./merge-agent.js";
+import {
+  CheckpointStore,
+  type NodeCheckpoint,
+  type CheckpointCompletedRound,
+} from "./checkpoint-store.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -36,6 +52,13 @@ export interface SubAgentSpec {
   nodeType: NodeType;
   description: string;
   model?: string;
+  /**
+   * NEW (§15.5): which harness backs this sub-agent — "claude" | "codex" | "pi"
+   * | "custom" | string. Default "claude" (today's path). Advisory like `model`;
+   * NodePolicy.harness (PolicyGate) is the final authority. Only consulted when
+   * an Omnigent backend is active.
+   */
+  harness?: string;
 }
 
 /**
@@ -135,6 +158,44 @@ export interface BridgeOptions {
    * runs. When omitted, no learning occurs.
    */
   patternStore?: PatternStore;
+  /**
+   * PolicyGate decision for this execution. When present, execute() filters
+   * TOOL_ALLOWLIST per node grants and resolves the model via
+   * resolveModel(node, decision.nodes[nodeId], this.model). When omitted,
+   * the full allowlist and the bridge default model apply — today's behavior.
+   */
+  decision?: PolicyDecision;
+  /**
+   * Checkpoint store for v3.2.x budget-exhaustion checkpoint/resume (design §14).
+   * When omitted, a default store rooted at `.aegis/checkpoints` is used.
+   */
+  checkpointStore?: CheckpointStore;
+  /**
+   * Optional Omnigent backend (design §15). When set and `executorMode` permits,
+   * sub-agents dispatch through this executor instead of `claudeCliExecutor`.
+   * It satisfies the identical AgentExecutor signature, so nothing above the
+   * executor seam changes.
+   */
+  omnigentExecutor?: AgentExecutor;
+  /**
+   * Which executor backend to prefer (§15.7/§15.9). Default "auto":
+   *   "claude"   → always claudeCliExecutor (Omnigent ignored even if present)
+   *   "omnigent" → use the Omnigent backend (when one is configured)
+   *   "auto"     → use Omnigent when configured, else claudeCliExecutor
+   */
+  executorMode?: "claude" | "omnigent" | "auto";
+}
+
+/** Outcome of resuming a checkpointed node (§14). */
+export interface ResumeResult {
+  nodeId: string;
+  executionId: string;
+  output: string;
+  tokensUsed: number;
+  /** False when the additional budget still wasn't enough — a new checkpoint was saved. */
+  completed: boolean;
+  /** Present only when `completed` is false. */
+  checkpointPath?: string | undefined;
 }
 
 /** Result of finalising an execution and (optionally) learning from it. */
@@ -158,7 +219,29 @@ const TOOL_ALLOWLIST: Record<NodeType, string[]> = {
   deliver: ["Read", "Write"],
 };
 
+/**
+ * Union of every node type's static allowlist. A resumed checkpoint has no
+ * stored node type (§14's NodeCheckpoint schema is type-agnostic), so resume
+ * falls back to this superset — PolicyGate's `filterTools` still narrows it to
+ * exactly what the node's grant allows (P1: never widens beyond policy).
+ */
+const ALL_TOOLS: string[] = Array.from(new Set(Object.values(TOOL_ALLOWLIST).flat()));
+
 const execFileAsync = promisify(execFile);
+
+/**
+ * Apply PolicyGate grants to the node's tool allowlist. When `policy` is
+ * absent, the full allowlist passes through unchanged (today's behavior).
+ */
+function filterTools(allowlist: string[], policy: NodePolicy | undefined): string[] {
+  if (!policy) return allowlist;
+  return allowlist.filter(tool => {
+    if ((tool === "Write" || tool === "Edit") && !policy.allowFileWrite) return false;
+    if (tool === "Bash" && !policy.allowShell) return false;
+    if (tool === "WebSearch" && !policy.allowNetwork) return false;
+    return true;
+  });
+}
 
 // ─── Default executor (real `claude -p`) ─────────────────────────────────────
 
@@ -219,6 +302,17 @@ function resolveTokens(raw: string | ExecutorResult): ResolvedTokens {
   return { output, inputTokens: 0, outputTokens: estimated, tokensUsed: estimated, tokensEstimated: true };
 }
 
+/** One intra-node sub-agent's result (a slice or a round) before merging. */
+interface SubAgentRunOutput {
+  subId: string;
+  role: SubAgentRole;
+  output: string;
+  inputTokens: number;
+  outputTokens: number;
+  tokensUsed: number;
+  tokensEstimated: boolean;
+}
+
 // ─── Bridge ──────────────────────────────────────────────────────────────────
 
 export class SubAgentBridge {
@@ -230,6 +324,10 @@ export class SubAgentBridge {
   private readonly plan: DAGPlan | undefined;
   private readonly ledger: CostLedger | undefined;
   private readonly patternStore: PatternStore | undefined;
+  private readonly decision: PolicyDecision | undefined;
+  private readonly checkpointStore: CheckpointStore;
+  private readonly omnigentExecutor: AgentExecutor | undefined;
+  private readonly executorMode: "claude" | "omnigent" | "auto";
   /** Outputs of nodes that have already completed — fed to the consistency layer. */
   private readonly completedOutputs: NodeOutput[] = [];
 
@@ -244,24 +342,33 @@ export class SubAgentBridge {
     this.plan = options.plan;
     this.ledger = options.ledger;
     this.patternStore = options.patternStore;
+    this.decision = options.decision;
+    this.checkpointStore = options.checkpointStore ?? new CheckpointStore();
+    this.omnigentExecutor = options.omnigentExecutor;
+    this.executorMode = options.executorMode ?? "auto";
     this.judge = options.judge ?? this.buildDefaultJudge();
     this.ensureOutputDir();
   }
 
   async execute(spec: SubAgentSpec, executionId: string): Promise<SubAgentResult> {
-    const tools = TOOL_ALLOWLIST[spec.nodeType];
+    const nodePolicy: NodePolicy | undefined = this.decision?.nodes[spec.nodeId];
+    const tools = filterTools(TOOL_ALLOWLIST[spec.nodeType], nodePolicy);
+    const { model, source: modelSource } = resolveModel({ preferredModel: spec.model }, nodePolicy, this.model);
+    const executor = this.resolveExecutor(nodePolicy);
     const startMs = Date.now();
 
     this.auditLog?.append("NODE_STARTED", executionId, {
       node_id: spec.nodeId,
       node_name: spec.nodeName,
       node_type: spec.nodeType,
-      model: this.model,
+      model,
+      model_source: modelSource,
+      executor_type: this.executorTypeOf(executor),
     });
 
     let raw: string | ExecutorResult;
     try {
-      raw = await this.executor(spec.description, tools, this.model);
+      raw = await executor(spec.description, tools, model);
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       this.auditLog?.append("NODE_FAILED", executionId, {
@@ -316,6 +423,628 @@ export class SubAgentBridge {
       audit,
       remediation: audit.remediation,
     };
+  }
+
+  /**
+   * v3.2 multi-agent entry point: run a node per its NodeExecutionPlan, merge the
+   * sub-agent outputs into ONE output, then run the EXISTING three-layer audit
+   * pipeline on the merged result (intermediate rounds/slices are never audited).
+   *
+   * For `strategy: "single"` this delegates straight to execute(), so the v3.1
+   * path and its tests are completely unaffected (backward compatible).
+   */
+  async executePlan(node: DAGNode, plan: NodeExecutionPlan, executionId: string): Promise<SubAgentResult> {
+    const spec: SubAgentSpec = {
+      nodeId: node.id,
+      nodeName: node.name,
+      nodeType: node.type,
+      description: node.description,
+      ...(node.preferredModel !== undefined ? { model: node.preferredModel } : {}),
+    };
+
+    // Single strategy is exactly today's behavior.
+    if (plan.strategy === "single") {
+      return this.execute(spec, executionId);
+    }
+
+    // Grant inheritance (§1.6): every sub-agent of this node shares the node's
+    // PolicyGate-filtered tools and resolved model — no sub-agent can widen them.
+    const nodePolicy: NodePolicy | undefined = this.decision?.nodes[node.id];
+    const tools = filterTools(TOOL_ALLOWLIST[node.type], nodePolicy);
+    const { model } = resolveModel({ preferredModel: spec.model }, nodePolicy, this.model);
+    const executor = this.resolveExecutor(nodePolicy);
+
+    const startMs = Date.now();
+
+    let outputs: SubAgentRunOutput[];
+    try {
+      switch (plan.strategy) {
+        case "parallel-split":
+          outputs = await this.runParallelSplit(node, plan, tools, model, executor, executionId);
+          break;
+        case "sequential-pipeline":
+          outputs = await this.runSequentialPipeline(node, plan, tools, model, executor, executionId);
+          break;
+        case "debate":
+          outputs = await this.runDebate(node, plan, tools, model, executor, executionId);
+          break;
+        default: {
+          // Exhaustiveness guard — unreachable for a valid strategy.
+          const never: never = plan.strategy;
+          throw new Error(`Unknown intra-node strategy: ${String(never)}`);
+        }
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      this.auditLog?.append("NODE_FAILED", executionId, {
+        node_id: node.id,
+        node_name: node.name,
+        error,
+      });
+      throw new Error(`Node ${node.id} failed: ${error}`);
+    }
+
+    // Merge the sub-agent outputs into the node's single output.
+    const merged = await this.mergeNodeOutputs(outputs, plan, spec, tools, model, executor);
+
+    // Token accounting: sum of all sub-agent rounds/slices.
+    const inputTokens = outputs.reduce((s, o) => s + o.inputTokens, 0);
+    const outputTokens = outputs.reduce((s, o) => s + o.outputTokens, 0);
+    const tokensUsed = outputs.reduce((s, o) => s + o.tokensUsed, 0);
+    const tokensEstimated = outputs.some(o => o.tokensEstimated);
+
+    const durationMs = Date.now() - startMs;
+    const outputPath = this.saveOutput(node.id, merged);
+
+    this.auditLog?.append("NODE_COMPLETED", executionId, {
+      node_id: node.id,
+      node_name: node.name,
+      tokens_used: tokensUsed,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      tokens_estimated: tokensEstimated,
+      duration_seconds: Math.round(durationMs / 1000),
+      output_preview: merged.slice(0, 200),
+      strategy: plan.strategy,
+      sub_agent_count: outputs.length,
+    });
+
+    this.ledger?.record({
+      nodeId: node.id,
+      nodeType: node.type,
+      tokensUsed,
+      durationMs,
+      timestamp: new Date().toISOString(),
+    });
+
+    // The three-layer audit runs ONCE, on the merged output (unchanged pipeline).
+    const audit = await this.runAuditPipeline(spec, merged, executionId);
+    this.completedOutputs.push({ nodeId: node.id, output: merged });
+
+    if (plan.strategy === "parallel-split" && audit.passed) {
+      this.maybeSaveSplitPattern(node, plan, outputs, executionId);
+    }
+
+    return {
+      nodeId: node.id,
+      output: merged,
+      durationMs,
+      outputPath,
+      auditPassed: audit.passed,
+      auditFailures: audit.static.checks_failed,
+      inputTokens,
+      outputTokens,
+      tokensUsed,
+      tokensEstimated,
+      audit,
+      remediation: audit.remediation,
+    };
+  }
+
+  // ── Intra-node strategy runners (v3.2) ──────────────────────────────────────
+
+  /**
+   * parallel-split: N disjoint-scope sub-agents run concurrently (bounded by
+   * plan.maxConcurrency). Scopes are verified non-overlapping BEFORE dispatch
+   * (P1) so two agents never write the same file under a shared write grant.
+   */
+  private async runParallelSplit(
+    node: DAGNode,
+    plan: NodeExecutionPlan,
+    tools: string[],
+    model: string,
+    executor: AgentExecutor,
+    executionId: string
+  ): Promise<SubAgentRunOutput[]> {
+    const scopeCheck = verifyDisjointScopes(plan.subTasks);
+    if (!scopeCheck.valid) {
+      throw new Error(`parallel-split scopes overlap: ${scopeCheck.conflicts.join("; ")}`);
+    }
+
+    const subs = plan.subTasks;
+    const total = subs.length;
+    const limit = Math.max(1, Math.min(plan.maxConcurrency, total));
+    const results: SubAgentRunOutput[] = new Array(total);
+    let next = 0;
+
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const i = next++;
+        if (i >= total) break;
+        const sub = subs[i]!;
+        results[i] = await this.dispatchRound(
+          node.id, sub, i + 1, total, sub.description, tools, model, executor, executionId
+        );
+      }
+    };
+
+    await Promise.all(Array.from({ length: limit }, () => worker()));
+    return results;
+  }
+
+  /**
+   * sequential-pipeline: each round refines the previous via a RoundHandoff.
+   * Before every round the cumulative token usage is checked against the plan's
+   * budget; on overrun the loop stops and the completed rounds are merged (§12).
+   */
+  private async runSequentialPipeline(
+    node: DAGNode,
+    plan: NodeExecutionPlan,
+    tools: string[],
+    model: string,
+    executor: AgentExecutor,
+    executionId: string
+  ): Promise<SubAgentRunOutput[]> {
+    const outputs: SubAgentRunOutput[] = [];
+    let usedTokens = 0;
+
+    for (let r = 1; r <= plan.rounds; r++) {
+      if (this.budgetExceeded(node, plan, usedTokens, outputs.length, executionId)) {
+        this.checkpointOnBudgetExceeded(node, plan, outputs, usedTokens, executionId, (rr) =>
+          this.sequentialRoundSpec(node, plan, rr)
+        );
+        break;
+      }
+
+      const sub = this.sequentialRoundSpec(node, plan, r);
+      const prev = outputs[outputs.length - 1];
+      const prompt = prev
+        ? `${this.buildHandoff(prev, plan.handoff)}\n\nNow, as the ${sub.role}: ${sub.description}`
+        : sub.description;
+
+      const out = await this.dispatchRound(node.id, sub, r, plan.rounds, prompt, tools, model, executor, executionId);
+      usedTokens += out.tokensUsed;
+      outputs.push(out);
+    }
+
+    return outputs;
+  }
+
+  /** The sub-task for sequential-pipeline round `r` — explicit annotation, or a drafter/reviser default. */
+  private sequentialRoundSpec(node: DAGNode, plan: NodeExecutionPlan, r: number): SubTaskSpec {
+    return plan.subTasks[r - 1] ?? {
+      subId: `${node.id}.r${r}`,
+      scope: [],
+      role: (r === 1 ? "drafter" : "reviser") as SubAgentRole,
+      description: node.description,
+    };
+  }
+
+  /**
+   * debate: adversarial rounds (propose → critique → defend). The critic runs on
+   * a DIFFERENT model than the drafter (P6 cross-model review). The terminal
+   * synthesizer is the merge step (mergeStrategy), not a round.
+   */
+  private async runDebate(
+    node: DAGNode,
+    plan: NodeExecutionPlan,
+    tools: string[],
+    model: string,
+    executor: AgentExecutor,
+    executionId: string
+  ): Promise<SubAgentRunOutput[]> {
+    const outputs: SubAgentRunOutput[] = [];
+    let usedTokens = 0;
+
+    for (let r = 1; r <= plan.rounds; r++) {
+      if (this.budgetExceeded(node, plan, usedTokens, outputs.length, executionId)) {
+        this.checkpointOnBudgetExceeded(node, plan, outputs, usedTokens, executionId, (rr) =>
+          this.debateRoundSpec(node, plan, rr)
+        );
+        break;
+      }
+
+      const sub = this.debateRoundSpec(node, plan, r);
+      const prev = outputs[outputs.length - 1];
+      const prompt = prev
+        ? `${this.buildHandoff(prev, plan.handoff)}\n\nAs the ${sub.role}: ${sub.description}`
+        : sub.description;
+
+      // P6: the critic must not share the drafter's model.
+      const roundModel = sub.role === "critic" ? this.crossModel(model) : model;
+
+      const out = await this.dispatchRound(node.id, sub, r, plan.rounds, prompt, tools, roundModel, executor, executionId);
+      usedTokens += out.tokensUsed;
+      outputs.push(out);
+    }
+
+    return outputs;
+  }
+
+  /** The sub-task for debate round `r` — explicit annotation, or a defender/critic default. */
+  private debateRoundSpec(node: DAGNode, plan: NodeExecutionPlan, r: number): SubTaskSpec {
+    return plan.subTasks[r - 1] ?? {
+      subId: `${node.id}.r${r}`,
+      scope: [],
+      role: (r % 2 === 0 ? "critic" : "defender") as SubAgentRole,
+      description: node.description,
+    };
+  }
+
+  // ── Intra-node helpers (v3.2) ───────────────────────────────────────────────
+
+  /**
+   * Dispatch one round/slice through the injectable executor, bracketed by
+   * NODE_ROUND_STARTED / NODE_ROUND_COMPLETED audit events.
+   */
+  private async dispatchRound(
+    nodeId: string,
+    sub: SubTaskSpec,
+    round: number,
+    totalRounds: number,
+    prompt: string,
+    tools: string[],
+    model: string,
+    executor: AgentExecutor,
+    executionId: string
+  ): Promise<SubAgentRunOutput> {
+    this.auditLog?.append("NODE_ROUND_STARTED", executionId, {
+      node_id: nodeId,
+      round,
+      total_rounds: totalRounds,
+      role: sub.role,
+      executor_type: this.executorTypeOf(executor),
+    });
+
+    const raw = await executor(prompt, tools, model);
+    const t = resolveTokens(raw);
+
+    this.auditLog?.append("NODE_ROUND_COMPLETED", executionId, {
+      node_id: nodeId,
+      round,
+      output_size: t.output.length,
+      tokens_used: t.tokensUsed,
+    });
+
+    return {
+      subId: sub.subId,
+      role: sub.role,
+      output: t.output,
+      inputTokens: t.inputTokens,
+      outputTokens: t.outputTokens,
+      tokensUsed: t.tokensUsed,
+      tokensEstimated: t.tokensEstimated,
+    };
+  }
+
+  /**
+   * Budget guard (§12): when cumulative usage has reached the plan's tokenBudget
+   * and at least one round has completed, write BUDGET_EXCEEDED and signal the
+   * caller to stop adding rounds and merge what completed. Never an immediate
+   * fail — the completed rounds still merge and get audited.
+   */
+  private budgetExceeded(
+    node: DAGNode,
+    plan: NodeExecutionPlan,
+    usedTokens: number,
+    completedRounds: number,
+    executionId: string
+  ): boolean {
+    if (plan.tokenBudget <= 0) return false;
+    if (usedTokens < plan.tokenBudget) return false;
+    if (completedRounds === 0) return false; // always run at least one round
+    this.auditLog?.append("BUDGET_EXCEEDED", executionId, {
+      node_id: node.id,
+      budget_tokens: plan.tokenBudget,
+      used_tokens: usedTokens,
+      completed_rounds: completedRounds,
+      planned_rounds: plan.rounds,
+      action: "merge_and_continue",
+    });
+    return true;
+  }
+
+  /**
+   * Checkpoint & resume (§14): in addition to the unchanged §12 merge-and-continue
+   * behavior, persist the completed rounds and the remaining round specs so a
+   * future session can pick up exactly where this one stopped.
+   */
+  private checkpointOnBudgetExceeded(
+    node: DAGNode,
+    plan: NodeExecutionPlan,
+    outputs: SubAgentRunOutput[],
+    usedTokens: number,
+    executionId: string,
+    roundSpec: (round: number) => SubTaskSpec
+  ): void {
+    const completedRounds: CheckpointCompletedRound[] = outputs.map((o, i) => ({
+      round: i + 1,
+      role: o.role,
+      output: o.output,
+      tokensUsed: o.tokensUsed,
+      completedAt: new Date().toISOString(),
+    }));
+    const pendingSubAgents: SubTaskSpec[] = [];
+    for (let r = outputs.length + 1; r <= plan.rounds; r++) {
+      pendingSubAgents.push(roundSpec(r));
+    }
+
+    const checkpoint: NodeCheckpoint = {
+      version: 1,
+      nodeId: node.id,
+      executionId,
+      strategy: plan.strategy,
+      completedRounds,
+      completedSubAgents: [],
+      nextRound: outputs.length + 1,
+      pendingSubAgents,
+      tokensBudget: plan.tokenBudget,
+      tokensUsed: usedTokens,
+      savedAt: new Date().toISOString(),
+      reason: "budget_exhausted",
+    };
+    this.checkpointStore.saveCheckpoint(checkpoint);
+    const checkpointPath = this.checkpointStore.pathFor(executionId, node.id);
+
+    this.auditLog?.append("CHECKPOINT_SAVED", executionId, {
+      node_id: node.id,
+      execution_id: executionId,
+      reason: "budget_exhausted",
+      completed_rounds: completedRounds.length,
+      pending_rounds: pendingSubAgents.length,
+      checkpoint_path: checkpointPath,
+    });
+  }
+
+  /**
+   * Resume a checkpointed node (§14): replay its completed rounds, then dispatch
+   * the remaining round specs against `checkpoint.tokensBudget + additionalBudget`.
+   * Completed rounds are reused as-is — P3 ("fresh reviewer on re-audit") applies
+   * to retries, not to resuming already-approved planned work. If the additional
+   * budget still isn't enough to finish, a new checkpoint is saved (same as the
+   * original §12 behavior) rather than failing.
+   */
+  async resumeFromCheckpoint(checkpoint: NodeCheckpoint, additionalBudget: number): Promise<ResumeResult> {
+    const { nodeId, executionId } = checkpoint;
+
+    this.auditLog?.append("CHECKPOINT_RESUMED", executionId, {
+      node_id: nodeId,
+      execution_id: executionId,
+      resumed_from_round: checkpoint.nextRound,
+      previous_tokens_used: checkpoint.tokensUsed,
+      additional_budget: additionalBudget,
+    });
+
+    const nodePolicy: NodePolicy | undefined = this.decision?.nodes[nodeId];
+    const tools = filterTools(ALL_TOOLS, nodePolicy);
+    const { model } = resolveModel({}, nodePolicy, this.model);
+    const executor = this.resolveExecutor(nodePolicy);
+    const newBudget = checkpoint.tokensBudget + additionalBudget;
+
+    const outputs: SubAgentRunOutput[] = checkpoint.completedRounds.map((r) => ({
+      subId: `${nodeId}.r${r.round}`,
+      role: r.role,
+      output: r.output,
+      inputTokens: 0,
+      outputTokens: r.tokensUsed,
+      tokensUsed: r.tokensUsed,
+      tokensEstimated: false,
+    }));
+    let usedTokens = checkpoint.tokensUsed;
+
+    const remaining = [...checkpoint.pendingSubAgents];
+    const totalRounds = checkpoint.nextRound - 1 + remaining.length;
+    let stillPending: SubTaskSpec[] = [];
+
+    for (let i = 0; i < remaining.length; i++) {
+      if (usedTokens >= newBudget && outputs.length > 0) {
+        stillPending = remaining.slice(i);
+        break;
+      }
+      const sub = remaining[i]!;
+      const round = checkpoint.nextRound + i;
+      const prev = outputs[outputs.length - 1];
+      const prompt = prev
+        ? `${this.buildHandoff(prev, "structured_summary")}\n\nNow, as the ${sub.role}: ${sub.description}`
+        : sub.description;
+
+      const out = await this.dispatchRound(nodeId, sub, round, totalRounds, prompt, tools, model, executor, executionId);
+      usedTokens += out.tokensUsed;
+      outputs.push(out);
+    }
+
+    const merged = outputs.length > 0 ? outputs[outputs.length - 1]!.output : "";
+
+    if (stillPending.length > 0) {
+      const completedRounds: CheckpointCompletedRound[] = outputs.map((o, i) => ({
+        round: i + 1,
+        role: o.role,
+        output: o.output,
+        tokensUsed: o.tokensUsed,
+        completedAt: new Date().toISOString(),
+      }));
+      const reCheckpoint: NodeCheckpoint = {
+        version: 1,
+        nodeId,
+        executionId,
+        strategy: checkpoint.strategy,
+        completedRounds,
+        completedSubAgents: [],
+        nextRound: outputs.length + 1,
+        pendingSubAgents: stillPending,
+        tokensBudget: newBudget,
+        tokensUsed: usedTokens,
+        savedAt: new Date().toISOString(),
+        reason: "budget_exhausted",
+      };
+      this.checkpointStore.saveCheckpoint(reCheckpoint);
+      const checkpointPath = this.checkpointStore.pathFor(executionId, nodeId);
+
+      this.auditLog?.append("CHECKPOINT_SAVED", executionId, {
+        node_id: nodeId,
+        execution_id: executionId,
+        reason: "budget_exhausted",
+        completed_rounds: completedRounds.length,
+        pending_rounds: stillPending.length,
+        checkpoint_path: checkpointPath,
+      });
+
+      return { nodeId, executionId, output: merged, tokensUsed: usedTokens, completed: false, checkpointPath };
+    }
+
+    this.checkpointStore.deleteCheckpoint(executionId, nodeId);
+    return { nodeId, executionId, output: merged, tokensUsed: usedTokens, completed: true };
+  }
+
+  /** Compose the context a round hands to the next, per the plan's handoff mode. */
+  private buildHandoff(prev: SubAgentRunOutput, handoff: RoundHandoff): string {
+    const body = handoff === "structured_summary" ? this.summarize(prev.output) : prev.output;
+    return `Previous round (${prev.role}) produced:\n${body}`;
+  }
+
+  /** Compact a long prior output so a handoff survives the context budget. */
+  private summarize(text: string): string {
+    const MAX = 1200;
+    return text.length <= MAX ? text : `${text.slice(0, MAX)}\n…[summarized: ${text.length} chars total]`;
+  }
+
+  /** Pick a reviewer model distinct from the writer model (P6). */
+  private crossModel(model: string): string {
+    return model.includes("haiku") ? "claude-sonnet-4-6" : "claude-haiku-4-5-20251001";
+  }
+
+  /**
+   * Pick the executor backing a sub-agent call (design §15.6). When an Omnigent
+   * backend is configured and `executorMode` permits ("omnigent" or "auto"), it
+   * wins; otherwise the default `claudeCliExecutor` path runs — exactly today's
+   * behavior. Runs per sub-agent, so mixed-mode (some nodes via Omnigent, some
+   * direct) falls out for free. `nodePolicy` is reserved for future per-node
+   * harness routing (§15.5) and does not yet alter the claude-vs-omnigent choice.
+   */
+  private resolveExecutor(_nodePolicy?: NodePolicy): AgentExecutor {
+    if (this.omnigentExecutor && this.executorMode !== "claude") {
+      return this.omnigentExecutor;
+    }
+    return this.executor;
+  }
+
+  /** Audit tag for which backend an executor is (§15 — logged on NODE_STARTED). */
+  private executorTypeOf(executor: AgentExecutor): "claude" | "omnigent" {
+    return executor === this.omnigentExecutor ? "omnigent" : "claude";
+  }
+
+  /**
+   * Merge sub-agent outputs into one node output. For a sequential-pipeline with
+   * `concat`, the final round IS the output (§1.3); otherwise delegate to the
+   * merge-agent (concat / synthesize / vote).
+   */
+  private async mergeNodeOutputs(
+    outputs: SubAgentRunOutput[],
+    plan: NodeExecutionPlan,
+    spec: SubAgentSpec,
+    tools: string[],
+    model: string,
+    executor: AgentExecutor
+  ): Promise<string> {
+    if (outputs.length === 0) return "";
+    if (outputs.length === 1) return outputs[0]!.output;
+
+    if (plan.strategy === "sequential-pipeline" && plan.mergeStrategy === "concat") {
+      return outputs[outputs.length - 1]!.output;
+    }
+
+    const inputs: SubAgentOutput[] = outputs.map(o => ({
+      subId: o.subId,
+      output: o.output,
+      role: o.role,
+      tokensUsed: o.tokensUsed,
+    }));
+
+    return mergeOutputs(inputs, plan.mergeStrategy, {
+      executor,
+      ...(this.buildVoteScorer(spec) !== undefined ? { scorer: this.buildVoteScorer(spec) } : {}),
+      nodeType: spec.nodeType,
+      taskDescription: spec.description,
+      model,
+      tools,
+    });
+  }
+
+  /** Build a vote scorer from the configured judge, or undefined when none. */
+  private buildVoteScorer(spec: SubAgentSpec): CandidateScorer | undefined {
+    const judge = this.judge;
+    if (!judge) return undefined;
+    return async (candidate: SubAgentOutput): Promise<number> => {
+      const report = await judge(spec.nodeType, spec.description, candidate.output);
+      return report.overallScore;
+    };
+  }
+
+  /**
+   * SplitPattern learning (design §13.3): after a `parallel-split` node passes
+   * its audit, check whether the split was both well-aligned (§13.2) and
+   * high-quality (Gold-or-better, reusing the same BADGE_THRESHOLDS.Gold gate as
+   * the whole-DAG P4 learner). Only then is the partition worth remembering —
+   * a Gold run with misaligned parts, or a well-aligned but sub-Gold run, never
+   * pollutes the pattern store.
+   */
+  private maybeSaveSplitPattern(
+    node: DAGNode,
+    plan: NodeExecutionPlan,
+    outputs: SubAgentRunOutput[],
+    executionId: string
+  ): void {
+    if (!this.patternStore || !this.auditLog) return;
+
+    const subAgentOutputs: SubAgentOutput[] = outputs.map(o => ({
+      subId: o.subId,
+      output: o.output,
+      role: o.role,
+      tokensUsed: o.tokensUsed,
+    }));
+    const alignment = scoreAlignment(subAgentOutputs);
+    const quality = scoreExecution(executionId, this.auditLog);
+
+    if (alignment.score < 80 || quality.score < BADGE_THRESHOLDS.Gold) return;
+
+    const pattern: SplitPattern = {
+      type: "split_pattern",
+      id: `split_${executionId}_${node.id}`,
+      taskType: node.type,
+      goalFingerprint: extractKeywords(node.description),
+      splitStrategy: plan.subTasks.map(t => ({
+        subId: t.subId,
+        scope: t.scope,
+        role: t.role,
+        description: t.description,
+      })),
+      alignmentScore: alignment.score,
+      qualityScore: quality.score,
+      tokenCost: outputs.reduce((s, o) => s + o.tokensUsed, 0),
+      reuseCount: 0,
+      extractedAt: new Date().toISOString(),
+      executionId,
+    };
+
+    this.patternStore.saveSplitPattern(pattern);
+    this.auditLog.append("SPLIT_PATTERN_SAVED", executionId, {
+      pattern_id: pattern.id,
+      alignment_score: pattern.alignmentScore,
+      quality_score: pattern.qualityScore,
+      task_type: pattern.taskType,
+      sub_agent_count: outputs.length,
+      execution_id: executionId,
+    });
   }
 
   /**

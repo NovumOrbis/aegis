@@ -1,0 +1,567 @@
+/**
+ * Aegis PolicyGate — v3.0.0
+ *
+ * Deterministic gate (P1/P2) that sits between plan production and the
+ * Scheduler/SubAgentBridge. It authorizes per-node capabilities, concurrency,
+ * and model tier from three sources, most-restrictive-wins:
+ *
+ *   baseline (risk_level)  →  intersect .aegis/policy.json  →  tighten from
+ *   PatternStore failure history
+ *
+ * A loaded policy file or failure history can only TIGHTEN the baseline,
+ * never loosen it.
+ */
+
+import { existsSync, readFileSync, writeFileSync } from "fs";
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { dirname } from "path";
+import type { DAGPlan, DAGNode, RiskLevel } from "./decomposer.js";
+import type { PatternStore } from "./pattern-store.js";
+import { resolveHmacSecret } from "./audit-log.js";
+
+// ─── Shared types ────────────────────────────────────────────────────────────
+
+export type ModelTier = "haiku" | "sonnet" | "opus";
+export type ModelSource = "policy" | "learned" | "hint" | "default";
+export type Capability = "fileWrite" | "shell" | "network" | "gitOps";
+
+// ─── PolicyConfig ────────────────────────────────────────────────────────────
+
+export interface PolicyConfig {
+  /** Worker ceiling. Adaptive cap is min(maxConcurrency, riskCap). Default 3. */
+  maxConcurrency?: number;
+  /** Model tier pinned for L4 nodes. Default "opus"; set "sonnet" to relax. */
+  l4ModelFloor?: Extract<ModelTier, "opus" | "sonnet">;
+  /** Recorded failures of a tightening kind required before PolicyGate tightens. Default 2. */
+  failureThreshold?: 1 | 2 | 3;
+  /** Caps may only REMOVE grants relative to the risk baseline, never add. */
+  capabilities?: Partial<Record<Capability, boolean>>;
+  /** Force human approval for these node types regardless of risk. */
+  requireApprovalForTypes?: string[];
+  /** tier → concrete model id. */
+  modelTierMap?: Partial<Record<ModelTier, string>>;
+  /** Optional hard tier per risk level (L1-L3). l4ModelFloor is the dedicated lever for L4. */
+  modelTierByRisk?: Partial<Record<"L1" | "L2" | "L3", ModelTier>>;
+  /**
+   * NEW (§15.7): which executor backend to use. Default "auto".
+   *   "claude"   → always claudeCliExecutor (Omnigent ignored even if present)
+   *   "omnigent" → require Omnigent (hard error if unset/unreachable)
+   *   "auto"     → use Omnigent if available, else fall back to claudeCliExecutor
+   */
+  executor?: "claude" | "omnigent" | "auto";
+  /**
+   * NEW (§15.7): explicit harness override applied to every node, e.g. "codex".
+   * When set it wins over the per-risk default (including the L4 → "claude"
+   * default). When unset, L4 nodes default to "claude" (most-trusted harness).
+   */
+  harness?: string;
+}
+
+export const POLICY_DEFAULTS = {
+  maxConcurrency: 3,
+  l4ModelFloor: "opus",
+  failureThreshold: 2,
+} as const;
+
+// ─── PolicyDecision / NodePolicy ─────────────────────────────────────────────
+
+export type PolicyProvenance =
+  | "risk_baseline"
+  | "policy_file"
+  | "failure_history"
+  | "node_type";
+
+export interface NodePolicy {
+  nodeId: string;
+  nodeType: string;
+  /** Effective risk level (post-StrategyAdapter, pre-PolicyGate). */
+  effectiveRisk: RiskLevel;
+  allowFileWrite: boolean;
+  allowShell: boolean;
+  allowNetwork: boolean;
+  allowGitOps: boolean;
+  /** When true, this node must pass the ApprovalGate regardless of risk. */
+  requireHumanApproval: boolean;
+  /** Baseline/advisory tier (sonnet for L1-L3, the L4 floor for L4). */
+  modelTier: ModelTier;
+  /** Hard tier override (set only when policy forces a tier); absent = advisory only. */
+  model?: ModelTier | undefined;
+  /**
+   * NEW (§15.7): per-node harness override. When set, wins over any spec.harness
+   * hint. L4 nodes default to "claude" unless the policy explicitly overrides.
+   */
+  harness?: string | undefined;
+  provenance: Partial<Record<Capability | "approval" | "modelTier", PolicyProvenance>>;
+}
+
+export interface PolicyDecision {
+  executionId: string;
+  riskLevel: RiskLevel;
+  /** Execution-wide: may every node run without human confirmation? */
+  autoExecute: boolean;
+  /** Computed worker ceiling for this execution. */
+  maxConcurrency: number;
+  /** Per-node grants + tier, keyed by nodeId. */
+  nodes: Record<string, NodePolicy>;
+  /** True if a per-execution human approval is required up front (e.g. any L4). */
+  requireExecutionApproval: boolean;
+  /** NEW (§15.7): which executor backend this execution prefers. Default "auto". */
+  executor: "claude" | "omnigent" | "auto";
+  rationale: string;
+  decidedAt: string; // ISO-8601
+}
+
+// ─── Baseline-by-risk ────────────────────────────────────────────────────────
+
+interface RiskBaseline {
+  autoExecute: boolean;
+  requireHumanApproval: boolean;
+  allowFileWrite: boolean;
+  allowShell: boolean;
+  allowNetwork: boolean;
+  allowGitOps: boolean;
+  modelTier: ModelTier;
+}
+
+function riskBaseline(level: RiskLevel, l4ModelFloor: ModelTier): RiskBaseline {
+  switch (level) {
+    case "L1":
+    case "L2":
+      return { autoExecute: true, requireHumanApproval: false, allowFileWrite: true, allowShell: true, allowNetwork: true, allowGitOps: false, modelTier: "sonnet" };
+    case "L3":
+      return { autoExecute: true, requireHumanApproval: false, allowFileWrite: true, allowShell: true, allowNetwork: true, allowGitOps: false, modelTier: "sonnet" };
+    case "L4":
+      return { autoExecute: false, requireHumanApproval: true, allowFileWrite: true, allowShell: true, allowNetwork: true, allowGitOps: true, modelTier: l4ModelFloor };
+    default:
+      // F05: fail closed — an unrecognized risk level gets the L4 baseline,
+      // never a permissive one.
+      return { autoExecute: false, requireHumanApproval: true, allowFileWrite: true, allowShell: true, allowNetwork: true, allowGitOps: true, modelTier: l4ModelFloor };
+  }
+}
+
+/** Safety cap: L4 → 1, L3 → 2, else the configured maxConcurrency. Non-configurable. */
+export function riskCap(level: RiskLevel, maxConcurrency: number): number {
+  if (level === "L4") return Math.min(1, maxConcurrency);
+  if (level === "L3") return Math.min(2, maxConcurrency);
+  return maxConcurrency;
+}
+
+// ─── Node-type masking ───────────────────────────────────────────────────────
+
+const SHELL_TYPES = new Set(["implement", "test"]);
+const GITOPS_TYPES = new Set(["deliver"]);
+const NETWORK_TYPES = new Set(["research", "review"]);
+const FILEWRITE_TYPES = new Set(["implement", "deliver"]);
+
+// ─── Policy file loading ─────────────────────────────────────────────────────
+//
+// F01/F03/F04: the policy file is untrusted input (it can be edited by anyone
+// with filesystem access, or shipped by a compromised dependency/CI step), so
+// every field is validated by type, range, and enum membership before it is
+// trusted. A field that fails validation is dropped (its built-in default
+// applies downstream) — one malformed field never discards an otherwise-valid
+// config, and a malformed file never crashes the process.
+//
+// F06: if `${configPath}.sig` exists, the file's content is verified against
+// it (HMAC-SHA256, using the same keyfile the audit log signs with) before
+// it is parsed at all. A present-but-invalid signature rejects the whole file
+// (fail closed); a missing signature is accepted for backward compatibility.
+
+const HARNESS_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+const VALID_MODEL_TIERS: ModelTier[] = ["haiku", "sonnet", "opus"];
+const VALID_RISKS_FOR_TIER_MAP = ["L1", "L2", "L3"] as const;
+
+function warnInvalid(reason: string): void {
+  process.stderr.write(`[aegis] policy: ignoring invalid config — ${reason}, using defaults\n`);
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Path of the detached signature file for a policy config (F06). */
+export function policySignaturePath(configPath: string): string {
+  return `${configPath}.sig`;
+}
+
+/** Compute the HMAC-SHA256 signature (hex) of policy file content, using the shared keyfile. */
+export function signPolicyContent(content: string, configDir = ".aegis"): string {
+  const secret = resolveHmacSecret(configDir);
+  return createHmac("sha256", secret).update(content).digest("hex");
+}
+
+/** Sign a policy file in place, writing `${configPath}.sig` (used by the `policy-sign` CLI command). */
+export function signPolicyFile(configPath: string): string {
+  const content = readFileSync(configPath, "utf8");
+  const signature = signPolicyContent(content, dirname(configPath));
+  const sigPath = policySignaturePath(configPath);
+  writeFileSync(sigPath, signature, { encoding: "utf8", mode: 0o600 });
+  return sigPath;
+}
+
+/** Constant-time comparison of two hex digests (avoids leaking match length via timing). */
+function hexEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "hex");
+  const bufB = Buffer.from(b, "hex");
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function verifyPolicySignature(configPath: string, content: string): boolean {
+  const sigPath = policySignaturePath(configPath);
+  let stored: string;
+  try {
+    stored = readFileSync(sigPath, "utf8").trim();
+  } catch {
+    return false;
+  }
+  const expected = signPolicyContent(content, dirname(configPath));
+  return hexEquals(stored, expected);
+}
+
+export function loadPolicyConfig(configPath = ".aegis/policy.json"): PolicyConfig {
+  if (!existsSync(configPath)) return {};
+
+  let raw: string;
+  try {
+    raw = readFileSync(configPath, "utf8");
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    warnInvalid(`cannot read ${configPath} (${reason})`);
+    return {};
+  }
+
+  const sigPath = policySignaturePath(configPath);
+  if (existsSync(sigPath)) {
+    let verified = false;
+    try {
+      verified = verifyPolicySignature(configPath, raw);
+    } catch {
+      verified = false;
+    }
+    if (!verified) {
+      process.stderr.write(`[aegis] policy: signature verification failed for ${configPath} — using defaults\n`);
+      return {};
+    }
+  } else {
+    process.stderr.write(`[aegis] policy: no signature file found for ${configPath} — accepting unsigned config\n`);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    warnInvalid(`malformed JSON in ${configPath} (${reason})`);
+    return {};
+  }
+
+  return sanitizePolicyConfig(parsed);
+}
+
+/** Validate and coerce a parsed policy document into a PolicyConfig, dropping invalid fields. */
+function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
+  if (!isPlainObject(parsed)) {
+    warnInvalid(`policy file is not a JSON object (got ${JSON.stringify(parsed)})`);
+    return {};
+  }
+  const raw = parsed;
+  const config: PolicyConfig = {};
+
+  if ("maxConcurrency" in raw) {
+    const v = raw.maxConcurrency;
+    if (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 10) {
+      config.maxConcurrency = v;
+    } else {
+      warnInvalid(`maxConcurrency must be a positive integer ≤ 10 (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("l4ModelFloor" in raw) {
+    const v = raw.l4ModelFloor;
+    if (v === "opus" || v === "sonnet") {
+      config.l4ModelFloor = v;
+    } else {
+      warnInvalid(`l4ModelFloor must be "opus" or "sonnet" (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("failureThreshold" in raw) {
+    const v = raw.failureThreshold;
+    if (v === 1 || v === 2 || v === 3) {
+      config.failureThreshold = v;
+    } else {
+      warnInvalid(`failureThreshold must be 1, 2, or 3 (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("executor" in raw) {
+    const v = raw.executor;
+    if (v === "claude" || v === "omnigent" || v === "auto") {
+      config.executor = v;
+    } else {
+      warnInvalid(`executor must be "claude" | "omnigent" | "auto" (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("harness" in raw) {
+    const v = raw.harness;
+    if (typeof v === "string" && HARNESS_RE.test(v)) {
+      config.harness = v;
+    } else {
+      warnInvalid(`harness must match /^[a-zA-Z0-9_-]{1,32}$/ (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("capabilities" in raw) {
+    const v = raw.capabilities;
+    if (isPlainObject(v)) {
+      const caps: Partial<Record<Capability, boolean>> = {};
+      for (const key of ["fileWrite", "shell", "network", "gitOps"] as Capability[]) {
+        if (!(key in v)) continue;
+        const cv = v[key];
+        if (typeof cv === "boolean") caps[key] = cv;
+        else warnInvalid(`capabilities.${key} must be a boolean (got ${JSON.stringify(cv)})`);
+      }
+      if (Object.keys(caps).length > 0) config.capabilities = caps;
+    } else {
+      warnInvalid(`capabilities must be an object (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("requireApprovalForTypes" in raw) {
+    const v = raw.requireApprovalForTypes;
+    if (Array.isArray(v) && v.every((x) => typeof x === "string")) {
+      config.requireApprovalForTypes = v;
+    } else {
+      warnInvalid(`requireApprovalForTypes must be an array of strings (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("modelTierMap" in raw) {
+    const v = raw.modelTierMap;
+    if (isPlainObject(v)) {
+      const map: Partial<Record<ModelTier, string>> = {};
+      for (const tier of VALID_MODEL_TIERS) {
+        if (!(tier in v)) continue;
+        const mv = v[tier];
+        if (typeof mv === "string" && mv.length > 0) map[tier] = mv;
+        else warnInvalid(`modelTierMap.${tier} must be a non-empty string (got ${JSON.stringify(mv)})`);
+      }
+      if (Object.keys(map).length > 0) config.modelTierMap = map;
+    } else {
+      warnInvalid(`modelTierMap must be an object (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("modelTierByRisk" in raw) {
+    const v = raw.modelTierByRisk;
+    if (isPlainObject(v)) {
+      const map: Partial<Record<"L1" | "L2" | "L3", ModelTier>> = {};
+      for (const risk of VALID_RISKS_FOR_TIER_MAP) {
+        if (!(risk in v)) continue;
+        const rv = v[risk];
+        if (rv === "haiku" || rv === "sonnet" || rv === "opus") map[risk] = rv;
+        else warnInvalid(`modelTierByRisk.${risk} must be "haiku" | "sonnet" | "opus" (got ${JSON.stringify(rv)})`);
+      }
+      if (Object.keys(map).length > 0) config.modelTierByRisk = map;
+    } else {
+      warnInvalid(`modelTierByRisk must be an object (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  // Unknown keys are silently ignored (forward compat) — only recognized keys
+  // above are ever copied from `raw` into `config`.
+  return config;
+}
+
+// ─── Evaluation ──────────────────────────────────────────────────────────────
+
+const TIGHTENING_FAILURE_TYPES = new Set(["agent_error", "timeout"]);
+const APPROVAL_ONLY_FAILURE_TYPES = new Set(["static_audit", "consistency"]);
+
+function newExecutionId(): string {
+  return `pol_${randomBytes(6).toString("hex")}`;
+}
+
+export function evaluatePolicy(
+  plan: DAGPlan,
+  patternStore?: PatternStore,
+  configPath?: string
+): PolicyDecision {
+  const config = loadPolicyConfig(configPath);
+  const maxConcurrency = config.maxConcurrency ?? POLICY_DEFAULTS.maxConcurrency;
+  const l4ModelFloor: ModelTier = config.l4ModelFloor ?? POLICY_DEFAULTS.l4ModelFloor;
+  const failureThreshold = config.failureThreshold ?? POLICY_DEFAULTS.failureThreshold;
+
+  const failures = patternStore ? patternStore.findRelevantFailures(plan.goal) : [];
+  const warnings: string[] = [];
+
+  const nodes: Record<string, NodePolicy> = {};
+  let worstSeverity = severityOf(plan.risk_level);
+
+  for (const node of plan.nodes) {
+    const policy = evaluateNode(node, config, l4ModelFloor, failureThreshold, failures, warnings);
+    nodes[node.id] = policy;
+    worstSeverity = Math.max(worstSeverity, severityOf(node.risk_level));
+  }
+
+  const worstRisk = riskFromSeverity(worstSeverity);
+  const effectiveMaxConcurrency = riskCap(worstRisk, maxConcurrency);
+
+  const anyRequiresApproval = Object.values(nodes).some(n => n.requireHumanApproval);
+  const autoExecute = !anyRequiresApproval;
+  const requireExecutionApproval = anyRequiresApproval;
+
+  const rationaleParts = [
+    `Baseline derived from risk_level=${plan.risk_level} (worst node risk=${worstRisk}).`,
+    `maxConcurrency=${effectiveMaxConcurrency} (config=${maxConcurrency}, riskCap(${worstRisk})=${riskCap(worstRisk, maxConcurrency)}).`,
+    ...warnings,
+  ];
+
+  return {
+    executionId: newExecutionId(),
+    riskLevel: plan.risk_level,
+    autoExecute,
+    maxConcurrency: effectiveMaxConcurrency,
+    nodes,
+    requireExecutionApproval,
+    executor: config.executor ?? "auto",
+    rationale: rationaleParts.join(" "),
+    decidedAt: new Date().toISOString(),
+  };
+}
+
+function evaluateNode(
+  node: DAGNode,
+  config: PolicyConfig,
+  l4ModelFloor: ModelTier,
+  failureThreshold: number,
+  failures: ReturnType<PatternStore["findRelevantFailures"]>,
+  warnings: string[]
+): NodePolicy {
+  const baseline = riskBaseline(node.risk_level, l4ModelFloor);
+  const provenance: NodePolicy["provenance"] = {};
+
+  // Phase B: intersect with the policy file (tighten only).
+  const capFromFile = (cap: Capability, baseValue: boolean): boolean => {
+    const fileValue = config.capabilities?.[cap] ?? true;
+    const result = baseValue && fileValue;
+    if (result !== baseValue) provenance[cap] = "policy_file";
+    else provenance[cap] = "risk_baseline";
+    return result;
+  };
+
+  let allowFileWrite = capFromFile("fileWrite", baseline.allowFileWrite);
+  let allowShell = capFromFile("shell", baseline.allowShell);
+  let allowNetwork = capFromFile("network", baseline.allowNetwork);
+  let allowGitOps = capFromFile("gitOps", baseline.allowGitOps);
+
+  // Node-type masking — a grant irrelevant to this node type is a no-op.
+  if (!SHELL_TYPES.has(node.type) && allowShell) { allowShell = false; provenance.shell = "node_type"; }
+  if (!GITOPS_TYPES.has(node.type) && allowGitOps) { allowGitOps = false; provenance.gitOps = "node_type"; }
+  if (!NETWORK_TYPES.has(node.type) && allowNetwork) { allowNetwork = false; provenance.network = "node_type"; }
+  if (!FILEWRITE_TYPES.has(node.type) && allowFileWrite) { allowFileWrite = false; provenance.fileWrite = "node_type"; }
+
+  let requireHumanApproval = baseline.requireHumanApproval;
+  if (provenance.approval === undefined) provenance.approval = "risk_baseline";
+
+  if (config.requireApprovalForTypes?.includes(node.type)) {
+    if (!requireHumanApproval) provenance.approval = "policy_file";
+    requireHumanApproval = true;
+  }
+
+  // Phase C: tighten from failure history (D2).
+  for (const failure of failures) {
+    if (failure.occurrences < failureThreshold) {
+      warnings.push(`Node ${node.id}: failure history below threshold (${failure.occurrences}/${failureThreshold}) for "${failure.failureType}" — warning only.`);
+      continue;
+    }
+    if (TIGHTENING_FAILURE_TYPES.has(failure.failureType) && SHELL_TYPES.has(node.type)) {
+      if (allowShell) { allowShell = false; provenance.shell = "failure_history"; }
+      if (!requireHumanApproval) provenance.approval = "failure_history";
+      requireHumanApproval = true;
+    } else if (APPROVAL_ONLY_FAILURE_TYPES.has(failure.failureType)) {
+      if (!requireHumanApproval) provenance.approval = "failure_history";
+      requireHumanApproval = true;
+    }
+  }
+
+  // Model tier: hard override only for L4 (floor) or an explicit modelTierByRisk entry.
+  let modelTier: ModelTier = baseline.modelTier;
+  let model: ModelTier | undefined;
+  if (node.risk_level === "L4") {
+    modelTier = l4ModelFloor;
+    model = l4ModelFloor;
+    provenance.modelTier = "risk_baseline";
+  } else {
+    const override = config.modelTierByRisk?.[node.risk_level as "L1" | "L2" | "L3"];
+    if (override) {
+      // F02: a policy file may upgrade a node's tier but never downgrade it
+      // below the risk floor (L2/L3 → sonnet; L1 has no floor). Without this,
+      // a tampered or careless config could silently route an L2/L3 node to a
+      // weaker model than its risk level requires.
+      const floor = riskTierFloor(node.risk_level as "L1" | "L2" | "L3");
+      if (MODEL_TIER_RANK[override] < MODEL_TIER_RANK[floor]) {
+        warnings.push(`Node ${node.id}: modelTierByRisk override "${override}" for ${node.risk_level} is below the risk floor "${floor}" — ignoring, using baseline "${baseline.modelTier}".`);
+      } else {
+        modelTier = override;
+        model = override;
+        provenance.modelTier = "policy_file";
+      }
+    }
+  }
+
+  // Harness selection (§15.7): an explicit policy override wins for any risk;
+  // otherwise L4 nodes default to the most-trusted "claude" harness, and lower
+  // risks leave it unset (resolved downstream via spec.harness / defaultHarness).
+  let harness: string | undefined = config.harness;
+  if (harness === undefined && node.risk_level === "L4") harness = "claude";
+
+  return {
+    nodeId: node.id,
+    nodeType: node.type,
+    effectiveRisk: node.risk_level,
+    allowFileWrite,
+    allowShell,
+    allowNetwork,
+    allowGitOps,
+    requireHumanApproval,
+    modelTier,
+    model,
+    ...(harness !== undefined ? { harness } : {}),
+    provenance,
+  };
+}
+
+// ─── Model tier floor (F02) ──────────────────────────────────────────────────
+
+const MODEL_TIER_RANK: Record<ModelTier, number> = { haiku: 0, sonnet: 1, opus: 2 };
+
+/** Minimum model tier permitted for a non-L4 risk level. L1 has no floor (any tier). */
+function riskTierFloor(level: "L1" | "L2" | "L3"): ModelTier {
+  return level === "L1" ? "haiku" : "sonnet";
+}
+
+// ─── Risk severity helpers ───────────────────────────────────────────────────
+
+function severityOf(level: RiskLevel): number {
+  switch (level) {
+    case "L1": return 1;
+    case "L2": return 2;
+    case "L3": return 3;
+    case "L4": return 4;
+    // F05: fail closed — an unrecognized risk level (e.g. from a tampered or
+    // future plan file) is treated as the most severe, never the least.
+    default: return 4;
+  }
+}
+
+function riskFromSeverity(severity: number): RiskLevel {
+  switch (severity) {
+    case 1: return "L1";
+    case 2: return "L2";
+    case 3: return "L3";
+    default: return "L4";
+  }
+}

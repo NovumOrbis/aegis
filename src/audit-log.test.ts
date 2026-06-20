@@ -265,6 +265,183 @@ describe("AuditLog HMAC keyfile", () => {
   });
 });
 
+// ─── POLICY_DECISION event type (v3.0.0 PolicyGate) ────────
+
+describe("AuditLog — POLICY_DECISION event", () => {
+  const TEST_LOG = ".aegis/test-audit-policy.jsonl";
+
+  beforeEach(() => {
+    if (existsSync(TEST_LOG)) rmSync(TEST_LOG);
+  });
+
+  afterEach(() => {
+    if (existsSync(TEST_LOG)) rmSync(TEST_LOG);
+  });
+
+  it("appends and reads back a POLICY_DECISION event", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("POLICY_DECISION", id, {
+      risk_level: "L4",
+      auto_execute: false,
+      max_concurrency: 1,
+      require_execution_approval: true,
+    });
+
+    const [entry] = log.read(id);
+    expect(entry!.event).toBe("POLICY_DECISION");
+    expect(entry!.max_concurrency).toBe(1);
+  });
+
+  it("verifies in the HMAC chain alongside other event types", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, { goal: "test" });
+    log.append("POLICY_DECISION", id, { risk_level: "L2", auto_execute: true, max_concurrency: 3 });
+    log.append("NODE_STARTED", id, { node_id: "n1" });
+
+    expect(log.verify().valid).toBe(true);
+  });
+});
+
+// ─── v3.2 multi-agent event types ─────────────────────────
+
+describe("AuditLog — v3.2 multi-agent events", () => {
+  const TEST_LOG = ".aegis/test-audit-multiagent.jsonl";
+
+  beforeEach(() => { if (existsSync(TEST_LOG)) rmSync(TEST_LOG); });
+  afterEach(() => { if (existsSync(TEST_LOG)) rmSync(TEST_LOG); });
+
+  it("appends and reads back a NODE_ROUND_STARTED event", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("NODE_ROUND_STARTED", id, { node_id: "n3", round: 2, total_rounds: 3, role: "critic" });
+    const [entry] = log.read(id);
+    expect(entry!.event).toBe("NODE_ROUND_STARTED");
+    expect(entry!.round).toBe(2);
+    expect(entry!.role).toBe("critic");
+  });
+
+  it("appends and reads back a NODE_ROUND_COMPLETED event", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("NODE_ROUND_COMPLETED", id, { node_id: "n3", round: 1, output_size: 512, tokens_used: 128 });
+    const [entry] = log.read(id);
+    expect(entry!.event).toBe("NODE_ROUND_COMPLETED");
+    expect(entry!.output_size).toBe(512);
+    expect(entry!.tokens_used).toBe(128);
+  });
+
+  it("appends and reads back a NODE_RETRY event", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("NODE_RETRY", id, { node_id: "n2", attempt: 1, max_attempts: 2, reason: "judge failed", previous_score: 55 });
+    const [entry] = log.read(id);
+    expect(entry!.event).toBe("NODE_RETRY");
+    expect(entry!.attempt).toBe(1);
+    expect(entry!.max_attempts).toBe(2);
+    expect(entry!.previous_score).toBe(55);
+  });
+
+  it("appends and reads back a BUDGET_EXCEEDED event", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("BUDGET_EXCEEDED", id, {
+      node_id: "n5", budget_tokens: 1000, used_tokens: 1200,
+      completed_rounds: 2, planned_rounds: 4, action: "merge_and_continue",
+    });
+    const [entry] = log.read(id);
+    expect(entry!.event).toBe("BUDGET_EXCEEDED");
+    expect(entry!.used_tokens).toBe(1200);
+    expect(entry!.action).toBe("merge_and_continue");
+  });
+
+  it("keeps the HMAC chain valid across all four new event types", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("NODE_ROUND_STARTED", id, { node_id: "n1", round: 1, total_rounds: 2, role: "drafter" });
+    log.append("NODE_ROUND_COMPLETED", id, { node_id: "n1", round: 1, output_size: 80, tokens_used: 20 });
+    log.append("BUDGET_EXCEEDED", id, { node_id: "n1", budget_tokens: 100, used_tokens: 120, completed_rounds: 1, planned_rounds: 2, action: "merge_and_continue" });
+    log.append("NODE_RETRY", id, { node_id: "n1", attempt: 1, max_attempts: 2, reason: "x" });
+    expect(log.verify().valid).toBe(true);
+  });
+});
+
+// ─── v3.2.x checkpoint & resume events (design §14) ───────
+
+describe("AuditLog — checkpoint & resume events", () => {
+  const TEST_LOG = ".aegis/test-audit-checkpoint.jsonl";
+
+  beforeEach(() => { if (existsSync(TEST_LOG)) rmSync(TEST_LOG); });
+  afterEach(() => { if (existsSync(TEST_LOG)) rmSync(TEST_LOG); });
+
+  it("appends and reads back a CHECKPOINT_SAVED event", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("CHECKPOINT_SAVED", id, {
+      node_id: "n4", execution_id: id, reason: "budget_exhausted",
+      completed_rounds: 1, pending_rounds: 2,
+      checkpoint_path: ".aegis/checkpoints/" + id + "/n4.json",
+    });
+    const [entry] = log.read(id);
+    expect(entry!.event).toBe("CHECKPOINT_SAVED");
+    expect(entry!.reason).toBe("budget_exhausted");
+    expect(entry!.completed_rounds).toBe(1);
+    expect(entry!.pending_rounds).toBe(2);
+  });
+
+  it("appends and reads back a CHECKPOINT_RESUMED event", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("CHECKPOINT_RESUMED", id, {
+      node_id: "n4", execution_id: id, resumed_from_round: 2,
+      previous_tokens_used: 500, additional_budget: 1000,
+    });
+    const [entry] = log.read(id);
+    expect(entry!.event).toBe("CHECKPOINT_RESUMED");
+    expect(entry!.resumed_from_round).toBe(2);
+    expect(entry!.additional_budget).toBe(1000);
+  });
+
+  it("keeps the HMAC chain valid across both checkpoint event types", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("CHECKPOINT_SAVED", id, {
+      node_id: "n1", execution_id: id, reason: "budget_exhausted",
+      completed_rounds: 1, pending_rounds: 1, checkpoint_path: "x",
+    });
+    log.append("CHECKPOINT_RESUMED", id, {
+      node_id: "n1", execution_id: id, resumed_from_round: 2,
+      previous_tokens_used: 500, additional_budget: 500,
+    });
+    expect(log.verify().valid).toBe(true);
+  });
+});
+
+// ─── SplitPattern learning events (design §13) ────────────
+
+describe("AuditLog — SPLIT_PATTERN_SAVED event", () => {
+  const TEST_LOG = ".aegis/test-audit-split-pattern.jsonl";
+
+  beforeEach(() => { if (existsSync(TEST_LOG)) rmSync(TEST_LOG); });
+  afterEach(() => { if (existsSync(TEST_LOG)) rmSync(TEST_LOG); });
+
+  it("appends and reads back a SPLIT_PATTERN_SAVED event", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("SPLIT_PATTERN_SAVED", id, {
+      pattern_id: "split_abc123", alignment_score: 94, quality_score: 88,
+      task_type: "implement", sub_agent_count: 3, execution_id: id,
+    });
+    const [entry] = log.read(id);
+    expect(entry!.event).toBe("SPLIT_PATTERN_SAVED");
+    expect(entry!.pattern_id).toBe("split_abc123");
+    expect(entry!.alignment_score).toBe(94);
+    expect(entry!.quality_score).toBe(88);
+    expect(log.verify().valid).toBe(true);
+  });
+});
+
 // ─── Static Audit tests ───────────────────────────────────
 
 describe("runStaticAudit", () => {
