@@ -7,159 +7,204 @@
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 :root{
-  --bg:#0d1117;--bg2:#161b22;--bg3:#21262d;--bg4:#30363d;
-  --border:#30363d;--border2:#444c56;
-  --text:#e6edf3;--text2:#8b949e;--text3:#6e7681;
-  --blue:#388bfd;--blue2:#1f6feb;--green:#3fb950;--red:#f85149;
-  --amber:#d29922;--orange:#db6d28;--purple:#bc8cff;--gold:#e3b341;
-  --radius:6px;--font:system-ui,-apple-system,sans-serif;--mono:'Cascadia Code','Fira Code',monospace
+  --bg:#0a0e17;--surface:#131a2b;--surface2:#1a2336;
+  --border:rgba(255,255,255,0.06);--border2:rgba(255,255,255,0.12);
+  --text:#e6edf3;--text2:#9aa7bd;--text-dim:#5b6678;
+  --accent:#3b82f6;--accent-dim:rgba(59,130,246,.15);
+  --success:#22c55e;--success-dim:rgba(34,197,94,.15);
+  --warning:#f59e0b;--warning-dim:rgba(245,158,11,.15);
+  --error:#ef4444;--error-dim:rgba(239,68,68,.15);
+  --paused:#a855f7;--paused-dim:rgba(168,85,247,.15);
+  --orange:#f97316;
+  --radius:8px;--radius-sm:4px;
+  --shadow:0 2px 8px rgba(0,0,0,.3);
+  --font:system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:'SF Mono','Cascadia Code','Fira Code',monospace;
 }
 body{background:var(--bg);color:var(--text);font-family:var(--font);font-size:14px;line-height:1.5;min-height:100vh}
-a{color:var(--blue);text-decoration:none}
+a{color:var(--accent);text-decoration:none}
 button{cursor:pointer;border:none;font:inherit}
-code{font-family:var(--mono);font-size:12px;background:var(--bg3);padding:1px 4px;border-radius:3px}
+code{font-family:var(--mono);font-size:12px;background:var(--surface2);padding:1px 4px;border-radius:3px}
 
 /* ── Layout ─────────────────────────────────────────── */
 #app{display:flex;flex-direction:column;height:100vh;overflow:hidden}
-#header{display:flex;align-items:center;gap:12px;padding:10px 16px;background:var(--bg2);border-bottom:1px solid var(--border);flex-shrink:0;flex-wrap:wrap}
-#header .exec-id{font-family:var(--mono);font-size:12px;color:var(--text2)}
-#header .goal{font-weight:600;flex:1;min-width:120px}
-#header .risk-badge{padding:2px 8px;border-radius:12px;font-size:11px;font-weight:700;background:var(--bg4);color:var(--text)}
-#header .risk-badge.L4{background:#3d1a0f;color:var(--orange)}
-#header .risk-badge.L3{background:#2b2006;color:var(--amber)}
-#conn-dot{width:8px;height:8px;border-radius:50%;background:var(--green);margin-left:auto;transition:background .3s;flex-shrink:0}
-#conn-dot.disconnected{background:var(--red)}
-#conn-dot.connecting{background:var(--amber)}
+
+/* ── Header ─────────────────────────────────────────── */
+#header{display:flex;align-items:center;gap:16px;padding:12px 20px;background:var(--surface);border-bottom:1px solid var(--border);box-shadow:var(--shadow);flex-shrink:0}
+.logo{font-size:18px;font-weight:700;letter-spacing:.04em;color:var(--accent);flex-shrink:0;display:flex;align-items:center;gap:6px}
+.logo span{color:var(--text)}
+#hdr-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.hdr-top-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.exec-id{font-family:var(--mono);font-size:11px;color:var(--text-dim);background:var(--surface2);padding:2px 6px;border-radius:var(--radius-sm)}
+.goal{font-weight:600;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:40vw}
+.risk-badge{padding:2px 9px;border-radius:var(--radius-sm);font-size:11px;font-weight:700;letter-spacing:.03em}
+.risk-badge.L1{background:var(--success-dim);color:var(--success)}
+.risk-badge.L2{background:var(--warning-dim);color:var(--warning)}
+.risk-badge.L3{background:rgba(249,115,22,.15);color:var(--orange)}
+.risk-badge.L4{background:var(--error-dim);color:var(--error)}
+.hdr-bottom-row{display:flex;align-items:center;gap:14px}
+.progress-track{flex:1;height:6px;border-radius:3px;background:var(--surface2);overflow:hidden;min-width:120px}
+.progress-fill{height:100%;border-radius:3px;background:linear-gradient(90deg,var(--accent),var(--success));transition:width .4s ease;width:0%}
+.wave-counter,.elapsed-counter{font-family:var(--mono);font-size:12px;color:var(--text2);white-space:nowrap}
+#conn-dot{width:9px;height:9px;border-radius:50%;background:var(--success);flex-shrink:0;transition:background .3s;box-shadow:0 0 6px rgba(34,197,94,.6)}
+#conn-dot.disconnected{background:var(--error);box-shadow:0 0 6px rgba(239,68,68,.6)}
+#conn-dot.connecting{background:var(--warning);box-shadow:0 0 6px rgba(245,158,11,.6)}
 
 #main{display:flex;flex:1;overflow:hidden}
 
 /* ── Review Panel ────────────────────────────────────── */
-#review-panel{width:100%;padding:20px;overflow-y:auto}
-.review-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin-bottom:16px}
-.review-card h3{font-size:13px;font-weight:600;color:var(--text2);text-transform:uppercase;letter-spacing:.05em;margin-bottom:10px}
-.plan-meta{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:8px}
+#review-panel{width:100%;padding:24px;overflow-y:auto}
+.review-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:18px 20px;margin-bottom:18px;max-width:980px}
+.review-card h3{font-size:12px;font-weight:700;color:var(--text2);text-transform:uppercase;letter-spacing:.08em;margin-bottom:12px}
+.plan-meta{display:flex;gap:20px;flex-wrap:wrap;margin-bottom:8px}
 .plan-meta span{color:var(--text2);font-size:13px}
 .plan-meta span strong{color:var(--text)}
-.rationale{font-size:13px;color:var(--text2);background:var(--bg3);padding:8px 12px;border-radius:var(--radius);margin-top:8px}
+.rationale{font-size:13px;color:var(--text2);background:var(--surface2);padding:10px 12px;border-radius:var(--radius-sm);margin-top:10px}
 
 table.policy-table{width:100%;border-collapse:collapse;font-size:13px}
-table.policy-table th{text-align:left;color:var(--text2);font-weight:500;padding:6px 8px;border-bottom:1px solid var(--border)}
-table.policy-table td{padding:6px 8px;border-bottom:1px solid var(--border2)}
+table.policy-table th{text-align:left;color:var(--text2);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.04em;padding:8px 10px;border-bottom:1px solid var(--border2)}
+table.policy-table td{padding:9px 10px;border-bottom:1px solid var(--border)}
 table.policy-table tr:last-child td{border-bottom:none}
-.model-pill{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:10px;font-size:11px;font-weight:600;background:var(--bg4)}
-.model-pill.policy{color:var(--red)}
-.model-pill.learned{color:var(--purple)}
-.model-pill.hint{color:var(--blue)}
-.model-pill.default{color:var(--text2)}
-.tool-tag{display:inline-block;padding:1px 5px;border-radius:3px;font-size:10px;background:var(--bg3);color:var(--text2);margin:1px}
-.approval-required{color:var(--amber);font-size:11px}
+.badge-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:700;background:var(--surface2)}
+.badge-pill.model-haiku{color:var(--text2)}
+.badge-pill.model-sonnet{color:var(--accent)}
+.badge-pill.model-opus{color:var(--paused)}
+.badge-pill.type-tag{color:var(--text2);font-weight:600}
+.tool-tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:10px;background:var(--surface2);color:var(--text2);margin:1px}
+.approval-required{color:var(--warning);font-size:11px;font-weight:600}
 
-.approval-controls{display:flex;gap:12px;align-items:center;margin-top:4px}
-.btn{padding:8px 20px;border-radius:var(--radius);font-size:14px;font-weight:600;transition:opacity .15s}
-.btn:disabled{opacity:.5;cursor:not-allowed}
-.btn-go{background:var(--green);color:#000}
-.btn-go:hover:not(:disabled){opacity:.85}
-.btn-abort{background:var(--bg3);color:var(--red);border:1px solid var(--red)}
-.btn-abort:hover:not(:disabled){background:var(--red);color:#fff}
-.approval-status{padding:8px 14px;border-radius:var(--radius);font-size:13px;font-weight:500}
-.approval-status.go{background:#0d2b1a;color:var(--green);border:1px solid #1a4f30}
-.approval-status.abort{background:#2b0d0d;color:var(--red);border:1px solid #4f1a1a}
+.approval-controls{display:flex;gap:14px;align-items:center;margin-top:6px;flex-wrap:wrap}
+.btn{padding:10px 26px;border-radius:var(--radius-sm);font-size:14px;font-weight:700;transition:all .15s;letter-spacing:.02em}
+.btn:disabled{opacity:.4;cursor:not-allowed}
+.btn-go{background:var(--success);color:#04140a;box-shadow:0 2px 10px rgba(34,197,94,.3)}
+.btn-go:hover:not(:disabled){background:#2fdc71;transform:translateY(-1px)}
+.btn-abort{background:transparent;color:var(--error);border:1.5px solid var(--error)}
+.btn-abort:hover:not(:disabled){background:var(--error-dim)}
+.approval-status{padding:10px 16px;border-radius:var(--radius-sm);font-size:13px;font-weight:600}
+.approval-status.go{background:var(--success-dim);color:var(--success);border:1px solid rgba(34,197,94,.3)}
+.approval-status.abort{background:var(--error-dim);color:var(--error);border:1px solid rgba(239,68,68,.3)}
 
 /* ── Execution View ──────────────────────────────────── */
 #exec-view{display:none;flex:1;overflow:hidden;flex-direction:column}
 #exec-view.visible{display:flex}
 #exec-top{flex:1;display:flex;overflow:hidden;gap:1px}
-#waves-panel{flex:1;overflow-y:auto;padding:16px}
-#right-panel{width:280px;display:flex;flex-direction:column;border-left:1px solid var(--border);overflow:hidden}
+#waves-panel{flex:1;overflow-y:auto;padding:20px;display:flex;flex-direction:column}
+#right-panel{width:300px;display:flex;flex-direction:column;border-left:1px solid var(--border);overflow:hidden;background:var(--bg);flex-shrink:0}
 
-h2.section-title{font-size:12px;font-weight:600;color:var(--text2);text-transform:uppercase;letter-spacing:.05em;margin-bottom:12px}
+h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transform:uppercase;letter-spacing:.08em;margin-bottom:14px}
 
 /* ── Wave Visualizer ─────────────────────────────────── */
-.waves{display:flex;gap:16px;flex-wrap:nowrap;min-height:80px}
-.wave{display:flex;flex-direction:column;gap:8px;min-width:140px}
-.wave-label{font-size:11px;color:var(--text3);font-weight:500;margin-bottom:2px}
-.node-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:10px 12px;cursor:pointer;transition:border-color .2s,box-shadow .2s;position:relative}
-.node-card:hover{border-color:var(--border2)}
-.node-card.selected{border-color:var(--blue);box-shadow:0 0 0 2px rgba(56,139,253,.2)}
-.node-card.RUNNING{border-color:var(--blue);animation:pulse 2s infinite}
-.node-card.COMPLETED{border-color:var(--green)}
-.node-card.FAILED{border-color:var(--red)}
-.node-card.BLOCKED{border-color:var(--amber)}
-.node-card.TIMED_OUT{border-color:var(--orange)}
-@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(56,139,253,.3)}50%{box-shadow:0 0 0 4px rgba(56,139,253,0)}}
-.node-card .node-name{font-weight:600;font-size:13px;margin-bottom:4px}
-.node-card .node-meta{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.waves{display:flex;align-items:flex-start;gap:2px;overflow-x:auto;padding-bottom:8px}
+.wave-col{display:flex;flex-direction:column;gap:10px;min-width:200px;flex-shrink:0}
+.wave-label{font-size:11px;color:var(--text-dim);font-weight:700;text-transform:uppercase;letter-spacing:.05em;margin-bottom:2px}
+.wave-arrow{display:flex;align-items:center;justify-content:center;font-size:22px;color:var(--text-dim);padding:0 10px;padding-top:36px;flex-shrink:0}
+
+.node-card{background:var(--surface);border:1px solid var(--border);border-left:3px solid var(--border2);border-radius:var(--radius);box-shadow:var(--shadow);padding:12px 14px;cursor:pointer;transition:border-color .2s,box-shadow .2s,transform .15s}
+.node-card:hover{transform:translateY(-1px);border-color:var(--border2)}
+.node-card.selected{box-shadow:0 0 0 2px var(--accent),var(--shadow)}
+
+.node-card.status-pending{border-left-color:var(--text-dim);opacity:.65}
+.node-card.status-running{border-left-color:var(--accent);animation:pulse-blue 2s infinite}
+.node-card.status-auditing{border-left-color:var(--warning)}
+.node-card.status-passed{border-left-color:var(--success)}
+.node-card.status-failed{border-left-color:var(--error)}
+.node-card.status-paused{border-left-color:var(--paused)}
+@keyframes pulse-blue{0%,100%{box-shadow:0 0 0 0 rgba(59,130,246,.35)}50%{box-shadow:0 0 0 5px rgba(59,130,246,0)}}
+
+.node-card .node-name{font-weight:700;font-size:13.5px;margin-bottom:7px;display:flex;align-items:center;gap:6px}
+.node-card .node-badges{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:7px}
+.node-card .node-foot{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--text-dim);font-family:var(--mono)}
+
 .status-dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
-.status-dot.PENDING{background:var(--text3)}
-.status-dot.RUNNING{background:var(--blue)}
-.status-dot.COMPLETED{background:var(--green)}
-.status-dot.FAILED{background:var(--red)}
-.status-dot.BLOCKED{background:var(--amber)}
-.status-dot.TIMED_OUT{background:var(--orange)}
-.node-type-tag{font-size:10px;color:var(--text2);background:var(--bg3);padding:1px 5px;border-radius:3px}
-.layer-tag{font-size:10px;padding:1px 5px;border-radius:3px;font-weight:500}
-.layer-tag.auditing{background:rgba(56,139,253,.2);color:var(--blue)}
-.layer-tag.pass{background:rgba(63,185,80,.15);color:var(--green)}
-.layer-tag.fail{background:rgba(248,81,73,.15);color:var(--red)}
-.node-tokens{font-size:11px;color:var(--text3)}
+.status-dot.pending{background:var(--text-dim)}
+.status-dot.running{background:var(--accent);box-shadow:0 0 5px rgba(59,130,246,.7)}
+.status-dot.auditing{background:var(--warning);box-shadow:0 0 5px rgba(245,158,11,.7)}
+.status-dot.passed{background:var(--success);box-shadow:0 0 5px rgba(34,197,94,.7)}
+.status-dot.failed{background:var(--error);box-shadow:0 0 5px rgba(239,68,68,.7)}
+.status-dot.paused{background:var(--paused);box-shadow:0 0 5px rgba(168,85,247,.7)}
+
+.audit-chip{font-size:10px;font-weight:700;padding:1px 5px;border-radius:var(--radius-sm);font-family:var(--mono)}
+.audit-chip.pending{color:var(--text-dim);background:rgba(255,255,255,.04)}
+.audit-chip.auditing{color:var(--warning);background:var(--warning-dim)}
+.audit-chip.pass{color:var(--success);background:var(--success-dim)}
+.audit-chip.fail{color:var(--error);background:var(--error-dim)}
 
 /* ── Audit Detail ─────────────────────────────────────── */
-#audit-detail{padding:12px 16px;border-top:1px solid var(--border);flex-shrink:0;max-height:200px;overflow-y:auto}
-#audit-detail h3{font-size:12px;color:var(--text2);font-weight:600;margin-bottom:8px}
-.audit-layers{display:flex;flex-direction:column;gap:6px}
-.audit-layer-row{display:flex;align-items:flex-start;gap:8px;font-size:12px;padding:6px 8px;background:var(--bg2);border-radius:var(--radius)}
-.audit-layer-row .layer-name{font-weight:600;min-width:80px;color:var(--text2)}
-.audit-layer-row.pass .layer-name{color:var(--green)}
-.audit-layer-row.fail .layer-name{color:var(--red)}
-.audit-layer-row.pending .layer-name{color:var(--text3)}
+#audit-detail{padding:16px 18px;margin-top:14px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);flex-shrink:0;max-height:240px;overflow-y:auto}
+#audit-detail h3{font-size:12px;color:var(--text2);font-weight:700;margin-bottom:10px;text-transform:uppercase;letter-spacing:.04em}
+.audit-layers{display:flex;flex-direction:column;gap:7px}
+.audit-layer-row{display:flex;align-items:flex-start;gap:10px;font-size:12.5px;padding:8px 10px;background:var(--surface2);border-radius:var(--radius-sm)}
+.audit-layer-row .layer-name{font-weight:700;min-width:84px;color:var(--text2)}
+.audit-layer-row.pass .layer-name{color:var(--success)}
+.audit-layer-row.fail .layer-name{color:var(--error)}
+.audit-layer-row.auditing .layer-name{color:var(--warning)}
+.audit-layer-row.pending .layer-name{color:var(--text-dim)}
 .audit-layer-detail{flex:1;color:var(--text2)}
-.remediation-badge{font-size:10px;padding:1px 6px;border-radius:3px;background:var(--amber);color:#000;font-weight:600}
-.remediation-badge.auto_fix{background:var(--blue);color:#fff}
-.remediation-badge.re_execute{background:var(--orange);color:#fff}
-.remediation-badge.human_required{background:var(--red);color:#fff}
+.remediation-badge{font-size:10px;padding:1px 7px;border-radius:var(--radius-sm);font-weight:700;background:var(--warning);color:#1a1200}
+.remediation-badge.auto_fix{background:var(--accent);color:#fff}
+.remediation-badge.re_execute{background:var(--orange);color:#1a0d00}
+.remediation-badge.human_required{background:var(--error);color:#fff}
 
 /* ── Cost Tracker ─────────────────────────────────────── */
-#cost-tracker{padding:12px 16px;border-bottom:1px solid var(--border);flex-shrink:0}
-.cost-row{display:flex;justify-content:space-between;align-items:center;font-size:13px;margin-bottom:4px}
+#cost-tracker{padding:18px 20px;border-bottom:1px solid var(--border);flex-shrink:0}
+.cost-row{display:flex;justify-content:space-between;align-items:baseline;font-size:13px;margin-bottom:8px}
 .cost-row .label{color:var(--text2)}
-.cost-row .value{font-weight:600;font-family:var(--mono)}
-.estimated-badge{font-size:10px;color:var(--amber);font-weight:500}
+.cost-row .value{font-weight:700;font-family:var(--mono);font-size:15px}
+.estimated-badge{font-size:10px;color:var(--warning);font-weight:600}
+#cost-breakdown{margin-top:10px;display:flex;flex-direction:column;gap:7px}
+.cost-bar-row{font-size:11px}
+.cost-bar-row .cbr-top{display:flex;justify-content:space-between;color:var(--text2);margin-bottom:3px}
+.cost-bar-track{height:5px;border-radius:3px;background:var(--surface2);overflow:hidden}
+.cost-bar-fill{height:100%;border-radius:3px;background:var(--accent);transition:width .5s ease}
 
 /* ── Quality Badge ─────────────────────────────────────── */
-#quality-badge{padding:12px 16px;border-bottom:1px solid var(--border);flex-shrink:0;display:none}
+#quality-badge{padding:24px 20px;border-bottom:1px solid var(--border);flex-shrink:0;display:none}
 #quality-badge.visible{display:block}
-.badge-card{background:var(--bg3);border-radius:var(--radius);padding:10px 12px;text-align:center}
-.badge-icon{font-size:32px;line-height:1;margin-bottom:4px}
-.badge-tier{font-size:14px;font-weight:700;margin-bottom:4px}
-.badge-score{font-size:24px;font-weight:700;font-family:var(--mono);margin-bottom:8px}
-.badge-stats{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+.badge-card{background:var(--surface2);border-radius:var(--radius);padding:20px 14px;text-align:center;opacity:0;transform:scale(.85);animation:badge-in .5s ease forwards}
+@keyframes badge-in{to{opacity:1;transform:scale(1)}}
+.badge-icon{font-size:52px;line-height:1;margin-bottom:6px}
+.badge-tier{font-size:15px;font-weight:700;margin-bottom:6px;letter-spacing:.04em;text-transform:uppercase;color:var(--text2)}
+.badge-score{font-size:36px;font-weight:800;font-family:var(--mono);margin-bottom:10px;color:var(--text)}
+.badge-stats{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
 .badge-stat{font-size:11px;color:var(--text2)}
 .badge-stat strong{color:var(--text)}
 
 /* ── Event Timeline ─────────────────────────────────────── */
-#timeline{flex:1;overflow-y:auto;padding:12px 16px}
-h2.section-title.timeline-title{margin-bottom:8px}
-#timeline-list{display:flex;flex-direction:column;gap:3px}
-.timeline-row{display:flex;gap:8px;align-items:flex-start;font-size:11px;padding:3px 6px;border-radius:3px;background:var(--bg2)}
-.timeline-row .ts{color:var(--text3);font-family:var(--mono);white-space:nowrap;flex-shrink:0}
-.timeline-row .ev{font-weight:600;min-width:100px;flex-shrink:0}
-.timeline-row .node{color:var(--text2);min-width:30px;flex-shrink:0}
+#timeline{flex:1;overflow-y:auto;padding:16px 20px;display:flex;flex-direction:column;position:relative}
+#timeline-list{display:flex;flex-direction:column;gap:4px}
+.timeline-row{display:flex;gap:8px;align-items:flex-start;font-size:11.5px;padding:5px 8px;border-radius:var(--radius-sm);background:var(--surface);cursor:pointer;transition:background .15s}
+.timeline-row:hover{background:var(--surface2)}
+.timeline-row .icon{flex-shrink:0;width:14px;text-align:center}
+.timeline-row .ts{color:var(--text-dim);font-family:var(--mono);white-space:nowrap;flex-shrink:0}
+.timeline-row .ev{font-weight:700;min-width:108px;flex-shrink:0}
+.timeline-row .node{color:var(--text2);min-width:28px;flex-shrink:0;font-family:var(--mono)}
 .timeline-row .detail{color:var(--text2);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ev-plan,.ev-policy{color:var(--purple)}
-.ev-node-start{color:var(--blue)}
-.ev-node-done{color:var(--green)}
-.ev-node-fail,.ev-audit-fail{color:var(--red)}
-.ev-audit-pass{color:var(--green)}
-.ev-node-blocked,.ev-timeout{color:var(--amber)}
-.ev-complete{color:var(--gold)}
-.ev-aborted{color:var(--red)}
-.ev-other{color:var(--text2)}
-#jump-to-latest{position:sticky;bottom:8px;left:50%;transform:translateX(-50%);background:var(--blue2);color:#fff;padding:4px 12px;border-radius:12px;font-size:11px;display:none;cursor:pointer;border:none}
+.timeline-row .expand{display:none;width:100%;color:var(--text2);font-size:11px;background:var(--bg);border-radius:var(--radius-sm);padding:8px;margin-top:4px;white-space:normal}
+.timeline-row.expanded .expand{display:block}
+.icon-ok{color:var(--success)}
+.icon-fail{color:var(--error)}
+.icon-run{color:var(--accent)}
+.icon-star{color:#f7d046}
+#jump-to-latest{position:sticky;bottom:8px;left:50%;transform:translateX(-50%);background:var(--accent);color:#fff;padding:5px 14px;border-radius:12px;font-size:11px;font-weight:600;display:none;cursor:pointer;border:none;box-shadow:var(--shadow)}
 #jump-to-latest.visible{display:inline-block}
 
 /* ── Toast ───────────────────────────────────────────── */
-#conn-toast{position:fixed;bottom:16px;right:16px;background:var(--bg3);border:1px solid var(--border2);border-radius:var(--radius);padding:8px 14px;font-size:13px;color:var(--amber);display:none;z-index:100}
+#conn-toast{position:fixed;bottom:18px;right:18px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--radius);box-shadow:var(--shadow);padding:10px 16px;font-size:13px;color:var(--warning);display:none;z-index:100}
 #conn-toast.visible{display:block}
+
+/* ── Responsive ─────────────────────────────────────── */
+@media (max-width:900px){
+  #exec-top{flex-direction:column;overflow-y:auto}
+  #right-panel{width:100%;border-left:none;border-top:1px solid var(--border)}
+  .goal{max-width:none}
+}
+@media (max-width:600px){
+  #header{flex-wrap:wrap}
+  .hdr-bottom-row{width:100%}
+  #review-panel{padding:14px}
+  .wave-col{min-width:160px}
+  table.policy-table{font-size:11.5px}
+}
 </style>
 </head>
 <body>
@@ -167,9 +212,19 @@ h2.section-title.timeline-title{margin-bottom:8px}
 
 <!-- ── Header ─────────────────────────────── -->
 <div id="header">
-  <div class="exec-id" id="hdr-exec"></div>
-  <div class="goal" id="hdr-goal">Aegis Execution Monitor</div>
-  <span class="risk-badge" id="hdr-risk" style="display:none"></span>
+  <div class="logo">◈ <span>AEGIS</span></div>
+  <div id="hdr-info">
+    <div class="hdr-top-row">
+      <span class="exec-id" id="hdr-exec"></span>
+      <span class="goal" id="hdr-goal">Aegis Execution Monitor</span>
+      <span class="risk-badge" id="hdr-risk" style="display:none"></span>
+    </div>
+    <div class="hdr-bottom-row">
+      <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+      <span class="wave-counter" id="wave-counter"></span>
+      <span class="elapsed-counter" id="elapsed-counter"></span>
+    </div>
+  </div>
   <div id="conn-dot" class="connecting" title="Connecting…"></div>
 </div>
 
@@ -199,7 +254,7 @@ h2.section-title.timeline-title{margin-bottom:8px}
           </tr>
         </thead>
         <tbody id="policy-tbody">
-          <tr><td colspan="6" style="color:var(--text3);text-align:center;padding:16px">Waiting for plan…</td></tr>
+          <tr><td colspan="6" style="color:var(--text-dim);text-align:center;padding:20px">Waiting for plan…</td></tr>
         </tbody>
       </table>
     </div>
@@ -207,9 +262,9 @@ h2.section-title.timeline-title{margin-bottom:8px}
     <div class="review-card">
       <h3>Decision</h3>
       <div class="approval-controls" id="approval-controls">
-        <button class="btn btn-go" id="btn-go" onclick="sendApproval('go')">▶ Go</button>
-        <button class="btn btn-abort" id="btn-abort" onclick="sendApproval('abort')">✕ Abort</button>
-        <span id="approval-hint" style="color:var(--text2);font-size:13px">Review the plan above, then click Go to begin execution or Abort to cancel.</span>
+        <button class="btn btn-go" id="btn-go" onclick="sendApproval('go')">▶ GO</button>
+        <button class="btn btn-abort" id="btn-abort" onclick="sendApproval('abort')">✕ ABORT</button>
+        <span id="approval-hint" style="color:var(--text2);font-size:13px">Review the plan above, then click GO to begin execution or ABORT to cancel.</span>
       </div>
       <div id="approval-result" class="approval-status" style="display:none"></div>
     </div>
@@ -223,7 +278,7 @@ h2.section-title.timeline-title{margin-bottom:8px}
       <div id="waves-panel">
         <h2 class="section-title">Execution Waves</h2>
         <div class="waves" id="waves-container">
-          <div style="color:var(--text3);font-size:13px">Waiting for execution to begin…</div>
+          <div style="color:var(--text-dim);font-size:13px">Waiting for execution to begin…</div>
         </div>
 
         <div id="audit-detail" style="display:none">
@@ -240,6 +295,7 @@ h2.section-title.timeline-title{margin-bottom:8px}
           <div class="cost-row"><span class="label">Est. cost</span><span class="value" id="cost-usd">$0.000</span></div>
           <div class="cost-row"><span class="label">Burn rate</span><span class="value" id="cost-burn">—</span></div>
           <div><span class="estimated-badge" id="cost-est-badge"></span></div>
+          <div id="cost-breakdown"></div>
         </div>
 
         <div id="quality-badge">
@@ -251,8 +307,8 @@ h2.section-title.timeline-title{margin-bottom:8px}
           </div>
         </div>
 
-        <div id="timeline" style="display:flex;flex-direction:column;overflow:hidden;flex:1">
-          <h2 class="section-title timeline-title">Event Timeline</h2>
+        <div id="timeline">
+          <h2 class="section-title">Event Timeline</h2>
           <div id="timeline-list"></div>
           <button id="jump-to-latest" onclick="jumpToLatest()">↓ Jump to latest</button>
         </div>
@@ -271,7 +327,9 @@ let state = null; // DashboardState
 let selectedNodeId = null;
 let userScrolledUp = false;
 let executionId = null;
-let burnRateTimer = null;
+let liveClockTimer = null;
+let expandedTimelineRows = new Set();
+let timelineRowSeq = 0;
 
 // ── Cost rate table (display heuristic only, not billed) ─────────────────────
 const RATE_PER_1K = { haiku: 0.001, sonnet: 0.003, opus: 0.015 };
@@ -355,6 +413,7 @@ function applyPatch(msg) {
     state.cost = msg.cost;
     renderCost();
   }
+  renderHeaderMeta();
 }
 
 function applyApproval(approval, fromSnapshot) {
@@ -384,10 +443,9 @@ function applyApproval(approval, fromSnapshot) {
 
 function handleShutdown(reason) {
   setConnStatus('disconnected');
-  if (reason === 'completed') {
-    state.phase = 'complete';
-  } else if (reason === 'aborted') {
-    state.phase = 'aborted';
+  if (state) {
+    if (reason === 'completed') state.phase = 'complete';
+    else if (reason === 'aborted') state.phase = 'aborted';
   }
   addTimelineRow({event:'SHUTDOWN', ts: new Date().toISOString(), detail: reason});
 }
@@ -403,6 +461,54 @@ function renderHeader() {
     riskEl.className = 'risk-badge ' + state.plan.riskLevel;
     riskEl.style.display = '';
   }
+  renderHeaderMeta();
+}
+
+function renderHeaderMeta() {
+  if (!state) return;
+  document.getElementById('progress-fill').style.width = computeProgress() + '%';
+
+  const wi = currentWaveInfo();
+  document.getElementById('wave-counter').textContent = wi ? `Wave ${wi.current}/${wi.total}` : '';
+
+  document.getElementById('elapsed-counter').textContent = formatElapsed(elapsedMs());
+}
+
+function computeProgress() {
+  if (!state) return 0;
+  const nodes = Object.values(state.nodes);
+  if (!nodes.length) return 0;
+  const done = nodes.filter(n => n.status === 'COMPLETED' || n.status === 'FAILED' || n.status === 'BLOCKED' || n.status === 'TIMED_OUT').length;
+  return Math.round((done / nodes.length) * 100);
+}
+
+function currentWaveInfo() {
+  if (!state) return null;
+  const waves = state.waves && state.waves.length ? state.waves : inferWaves();
+  if (!waves.length) return null;
+  let current = 0;
+  for (let i = 0; i < waves.length; i++) {
+    const anyActive = waves[i].some(id => state.nodes[id] && state.nodes[id].status !== 'PENDING');
+    if (anyActive) current = i;
+  }
+  return { current: current + 1, total: waves.length };
+}
+
+function elapsedMs() {
+  if (!state || !state.cost || !state.cost.firstStartedAt) return 0;
+  const start = new Date(state.cost.firstStartedAt).getTime();
+  const end = (state.phase === 'complete' || state.phase === 'aborted') ? new Date(state.updatedAt).getTime() : Date.now();
+  return Math.max(0, end - start);
+}
+
+function formatElapsed(ms) {
+  if (!ms) return '—';
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
 // ── Render: review panel ──────────────────────────────────────────────────────
@@ -429,17 +535,16 @@ function renderPolicyTable() {
   const rows = Object.values(state.nodes).map(n => {
     const tools = n.toolsAllowed.map(t => `<span class="tool-tag">${esc(t)}</span>`).join('');
     const modelLabel = shortModel(n.model);
-    const src = n.modelSource || 'default';
     return `<tr>
       <td><code>${esc(n.nodeId)}</code> ${esc(n.name)}</td>
-      <td><span class="node-type-tag">${esc(n.type)}</span></td>
+      <td><span class="badge-pill type-tag">${esc(n.type)}</span></td>
       <td>${esc(n.effectiveRisk)}</td>
-      <td><span class="model-pill ${esc(src)}" title="${esc(n.model)}">${esc(modelLabel)} <span style="font-weight:400;font-size:9px">${esc(src)}</span></span></td>
-      <td>${tools || '<span style="color:var(--text3)">none</span>'}</td>
-      <td>${n.requireHumanApproval ? '<span class="approval-required">⚠ Required</span>' : '<span style="color:var(--text3)">—</span>'}</td>
+      <td><span class="badge-pill model-${esc(modelLabel.toLowerCase())}" title="${esc(n.model)}">${esc(modelLabel)}</span></td>
+      <td>${tools || '<span style="color:var(--text-dim)">none</span>'}</td>
+      <td>${n.requireHumanApproval ? '<span class="approval-required">⚠ Required</span>' : '<span style="color:var(--text-dim)">—</span>'}</td>
     </tr>`;
   });
-  tbody.innerHTML = rows.length ? rows.join('') : '<tr><td colspan="6" style="color:var(--text3);text-align:center;padding:16px">No policy data yet</td></tr>';
+  tbody.innerHTML = rows.length ? rows.join('') : '<tr><td colspan="6" style="color:var(--text-dim);text-align:center;padding:20px">No policy data yet</td></tr>';
 }
 
 // ── Render: phase switch ──────────────────────────────────────────────────────
@@ -451,7 +556,7 @@ function renderPhase() {
     review.style.display = 'none';
     exec.classList.add('visible');
     renderWaves();
-    startBurnTimer();
+    startLiveClock();
   } else {
     review.style.display = '';
     exec.classList.remove('visible');
@@ -467,13 +572,16 @@ function renderWaves() {
 
   container.innerHTML = waves.map((wave, i) => {
     const cards = wave.map(nodeId => nodeCardHtml(nodeId)).join('');
-    return `<div class="wave"><div class="wave-label">Wave ${i+1}</div>${cards}</div>`;
+    const arrow = i < waves.length - 1 ? '<div class="wave-arrow">→</div>' : '';
+    return `<div class="wave-col"><div class="wave-label">Wave ${i+1}</div>${cards}</div>${arrow}`;
   }).join('');
 
   // re-attach click handlers
   container.querySelectorAll('.node-card').forEach(el => {
     el.onclick = () => selectNode(el.dataset.node);
   });
+
+  renderHeaderMeta();
 }
 
 function inferWaves() {
@@ -481,50 +589,89 @@ function inferWaves() {
   return [Object.keys(state.nodes)];
 }
 
+/** Map raw node status + audit progress to one of the 6 visual states. */
+function displayStatus(n) {
+  if (n.status === 'PENDING') return n.requireHumanApproval ? 'paused' : 'pending';
+  // A node still running but mid-audit shows the (yellow) auditing state.
+  if (n.status === 'RUNNING') return n.currentLayer ? 'auditing' : 'running';
+  if (n.status === 'FAILED' || n.status === 'BLOCKED' || n.status === 'TIMED_OUT') return 'failed';
+  if (n.status === 'COMPLETED') {
+    const layers = ['static', 'llm_judge', 'consistency'];
+    // A completed node is red only if a recorded audit layer actually failed;
+    // otherwise it is done (green) — missing layers must not show as yellow.
+    if (layers.some(l => n.audit[l] && n.audit[l].passed === false)) return 'failed';
+    return 'passed';
+  }
+  return 'pending';
+}
+
+function layerChip(letter, key, n) {
+  const lr = n.audit && n.audit[key];
+  if (lr) {
+    // LLM-judge chips show the numeric score and color by the ≥70 threshold;
+    // static/consistency chips show ✓/✗ colored by pass/fail.
+    let pass = lr.passed;
+    let label;
+    if (key === 'llm_judge' && lr.overallScore != null) {
+      label = `${letter}${lr.overallScore}`;
+      pass = lr.overallScore >= 70;
+    } else {
+      label = `${letter}${lr.passed ? '✓' : '✗'}`;
+    }
+    return `<span class="audit-chip ${pass ? 'pass' : 'fail'}">${esc(label)}</span>`;
+  }
+  if (n.currentLayer === key) return `<span class="audit-chip auditing">${letter}…</span>`;
+  return `<span class="audit-chip pending">${letter}·</span>`;
+}
+
+function auditIndicators(n) {
+  return [layerChip('S', 'static', n), layerChip('J', 'llm_judge', n), layerChip('C', 'consistency', n)].join(' ');
+}
+
+function nodeElapsed(n) {
+  if (!n.startedAt) return '—';
+  const start = new Date(n.startedAt).getTime();
+  const end = n.completedAt ? new Date(n.completedAt).getTime() : Date.now();
+  return formatElapsed(Math.max(0, end - start));
+}
+
 function nodeCardHtml(nodeId) {
   const n = state.nodes[nodeId];
   if (!n) return '';
-  const status = n.status || 'PENDING';
-  const auditTag = auditStatusTag(n);
+  const ds = displayStatus(n);
   const selected = selectedNodeId === nodeId ? ' selected' : '';
-  return `<div class="node-card ${status}${selected}" data-node="${esc(nodeId)}">
-    <div class="node-name">${esc(n.name || nodeId)}</div>
-    <div class="node-meta">
-      <span class="status-dot ${status}"></span>
-      <span class="node-type-tag">${esc(n.type)}</span>
-      ${auditTag}
-      ${n.tokensUsed ? `<span class="node-tokens">${n.tokensUsed.toLocaleString()} tok</span>` : ''}
+  const modelLabel = shortModel(n.model);
+  return `<div class="node-card status-${ds}${selected}" data-node="${esc(nodeId)}">
+    <div class="node-name"><span class="status-dot ${ds}"></span>${esc(n.name || nodeId)}</div>
+    <div class="node-badges">
+      ${modelLabel ? `<span class="badge-pill model-${esc(modelLabel.toLowerCase())}">${esc(modelLabel)}</span>` : ''}
+      <span class="badge-pill type-tag">${esc(n.type)}</span>
+      ${auditIndicators(n)}
     </div>
-    ${shortModel(n.model) ? `<div style="margin-top:4px"><span class="model-pill ${n.modelSource||'default'}" style="font-size:10px">${esc(shortModel(n.model))}</span></div>` : ''}
+    <div class="node-foot">
+      <span>${n.tokensUsed ? n.tokensUsed.toLocaleString() + ' tok' : ''}</span>
+      <span>${nodeElapsed(n)}</span>
+    </div>
   </div>`;
-}
-
-function auditStatusTag(n) {
-  if (!n.audit) return '';
-  const layers = ['static','llm_judge','consistency'];
-  const last = layers.filter(l => n.audit[l]).pop();
-  if (!last) {
-    if (n.currentLayer) return `<span class="layer-tag auditing">${esc(n.currentLayer)}…</span>`;
-    return '';
-  }
-  const lr = n.audit[last];
-  return `<span class="layer-tag ${lr.passed?'pass':'fail'}">${esc(last)} ${lr.passed?'✓':'✗'}</span>`;
 }
 
 function renderNodeCard(nodeId) {
   const el = document.querySelector(`.node-card[data-node="${nodeId}"]`);
   if (!el) { renderWaves(); return; }
   const n = state.nodes[nodeId];
-  const status = n.status || 'PENDING';
-  el.className = `node-card ${status}${selectedNodeId===nodeId?' selected':''}`;
-  el.innerHTML = `<div class="node-name">${esc(n.name||nodeId)}</div>
-    <div class="node-meta">
-      <span class="status-dot ${status}"></span>
-      <span class="node-type-tag">${esc(n.type)}</span>
-      ${auditStatusTag(n)}
-      ${n.tokensUsed?`<span class="node-tokens">${n.tokensUsed.toLocaleString()} tok</span>`:''}
+  const ds = displayStatus(n);
+  const modelLabel = shortModel(n.model);
+  el.className = `node-card status-${ds}${selectedNodeId===nodeId?' selected':''}`;
+  el.innerHTML = `<div class="node-name"><span class="status-dot ${ds}"></span>${esc(n.name||nodeId)}</div>
+    <div class="node-badges">
+      ${modelLabel ? `<span class="badge-pill model-${esc(modelLabel.toLowerCase())}">${esc(modelLabel)}</span>` : ''}
+      <span class="badge-pill type-tag">${esc(n.type)}</span>
+      ${auditIndicators(n)}
     </div>
-    ${shortModel(n.model)?`<div style="margin-top:4px"><span class="model-pill ${n.modelSource||'default'}" style="font-size:10px">${esc(shortModel(n.model))}</span></div>`:''}`;
+    <div class="node-foot">
+      <span>${n.tokensUsed ? n.tokensUsed.toLocaleString() + ' tok' : ''}</span>
+      <span>${nodeElapsed(n)}</span>
+    </div>`;
   el.onclick = () => selectNode(nodeId);
 }
 
@@ -582,17 +729,44 @@ function renderCost() {
   document.getElementById('cost-burn').textContent = c.burnRateTokensPerMin
     ? Math.round(c.burnRateTokensPerMin) + ' tok/min' : '—';
   document.getElementById('cost-est-badge').textContent = c.anyEstimated ? '⚠ Estimated — not billed' : '';
+  renderCostBreakdown();
 }
 
-function startBurnTimer() {
-  if (burnRateTimer) return;
-  burnRateTimer = setInterval(() => {
-    if (!state || !state.cost || !state.cost.firstStartedAt) return;
-    const elapsed = (Date.now() - new Date(state.cost.firstStartedAt).getTime()) / 60000;
-    if (elapsed > 0 && state.cost.totalTokens > 0) {
-      state.cost.burnRateTokensPerMin = state.cost.totalTokens / elapsed;
-      document.getElementById('cost-burn').textContent = Math.round(state.cost.burnRateTokensPerMin) + ' tok/min';
+function renderCostBreakdown() {
+  if (!state) return;
+  const total = state.cost.totalTokens || 0;
+  const el = document.getElementById('cost-breakdown');
+  const rows = Object.values(state.nodes)
+    .filter(n => n.tokensUsed > 0)
+    .sort((a, b) => b.tokensUsed - a.tokensUsed)
+    .map(n => {
+      const pct = total > 0 ? Math.round((n.tokensUsed / total) * 100) : 0;
+      return `<div class="cost-bar-row">
+        <div class="cbr-top"><span>${esc(n.name || n.nodeId)}</span><span>${n.tokensUsed.toLocaleString()} (${pct}%)</span></div>
+        <div class="cost-bar-track"><div class="cost-bar-fill" style="width:${pct}%"></div></div>
+      </div>`;
+    });
+  el.innerHTML = rows.join('');
+}
+
+function startLiveClock() {
+  if (liveClockTimer) return;
+  liveClockTimer = setInterval(() => {
+    if (!state) return;
+    if (state.cost && state.cost.firstStartedAt && state.phase === 'executing') {
+      const elapsed = (Date.now() - new Date(state.cost.firstStartedAt).getTime()) / 60000;
+      if (elapsed > 0 && state.cost.totalTokens > 0) {
+        state.cost.burnRateTokensPerMin = state.cost.totalTokens / elapsed;
+        document.getElementById('cost-burn').textContent = Math.round(state.cost.burnRateTokensPerMin) + ' tok/min';
+      }
     }
+    renderHeaderMeta();
+    // Tick visible elapsed-time labels on running node cards.
+    document.querySelectorAll('.node-card.status-running .node-foot span:last-child').forEach(span => {
+      const card = span.closest('.node-card');
+      const n = card && state.nodes[card.dataset.node];
+      if (n) span.textContent = nodeElapsed(n);
+    });
   }, 1000);
 }
 
@@ -601,7 +775,13 @@ const BADGE_ICONS = { Platinum:'🏆', Gold:'🥇', Silver:'🥈', Bronze:'🥉'
 
 function renderBadge(badge) {
   if (!badge) return;
-  document.getElementById('quality-badge').classList.add('visible');
+  const wrap = document.getElementById('quality-badge');
+  wrap.classList.add('visible');
+  const card = document.getElementById('badge-card');
+  card.style.animation = 'none';
+  // restart the entrance animation
+  void card.offsetWidth;
+  card.style.animation = '';
   document.getElementById('badge-icon').textContent = BADGE_ICONS[badge.badge] || '•';
   document.getElementById('badge-tier').textContent = badge.badge;
   document.getElementById('badge-score').textContent = badge.score + '/100';
@@ -613,13 +793,27 @@ function renderBadge(badge) {
 }
 
 // ── Render: timeline ─────────────────────────────────────────────────────────
-const EV_CLASS = {
-  PLAN_CREATED:'ev-plan', POLICY_DECISION:'ev-policy',
-  NODE_STARTED:'ev-node-start', NODE_COMPLETED:'ev-node-done',
-  NODE_FAILED:'ev-node-fail', NODE_BLOCKED:'ev-node-blocked', NODE_TIMEOUT:'ev-timeout',
-  AUDIT_PASS:'ev-audit-pass', AUDIT_FAIL:'ev-audit-fail',
-  EXECUTION_COMPLETED:'ev-complete', ABORTED:'ev-aborted', SHUTDOWN:'ev-aborted',
+// Icons: ✓ PASS · ✗ FAIL · ▶ STARTED · ● COMPLETED · ★ EXECUTION_COMPLETED
+const EV_ICON = {
+  PLAN_CREATED:'▶', POLICY_DECISION:'▶', NODE_STARTED:'▶',
+  AUDIT_PASS:'✓', NODE_COMPLETED:'●',
+  NODE_FAILED:'✗', AUDIT_FAIL:'✗', NODE_BLOCKED:'✗', NODE_TIMEOUT:'✗', ABORTED:'✗', SHUTDOWN:'✗',
+  EXECUTION_COMPLETED:'★',
 };
+const EV_ICON_CLASS = {
+  PLAN_CREATED:'icon-run', POLICY_DECISION:'icon-run', NODE_STARTED:'icon-run',
+  AUDIT_PASS:'icon-ok', NODE_COMPLETED:'icon-ok',
+  NODE_FAILED:'icon-fail', AUDIT_FAIL:'icon-fail', NODE_BLOCKED:'icon-fail', NODE_TIMEOUT:'icon-fail', ABORTED:'icon-fail', SHUTDOWN:'icon-fail',
+  EXECUTION_COMPLETED:'icon-star',
+};
+
+/** HH:MM from an ISO timestamp. */
+function hhmm(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 function appendTimeline(event) {
   addTimelineRow(event);
@@ -627,17 +821,26 @@ function appendTimeline(event) {
 
 function addTimelineRow(event) {
   const list = document.getElementById('timeline-list');
-  const cls = EV_CLASS[event.event] || 'ev-other';
-  const ts = event.ts ? new Date(event.ts).toLocaleTimeString() : '';
+  const icon = EV_ICON[event.event] || '•';
+  const iconCls = EV_ICON_CLASS[event.event] || '';
+  const ts = hhmm(event.ts);
   const nodeId = event.node_id || '';
   let detail = '';
   if (event.audit_layer) detail += `[${event.audit_layer}] `;
+  if (event.overall_score != null) detail += `score ${event.overall_score} `;
   if (event.reason) detail += event.reason;
   if (event.error) detail += event.error;
   if (event.tokens_used != null) detail += `${event.tokens_used} tokens`;
+
+  const rowId = `tl-${timelineRowSeq++}`;
   const row = document.createElement('div');
   row.className = 'timeline-row';
-  row.innerHTML = `<span class="ts">${esc(ts)}</span><span class="ev ${cls}">${esc(event.event)}</span><span class="node">${esc(nodeId)}</span><span class="detail">${esc(detail)}</span>`;
+  row.dataset.rowId = rowId;
+  // Layout: HH:MM  [icon]  [node_id]  [event_type]  [detail]
+  row.innerHTML = `<span class="ts">${esc(ts)}</span><span class="icon ${iconCls}">${icon}</span><span class="node">${esc(nodeId)}</span><span class="ev">${esc(event.event)}</span><span class="detail">${esc(detail.trim())}</span><div class="expand">${esc(JSON.stringify(event, null, 2))}</div>`;
+  row.onclick = () => {
+    row.classList.toggle('expanded');
+  };
   list.appendChild(row);
   autoScroll();
 }
@@ -676,7 +879,7 @@ async function sendApproval(decision) {
       const body = await resp.json();
       showApprovalResult(body.existing || body);
     } else if (resp.ok) {
-      const body = await resp.json();
+      await resp.json();
       showApprovalResult({ decision, source:'dashboard', decidedAt: new Date().toISOString() });
     } else {
       alert('Approval request failed: ' + resp.status);

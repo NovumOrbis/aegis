@@ -7,6 +7,7 @@
 
 import type { AuditEvent, RiskLevel } from "./audit-log.js";
 import type { PolicyDecision, NodePolicy, ModelSource, ModelTier } from "./policy-gate.js";
+import { computeParallelGroups, type NodeReplayState } from "./replay-engine.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -204,6 +205,36 @@ function computeEstimatedCostUsd(
   }
 
   return (totalTokens / 1000) * weightedCost;
+}
+
+/**
+ * Reconstruct execution waves from node timing windows using the same
+ * interval-merge algorithm the replay engine uses (computeParallelGroups).
+ * Nodes whose [startedAt, completedAt] windows overlap land in the same wave;
+ * sequential nodes get their own wave. Plan nodes that never started are
+ * appended as a trailing wave so they remain visible during live execution.
+ */
+function computeWaves(nodes: Record<string, DashboardNodeState>): string[][] {
+  const replayStates = new Map<string, NodeReplayState>();
+  for (const n of Object.values(nodes)) {
+    replayStates.set(n.nodeId, {
+      nodeId: n.nodeId,
+      state: "PENDING",
+      startedAt: n.startedAt,
+      completedAt: n.completedAt,
+      tokensUsed: n.tokensUsed,
+      tokensEstimated: n.tokensEstimated,
+      error: n.error,
+    });
+  }
+
+  const groups = computeParallelGroups(replayStates);
+
+  const grouped = new Set(groups.flat());
+  const leftover = Object.keys(nodes).filter((id) => !grouped.has(id));
+  if (leftover.length > 0) groups.push(leftover);
+
+  return groups;
 }
 
 /** Compute burn rate: tokens / minute since firstStartedAt. */
@@ -538,7 +569,7 @@ export function buildDashboardState(
     },
     policy,
     nodes,
-    waves: opts.waves ?? [],
+    waves: opts.waves ?? computeWaves(nodes),
     cost,
     approval: opts.approval ?? null,
     badge: opts.badge ?? null,

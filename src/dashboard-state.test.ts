@@ -560,6 +560,55 @@ describe("buildDashboardState", () => {
     expect(state.waves).toEqual(waves);
   });
 
+  // ─── Bug 1: wave reconstruction from node timing windows ──────────────────
+  describe("wave reconstruction (computeParallelGroups)", () => {
+    it("splits sequentially-executed nodes into separate waves", () => {
+      const events = [
+        makeEvent({ event: "PLAN_CREATED", seq: 1, goal: "g", node_count: 3, nodes: ["n1", "n2", "n3"] }),
+        makeEvent({ event: "NODE_STARTED", seq: 2, ts: "2026-01-01T00:00:01Z", node_id: "n1", model: "m" }),
+        makeEvent({ event: "NODE_COMPLETED", seq: 3, ts: "2026-01-01T00:00:05Z", node_id: "n1", tokens_used: 10 }),
+        makeEvent({ event: "NODE_STARTED", seq: 4, ts: "2026-01-01T00:00:06Z", node_id: "n2", model: "m" }),
+        makeEvent({ event: "NODE_COMPLETED", seq: 5, ts: "2026-01-01T00:00:10Z", node_id: "n2", tokens_used: 10 }),
+        makeEvent({ event: "NODE_STARTED", seq: 6, ts: "2026-01-01T00:00:11Z", node_id: "n3", model: "m" }),
+        makeEvent({ event: "NODE_COMPLETED", seq: 7, ts: "2026-01-01T00:00:15Z", node_id: "n3", tokens_used: 10 }),
+      ];
+      const state = buildDashboardState(events);
+      expect(state.waves).toEqual([["n1"], ["n2"], ["n3"]]);
+    });
+
+    it("groups time-overlapping nodes into the same wave", () => {
+      const events = [
+        makeEvent({ event: "PLAN_CREATED", seq: 1, goal: "g", node_count: 3, nodes: ["n1", "n2", "n3"] }),
+        makeEvent({ event: "NODE_STARTED", seq: 2, ts: "2026-01-01T00:00:01Z", node_id: "n1", model: "m" }),
+        makeEvent({ event: "NODE_STARTED", seq: 3, ts: "2026-01-01T00:00:02Z", node_id: "n2", model: "m" }),
+        makeEvent({ event: "NODE_COMPLETED", seq: 4, ts: "2026-01-01T00:00:05Z", node_id: "n1", tokens_used: 10 }),
+        makeEvent({ event: "NODE_COMPLETED", seq: 5, ts: "2026-01-01T00:00:06Z", node_id: "n2", tokens_used: 10 }),
+        makeEvent({ event: "NODE_STARTED", seq: 6, ts: "2026-01-01T00:00:07Z", node_id: "n3", model: "m" }),
+        makeEvent({ event: "NODE_COMPLETED", seq: 7, ts: "2026-01-01T00:00:10Z", node_id: "n3", tokens_used: 10 }),
+      ];
+      const state = buildDashboardState(events);
+      expect(state.waves).toEqual([["n1", "n2"], ["n3"]]);
+    });
+
+    it("appends never-started plan nodes as a trailing wave so they stay visible", () => {
+      const events = [
+        makeEvent({ event: "PLAN_CREATED", seq: 1, goal: "g", node_count: 2, nodes: ["n1", "n2"] }),
+        makeEvent({ event: "NODE_STARTED", seq: 2, ts: "2026-01-01T00:00:01Z", node_id: "n1", model: "m" }),
+        makeEvent({ event: "NODE_COMPLETED", seq: 3, ts: "2026-01-01T00:00:05Z", node_id: "n1", tokens_used: 10 }),
+      ];
+      const state = buildDashboardState(events, { plan: makePlan() });
+      expect(state.waves).toEqual([["n1"], ["n2"]]);
+    });
+
+    it("explicit opts.waves still wins over reconstruction", () => {
+      const events = [
+        makeEvent({ event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:01Z", node_id: "n1", model: "m" }),
+      ];
+      const state = buildDashboardState(events, { waves: [["x"], ["y"]] });
+      expect(state.waves).toEqual([["x"], ["y"]]);
+    });
+  });
+
   it("executionId extracted from PLAN_CREATED event", () => {
     const events = [
       makeEvent({

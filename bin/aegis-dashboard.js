@@ -22,6 +22,7 @@ import { fileURLToPath } from "url";
 import path from "path";
 import crypto from "crypto";
 import os from "os";
+import { exec } from "child_process";
 
 // ─── ESM __dirname equivalent ────────────────────────────────────────────────
 const __filename = fileURLToPath(import.meta.url);
@@ -40,12 +41,14 @@ const PLAN_PATH = ".aegis/current-plan.yml";
 const URL_FILE_PATH = ".aegis/dashboard.url";
 
 // ─── CLI argument parsing ─────────────────────────────────────────────────────
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const noOpen = rawArgs.includes("--no-open");
+const args = rawArgs.filter((a) => a !== "--no-open");
 const execIdx = args.indexOf("--exec");
 const executionId = execIdx >= 0 ? args[execIdx + 1] : args[0];
 
 if (!executionId) {
-  process.stderr.write("usage: aegis-dashboard.js --exec <execution_id>\n");
+  process.stderr.write("usage: aegis-dashboard.js --exec <execution_id> [--no-open]\n");
   process.exit(1);
 }
 
@@ -210,6 +213,52 @@ class LogTailer {
   }
 }
 
+// ─── Replay-mode detection ────────────────────────────────────────────────────
+/**
+ * Scan the audit log once, synchronously, for a terminal event (EXECUTION_COMPLETED
+ * or ABORTED) belonging to targetExecId. If found, the dashboard is being started
+ * against an execution that already finished — "replay" mode — rather than one
+ * still in progress ("live" mode).
+ */
+function detectReplayMode(filePath, targetExecId) {
+  if (!fs.existsSync(filePath)) return false;
+  let content;
+  try {
+    content = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return false;
+  }
+  for (const line of content.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (
+        obj.execution_id === targetExecId &&
+        (obj.event === "EXECUTION_COMPLETED" || obj.event === "ABORTED")
+      ) {
+        return true;
+      }
+    } catch {
+      // Skip malformed lines
+    }
+  }
+  return false;
+}
+
+// ─── Browser auto-open ────────────────────────────────────────────────────────
+/** Best-effort browser launch. Never throws — a failure here must not crash the server. */
+function openBrowser(url) {
+  try {
+    if (process.platform === "darwin") {
+      exec(`open ${url}`, () => {});
+    } else if (process.platform === "linux") {
+      exec(`xdg-open ${url}`, () => {});
+    }
+  } catch {
+    // Best-effort only; ignore failures.
+  }
+}
+
 // ─── Port selection ───────────────────────────────────────────────────────────
 async function startServer(server, port, maxAttempts = MAX_PORT_ATTEMPTS) {
   for (let i = 0; i < maxAttempts; i++) {
@@ -292,6 +341,12 @@ async function main() {
   } catch {
     // May fail if keyfile creation fails; non-fatal for read-only scoring
   }
+
+  // ── Replay vs. live mode (B1) ──
+  // Detected once, up front: was this execution already terminal before we
+  // started tailing? If so this is a replay session and must not auto-shut-down
+  // on a linger timer the way a live monitoring session does.
+  let replayMode = detectReplayMode(AUDIT_LOG_PATH, executionId);
 
   // ── SSE clients ──
   /** @type {Set<http.ServerResponse>} */
@@ -389,9 +444,13 @@ async function main() {
         process.stderr.write(`[aegis-dashboard] scoreExecution error: ${err?.message ?? err}\n`);
       }
     }
-    // Linger then exit
-    broadcastRaw({ type: "shutdown", reason: "completed" });
-    lingerTimer = setTimeout(() => shutdown("completed"), LINGER_MS);
+    // Live sessions linger briefly after the execution wraps up, then exit.
+    // Replay sessions were started specifically to view a finished execution,
+    // so they stay up (governed by the browser-idle grace period) instead.
+    if (!replayMode) {
+      broadcastRaw({ type: "shutdown", reason: "completed" });
+      lingerTimer = setTimeout(() => shutdown("completed"), LINGER_MS);
+    }
   }
 
   // ── Process incoming event batches from LogTailer ──
@@ -421,7 +480,9 @@ async function main() {
       if (event.event === "EXECUTION_COMPLETED") {
         handleExecutionCompleted();
       } else if (event.event === "ABORTED") {
-        lingerTimer = setTimeout(() => shutdown("aborted"), LINGER_MS);
+        if (!replayMode) {
+          lingerTimer = setTimeout(() => shutdown("aborted"), LINGER_MS);
+        }
       }
     }
     checkBrowserIdle();
@@ -504,8 +565,13 @@ async function main() {
           }
         }
       } else {
-        // New client: send snapshot of current state
+        // New client: send snapshot of current state, then replay the full
+        // event history as `event` messages so the timeline is populated even
+        // in replay mode (where no live events will ever stream in).
         res.write(formatSseMessage({ type: "snapshot", state }, undefined));
+        for (const event of events) {
+          res.write(formatSseMessage({ type: "event", event }, event.seq));
+        }
       }
 
       clients.add(res);
@@ -605,8 +671,26 @@ async function main() {
 
   // ─── Announce startup ─────────────────────────────────────────────────────
   const url = `http://127.0.0.1:${port}`;
+  const displayUrl = `http://localhost:${port}`;
   const startupInfo = { url, port, executionId };
   process.stdout.write(JSON.stringify(startupInfo) + "\n");
+
+  const modeLine = replayMode
+    ? `Mode: replay (execution ${state.phase === "aborted" ? "aborted" : "completed"})`
+    : "Mode: live";
+  process.stdout.write(
+    [
+      `🚀 Aegis Dashboard running at ${displayUrl}`,
+      `   Execution: ${executionId}`,
+      `   ${modeLine}`,
+      `   Press Ctrl+C to stop`,
+      "",
+    ].join("\n")
+  );
+
+  if (!noOpen) {
+    openBrowser(displayUrl);
+  }
 
   // Write URL file for other processes to discover the dashboard
   try {
