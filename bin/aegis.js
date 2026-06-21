@@ -23,7 +23,7 @@ import { existsSync, readFileSync } from "fs";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -36,11 +36,14 @@ async function loadEngine() {
       import("../dist/checkpoint-store.js"),
       import("../dist/subagent-bridge.js"),
       import("../dist/omnigent-executor.js"),
+      import("../dist/project-context.js"),
+      import("../dist/project-commands.js"),
     ]);
     return {
       ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay,
       ...qualityScorer, ...strategyAdapter, ...policyGate, ...modelSelection,
       ...checkpointStore, ...subagentBridge, ...omnigentExecutor,
+      ...projectContext, ...projectCommands,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -105,19 +108,19 @@ async function cmdSchedule(engine, args) {
 }
 
 /** audit-append <event.json> — append one HMAC-chained event (P4). */
-async function cmdAuditAppend(engine, args) {
+async function cmdAuditAppend(engine, args, ctx) {
   const payload = readJsonArg(args[0]);
   const { event, execution_id, fields, ...rest } = payload;
   if (!event || !execution_id) fail('event JSON must include "event" and "execution_id"');
 
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
   const entry = log.append(event, execution_id, fields ?? rest ?? {});
   out({ appended: true, seq: entry.seq, hmac: entry.hmac, entry });
 }
 
 /** pattern-lookup <keywords...> [--risk L2] — find similar past executions. */
-async function cmdPatternLookup(engine, args) {
+async function cmdPatternLookup(engine, args, ctx) {
   let risk = "L2";
   const riskIdx = args.indexOf("--risk");
   if (riskIdx >= 0) {
@@ -127,8 +130,8 @@ async function cmdPatternLookup(engine, args) {
   const keywords = args.join(" ").trim();
   if (!keywords) fail("missing keywords");
 
-  const storePath = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
-  const store = new engine.PatternStore(storePath);
+  const storePath = process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath;
+  const store = new engine.PatternStore(storePath, ctx.sharedPatternsPath);
   const matches = store.findSimilar(keywords, risk, 3);
   const failures = store.findRelevantFailures(keywords, 3);
 
@@ -175,11 +178,11 @@ async function cmdPatternLookup(engine, args) {
 }
 
 /** quality-score <execution_id> — print badge and composite score. */
-async function cmdQualityScore(engine, args) {
+async function cmdQualityScore(engine, args, ctx) {
   const executionId = args[0];
   if (!executionId) fail("missing execution_id");
 
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
   const result = engine.scoreExecution(executionId, log);
 
@@ -200,12 +203,12 @@ async function cmdQualityScore(engine, args) {
 }
 
 /** strategy-status <goal> — show the adapted strategy for a goal, if any (P4). */
-async function cmdStrategyStatus(engine, args) {
+async function cmdStrategyStatus(engine, args, ctx) {
   const goal = args.join(" ").trim();
   if (!goal) fail("missing goal");
 
-  const storePath = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
-  const store = new engine.PatternStore(storePath);
+  const storePath = process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath;
+  const store = new engine.PatternStore(storePath, ctx.sharedPatternsPath);
   const match = store.findLearnedPattern(goal);
 
   if (!match) {
@@ -239,11 +242,11 @@ async function cmdStrategyStatus(engine, args) {
 }
 
 /** cost-summary <execution_id> — per-node token summary, labeled measured/estimated. */
-async function cmdCostSummary(engine, args) {
+async function cmdCostSummary(engine, args, ctx) {
   const executionId = args[0];
   if (!executionId) fail("missing execution_id");
 
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
   const snapshot = new engine.ReplayEngine(log).replay(executionId);
 
@@ -271,8 +274,8 @@ async function cmdCostSummary(engine, args) {
 }
 
 /** verify-chain — verify the HMAC chain integrity of the audit log (P4). */
-async function cmdVerifyChain(engine) {
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+async function cmdVerifyChain(engine, _args, ctx) {
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
   const result = log.verify();
   out(result);
@@ -280,11 +283,11 @@ async function cmdVerifyChain(engine) {
 }
 
 /** replay <execution_id> — reconstruct the execution snapshot, incl. parallel waves. */
-async function cmdReplay(engine, args) {
+async function cmdReplay(engine, args, ctx) {
   const executionId = args[0];
   if (!executionId) fail("missing execution_id");
 
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
   const snapshot = new engine.ReplayEngine(log).replay(executionId);
 
@@ -309,7 +312,7 @@ async function cmdReplay(engine, args) {
 }
 
 /** policy-eval <plan.yml> [--exec <id>] — run PolicyGate, print decision + per-node table (v3.0.0). */
-async function cmdPolicyEval(engine, args) {
+async function cmdPolicyEval(engine, args, ctx) {
   const planPath = args[0];
   if (!planPath || !existsSync(planPath)) fail(`plan file not found: ${planPath ?? "(none)"}`);
 
@@ -319,16 +322,16 @@ async function cmdPolicyEval(engine, args) {
     fail(`invalid DAG:\n  - ${validation.errors.join("\n  - ")}`);
   }
 
-  const patternStorePath = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
-  const patternStore = new engine.PatternStore(patternStorePath);
-  const policyPath = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
+  const patternStorePath = process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath;
+  const patternStore = new engine.PatternStore(patternStorePath, ctx.sharedPatternsPath);
+  const policyPath = process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath;
 
   const decision = engine.evaluatePolicy(plan, patternStore, policyPath);
 
   const execIdx = args.indexOf("--exec");
   if (execIdx >= 0 && args[execIdx + 1]) decision.executionId = args[execIdx + 1];
 
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
   log.append("POLICY_DECISION", decision.executionId, {
     risk_level: decision.riskLevel,
@@ -371,16 +374,21 @@ async function cmdPolicyEval(engine, args) {
 }
 
 /** policy-sign [policy.json] — write policy.json.sig so PolicyGate trusts the file (F06). */
-async function cmdPolicySign(engine, args) {
-  const policyPath = args[0] ?? process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
+async function cmdPolicySign(engine, args, ctx) {
+  const policyPath = args[0] ?? process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath;
   if (!existsSync(policyPath)) fail(`policy file not found: ${policyPath}`);
 
   const sigPath = engine.signPolicyFile(policyPath);
   out({ policy_path: policyPath, signature_path: sigPath });
 }
 
-/** dashboard --exec <id> [--port <n>] — launch the real-time dashboard server (v3.1.0). */
-async function cmdDashboard(_engine, args) {
+/**
+ * dashboard [--exec <id>] — launch the real-time dashboard server.
+ * With no --exec, defaults to --canvas: a project-wide grid of every
+ * execution (v4.1.0). --exec <id> still launches the single-execution
+ * detail view directly (v3.1.0, unchanged).
+ */
+async function cmdDashboard(_engine, args, ctx) {
   // Delegate entirely to aegis-dashboard.js — pass all args through.
   const { default: childProcess } = await import("child_process");
   const { fileURLToPath: fu } = await import("url");
@@ -388,9 +396,24 @@ async function cmdDashboard(_engine, args) {
   const __dir = dn(fu(import.meta.url));
   const server = pj(__dir, "aegis-dashboard.js");
 
-  // Spawn with inherited stdio so the parent terminal sees all output.
-  const child = childProcess.spawn(process.execPath, [server, ...args], {
+  // No --exec given (and not already --canvas)? Default to the v4.1 canvas
+  // view of the whole project rather than requiring the caller to know an id.
+  const forwardedArgs = !args.includes("--exec") && !args.includes("--canvas")
+    ? [...args, "--canvas"]
+    : args;
+
+  // Spawn with inherited stdio so the parent terminal sees all output. The
+  // resolved project's paths flow through the same env-var overrides
+  // aegis-dashboard.js already reads, so it shows/reads the right project's
+  // audit log without needing to re-run project resolution itself.
+  const child = childProcess.spawn(process.execPath, [server, ...forwardedArgs], {
     stdio: "inherit",
+    env: {
+      ...process.env,
+      AEGIS_AUDIT_LOG: process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath,
+      AEGIS_APPROVALS_DIR: process.env.AEGIS_APPROVALS_DIR ?? ctx.approvalsDir,
+      AEGIS_PROJECT_NAME: ctx.name,
+    },
   });
   child.on("exit", (code) => process.exit(code ?? 0));
   child.on("error", (err) => fail(`dashboard: ${err.message}`));
@@ -408,14 +431,14 @@ async function cmdDashboard(_engine, args) {
  * On resolve: writes the approval file (O_EXCL, first-writer-wins), prints
  * { decision, source } as JSON, exits 0.
  */
-async function cmdAwaitApproval(_engine, args) {
+async function cmdAwaitApproval(_engine, args, ctx) {
   const executionId = args[0];
   if (!executionId) fail("missing execution_id");
 
   const { mkdirSync, writeFileSync, readFileSync, existsSync, watch: fsWatch, watchFile } = await import("fs");
   const { join } = await import("path");
 
-  const approvalsDir = process.env.AEGIS_APPROVALS_DIR ?? ".aegis/approvals";
+  const approvalsDir = process.env.AEGIS_APPROVALS_DIR ?? ctx.approvalsDir;
   mkdirSync(approvalsDir, { recursive: true });
   const approvalFile = join(approvalsDir, `${executionId}.json`);
 
@@ -499,7 +522,7 @@ async function cmdAwaitApproval(_engine, args) {
  * budget via SubAgentBridge.resumeFromCheckpoint, which itself appends the
  * CHECKPOINT_RESUMED audit event and deletes the checkpoint on completion.
  */
-async function cmdResume(engine, args) {
+async function cmdResume(engine, args, ctx) {
   const executionId = args[0];
   if (!executionId) fail("missing execution_id");
 
@@ -510,7 +533,7 @@ async function cmdResume(engine, args) {
     if (!Number.isFinite(budget) || budget <= 0) fail("--budget must be a positive number");
   }
 
-  const checkpointDir = process.env.AEGIS_CHECKPOINT_DIR ?? ".aegis/checkpoints";
+  const checkpointDir = process.env.AEGIS_CHECKPOINT_DIR ?? ctx.checkpointsDir;
   const store = new engine.CheckpointStore(checkpointDir);
   const checkpoints = store.listCheckpoints(executionId);
 
@@ -536,7 +559,7 @@ async function cmdResume(engine, args) {
     return;
   }
 
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
 
   // §15.9 activation: route sub-agents through Omnigent only when a server URL
@@ -564,14 +587,88 @@ async function cmdResume(engine, args) {
   out({ execution_id: executionId, resumed });
 }
 
+/**
+ * project <init|list|switch|current|delete|migrate> — project lifecycle (v4.0).
+ * Operates on the aegis root directly (not the resolved `ctx`) since these
+ * commands manage projects, rather than running inside one.
+ */
+async function cmdProject(engine, args) {
+  const [sub, ...rest] = args;
+  switch (sub) {
+    case "init": {
+      const name = rest[0];
+      if (!name) fail("missing project name — usage: aegis project init <name> [--description <desc>] [--working-dir <path>]");
+      const opts = {};
+      const descIdx = rest.indexOf("--description");
+      if (descIdx >= 0) opts.description = rest[descIdx + 1];
+      const wdIdx = rest.indexOf("--working-dir");
+      if (wdIdx >= 0) opts.workingDir = rest[wdIdx + 1];
+      engine.cmdProjectInit(name, opts);
+      const ctx = engine.contextForProject(name, engine.getAegisRoot());
+      out({ created: true, name, root: ctx.root });
+      return;
+    }
+    case "list": {
+      const projects = engine.cmdProjectList();
+      out({ projects });
+      return;
+    }
+    case "switch": {
+      const name = rest[0];
+      if (!name) fail("missing project name — usage: aegis project switch <name>");
+      engine.cmdProjectSwitch(name);
+      out({ switched: true, active_project: name });
+      return;
+    }
+    case "current": {
+      const current = engine.cmdProjectCurrent();
+      out({ name: current.name, root: current.root });
+      return;
+    }
+    case "delete": {
+      const name = rest[0];
+      if (!name) fail("missing project name — usage: aegis project delete <name> --force");
+      engine.cmdProjectDelete(name, { force: rest.includes("--force") });
+      out({ deleted: true, name });
+      return;
+    }
+    case "migrate": {
+      engine.cmdProjectMigrate();
+      out({ migrated: true });
+      return;
+    }
+    default:
+      fail(`unknown project subcommand "${sub ?? ""}"\n\nUsage: aegis project <init|list|switch|current|delete|migrate>`);
+  }
+}
+
+/** pattern <share> — pattern store maintenance (v4.0). */
+async function cmdPattern(engine, args, ctx) {
+  const [sub, ...rest] = args;
+  switch (sub) {
+    case "share": {
+      const patternId = rest[0];
+      if (!patternId) fail("missing pattern id — usage: aegis pattern share <pattern-id> [--project <name>]");
+      const storePath = process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath;
+      const store = new engine.PatternStore(storePath, ctx.sharedPatternsPath);
+      store.sharePattern(patternId, ctx);
+      out({ shared: true, pattern_id: patternId, project: ctx.name, shared_path: ctx.sharedPatternsPath });
+      return;
+    }
+    default:
+      fail(`unknown pattern subcommand "${sub ?? ""}"\n\nUsage: aegis pattern share <pattern-id> [--project <name>]`);
+  }
+}
+
 // ─── Dispatch ────────────────────────────────────────────────────────────────
 
-const USAGE = `aegis <command> [args]
+const USAGE = `aegis <command> [args] [--project <name>]
 
 Commands:
   schedule <plan.yml>             print deterministic execution waves
   audit-append <event.json>       append one HMAC-chained event to the audit log
   pattern-lookup <keywords>       query the pattern store (--risk L2)
+  pattern share <pattern-id>      promote a project pattern into the shared store
   cost-summary <execution_id>     per-node token summary (measured/estimated)
   quality-score <execution_id>    print badge and quality score (0-100)
   strategy-status <goal>          show the adapted strategy for a goal (P4)
@@ -579,32 +676,54 @@ Commands:
   verify-chain                    verify the audit log HMAC chain (P4)
   policy-eval <plan.yml>          run PolicyGate, print decision + per-node table (v3.0.0)
   policy-sign [policy.json]       write policy.json.sig so PolicyGate trusts the file
-  dashboard --exec <id>           launch real-time execution dashboard (v3.1.0)
+  dashboard [--exec <id>]         launch dashboard: canvas of all executions, or one (v4.1.0)
   await-approval <exec_id>        block until Go/Abort decision (terminal or dashboard)
-  resume <exec_id> [--budget N]   list, or continue, checkpointed nodes (§14)`;
+  resume <exec_id> [--budget N]   list, or continue, checkpointed nodes (§14)
+  project init <name>             create a new project (--description, --working-dir)
+  project list                    list all initialized projects
+  project switch <name>           set the active project
+  project current                 show the resolved project context
+  project delete <name> --force   delete a project (irreversible)
+  project migrate                 move a flat .aegis/ layout into projects/default/
+
+Every command accepts --project <name> to operate on a project other than the
+resolved default (env AEGIS_PROJECT > cwd match > aegis.json activeProject).`;
+
+/** Pull `--project <name>` out of argv before per-command parsing sees it. */
+function extractProjectFlag(args) {
+  const idx = args.indexOf("--project");
+  if (idx < 0) return { project: undefined, rest: args };
+  const project = args[idx + 1];
+  return { project, rest: [...args.slice(0, idx), ...args.slice(idx + 2)] };
+}
 
 async function main() {
-  const [command, ...args] = process.argv.slice(2);
+  const [command, ...rawArgs] = process.argv.slice(2);
   if (!command || command === "--help" || command === "-h") {
     console.log(USAGE);
     process.exit(command ? 0 : 1);
   }
 
+  const { project, rest: args } = extractProjectFlag(rawArgs);
   const engine = await loadEngine();
+  const ctx = engine.resolveProject({ project });
+
   switch (command) {
     case "schedule": return cmdSchedule(engine, args);
-    case "audit-append": return cmdAuditAppend(engine, args);
-    case "pattern-lookup": return cmdPatternLookup(engine, args);
-    case "cost-summary": return cmdCostSummary(engine, args);
-    case "quality-score": return cmdQualityScore(engine, args);
-    case "strategy-status": return cmdStrategyStatus(engine, args);
-    case "replay": return cmdReplay(engine, args);
-    case "verify-chain": return cmdVerifyChain(engine, args);
-    case "policy-eval": return cmdPolicyEval(engine, args);
-    case "policy-sign": return cmdPolicySign(engine, args);
-    case "dashboard": return cmdDashboard(engine, args);
-    case "await-approval": return cmdAwaitApproval(engine, args);
-    case "resume": return cmdResume(engine, args);
+    case "audit-append": return cmdAuditAppend(engine, args, ctx);
+    case "pattern-lookup": return cmdPatternLookup(engine, args, ctx);
+    case "pattern": return cmdPattern(engine, args, ctx);
+    case "cost-summary": return cmdCostSummary(engine, args, ctx);
+    case "quality-score": return cmdQualityScore(engine, args, ctx);
+    case "strategy-status": return cmdStrategyStatus(engine, args, ctx);
+    case "replay": return cmdReplay(engine, args, ctx);
+    case "verify-chain": return cmdVerifyChain(engine, args, ctx);
+    case "policy-eval": return cmdPolicyEval(engine, args, ctx);
+    case "policy-sign": return cmdPolicySign(engine, args, ctx);
+    case "dashboard": return cmdDashboard(engine, args, ctx);
+    case "await-approval": return cmdAwaitApproval(engine, args, ctx);
+    case "resume": return cmdResume(engine, args, ctx);
+    case "project": return cmdProject(engine, args);
     default:
       fail(`unknown command "${command}"\n\n${USAGE}`);
   }

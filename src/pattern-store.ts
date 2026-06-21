@@ -12,6 +12,7 @@ import { dirname } from "path";
 import type { RiskLevel, DAGPlan } from "./decomposer.js";
 import { jaccardSimilarity, fingerprintTask, SIMILARITY_THRESHOLD, type Pattern } from "./pattern-extractor.js";
 import type { SubAgentRole } from "./node-execution-plan.js";
+import type { ProjectContext } from "./project-context.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -124,15 +125,71 @@ function cosineSimilarity(a: string[], b: string[]): number {
   return intersection / Math.sqrt(setA.size * setB.size);
 }
 
+/**
+ * Load a JSONL pattern file from disk. A single malformed line must never
+ * take down the whole store — it's skipped with a warning, every
+ * well-formed pattern around it is kept.
+ */
+function loadPatternsFromFile(path: string): StoredPattern[] {
+  if (!existsSync(path)) return [];
+  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
+  const patterns: StoredPattern[] = [];
+  lines.forEach((line, i) => {
+    try {
+      patterns.push(JSON.parse(line) as StoredPattern);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[aegis] PatternStore: skipping corrupt line ${i + 1} in ${path}: ${reason}\n`);
+    }
+  });
+  return patterns;
+}
+
+/** Best learned pattern whose fingerprint Jaccard-matches `fp` (§13.4-equivalent for learned patterns). */
+function bestLearnedMatch(fp: string[], patterns: Pattern[]): { pattern: Pattern; similarity: number } | null {
+  let best: { pattern: Pattern; similarity: number } | null = null;
+  for (const pattern of patterns) {
+    const similarity = jaccardSimilarity(fp, pattern.fingerprint);
+    if (similarity >= SIMILARITY_THRESHOLD && (!best || similarity > best.similarity)) {
+      best = { pattern, similarity };
+    }
+  }
+  return best;
+}
+
+/** Best SplitPattern whose goalFingerprint Jaccard-matches `keywords`. */
+function bestSplitMatch(keywords: string[], patterns: SplitPattern[]): SplitPattern | null {
+  let best: SplitPattern | null = null;
+  let bestSimilarity = 0;
+  for (const pattern of patterns) {
+    const similarity = jaccardSimilarity(keywords, pattern.goalFingerprint);
+    if (similarity >= SIMILARITY_THRESHOLD && similarity > bestSimilarity) {
+      best = pattern;
+      bestSimilarity = similarity;
+    }
+  }
+  return best;
+}
+
 // ─── Pattern Store ────────────────────────────────────────────────────────────
 
 export class PatternStore {
   private readonly path: string;
+  private readonly sharedPath: string | undefined;
   private patterns: StoredPattern[] = [];
+  private sharedPatterns: StoredPattern[] = [];
 
-  constructor(storePath = ".aegis/patterns.jsonl") {
+  /**
+   * `sharedPath` is the optional global tier (design D3/§8): a project-local
+   * store always writes only to `storePath`; lookups consult `storePath`
+   * first and fall back to `sharedPath` only when the project has no match of
+   * its own. Omitting `sharedPath` reproduces pre-v4.0 single-tier behavior.
+   */
+  constructor(storePath = ".aegis/patterns.jsonl", sharedPath?: string) {
     this.path = storePath;
-    this.load();
+    this.sharedPath = sharedPath;
+    this.patterns = loadPatternsFromFile(this.path);
+    this.sharedPatterns = sharedPath ? loadPatternsFromFile(sharedPath) : [];
   }
 
   /** Record a successful execution as a pattern. */
@@ -221,17 +278,45 @@ export class PatternStore {
     return true;
   }
 
-  /** Best learned pattern whose fingerprint matches the goal (Jaccard ≥ threshold). */
+  /**
+   * Best learned pattern whose fingerprint matches the goal (Jaccard ≥
+   * threshold). Project-local patterns are checked first; the shared tier
+   * (design D3) is consulted only when the project has no match of its own —
+   * a project's own learning always wins over a shared, less-specific hit.
+   */
   findLearnedPattern(goal: string): { pattern: Pattern; similarity: number } | null {
     const fp = fingerprintTask(goal);
-    let best: { pattern: Pattern; similarity: number } | null = null;
-    for (const pattern of this.getLearnedPatterns()) {
-      const similarity = jaccardSimilarity(fp, pattern.fingerprint);
-      if (similarity >= SIMILARITY_THRESHOLD && (!best || similarity > best.similarity)) {
-        best = { pattern, similarity };
-      }
+    const local = bestLearnedMatch(fp, this.getLearnedPatterns());
+    if (local) return local;
+    if (!this.sharedPath) return null;
+    return bestLearnedMatch(fp, this.getSharedLearnedPatterns());
+  }
+
+  /** Learned patterns available in the global shared store (empty when no `sharedPath`). */
+  getSharedLearnedPatterns(): Pattern[] {
+    return this.sharedPatterns.filter((p): p is Pattern => p.type === "learned_pattern");
+  }
+
+  /**
+   * Promote a project-local pattern into the global shared store (design §8) —
+   * deliberate, per-pattern opt-in; patterns never bleed across projects
+   * automatically. Re-uses `save()`/`saveSplitPattern()` for their Jaccard-dedup
+   * semantics; success/failure patterns have no learned-pattern dedup concept
+   * and are appended to the shared store as-is.
+   */
+  sharePattern(patternId: string, ctx: ProjectContext): void {
+    const pattern = this.patterns.find((p) => p.id === patternId);
+    if (!pattern) {
+      throw new Error(`Aegis: PatternStore: no pattern with id "${patternId}" in this project's store.`);
     }
-    return best;
+    const sharedStore = new PatternStore(ctx.sharedPatternsPath);
+    if (pattern.type === "learned_pattern") {
+      sharedStore.save(pattern);
+    } else if (pattern.type === "split_pattern") {
+      sharedStore.saveSplitPattern(pattern);
+    } else {
+      sharedStore.append(pattern);
+    }
   }
 
   /** Record a failure pattern (merges with existing same-fingerprint failures). */
@@ -359,18 +444,16 @@ export class PatternStore {
     this.append(pattern);
   }
 
-  /** Best SplitPattern whose goalFingerprint Jaccard-matches `keywords` (§13.4). */
+  /**
+   * Best SplitPattern whose goalFingerprint Jaccard-matches `keywords` (§13.4).
+   * Project-local split patterns are checked first; the shared tier is
+   * consulted only when the project has no match of its own.
+   */
   findSplitPattern(keywords: string[]): SplitPattern | null {
-    let best: SplitPattern | null = null;
-    let bestSimilarity = 0;
-    for (const pattern of this.listSplitPatterns()) {
-      const similarity = jaccardSimilarity(keywords, pattern.goalFingerprint);
-      if (similarity >= SIMILARITY_THRESHOLD && similarity > bestSimilarity) {
-        best = pattern;
-        bestSimilarity = similarity;
-      }
-    }
-    return best;
+    const local = bestSplitMatch(keywords, this.listSplitPatterns());
+    if (local) return local;
+    if (!this.sharedPath) return null;
+    return bestSplitMatch(keywords, this.getSharedSplitPatterns());
   }
 
   /** All stored split patterns. */
@@ -378,9 +461,15 @@ export class PatternStore {
     return this.patterns.filter((p): p is SplitPattern => p.type === "split_pattern");
   }
 
+  /** Split patterns available in the global shared store (empty when no `sharedPath`). */
+  getSharedSplitPatterns(): SplitPattern[] {
+    return this.sharedPatterns.filter((p): p is SplitPattern => p.type === "split_pattern");
+  }
+
   // ── Private ────────────────────────────────────────────────────────────────
 
-  private append(pattern: StoredPattern): void {
+  /** Append a pattern to this store's file. Public so `sharePattern` can append into a sibling store. */
+  append(pattern: StoredPattern): void {
     this.patterns.push(pattern);
     const dir = dirname(this.path);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -390,21 +479,5 @@ export class PatternStore {
   private persist(): void {
     if (!existsSync(dirname(this.path))) mkdirSync(dirname(this.path), { recursive: true });
     writeFileSync(this.path, this.patterns.map(p => JSON.stringify(p)).join("\n") + "\n", "utf8");
-  }
-
-  private load(): void {
-    if (!existsSync(this.path)) return;
-    const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
-    // A single malformed line must never take down the whole store — skip it
-    // with a warning and keep every well-formed pattern around it.
-    this.patterns = [];
-    lines.forEach((line, i) => {
-      try {
-        this.patterns.push(JSON.parse(line) as StoredPattern);
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        process.stderr.write(`[aegis] PatternStore: skipping corrupt line ${i + 1}: ${reason}\n`);
-      }
-    });
   }
 }

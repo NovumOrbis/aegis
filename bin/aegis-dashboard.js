@@ -2,26 +2,39 @@
 /**
  * Aegis Dashboard Server
  *
- * HTTP server that tails the audit log, reduces events into DashboardState,
- * and serves a real-time dashboard via SSE + a static HTML page.
+ * HTTP server that tails an audit log and serves a real-time dashboard via
+ * SSE + a static HTML page. Two modes:
+ *
+ *   --exec <execution_id>   DETAIL mode (v3.1) — one execution, full detail.
+ *   --canvas                CANVAS mode (v4.1) — every execution in the
+ *                            project's audit log, as a wall of summary cards,
+ *                            with a zoom-in to the same detail view per id.
  *
  * Usage:
  *   node bin/aegis-dashboard.js --exec <execution_id>
+ *   node bin/aegis-dashboard.js --canvas
  *
- * Endpoints:
- *   GET  /          → dashboard.html
- *   GET  /events    → Server-Sent Events stream
- *   GET  /state     → current DashboardState as JSON
- *   POST /approve   → write approval file (O_EXCL atomic)
- *   GET  /healthz   → health check
+ * Endpoints (both modes):
+ *   GET  /            → dashboard.html (single SPA, hash-routed)
+ *   POST /approve     → write approval file (O_EXCL atomic)
+ *   GET  /healthz     → health check
+ *
+ * Endpoints (detail mode only):
+ *   GET  /state       → current DashboardState as JSON
+ *   GET  /events      → SSE stream (v3.1 SseMessage protocol)
+ *
+ * Endpoints (canvas mode only):
+ *   GET  /api/canvas         → CanvasState JSON (all executions + aggregates)
+ *   GET  /api/execution/:id  → DashboardState JSON for one execution
+ *   GET  /events             → canvas SSE channel (CanvasSseMessage protocol)
+ *   GET  /events?exec=:id    → detail SSE channel, scoped to one execution
+ *                               (same v3.1 SseMessage protocol as detail mode)
  */
 
 import http from "http";
 import fs from "fs";
 import { fileURLToPath } from "url";
 import path from "path";
-import crypto from "crypto";
-import os from "os";
 import { exec } from "child_process";
 
 // ─── ESM __dirname equivalent ────────────────────────────────────────────────
@@ -39,29 +52,39 @@ const AUDIT_LOG_PATH = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
 const APPROVALS_DIR = process.env.AEGIS_APPROVALS_DIR ?? ".aegis/approvals";
 const PLAN_PATH = ".aegis/current-plan.yml";
 const URL_FILE_PATH = ".aegis/dashboard.url";
+// Display-only (v4.0): the resolved project's name, forwarded by `aegis dashboard`
+// alongside the project-scoped AEGIS_AUDIT_LOG/AEGIS_APPROVALS_DIR above — this
+// constant never drives path resolution itself, so a legacy flat .aegis/ run
+// (where there is no "project" at all) is unaffected.
+const PROJECT_NAME = process.env.AEGIS_PROJECT_NAME ?? "default";
 
 // ─── CLI argument parsing ─────────────────────────────────────────────────────
 const rawArgs = process.argv.slice(2);
 const noOpen = rawArgs.includes("--no-open");
 const args = rawArgs.filter((a) => a !== "--no-open");
+const canvasMode = args.includes("--canvas");
 const execIdx = args.indexOf("--exec");
-const executionId = execIdx >= 0 ? args[execIdx + 1] : args[0];
+const executionId = execIdx >= 0 ? args[execIdx + 1] : canvasMode ? undefined : args[0];
 
-if (!executionId) {
-  process.stderr.write("usage: aegis-dashboard.js --exec <execution_id> [--no-open]\n");
+if (!canvasMode && !executionId) {
+  process.stderr.write(
+    "usage: aegis-dashboard.js --exec <execution_id> [--no-open]\n" +
+      "       aegis-dashboard.js --canvas [--no-open]\n"
+  );
   process.exit(1);
 }
 
 // ─── Engine loader ────────────────────────────────────────────────────────────
 async function loadEngine() {
   try {
-    const [dashState, auditLogMod, qualityMod, decomposerMod] = await Promise.all([
+    const [dashState, auditLogMod, qualityMod, decomposerMod, canvasMod] = await Promise.all([
       import("../dist/dashboard-state.js"),
       import("../dist/audit-log.js"),
       import("../dist/quality-scorer.js"),
       import("../dist/decomposer.js"),
+      import("../dist/canvas-state.js"),
     ]);
-    return { ...dashState, ...auditLogMod, ...qualityMod, ...decomposerMod };
+    return { ...dashState, ...auditLogMod, ...qualityMod, ...decomposerMod, ...canvasMod };
   } catch (err) {
     process.stderr.write(
       `aegis-dashboard: engine not built — run \`npm run build\` first.\n${err?.message ?? err}\n`
@@ -97,8 +120,10 @@ function writeApproval(approvalsDir, execId, decision, source) {
 
 // ─── LogTailer ───────────────────────────────────────────────────────────────
 /**
- * Incrementally tails a JSONL file, emitting parsed event objects for lines
- * that match the target executionId.
+ * Incrementally tails a JSONL file, emitting parsed event objects for new
+ * lines. When `targetExecId` is given, only events for that execution are
+ * emitted (detail mode, v3.1). When omitted, every parsed event is emitted
+ * regardless of execution_id (canvas mode, v4.1) — the caller buckets them.
  */
 class LogTailer {
   constructor(filePath, targetExecId, onEvents) {
@@ -191,12 +216,12 @@ class LogTailer {
       // Advance offset by the complete lines consumed
       this.byteOffset = offset + completeBytes;
 
-      // Parse and filter by executionId
+      // Parse and filter by executionId (when a target is set)
       const parsed = [];
       for (const line of complete) {
         try {
           const obj = JSON.parse(line);
-          if (obj.execution_id === this.targetExecId) {
+          if (!this.targetExecId || obj.execution_id === this.targetExecId) {
             parsed.push(obj);
           }
         } catch {
@@ -213,7 +238,7 @@ class LogTailer {
   }
 }
 
-// ─── Replay-mode detection ────────────────────────────────────────────────────
+// ─── Replay-mode detection (detail mode only) ────────────────────────────────
 /**
  * Scan the audit log once, synchronously, for a terminal event (EXECUTION_COMPLETED
  * or ABORTED) belonging to targetExecId. If found, the dashboard is being started
@@ -286,9 +311,26 @@ function formatSseMessage(msg, id) {
   return frame;
 }
 
-// ─── Main ─────────────────────────────────────────────────────────────────────
-async function main() {
-  const engine = await loadEngine();
+/** Serve bin/dashboard.html, the single SPA hosting both canvas and detail views. */
+function serveHtml(res) {
+  const htmlPath = path.join(__dirname, "dashboard.html");
+  if (!fs.existsSync(htmlPath)) {
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("dashboard.html not found — expected at bin/dashboard.html");
+    return;
+  }
+  try {
+    const html = fs.readFileSync(htmlPath, "utf8");
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(html);
+  } catch (err) {
+    res.writeHead(500, { "Content-Type": "text/plain" });
+    res.end(`Error reading dashboard.html: ${err?.message ?? err}`);
+  }
+}
+
+// ─── DETAIL mode (v3.1, unchanged behaviour) ─────────────────────────────────
+async function runDetailMode(engine) {
   const { buildDashboardState, toSseMessages, AuditLog, scoreExecution, loadPlanFromYaml } = engine;
 
   // ── State ──
@@ -511,20 +553,7 @@ async function main() {
 
     // ── GET / → serve dashboard.html ──
     if (method === "GET" && pathname === "/") {
-      const htmlPath = path.join(__dirname, "dashboard.html");
-      if (!fs.existsSync(htmlPath)) {
-        res.writeHead(404, { "Content-Type": "text/plain" });
-        res.end("dashboard.html not found — expected at bin/dashboard.html");
-        return;
-      }
-      try {
-        const html = fs.readFileSync(htmlPath, "utf8");
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(html);
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "text/plain" });
-        res.end(`Error reading dashboard.html: ${err?.message ?? err}`);
-      }
+      serveHtml(res);
       return;
     }
 
@@ -594,7 +623,7 @@ async function main() {
     // ── GET /healthz → health check ──
     if (method === "GET" && pathname === "/healthz") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, phase: state.phase, clients: clients.size }));
+      res.end(JSON.stringify({ ok: true, mode: "detail", phase: state.phase, clients: clients.size }));
       return;
     }
 
@@ -672,7 +701,7 @@ async function main() {
   // ─── Announce startup ─────────────────────────────────────────────────────
   const url = `http://127.0.0.1:${port}`;
   const displayUrl = `http://localhost:${port}`;
-  const startupInfo = { url, port, executionId };
+  const startupInfo = { url, port, executionId, mode: "detail" };
   process.stdout.write(JSON.stringify(startupInfo) + "\n");
 
   const modeLine = replayMode
@@ -681,6 +710,7 @@ async function main() {
   process.stdout.write(
     [
       `🚀 Aegis Dashboard running at ${displayUrl}`,
+      `   Project: ${PROJECT_NAME}`,
       `   Execution: ${executionId}`,
       `   ${modeLine}`,
       `   Press Ctrl+C to stop`,
@@ -710,7 +740,365 @@ async function main() {
   process.on("SIGTERM", onSignal);
 }
 
+// ─── CANVAS mode (v4.1) ───────────────────────────────────────────────────────
+async function runCanvasMode(engine) {
+  const { buildDashboardState, toSseMessages, buildCanvasState } = engine;
+
+  /** @type {Map<string, object[]>} execution_id → that execution's events, in arrival order. */
+  const executionsMap = new Map();
+  /** @type {Set<string>} execution_ids the canvas has already announced via "execution-added". */
+  const knownExecIds = new Set();
+  /** @type {Map<string, object>} execution_id → last built DashboardState (detail channel diffing). */
+  const detailState = new Map();
+
+  /** @type {Set<http.ServerResponse>} clients on the canvas channel (GET /events, no ?exec=). */
+  const canvasClients = new Set();
+  /** @type {Map<string, Set<http.ServerResponse>>} clients on the detail channel, keyed by execution_id. */
+  const detailClients = new Map();
+
+  let browserIdleTimer = null;
+  let isShuttingDown = false;
+
+  function totalClientCount() {
+    let n = canvasClients.size;
+    for (const set of detailClients.values()) n += set.size;
+    return n;
+  }
+
+  function buildCanvas() {
+    const allEvents = [];
+    for (const evs of executionsMap.values()) allEvents.push(...evs);
+    return buildCanvasState(allEvents, PROJECT_NAME);
+  }
+
+  function broadcastCanvas(msg) {
+    if (canvasClients.size === 0) return;
+    const frame = formatSseMessage(msg, undefined);
+    for (const client of canvasClients) {
+      try {
+        client.write(frame);
+      } catch {
+        canvasClients.delete(client);
+      }
+    }
+  }
+
+  function broadcastDetail(execId, messages, seq) {
+    const set = detailClients.get(execId);
+    if (!set || set.size === 0) return;
+    for (const msg of messages) {
+      const frame = formatSseMessage(msg, seq);
+      for (const client of set) {
+        try {
+          client.write(frame);
+        } catch {
+          set.delete(client);
+        }
+      }
+    }
+  }
+
+  function checkBrowserIdle() {
+    if (totalClientCount() === 0) {
+      if (!browserIdleTimer) {
+        browserIdleTimer = setTimeout(() => {
+          process.stderr.write("[aegis-dashboard] No browser clients; shutting down after idle grace.\n");
+          shutdown("signal");
+        }, BROWSER_IDLE_GRACE_MS);
+      }
+    } else if (browserIdleTimer) {
+      clearTimeout(browserIdleTimer);
+      browserIdleTimer = null;
+    }
+  }
+
+  function shutdown(reason) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+
+    for (const client of canvasClients) {
+      try { client.end(); } catch { /* ignore */ }
+    }
+    canvasClients.clear();
+    for (const set of detailClients.values()) {
+      for (const client of set) {
+        try { client.end(); } catch { /* ignore */ }
+      }
+      set.clear();
+    }
+
+    if (browserIdleTimer) { clearTimeout(browserIdleTimer); browserIdleTimer = null; }
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+
+    tailer.stop();
+    server.close(() => process.exit(0));
+    void reason;
+  }
+
+  // ── Process incoming event batches from the (unfiltered) LogTailer ──
+  function onNewEvents(newEvents) {
+    for (const event of newEvents) {
+      const execId = event.execution_id;
+      if (!execId) continue;
+
+      const isNewExecution = !knownExecIds.has(execId);
+      knownExecIds.add(execId);
+
+      const group = executionsMap.get(execId);
+      if (group) {
+        group.push(event);
+      } else {
+        executionsMap.set(execId, [event]);
+      }
+
+      // ── Detail channel: scoped DashboardState diffing for this execId ──
+      if (detailClients.has(execId)) {
+        const prevDetail = detailState.get(execId) ?? buildDashboardState([], { executionId: execId });
+        const nextDetail = buildDashboardState(executionsMap.get(execId), { executionId: execId });
+        detailState.set(execId, nextDetail);
+        const msgs = toSseMessages(event, prevDetail, nextDetail);
+        broadcastDetail(execId, msgs, event.seq);
+      } else {
+        // Keep detailState fresh even with no subscribers yet, so the first
+        // subscriber's snapshot is immediately consistent.
+        detailState.set(execId, buildDashboardState(executionsMap.get(execId), { executionId: execId }));
+      }
+
+      // ── Canvas channel: rebuild and announce the affected card ──
+      const canvas = buildCanvas();
+      const summary = canvas.executions.find((e) => e.executionId === execId);
+      if (summary) {
+        broadcastCanvas({
+          type: isNewExecution ? "execution-added" : "execution-updated",
+          summary,
+        });
+      }
+      broadcastCanvas({
+        type: "aggregates",
+        state: {
+          totalTokens: canvas.totalTokens,
+          totalCost: canvas.totalCost,
+          avgQuality: canvas.avgQuality,
+          bestQuality: canvas.executions.reduce((m, e) => Math.max(m, e.qualityScore), 0),
+          patternsLearned: canvas.patternsLearned,
+          activeExecutionId: canvas.activeExecutionId,
+        },
+      });
+    }
+    checkBrowserIdle();
+  }
+
+  const tailer = new LogTailer(AUDIT_LOG_PATH, undefined, onNewEvents);
+  tailer.start();
+
+  const heartbeatTimer = setInterval(() => {
+    for (const client of canvasClients) {
+      try { client.write(": keepalive\n\n"); } catch { canvasClients.delete(client); }
+    }
+    for (const set of detailClients.values()) {
+      for (const client of set) {
+        try { client.write(": keepalive\n\n"); } catch { set.delete(client); }
+      }
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+
+  // ─── HTTP request handler ─────────────────────────────────────────────────
+  const server = http.createServer((req, res) => {
+    const parsedUrl = new URL(req.url, `http://127.0.0.1`);
+    const pathname = parsedUrl.pathname;
+    const method = req.method?.toUpperCase() ?? "GET";
+
+    // ── GET / → serve dashboard.html ──
+    if (method === "GET" && pathname === "/") {
+      serveHtml(res);
+      return;
+    }
+
+    // ── GET /api/canvas → CanvasState JSON ──
+    if (method === "GET" && pathname === "/api/canvas") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(buildCanvas(), null, 2));
+      return;
+    }
+
+    // ── GET /api/execution/:id → DashboardState JSON for one execution ──
+    if (method === "GET" && pathname.startsWith("/api/execution/")) {
+      const id = decodeURIComponent(pathname.slice("/api/execution/".length));
+      const group = executionsMap.get(id);
+      if (!group) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "execution_not_found", executionId: id }));
+        return;
+      }
+      const ds = buildDashboardState(group, { executionId: id });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(ds, null, 2));
+      return;
+    }
+
+    // ── GET /events[?exec=<id>] → canvas or detail SSE channel ──
+    if (method === "GET" && pathname === "/events") {
+      const execParam = parsedUrl.searchParams.get("exec");
+
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      res.flushHeaders?.();
+
+      if (execParam) {
+        // Detail channel, scoped to one execution.
+        const group = executionsMap.get(execParam) ?? [];
+        const ds = detailState.get(execParam) ?? buildDashboardState(group, { executionId: execParam });
+        res.write(formatSseMessage({ type: "snapshot", state: ds }, undefined));
+        for (const event of group) {
+          res.write(formatSseMessage({ type: "event", event }, event.seq));
+        }
+
+        let set = detailClients.get(execParam);
+        if (!set) {
+          set = new Set();
+          detailClients.set(execParam, set);
+        }
+        set.add(res);
+        checkBrowserIdle();
+
+        req.on("close", () => {
+          set.delete(res);
+          checkBrowserIdle();
+        });
+      } else {
+        // Canvas channel, project-wide.
+        res.write(formatSseMessage({ type: "canvas-snapshot", state: buildCanvas() }, undefined));
+        canvasClients.add(res);
+        checkBrowserIdle();
+
+        req.on("close", () => {
+          canvasClients.delete(res);
+          checkBrowserIdle();
+        });
+      }
+      return;
+    }
+
+    // ── GET /healthz → health check ──
+    if (method === "GET" && pathname === "/healthz") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, mode: "canvas", executions: executionsMap.size, clients: totalClientCount() }));
+      return;
+    }
+
+    // ── POST /approve → write approval for a given executionId ──
+    if (method === "POST" && pathname === "/approve") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        let parsed;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_json" }));
+          return;
+        }
+
+        const { executionId: reqExecId, decision } = parsed;
+
+        if (typeof reqExecId !== "string" || !reqExecId) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "missing_execution_id" }));
+          return;
+        }
+
+        if (decision !== "go" && decision !== "abort") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_decision", allowed: ["go", "abort"] }));
+          return;
+        }
+
+        let result;
+        try {
+          result = writeApproval(APPROVALS_DIR, reqExecId, decision, "dashboard");
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "write_failed", message: err?.message ?? String(err) }));
+          return;
+        }
+
+        if (result.accepted) {
+          broadcastDetail(reqExecId, [{ type: "approval", approval: result.record }], undefined);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ accepted: true, decision: result.record.decision, source: result.record.source }));
+        } else {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "already_decided", existing: result.record }));
+        }
+      });
+      return;
+    }
+
+    // ── 404 fallthrough ──
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("Not found");
+  });
+
+  // ─── Start listening ──────────────────────────────────────────────────────
+  let port;
+  try {
+    port = await startServer(server, DEFAULT_PORT);
+  } catch (err) {
+    process.stderr.write(`aegis-dashboard: could not bind to any port in range ${DEFAULT_PORT}–${DEFAULT_PORT + MAX_PORT_ATTEMPTS - 1}: ${err?.message ?? err}\n`);
+    process.exit(1);
+  }
+
+  // ─── Announce startup ─────────────────────────────────────────────────────
+  const url = `http://127.0.0.1:${port}`;
+  const displayUrl = `http://localhost:${port}`;
+  const startupInfo = { url, port, project: PROJECT_NAME, mode: "canvas" };
+  process.stdout.write(JSON.stringify(startupInfo) + "\n");
+
+  process.stdout.write(
+    [
+      `🚀 Aegis Dashboard running at ${displayUrl}`,
+      `   Project: ${PROJECT_NAME}`,
+      `   Mode: canvas (${executionsMap.size} execution${executionsMap.size === 1 ? "" : "s"})`,
+      `   Press Ctrl+C to stop`,
+      "",
+    ].join("\n")
+  );
+
+  if (!noOpen) {
+    openBrowser(displayUrl);
+  }
+
+  try {
+    const aegisDir = path.dirname(URL_FILE_PATH);
+    fs.mkdirSync(aegisDir, { recursive: true });
+    fs.writeFileSync(URL_FILE_PATH, JSON.stringify(startupInfo) + "\n", "utf8");
+  } catch (err) {
+    process.stderr.write(`[aegis-dashboard] Could not write URL file: ${err?.message ?? err}\n`);
+  }
+
+  function onSignal() {
+    process.stderr.write("\n[aegis-dashboard] Received shutdown signal.\n");
+    shutdown("signal");
+  }
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+}
+
 // ─── Bootstrap ────────────────────────────────────────────────────────────────
+async function main() {
+  const engine = await loadEngine();
+  if (canvasMode) {
+    await runCanvasMode(engine);
+  } else {
+    await runDetailMode(engine);
+  }
+}
+
 main().catch((err) => {
   process.stderr.write(`aegis-dashboard: fatal error: ${err?.message ?? err}\n${err?.stack ?? ""}\n`);
   process.exit(1);
