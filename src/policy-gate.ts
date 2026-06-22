@@ -18,6 +18,8 @@ import { dirname } from "path";
 import type { DAGPlan, DAGNode, RiskLevel } from "./decomposer.js";
 import type { PatternStore } from "./pattern-store.js";
 import { resolveHmacSecret } from "./audit-log.js";
+import { resolveNodeModel, type ModelStrategy } from "./model-tiering.js";
+import { resolveHarnessWithFallback } from "./harness-registry.js";
 
 // ─── Shared types ────────────────────────────────────────────────────────────
 
@@ -55,6 +57,21 @@ export interface PolicyConfig {
    * default). When unset, L4 nodes default to "claude" (most-trusted harness).
    */
   harness?: string;
+  // ── v4.2 intelligent model & harness selection (design §D.5) ──
+  /**
+   * How models are chosen. "intelligent" (default) respects the Plan Agent's
+   * per-node model_hint; "fixed" uses modelOverrides only; "cost-optimized" /
+   * "quality-first" bias the node-type fallback. Always floored by risk.
+   */
+  modelStrategy?: ModelStrategy;
+  /** Per-node-type model pin (nodeType → tier), still floored by risk. */
+  modelOverrides?: Record<string, string>;
+  /** Domain/default → harness preference map (a "default" key applies globally). */
+  harnessPreferences?: Record<string, string>;
+  /** Hard allow-list of models; a resolved model outside it is clamped to the nearest allowed. */
+  allowedModels?: string[];
+  /** Hard allow-list of harnesses; a resolved harness outside it falls back to "claude". Default ["claude"]. */
+  allowedHarnesses?: string[];
 }
 
 export const POLICY_DEFAULTS = {
@@ -69,7 +86,8 @@ export type PolicyProvenance =
   | "risk_baseline"
   | "policy_file"
   | "failure_history"
-  | "node_type";
+  | "node_type"
+  | "plan_hint";
 
 export interface NodePolicy {
   nodeId: string;
@@ -370,6 +388,63 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
     }
   }
 
+  // ── v4.2 intelligent selection fields (design §D.5) ──
+
+  if ("modelStrategy" in raw) {
+    const v = raw.modelStrategy;
+    if (v === "intelligent" || v === "cost-optimized" || v === "quality-first" || v === "fixed") {
+      config.modelStrategy = v;
+    } else {
+      warnInvalid(`modelStrategy must be "intelligent" | "cost-optimized" | "quality-first" | "fixed" (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("modelOverrides" in raw) {
+    const v = raw.modelOverrides;
+    if (isPlainObject(v)) {
+      const map: Record<string, string> = {};
+      for (const [k, mv] of Object.entries(v)) {
+        if (mv === "haiku" || mv === "sonnet" || mv === "opus") map[k] = mv;
+        else warnInvalid(`modelOverrides.${k} must be "haiku" | "sonnet" | "opus" (got ${JSON.stringify(mv)})`);
+      }
+      if (Object.keys(map).length > 0) config.modelOverrides = map;
+    } else {
+      warnInvalid(`modelOverrides must be an object (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("harnessPreferences" in raw) {
+    const v = raw.harnessPreferences;
+    if (isPlainObject(v)) {
+      const map: Record<string, string> = {};
+      for (const [k, hv] of Object.entries(v)) {
+        if (typeof hv === "string" && HARNESS_RE.test(hv)) map[k] = hv;
+        else warnInvalid(`harnessPreferences.${k} must match /^[a-zA-Z0-9_-]{1,32}$/ (got ${JSON.stringify(hv)})`);
+      }
+      if (Object.keys(map).length > 0) config.harnessPreferences = map;
+    } else {
+      warnInvalid(`harnessPreferences must be an object (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("allowedModels" in raw) {
+    const v = raw.allowedModels;
+    if (Array.isArray(v) && v.every((x) => x === "haiku" || x === "sonnet" || x === "opus")) {
+      config.allowedModels = v as string[];
+    } else {
+      warnInvalid(`allowedModels must be an array of "haiku" | "sonnet" | "opus" (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("allowedHarnesses" in raw) {
+    const v = raw.allowedHarnesses;
+    if (Array.isArray(v) && v.every((x) => typeof x === "string" && HARNESS_RE.test(x))) {
+      config.allowedHarnesses = v as string[];
+    } else {
+      warnInvalid(`allowedHarnesses must be an array of harness ids (got ${JSON.stringify(v)})`);
+    }
+  }
+
   // Unknown keys are silently ignored (forward compat) — only recognized keys
   // above are ever copied from `raw` into `config`.
   return config;
@@ -512,10 +587,57 @@ function evaluateNode(
     }
   }
 
-  // Harness selection (§15.7): an explicit policy override wins for any risk;
-  // otherwise L4 nodes default to the most-trusted "claude" harness, and lower
-  // risks leave it unset (resolved downstream via spec.harness / defaultHarness).
+  // v4.2 intelligent model selection (design §D.4). Engaged only when the
+  // operator opted in (a selection config field) or the Plan Agent supplied a
+  // per-node model_hint — otherwise the legacy tier above is preserved exactly,
+  // so pre-v4.2 plans and tests are unaffected. When engaged, resolveNodeModel
+  // runs the full precedence (user/policy → floor → hint → node-type → default)
+  // and the risk floor still raises (never lowers) the result.
+  const selectionEngaged =
+    config.modelStrategy !== undefined ||
+    config.modelOverrides !== undefined ||
+    config.allowedModels !== undefined ||
+    node.model_hint !== undefined;
+  if (selectionEngaged) {
+    const res = resolveNodeModel({
+      nodeType: node.type,
+      riskLevel: node.risk_level,
+      policyOverride: config.modelOverrides?.[node.type],
+      planHint: node.model_hint,
+      strategy: config.modelStrategy ?? "intelligent",
+      l4Floor: l4ModelFloor,
+      allowedModels: config.allowedModels,
+    });
+    modelTier = res.model as ModelTier;
+    // A soft node-type/default fallback stays advisory (model left unset, like
+    // today); any firmer choice — hint, policy override, floor, or an L4 node —
+    // becomes a hard `model` so it actually drives execution.
+    model =
+      res.source === "node_type" || res.source === "default"
+        ? (node.risk_level === "L4" ? (res.model as ModelTier) : undefined)
+        : (res.model as ModelTier);
+    provenance.modelTier = modelSourceToProvenance(res.source);
+  }
+
+  // Harness selection (§15.7 + v4.2 §D.3): an explicit policy override wins for
+  // any risk; otherwise a per-node harness_hint (or harnessPreferences) resolves
+  // through the registry with a claude fallback; L4 nodes default to the
+  // most-trusted "claude" harness when nothing else is set.
   let harness: string | undefined = config.harness;
+  if (harness === undefined) {
+    const omnigentActive =
+      typeof process.env.OMNIGENT_SERVER_URL === "string" && process.env.OMNIGENT_SERVER_URL.length > 0;
+    const hint =
+      node.harness_hint ?? config.harnessPreferences?.[node.type] ?? config.harnessPreferences?.["default"];
+    if (hint !== undefined) {
+      harness = resolveHarnessWithFallback(hint, omnigentActive).harness;
+    }
+    // Clamp a hint-derived harness to an explicit allow-list (never clamps the
+    // operator's deliberate config.harness override above).
+    if (harness !== undefined && config.allowedHarnesses && !config.allowedHarnesses.includes(harness)) {
+      harness = config.allowedHarnesses.includes("claude") ? "claude" : config.allowedHarnesses[0];
+    }
+  }
   if (harness === undefined && node.risk_level === "L4") harness = "claude";
 
   return {
@@ -535,6 +657,19 @@ function evaluateNode(
 }
 
 // ─── Model tier floor (F02) ──────────────────────────────────────────────────
+
+/** Map a model-tiering resolution source onto a PolicyGate provenance tag (§D.4). */
+function modelSourceToProvenance(
+  source: "user" | "policy" | "plan_hint" | "node_type" | "default"
+): PolicyProvenance {
+  switch (source) {
+    case "plan_hint": return "plan_hint";
+    case "user":
+    case "policy": return "policy_file";
+    case "node_type": return "node_type";
+    case "default": return "risk_baseline";
+  }
+}
 
 const MODEL_TIER_RANK: Record<ModelTier, number> = { haiku: 0, sonnet: 1, opus: 2 };
 

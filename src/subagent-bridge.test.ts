@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, rmSync, readFileSync } from "fs";
-import { SubAgentBridge, createBridge, type BridgeOptions, type AgentExecutor } from "./subagent-bridge.js";
+import { SubAgentBridge, createBridge, isExecutorAvailable, type BridgeOptions, type AgentExecutor } from "./subagent-bridge.js";
 
 const EXEC_ID = "exec_test123";
 const OUTPUT_DIR = ".aegis/outputs/exec_test123";
@@ -209,5 +209,22 @@ describe("createBridge", () => {
   it("getOutputPath returns expected path", () => {
     const bridge = createBridge(EXEC_ID, { executor: makeExecutor("output") });
     expect(bridge.getOutputPath("n1")).toMatch(/n1\.txt$/);
+  });
+});
+
+// ─── isExecutorAvailable preflight ──────────────────────────────────────────
+
+describe("isExecutorAvailable", () => {
+  it("returns true for a binary that is certainly on PATH (node)", async () => {
+    expect(await isExecutorAvailable("node")).toBe(true);
+  });
+
+  it("returns false for a binary that does not exist", async () => {
+    expect(await isExecutorAvailable("definitely-not-a-real-binary-xyz")).toBe(false);
+  });
+
+  it("defaults to checking for `claude`", async () => {
+    // Whatever the sandbox's truth is, the call must resolve (never throw).
+    await expect(isExecutorAvailable()).resolves.toBeTypeOf("boolean");
   });
 });

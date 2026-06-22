@@ -27,6 +27,8 @@ export interface ProjectContext {
   checkpointsDir: string;
   outputsDir: string;
   approvalsDir: string;
+  /** Root for per-execution isolated workspaces (worktree-manager). */
+  workspacesDir: string;
   policyPath: string;
   keyfilePath: string;
 }
@@ -109,6 +111,7 @@ export function contextForProject(name: string, aegisRoot: string = getAegisRoot
     checkpointsDir: join(root, "checkpoints"),
     outputsDir: join(root, "outputs"),
     approvalsDir: join(root, "approvals"),
+    workspacesDir: join(root, "workspaces"),
     policyPath: join(root, "policy.json"),
     keyfilePath: join(root, "keyfile"),
   };
@@ -126,6 +129,7 @@ function legacyContext(aegisRoot: string): ProjectContext {
     checkpointsDir: join(aegisRoot, "checkpoints"),
     outputsDir: join(aegisRoot, "outputs"),
     approvalsDir: join(aegisRoot, "approvals"),
+    workspacesDir: join(aegisRoot, "workspaces"),
     policyPath: join(aegisRoot, "policy.json"),
     keyfilePath: join(aegisRoot, "keyfile"),
   };

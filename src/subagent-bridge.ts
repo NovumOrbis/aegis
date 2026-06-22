@@ -229,6 +229,22 @@ const ALL_TOOLS: string[] = Array.from(new Set(Object.values(TOOL_ALLOWLIST).fla
 
 const execFileAsync = promisify(execFile);
 
+const WHICH_CMD = process.platform === "win32" ? "where" : "which";
+
+/**
+ * Preflight check (robustness): does the `claude` binary actually exist on
+ * PATH? execute-node calls this before spawning so a missing CLI fails fast
+ * with an actionable error instead of a deep, opaque ENOENT from execFileAsync.
+ */
+export async function isExecutorAvailable(bin = "claude"): Promise<boolean> {
+  try {
+    await execFileAsync(WHICH_CMD, [bin]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Apply PolicyGate grants to the node's tool allowlist. When `policy` is
  * absent, the full allowlist passes through unchanged (today's behavior).
@@ -245,34 +261,41 @@ function filterTools(allowlist: string[], policy: NodePolicy | undefined): strin
 
 // ─── Default executor (real `claude -p`) ─────────────────────────────────────
 
-async function claudeCliExecutor(
-  prompt: string,
-  allowedTools: string[],
-  model: string
-): Promise<ExecutorResult> {
-  const toolArgs = allowedTools.flatMap(t => ["--allowedTools", t]);
-  const { stdout } = await execFileAsync("claude", [
-    "-p", prompt,
-    "--model", model,
-    ...toolArgs,
-    "--output-format", "json",
-  ], { timeout: 5 * 60 * 1000 });
-  try {
-    const data = JSON.parse(stdout.trim()) as {
-      result?: string;
-      content?: string;
-      usage?: { input_tokens?: number; output_tokens?: number };
-    };
-    return {
-      output: (data.result ?? data.content ?? stdout).trim(),
-      inputTokens: data.usage?.input_tokens,
-      outputTokens: data.usage?.output_tokens,
-    };
-  } catch {
-    // JSON parse failed — treat stdout as plain text output, tokens estimated by caller.
-    return { output: stdout.trim() };
-  }
+/**
+ * Build a `claude -p` executor, optionally bound to a working directory. The
+ * `cwd` seam is what lets execute-node run a file-writing node inside an
+ * isolated workspace (worktree-manager) so the spawned worker writes its files
+ * there instead of polluting Aegis's own source tree. With no options the
+ * behavior is identical to the historical default executor.
+ */
+export function makeClaudeCliExecutor(opts: { cwd?: string } = {}): AgentExecutor {
+  return async (prompt, allowedTools, model): Promise<ExecutorResult> => {
+    const toolArgs = allowedTools.flatMap(t => ["--allowedTools", t]);
+    const { stdout } = await execFileAsync("claude", [
+      "-p", prompt,
+      "--model", model,
+      ...toolArgs,
+      "--output-format", "json",
+    ], { timeout: 5 * 60 * 1000, ...(opts.cwd ? { cwd: opts.cwd } : {}) });
+    try {
+      const data = JSON.parse(stdout.trim()) as {
+        result?: string;
+        content?: string;
+        usage?: { input_tokens?: number; output_tokens?: number };
+      };
+      return {
+        output: (data.result ?? data.content ?? stdout).trim(),
+        inputTokens: data.usage?.input_tokens,
+        outputTokens: data.usage?.output_tokens,
+      };
+    } catch {
+      // JSON parse failed — treat stdout as plain text output, tokens estimated by caller.
+      return { output: stdout.trim() };
+    }
+  };
 }
+
+const claudeCliExecutor: AgentExecutor = makeClaudeCliExecutor();
 
 // ─── Token resolution ────────────────────────────────────────────────────────
 

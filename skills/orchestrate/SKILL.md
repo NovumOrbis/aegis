@@ -206,32 +206,79 @@ risk-capped: L4→1, L3→2), regardless of wave width.
 
 ---
 
-## Step 6 — Execute the DAG (parallel)
+## Step 5.5 — Isolate an external project in a workspace (v4.3)
 
-Use the Scheduler to drive execution. Nodes whose `depends_on` are all
-COMPLETED are "ready" and can run in parallel up to `maxConcurrency`.
+If this execution **writes files for an external project** (it has any
+`implement` or `deliver` nodes and you are **not** modifying Aegis's own source
+tree), create an isolated workspace first so the worker sub-agents don't pollute
+Aegis's tree (which would corrupt the test count and make `npm test` run the
+external project's suite):
 
-**For each wave returned by `aegis schedule`:**
+```bash
+node bin/aegis.js workspace create <exec_id> --project <name>
+# → { "path": "<workspaces>/<exec_id>", "is_git_worktree": true|false }
+```
 
-1. Print: `▶ [n1, n2, n3] Starting parallel batch`
-2. Write a NODE_STARTED event for each node via the CLI (keeps the HMAC chain
-   intact — P4):
+Inside a git repo this is a real `git worktree` on branch `aegis/<exec_id>`;
+otherwise a plain directory. Pass that `path` to every file-writing node in
+Step 6 via `--workspace <path>` — `implement`/`deliver` nodes spawn with their
+cwd set there, while read-only nodes (`research`/`review`/`test`) ignore it and
+run in place. Skip this step (or pass `--in-place`) when the task **targets the
+current directory** or is read-only (audit/review only).
+
+At the end (Step 10) **report the workspace path** to the user as the location
+of the deliverable. Do **not** auto-delete it — the user may want to inspect or
+keep the result. `aegis workspace clean <exec_id> --force` removes it on request.
+
+---
+
+## Step 6 — Execute the DAG (conductor mode)
+
+**You are the CONDUCTOR, not the coder.** Do **not** implement, review, or test a
+node's work yourself in the main loop. Each node runs in its **own spawned
+sub-agent** with the model and harness resolved for it (v4.2 §B/§D) — that is the
+only way a node actually runs on its assigned model and reports **measured**
+tokens. Doing the work inline would use the main session's model and report
+`tokens_used: 0`. Your job is orchestration: call `execute-node`, read the JSON
+result, run audits, handle failures, advance waves.
+
+Use the Scheduler waves from `aegis schedule`. Nodes whose `depends_on` are all
+COMPLETED are "ready" and run up to `maxConcurrency` (from Step 3.5's
+`PolicyDecision`).
+
+**For each wave (in dependency order):**
+
+1. Print: `▶ [n1, n2, n3] Starting wave`
+2. For each node in the wave (respecting `maxConcurrency`), run:
    ```bash
-   node bin/aegis.js audit-append '{"event":"NODE_STARTED","execution_id":"<exec_id>","fields":{"node_id":"n1","node_name":"Security scan","node_type":"review","model":"claude-sonnet-4-6"}}'
+   node bin/aegis.js execute-node <node_id> --plan .aegis/current-plan.yml --project <name> --exec <exec_id> [--workspace <path>]
    ```
-3. Spawn sub-agents via the Task tool (one per node), using the model and
-   tools granted in that node's `NodePolicy` from Step 3.5's `PolicyDecision`
-   (`tools_allowed` and `model`) — not a fixed per-type table. A node with
-   `allowShell:false` never gets Bash even if its type is normally allowed to.
-
-4. Collect outputs as each agent completes
-5. For each completed node: run the full audit pipeline (Step 7), then write the
-   NODE_COMPLETED (or NODE_FAILED) and AUDIT_PASS/AUDIT_FAIL events via
-   `node bin/aegis.js audit-append '{...}'`
-6. Mark node COMPLETED or FAILED for the next wave
+   Pass `--workspace <path>` (from Step 5.5) for file-writing nodes so they run
+   inside the isolated workspace; read-only nodes ignore it. This single command:
+   - resolves the node's **model** (`resolveNodeModel`: user → policy floor →
+     plan `model_hint` → node-type default → bridge default) and **harness**
+     (registry, with a claude fallback when Omnigent is inactive),
+   - reads the node's **dependency outputs** (`outputs/<dep_id>.txt`) to build a
+     self-contained cold-start prompt,
+   - **spawns a real sub-agent** (`claude -p --model <resolved> --output-format json`),
+   - captures **measured** `input_tokens` / `output_tokens`, computes `cost_usd`,
+   - writes `NODE_STARTED` + `NODE_COMPLETED` (with model, harness, rationale,
+     tokens, cost) to the HMAC-chained audit log, and saves the output to
+     `outputs/<node_id>.txt`.
+   - For a node with an `executionPlan` (parallel-split / pipeline / debate) it
+     fans out internally via `executePlan`; otherwise it runs a single agent.
+3. Read each command's **JSON result** to get `{ status, model, harness,
+   input_tokens, output_tokens, cost_usd, output_path }`. Do **not** hand-write
+   `NODE_STARTED` / `NODE_COMPLETED` — `execute-node` already wrote them.
+4. **After the wave:** run the three-layer audit pipeline (Step 7) on the
+   completed nodes' saved outputs, writing the `AUDIT_PASS` / `AUDIT_FAIL` events.
+5. Mark each node COMPLETED or FAILED for the next wave.
 
 After any failure: propagate BLOCKED state to all downstream dependents.
 On stall (> 10 min): ask user to retry / skip / abort.
+
+> **Do not** spawn nodes via the Task tool or do their work inline. Every node
+> goes through `execute-node` so its model assignment and token cost are real.
 
 ---
 
@@ -276,18 +323,51 @@ After all nodes in a batch complete, verify:
 
 ---
 
-## Step 8 — Track cost (estimated)
+## Step 8 — Track cost (measured)
 
-Token counts are **estimated**, not measured — the sub-agent bridge does not yet
-capture real usage (OBS-1). After execution, get the per-node summary:
+Under conductor mode (Step 6) every node runs via `execute-node`, which captures
+**measured** `input_tokens` / `output_tokens` from `claude -p --output-format
+json` and writes a per-node `cost_usd` computed from the model that actually ran.
+Token counts are estimated **only** as a rare fallback (an executor that returned
+no usage), flagged `tokens_estimated: true`.
+
+Once all nodes have completed and Step 7's audits have passed, roll the
+per-node `NODE_COMPLETED` events up into one execution-level `COST_SUMMARY`
+event (v4.2 §C) — do **not** hand-compute totals, this writes the
+HMAC-chained rollup the dashboard and any later `cost-summary` call read from:
 
 ```bash
-node bin/aegis.js cost-summary <exec_id>
+node bin/aegis.js finalize-cost <exec_id> --project <name>
 ```
 
-The result is labeled `"estimated": true`. Present costs to the user as
-estimates, never as billed amounts. Print a warning if any node exceeds 2σ above
-the historical average for its node type (from the pattern store).
+Then display the human-readable breakdown to the user:
+
+```bash
+node bin/aegis.js cost-summary <exec_id> --project <name>
+```
+
+```
+Cost Summary — exec_abc123
+
+Total: 135,174 tokens · $0.4055
+Measured: 100% (0% estimated)
+
+By model:
+  opus     58,008 tokens   $0.29   2 nodes  (72%)
+  sonnet   42,000 tokens   $0.08   3 nodes  (20%)
+  haiku    35,166 tokens   $0.03   2 nodes  ( 8%)
+
+By harness:
+  claude   135,174 tokens  $0.4055  7 nodes (100%)
+
+Most expensive nodes:
+  n6 review-code    opus    32,466 tok   $0.16
+  n1 research       opus    25,542 tok   $0.13
+```
+
+Present any `tokens_estimated` value with a `~` prefix; report measured values as
+real (still planning figures, not a billed invoice). Print a warning if any node
+exceeds 2σ above the historical average for its node type (from the pattern store).
 
 ---
 
@@ -307,6 +387,9 @@ n4    Aggregate report  ✓ PASS    512      Static✓  Judge:88  Consistent✓
 Total: 4,569 tokens  ·  Est. cost: $0.0137  ·  Duration: 7m 27s
 Quality badge: 🥇 Gold (82/100)
 ```
+
+The cost figures above come straight from the `COST_SUMMARY` event written in
+Step 8 — do not recompute them here.
 
 **Learn from the result:**
 - Record success/failure pattern to `.aegis/patterns.jsonl`
@@ -355,6 +438,9 @@ Event types:
 - `NODE_TIMEOUT` — stall timeout reached
 - `NODE_BLOCKED` — upstream failure blocked this node
 - `EXECUTION_COMPLETED` — all nodes done (includes total_tokens, duration_seconds, quality_score)
+- `COST_SUMMARY` — execution-level token/cost rollup written by `finalize-cost` (v4.2 §C; includes total_input_tokens, total_output_tokens, total_cost_usd, by_model, by_harness, estimated_fraction)
+- `WORKSPACE_CREATED` — an isolated worktree/dir was created for an external project (v4.3; includes path, is_git_worktree, base_branch)
+- `WORKSPACE_CLEANED` — that workspace was removed (includes path)
 - `ABORTED` — user or system stopped execution
 
 ---

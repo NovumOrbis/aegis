@@ -14,6 +14,20 @@ import { computeParallelGroups, type NodeReplayState } from "./replay-engine.js"
 export type DashboardPhase = "review" | "executing" | "complete" | "aborted";
 export type CurrentLayer = "static" | "llm_judge" | "consistency" | null;
 
+/**
+ * Where a node's model choice came from. Widens policy-gate's ModelSource with
+ * the v4.2 §D.4 precedence sources that NODE_STARTED now carries (user override,
+ * plan hint, node-type default).
+ */
+export type DashboardModelSource = ModelSource | "user" | "plan_hint" | "node_type";
+
+/** Per-tier cost rollup used by the cost tracker's by-model / by-harness bars. */
+export interface CostBreakdownEntry {
+  tokens: number;
+  cost: number;
+  nodeCount: number;
+}
+
 export interface LayerResult {
   layer: "static" | "llm_judge" | "consistency";
   passed: boolean;
@@ -41,7 +55,7 @@ export interface DashboardNodeState {
   error: string | null;
   model: string;
   modelTier: ModelTier;
-  modelSource: ModelSource;
+  modelSource: DashboardModelSource;
   toolsAllowed: string[];
   requireHumanApproval: boolean;
   provenance: NodePolicy["provenance"];
@@ -49,6 +63,12 @@ export interface DashboardNodeState {
   audit: { static?: LayerResult; llm_judge?: LayerResult; consistency?: LayerResult };
   tokensUsed: number;
   tokensEstimated: boolean;
+  // ── v4.2 §D.6 model decision + measured cost ──
+  harness?: string;          // resolved harness (from NODE_STARTED)
+  modelRationale?: string;   // Plan Agent's reasoning (from NODE_STARTED)
+  inputTokens?: number;      // measured input tokens (from NODE_COMPLETED)
+  outputTokens?: number;     // measured output tokens (from NODE_COMPLETED)
+  costUsd?: number;          // per-node USD cost (from NODE_COMPLETED)
 }
 
 export interface CostState {
@@ -57,6 +77,10 @@ export interface CostState {
   estimatedCostUsd: number;
   burnRateTokensPerMin: number;
   firstStartedAt: string | null;
+  // ── v4.2 §C/§D.6 measured breakdown (from COST_SUMMARY, else computed from nodes) ──
+  costByModel?: Record<string, CostBreakdownEntry>;
+  costByHarness?: Record<string, CostBreakdownEntry>;
+  estimatedFraction?: number;
 }
 
 export interface ApprovalRecord {
@@ -178,6 +202,15 @@ function blankNodeState(nodeId: string): DashboardNodeState {
   };
 }
 
+/** Infer a model tier from a concrete model id (e.g. "claude-opus-4-8" → "opus"). */
+function inferTier(model: string): string {
+  const l = (model ?? "").toLowerCase();
+  if (l.includes("opus")) return "opus";
+  if (l.includes("sonnet")) return "sonnet";
+  if (l.includes("haiku")) return "haiku";
+  return "";
+}
+
 /** Compute estimated cost in USD from token counts and tiers used across nodes. */
 function computeEstimatedCostUsd(
   nodes: Record<string, DashboardNodeState>,
@@ -205,6 +238,67 @@ function computeEstimatedCostUsd(
   }
 
   return (totalTokens / 1000) * weightedCost;
+}
+
+/**
+ * Total cost in USD. v4.2 prefers the real per-node `costUsd` that execute-node
+ * measured (design §C — "delete the COST_PER_1K heuristic in favour of reading
+ * per-node cost_usd"); it only falls back to the tier heuristic for legacy logs
+ * whose NODE_COMPLETED events carry no `cost_usd`.
+ */
+function computeCostUsd(
+  nodes: Record<string, DashboardNodeState>,
+  totalTokens: number
+): number {
+  let realCost = 0;
+  let sawReal = false;
+  for (const node of Object.values(nodes)) {
+    if (typeof node.costUsd === "number") {
+      realCost += node.costUsd;
+      sawReal = true;
+    }
+  }
+  if (sawReal) return realCost;
+  return computeEstimatedCostUsd(nodes, totalTokens);
+}
+
+/**
+ * Aggregate per-node measured cost into by-model and by-harness rollups plus the
+ * estimated fraction. Mirrors cost-summary.ts but works on dashboard node state
+ * (used when no COST_SUMMARY event is present yet, e.g. mid-execution).
+ */
+function computeCostBreakdown(nodes: Record<string, DashboardNodeState>): {
+  costByModel: Record<string, CostBreakdownEntry>;
+  costByHarness: Record<string, CostBreakdownEntry>;
+  estimatedFraction: number;
+} {
+  const costByModel: Record<string, CostBreakdownEntry> = {};
+  const costByHarness: Record<string, CostBreakdownEntry> = {};
+  let completedCount = 0;
+  let estimatedCount = 0;
+
+  for (const node of Object.values(nodes)) {
+    if (node.tokensUsed <= 0) continue;
+    completedCount += 1;
+    if (node.tokensEstimated) estimatedCount += 1;
+
+    const modelKey = node.model || node.modelTier;
+    const m = costByModel[modelKey] ?? { tokens: 0, cost: 0, nodeCount: 0 };
+    m.tokens += node.tokensUsed;
+    m.cost += node.costUsd ?? 0;
+    m.nodeCount += 1;
+    costByModel[modelKey] = m;
+
+    const harnessKey = node.harness || "unknown";
+    const h = costByHarness[harnessKey] ?? { tokens: 0, cost: 0, nodeCount: 0 };
+    h.tokens += node.tokensUsed;
+    h.cost += node.costUsd ?? 0;
+    h.nodeCount += 1;
+    costByHarness[harnessKey] = h;
+  }
+
+  const estimatedFraction = completedCount > 0 ? estimatedCount / completedCount : 0;
+  return { costByModel, costByHarness, estimatedFraction };
 }
 
 /**
@@ -274,6 +368,36 @@ function numOrUndef(e: Ev, key: string): number | undefined {
   return typeof v === "number" ? v : undefined;
 }
 
+/** Parse a COST_SUMMARY event's by_model / by_harness maps into CostBreakdownEntry rollups. */
+function readBreakdownMap(raw: unknown): Record<string, CostBreakdownEntry> {
+  const out: Record<string, CostBreakdownEntry> = {};
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (val === null || typeof val !== "object") continue;
+    const v = val as Record<string, unknown>;
+    out[key] = {
+      tokens: typeof v["tokens"] === "number" ? v["tokens"] : 0,
+      cost: typeof v["cost"] === "number" ? v["cost"] : 0,
+      nodeCount: typeof v["node_count"] === "number" ? v["node_count"] : 0,
+    };
+  }
+  return out;
+}
+
+function readCostSummary(e: Ev): {
+  costByModel: Record<string, CostBreakdownEntry>;
+  costByHarness: Record<string, CostBreakdownEntry>;
+  estimatedFraction: number;
+  totalCostUsd: number;
+} {
+  return {
+    costByModel: readBreakdownMap(e["by_model"]),
+    costByHarness: readBreakdownMap(e["by_harness"]),
+    estimatedFraction: numOrUndef(e, "estimated_fraction") ?? 0,
+    totalCostUsd: numOrUndef(e, "total_cost_usd") ?? 0,
+  };
+}
+
 // ─── buildDashboardState ──────────────────────────────────────────────────────
 
 export function buildDashboardState(
@@ -336,6 +460,14 @@ export function buildDashboardState(
   let hasCompleted = false;
   let updatedAt = new Date().toISOString();
 
+  // Populated if a COST_SUMMARY event lands (the authoritative final rollup).
+  let costSummary: {
+    costByModel: Record<string, CostBreakdownEntry>;
+    costByHarness: Record<string, CostBreakdownEntry>;
+    estimatedFraction: number;
+    totalCostUsd: number;
+  } | null = null;
+
   // ── Walk events ──
 
   for (const rawEvent of events) {
@@ -378,15 +510,31 @@ export function buildDashboardState(
         const modelVal = str(e, "model");
         if (modelVal) node.model = modelVal;
 
+        // model_tier (v4.2) carries the resolved tier explicitly; fall back to
+        // inferring it from the concrete model id so the badge colors correctly.
+        const tierVal = str(e, "model_tier") || inferTier(modelVal);
+        if (tierVal === "haiku" || tierVal === "sonnet" || tierVal === "opus") {
+          node.modelTier = tierVal;
+        }
+
         const modelSource = str(e, "model_source");
         if (
           modelSource === "policy" ||
           modelSource === "learned" ||
           modelSource === "hint" ||
-          modelSource === "default"
+          modelSource === "default" ||
+          modelSource === "user" ||
+          modelSource === "plan_hint" ||
+          modelSource === "node_type"
         ) {
           node.modelSource = modelSource;
         }
+
+        const harness = str(e, "harness");
+        if (harness) node.harness = harness;
+
+        const rationale = str(e, "model_rationale");
+        if (rationale) node.modelRationale = rationale;
 
         // Also populate name/type from event if not yet set
         const nodeName = str(e, "node_name");
@@ -412,8 +560,28 @@ export function buildDashboardState(
 
         const tokensUsed = num(e, "tokens_used");
         node.tokensUsed = tokensUsed;
+
+        // v4.2: capture measured per-node breakdown + cost from the executor.
+        const inputTokens = numOrUndef(e, "input_tokens");
+        if (inputTokens !== undefined) node.inputTokens = inputTokens;
+        const outputTokens = numOrUndef(e, "output_tokens");
+        if (outputTokens !== undefined) node.outputTokens = outputTokens;
+        const costUsd = numOrUndef(e, "cost_usd");
+        if (costUsd !== undefined) node.costUsd = costUsd;
+        if (typeof e["tokens_estimated"] === "boolean") {
+          node.tokensEstimated = e["tokens_estimated"] as boolean;
+          if (node.tokensEstimated) cost.anyEstimated = true;
+        }
+        // A concrete model on NODE_COMPLETED is authoritative for the tier badge.
+        const completedModel = str(e, "model");
+        if (completedModel) {
+          node.model = completedModel;
+          const t = inferTier(completedModel);
+          if (t === "haiku" || t === "sonnet" || t === "opus") node.modelTier = t;
+        }
+
         cost.totalTokens += tokensUsed;
-        cost.estimatedCostUsd = computeEstimatedCostUsd(nodes, cost.totalTokens);
+        cost.estimatedCostUsd = computeCostUsd(nodes, cost.totalTokens);
         cost.burnRateTokensPerMin = computeBurnRate(cost.totalTokens, cost.firstStartedAt);
         break;
       }
@@ -524,6 +692,11 @@ export function buildDashboardState(
         break;
       }
 
+      case "COST_SUMMARY": {
+        costSummary = readCostSummary(e);
+        break;
+      }
+
       case "EXECUTION_COMPLETED": {
         hasCompleted = true;
         break;
@@ -556,8 +729,23 @@ export function buildDashboardState(
 
   // ── Final cost recalc ──
 
-  cost.estimatedCostUsd = computeEstimatedCostUsd(nodes, cost.totalTokens);
   cost.burnRateTokensPerMin = computeBurnRate(cost.totalTokens, cost.firstStartedAt);
+
+  if (costSummary) {
+    // COST_SUMMARY is the authoritative final rollup (written by finalize-cost).
+    cost.costByModel = costSummary.costByModel;
+    cost.costByHarness = costSummary.costByHarness;
+    cost.estimatedFraction = costSummary.estimatedFraction;
+    if (costSummary.estimatedFraction > 0) cost.anyEstimated = true;
+    cost.estimatedCostUsd = costSummary.totalCostUsd || computeCostUsd(nodes, cost.totalTokens);
+  } else {
+    // Mid-execution (no COST_SUMMARY yet): compute the breakdown from node state.
+    const breakdown = computeCostBreakdown(nodes);
+    cost.costByModel = breakdown.costByModel;
+    cost.costByHarness = breakdown.costByHarness;
+    cost.estimatedFraction = breakdown.estimatedFraction;
+    cost.estimatedCostUsd = computeCostUsd(nodes, cost.totalTokens);
+  }
 
   return {
     executionId,
@@ -615,8 +803,14 @@ export function toSseMessages(
         if (!prevNode || prevNode.model !== nextNode.model) patch.model = nextNode.model;
         if (!prevNode || prevNode.modelTier !== nextNode.modelTier) patch.modelTier = nextNode.modelTier;
         if (!prevNode || prevNode.modelSource !== nextNode.modelSource) patch.modelSource = nextNode.modelSource;
+        if (nextNode.harness !== undefined && (!prevNode || prevNode.harness !== nextNode.harness)) patch.harness = nextNode.harness;
+        if (nextNode.modelRationale !== undefined && (!prevNode || prevNode.modelRationale !== nextNode.modelRationale)) patch.modelRationale = nextNode.modelRationale;
         if (!prevNode || prevNode.currentLayer !== nextNode.currentLayer) patch.currentLayer = nextNode.currentLayer;
         if (!prevNode || prevNode.tokensUsed !== nextNode.tokensUsed) patch.tokensUsed = nextNode.tokensUsed;
+        if (nextNode.inputTokens !== undefined && (!prevNode || prevNode.inputTokens !== nextNode.inputTokens)) patch.inputTokens = nextNode.inputTokens;
+        if (nextNode.outputTokens !== undefined && (!prevNode || prevNode.outputTokens !== nextNode.outputTokens)) patch.outputTokens = nextNode.outputTokens;
+        if (nextNode.costUsd !== undefined && (!prevNode || prevNode.costUsd !== nextNode.costUsd)) patch.costUsd = nextNode.costUsd;
+        if (!prevNode || prevNode.tokensEstimated !== nextNode.tokensEstimated) patch.tokensEstimated = nextNode.tokensEstimated;
 
         // Always include audit if changed
         if (!prevNode || JSON.stringify(prevNode.audit) !== JSON.stringify(nextNode.audit)) {

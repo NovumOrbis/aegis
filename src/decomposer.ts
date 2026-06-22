@@ -7,7 +7,8 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname } from "path";
-import type { NodeExecutionPlan } from "./node-execution-plan.js";
+import type { NodeExecutionPlan, SubTaskSpec, SubAgentRole } from "./node-execution-plan.js";
+import { getHarnessProfile } from "./harness-registry.js";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -36,6 +37,15 @@ export interface DAGNode {
    * Optional and additive — absent on freshly decomposed plans.
    */
   preferredModel?: string;
+  /**
+   * v4.2 intelligent selection (design §D.1). The Plan Agent's per-node
+   * suggestions, all optional/additive: a model tier ("opus"|"sonnet"|"haiku"),
+   * a harness id, and the one-line reasoning that justified them. Resolved
+   * (and possibly raised/overridden) downstream by PolicyGate (§D.4).
+   */
+  model_hint?: string;
+  harness_hint?: string;
+  model_rationale?: string;
   /**
    * Optional intra-node execution plan annotation (v3.2 multi-agent). Absent on
    * legacy plans, which therefore behave exactly as before (strategy "single").
@@ -79,6 +89,18 @@ Respond with ONLY valid JSON, no markdown fences, no explanation:
 
 // ─── Validation ─────────────────────────────────────────────────────────────
 
+const KNOWN_MODEL_HINTS: ReadonlySet<string> = new Set(["opus", "sonnet", "haiku"]);
+
+/** A model_hint is "known" when it names a tier; unknown strings warn but don't fail (§D.1). */
+export function isKnownModelHint(model: string): boolean {
+  return KNOWN_MODEL_HINTS.has(model);
+}
+
+/** A harness_hint is "known" when it is a registered harness id; unknown warns but doesn't fail. */
+export function isKnownHarnessHint(harness: string): boolean {
+  return getHarnessProfile(harness) !== null;
+}
+
 const VALID_NODE_TYPES: ReadonlySet<string> = new Set<NodeType>(["research", "implement", "review", "test", "deliver"]);
 const VALID_RISK_LEVELS: ReadonlySet<string> = new Set<RiskLevel>(["L1", "L2", "L3", "L4"]);
 const VALID_STRATEGIES: ReadonlySet<string> = new Set(["single", "parallel-split", "sequential-pipeline", "debate"]);
@@ -108,6 +130,11 @@ function validateExecutionPlan(nodeId: string, plan: NodeExecutionAnnotation): s
     errors.push(`Node ${nodeId} executionPlan: parallel-split requires a non-empty subTasks array`);
   }
   return errors;
+}
+
+/** Emit a non-fatal validation warning (§D.1 — unknown hints warn, don't fail). */
+function warnHint(reason: string): void {
+  process.stderr.write(`[aegis] decompose: ${reason} — keeping it, but it may not resolve as expected\n`);
 }
 
 export function validateDAG(plan: DAGPlan): ValidationResult {
@@ -146,6 +173,22 @@ export function validateDAG(plan: DAGPlan): ValidationResult {
     // v3.2: validate the optional intra-node execution annotation if present.
     if (node.executionPlan !== undefined) {
       errors.push(...validateExecutionPlan(node.id, node.executionPlan));
+    }
+
+    // v4.2: validate the optional selection hints — WARN only, never fail (§D.1).
+    if (node.model_hint !== undefined && !isKnownModelHint(node.model_hint)) {
+      warnHint(`Node ${node.id} model_hint "${node.model_hint}" is not a known tier (opus|sonnet|haiku)`);
+    }
+    if (node.harness_hint !== undefined && !isKnownHarnessHint(node.harness_hint)) {
+      warnHint(`Node ${node.id} harness_hint "${node.harness_hint}" is not a known harness`);
+    }
+    for (const st of node.executionPlan?.subTasks ?? []) {
+      if (st.model_hint !== undefined && !isKnownModelHint(st.model_hint)) {
+        warnHint(`Node ${node.id} sub-task ${st.subId} model_hint "${st.model_hint}" is not a known tier`);
+      }
+      if (st.harness_hint !== undefined && !isKnownHarnessHint(st.harness_hint)) {
+        warnHint(`Node ${node.id} sub-task ${st.subId} harness_hint "${st.harness_hint}" is not a known harness`);
+      }
     }
   }
 
@@ -208,10 +251,27 @@ export function savePlanToYaml(plan: DAGPlan, path: string): void {
     lines.push(`    depends_on: [${n.depends_on.join(", ")}]`);
     lines.push(`    risk_level: ${n.risk_level}`);
     lines.push(`    estimated_tokens: ${n.estimated_tokens}`);
+    // v4.2: round-trip the optional intelligent-selection hints (design §D.1).
+    if (n.model_hint !== undefined) lines.push(`    model_hint: ${n.model_hint}`);
+    if (n.harness_hint !== undefined) lines.push(`    harness_hint: ${n.harness_hint}`);
+    if (n.model_rationale !== undefined) lines.push(`    model_rationale: ${q(n.model_rationale)}`);
     // v3.2: round-trip the optional intra-node execution annotation.
     if (n.executionPlan?.strategy !== undefined) lines.push(`    strategy: ${n.executionPlan.strategy}`);
     if (n.executionPlan?.rounds !== undefined) lines.push(`    rounds: ${n.executionPlan.rounds}`);
     if (n.executionPlan?.mergeStrategy !== undefined) lines.push(`    merge_strategy: ${n.executionPlan.mergeStrategy}`);
+    if (n.executionPlan?.maxConcurrency !== undefined) lines.push(`    max_concurrency: ${n.executionPlan.maxConcurrency}`);
+    // v4.2: round-trip the sub-task partition, including per-sub-task hints (§D.1).
+    if (n.executionPlan?.subTasks && n.executionPlan.subTasks.length > 0) {
+      lines.push(`    sub_tasks:`);
+      for (const st of n.executionPlan.subTasks) {
+        lines.push(`      - sub_id: ${st.subId}`);
+        lines.push(`        scope: [${st.scope.join(", ")}]`);
+        lines.push(`        role: ${st.role}`);
+        lines.push(`        description: ${q(st.description)}`);
+        if (st.model_hint !== undefined) lines.push(`        model_hint: ${st.model_hint}`);
+        if (st.harness_hint !== undefined) lines.push(`        harness_hint: ${st.harness_hint}`);
+      }
+    }
   }
   writeFileSync(path, lines.join("\n") + "\n", "utf8");
 }
@@ -246,49 +306,97 @@ function parseYaml(content: string): DAGPlan {
   let planRisk: RiskLevel = "L2";
   const nodes: DAGNode[] = [];
   let cur: Partial<DAGNode> | null = null;
+  // v4.2: context for the nested sub_tasks block.
+  let inSubTasks = false;
+  let curSub: SubTaskSpec | null = null;
 
-  const unquote = (s: string) => s.trim().replace(/^"(.*)"$/, "$1").replace(/\\"/g, '"');
+  // Strip a single layer of matching surrounding quotes (single or double),
+  // unescaping any escaped quotes/backslashes inside. Unquoted values pass
+  // through unchanged. Applied to every scalar field so a value like
+  // model_hint: "sonnet" yields sonnet, not "sonnet" (which then fails
+  // PolicyGate's tier match).
+  const unquote = (s: string): string => {
+    const t = s.trim();
+    if (t.length >= 2 && t[0] === '"' && t[t.length - 1] === '"') {
+      return t.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+    }
+    if (t.length >= 2 && t[0] === "'" && t[t.length - 1] === "'") {
+      return t.slice(1, -1).replace(/''/g, "'");
+    }
+    return t;
+  };
+  const parseList = (s: string): string[] => {
+    const t = s.trim();
+    return t === "[]" || t === ""
+      ? []
+      : t.replace(/^\[/, "").replace(/\]$/, "").split(",").map(x => unquote(x.trim())).filter(Boolean);
+  };
+  const ensurePlan = (): NodeExecutionAnnotation => (cur!.executionPlan = cur!.executionPlan ?? {});
 
   for (const raw of lines) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
+    const indent = raw.length - raw.trimStart().length;
 
-    if (!raw.startsWith(" ") && !raw.startsWith("\t")) {
-      if (line.startsWith("goal:")) {
-        goal = unquote(line.slice("goal:".length));
-      } else if (line.startsWith("risk_level:")) {
-        planRisk = line.slice("risk_level:".length).trim() as RiskLevel;
-      }
+    // Top-level keys (goal / risk_level / nodes:).
+    if (indent === 0) {
+      inSubTasks = false; curSub = null;
+      if (line.startsWith("goal:")) goal = unquote(line.slice("goal:".length));
+      else if (line.startsWith("risk_level:")) planRisk = unquote(line.slice("risk_level:".length)) as RiskLevel;
       continue;
     }
 
+    // New node.
     if (line.startsWith("- id:")) {
       if (cur?.id) nodes.push(finishNode(cur));
       cur = { id: line.slice("- id:".length).trim(), depends_on: [] };
-    } else if (cur) {
-      if (line.startsWith("name:")) cur.name = unquote(line.slice("name:".length));
-      else if (line.startsWith("description:")) cur.description = unquote(line.slice("description:".length));
-      else if (line.startsWith("type:")) cur.type = line.slice("type:".length).trim() as NodeType;
-      else if (line.startsWith("depends_on:")) {
-        const raw2 = line.slice("depends_on:".length).trim();
-        cur.depends_on = raw2 === "[]"
-          ? []
-          : raw2.replace(/^\[/, "").replace(/\]$/, "").split(",").map(s => s.trim()).filter(Boolean);
-      } else if (line.startsWith("risk_level:")) {
-        cur.risk_level = line.slice("risk_level:".length).trim() as RiskLevel;
-      } else if (line.startsWith("estimated_tokens:")) {
-        cur.estimated_tokens = parseInt(line.slice("estimated_tokens:".length).trim(), 10);
-      } else if (line.startsWith("strategy:")) {
-        // v3.2 intra-node execution annotation (additive, optional).
-        const v = line.slice("strategy:".length).trim();
-        cur.executionPlan = { ...(cur.executionPlan ?? {}), strategy: v as NodeExecutionPlan["strategy"] };
-      } else if (line.startsWith("rounds:")) {
-        const v = parseInt(line.slice("rounds:".length).trim(), 10);
-        cur.executionPlan = { ...(cur.executionPlan ?? {}), rounds: v };
-      } else if (line.startsWith("merge_strategy:")) {
-        const v = line.slice("merge_strategy:".length).trim();
-        cur.executionPlan = { ...(cur.executionPlan ?? {}), mergeStrategy: v as NodeExecutionPlan["mergeStrategy"] };
-      }
+      inSubTasks = false; curSub = null;
+      continue;
+    }
+    if (!cur) continue;
+
+    // New sub-task inside a sub_tasks block.
+    if (inSubTasks && line.startsWith("- sub_id:")) {
+      curSub = { subId: line.slice("- sub_id:".length).trim(), scope: [], role: "worker", description: "" };
+      const plan = ensurePlan();
+      plan.subTasks = [...(plan.subTasks ?? []), curSub];
+      continue;
+    }
+
+    // A field deeper than the node level, inside the current sub-task.
+    if (inSubTasks && curSub && indent >= 6) {
+      if (line.startsWith("scope:")) curSub.scope = parseList(line.slice("scope:".length));
+      else if (line.startsWith("role:")) curSub.role = unquote(line.slice("role:".length)) as SubAgentRole;
+      else if (line.startsWith("description:")) curSub.description = unquote(line.slice("description:".length));
+      else if (line.startsWith("model_hint:")) curSub.model_hint = unquote(line.slice("model_hint:".length));
+      else if (line.startsWith("harness_hint:")) curSub.harness_hint = unquote(line.slice("harness_hint:".length));
+      continue;
+    }
+
+    // Node-level field (indent ~4) — leaving any sub_tasks block.
+    inSubTasks = false; curSub = null;
+    if (line.startsWith("name:")) cur.name = unquote(line.slice("name:".length));
+    else if (line.startsWith("description:")) cur.description = unquote(line.slice("description:".length));
+    else if (line.startsWith("type:")) cur.type = unquote(line.slice("type:".length)) as NodeType;
+    else if (line.startsWith("depends_on:")) cur.depends_on = parseList(line.slice("depends_on:".length));
+    else if (line.startsWith("risk_level:")) cur.risk_level = unquote(line.slice("risk_level:".length)) as RiskLevel;
+    else if (line.startsWith("estimated_tokens:")) cur.estimated_tokens = parseInt(unquote(line.slice("estimated_tokens:".length)), 10);
+    else if (line.startsWith("model_hint:")) cur.model_hint = unquote(line.slice("model_hint:".length));
+    else if (line.startsWith("harness_hint:")) cur.harness_hint = unquote(line.slice("harness_hint:".length));
+    else if (line.startsWith("model_rationale:")) cur.model_rationale = unquote(line.slice("model_rationale:".length));
+    else if (line.startsWith("strategy:")) {
+      const v = unquote(line.slice("strategy:".length));
+      ensurePlan().strategy = v as NonNullable<NodeExecutionAnnotation["strategy"]>;
+    } else if (line.startsWith("rounds:")) {
+      ensurePlan().rounds = parseInt(unquote(line.slice("rounds:".length)), 10);
+    } else if (line.startsWith("merge_strategy:")) {
+      const v = unquote(line.slice("merge_strategy:".length));
+      ensurePlan().mergeStrategy = v as NonNullable<NodeExecutionAnnotation["mergeStrategy"]>;
+    } else if (line.startsWith("max_concurrency:")) {
+      ensurePlan().maxConcurrency = parseInt(unquote(line.slice("max_concurrency:".length)), 10);
+    } else if (line.startsWith("sub_tasks:")) {
+      inSubTasks = true;
+      ensurePlan().subTasks = ensurePlan().subTasks ?? [];
     }
   }
   if (cur?.id) nodes.push(finishNode(cur));
@@ -308,6 +416,10 @@ function finishNode(p: Partial<DAGNode>): DAGNode {
     // entirely otherwise — exactOptionalPropertyTypes).
     ...(p.executionPlan !== undefined ? { executionPlan: p.executionPlan } : {}),
     ...(p.preferredModel !== undefined ? { preferredModel: p.preferredModel } : {}),
+    // v4.2 intelligent-selection hints (additive, optional).
+    ...(p.model_hint !== undefined ? { model_hint: p.model_hint } : {}),
+    ...(p.harness_hint !== undefined ? { harness_hint: p.harness_hint } : {}),
+    ...(p.model_rationale !== undefined ? { model_rationale: p.model_rationale } : {}),
   };
 }
 

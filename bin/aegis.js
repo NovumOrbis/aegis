@@ -10,7 +10,8 @@
  *   aegis schedule <plan.yml>            print deterministic execution waves
  *   aegis audit-append <event.json>      append one event to the audit log (HMAC)
  *   aegis pattern-lookup <keywords>      query the pattern store for similar runs
- *   aegis cost-summary <execution_id>    per-node token summary (estimated)
+ *   aegis cost-summary <execution_id>    human-readable per-model/harness cost breakdown
+ *   aegis finalize-cost <execution_id>   roll up NODE_COMPLETED into a COST_SUMMARY event
  *
  * Output is JSON on stdout for easy parsing by the skill. Errors go to stderr
  * with a non-zero exit code.
@@ -23,7 +24,7 @@ import { existsSync, readFileSync } from "fs";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -38,12 +39,17 @@ async function loadEngine() {
       import("../dist/omnigent-executor.js"),
       import("../dist/project-context.js"),
       import("../dist/project-commands.js"),
+      import("../dist/execute-node.js"),
+      import("../dist/cost-ledger.js"),
+      import("../dist/cost-summary.js"),
+      import("../dist/worktree-manager.js"),
     ]);
     return {
       ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay,
       ...qualityScorer, ...strategyAdapter, ...policyGate, ...modelSelection,
       ...checkpointStore, ...subagentBridge, ...omnigentExecutor,
-      ...projectContext, ...projectCommands,
+      ...projectContext, ...projectCommands, ...executeNode, ...costLedger,
+      ...costSummary, ...worktreeManager,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -241,36 +247,148 @@ async function cmdStrategyStatus(engine, args, ctx) {
   });
 }
 
-/** cost-summary <execution_id> — per-node token summary, labeled measured/estimated. */
-async function cmdCostSummary(engine, args, ctx) {
+/** Display-only shortening of a concrete model id to its tier name ("claude-opus-4-8" → "opus"). */
+function shortModelLabel(model) {
+  const l = String(model).toLowerCase();
+  if (l.includes("opus")) return "opus";
+  if (l.includes("sonnet")) return "sonnet";
+  if (l.includes("haiku")) return "haiku";
+  return model;
+}
+
+/** finalize-cost <execution_id> — roll up NODE_COMPLETED into COST_SUMMARY (v4.2 §C). */
+async function cmdFinalizeCost(engine, args, ctx) {
   const executionId = args[0];
-  if (!executionId) fail("missing execution_id");
+  if (!executionId || executionId.startsWith("--")) fail("missing execution_id");
 
   const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
-  const log = new engine.AuditLog(logPath);
-  const snapshot = new engine.ReplayEngine(log).replay(executionId);
+  const auditLog = new engine.AuditLog(logPath);
+  const summary = engine.finalizeCost(executionId, auditLog);
+  out(summary);
+}
 
-  const perNode = [...snapshot.nodeStates.values()].map((s) => ({
-    node_id: s.nodeId,
-    state: s.state,
-    tokens_used: s.tokensUsed,
-    // Each node carries its own provenance: real usage from the executor, or a
-    // character-count estimate when the executor surfaced no usage metadata.
-    token_source: s.tokensEstimated ? "estimated" : "measured",
-  }));
+/** cost-summary <execution_id> [--project P] [--json] — human-readable cost breakdown (v4.2 §C). */
+async function cmdCostSummary(engine, args, ctx) {
+  const executionId = args[0];
+  if (!executionId || executionId.startsWith("--")) fail("missing execution_id");
+  const asJson = args.includes("--json");
 
-  const anyEstimated = perNode.some((n) => n.token_source === "estimated" && n.tokens_used > 0);
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
+  const auditLog = new engine.AuditLog(logPath);
+  const events = auditLog.read(executionId);
+  if (events.length === 0) fail(`no events found for execution ${executionId}`);
 
-  out({
-    execution_id: executionId,
-    total_tokens: snapshot.totalTokens,
-    duration_seconds: snapshot.durationSeconds,
-    any_estimated: anyEstimated,
-    note: anyEstimated
-      ? "some node token counts are character-estimated (no executor usage metadata)"
-      : "all node token counts are measured from executor usage",
-    per_node: perNode,
+  const summary = engine.computeCostSummary(events, executionId);
+  const nodeEvents = events.filter((e) => e.event === "NODE_COMPLETED");
+  const harnessByNode = new Map(
+    events.filter((e) => e.event === "NODE_STARTED").map((e) => [e.node_id, e.harness])
+  );
+
+  const perNode = nodeEvents
+    .map((e) => ({
+      node_id: e.node_id,
+      node_name: e.node_name,
+      model: e.model,
+      harness: harnessByNode.get(e.node_id) ?? "unknown",
+      tokens_used: e.tokens_used,
+      cost_usd: e.cost_usd,
+    }))
+    .sort((a, b) => (b.cost_usd ?? 0) - (a.cost_usd ?? 0));
+
+  if (asJson) {
+    out({ execution_id: executionId, ...summary, per_node: perNode });
+    return;
+  }
+
+  const totalTokens = summary.total_input_tokens + summary.total_output_tokens;
+  const lines = [];
+  lines.push(`Cost Summary — ${executionId}`, "");
+  lines.push(`Total: ${totalTokens.toLocaleString()} tokens · $${summary.total_cost_usd.toFixed(4)}`);
+  const measuredPct = Math.round((1 - summary.estimated_fraction) * 100);
+  const estimatedPct = Math.round(summary.estimated_fraction * 100);
+  lines.push(`Measured: ${measuredPct}% (${estimatedPct}% estimated)`, "");
+
+  lines.push("By model:");
+  for (const [model, stats] of Object.entries(summary.by_model)) {
+    const pct = totalTokens > 0 ? Math.round((stats.tokens / totalTokens) * 100) : 0;
+    lines.push(
+      `  ${shortModelLabel(model).padEnd(8)} ${stats.tokens.toLocaleString().padStart(7)} tokens   $${stats.cost.toFixed(2)}   ${stats.node_count} nodes  (${String(pct).padStart(2)}%)`
+    );
+  }
+  lines.push("");
+
+  lines.push("By harness:");
+  for (const [harness, stats] of Object.entries(summary.by_harness)) {
+    const pct = totalTokens > 0 ? Math.round((stats.tokens / totalTokens) * 100) : 0;
+    lines.push(
+      `  ${harness.padEnd(8)} ${stats.tokens.toLocaleString().padStart(7)} tokens  $${stats.cost.toFixed(4)}  ${stats.node_count} nodes (${pct}%)`
+    );
+  }
+  lines.push("");
+
+  lines.push("Most expensive nodes:");
+  for (const n of perNode.slice(0, 5)) {
+    lines.push(
+      `  ${String(n.node_id).padEnd(4)} ${String(n.node_name ?? "").padEnd(14)} ${shortModelLabel(n.model ?? "").padEnd(8)} ${Number(n.tokens_used ?? 0).toLocaleString().padStart(8)} tok   $${Number(n.cost_usd ?? 0).toFixed(2)}`
+    );
+  }
+
+  process.stdout.write(lines.join("\n") + "\n");
+}
+
+/**
+ * execute-node <node_id> --plan <plan.yml> [--model M] [--exec ID] — forced-spawn
+ * one node (v4.2 §B). Resolves the node's model (resolveNodeModel precedence) and
+ * harness (registry), reads dependency outputs for cold-start context, spawns a
+ * real sub-agent via `claude -p --output-format json`, captures measured tokens,
+ * computes cost, and writes NODE_STARTED / NODE_COMPLETED. Prints a JSON result
+ * the conductor skill reads. The real claudeCliExecutor is wired here (the bridge
+ * default); tests inject a stub instead.
+ */
+async function cmdExecuteNode(engine, args, ctx) {
+  const nodeId = args[0];
+  if (!nodeId || nodeId.startsWith("--")) {
+    fail("missing node_id — usage: aegis execute-node <node_id> --plan <plan.yml> [--project P] [--model M] [--exec ID]");
+  }
+
+  const planIdx = args.indexOf("--plan");
+  const planPath = planIdx >= 0 ? args[planIdx + 1] : ".aegis/current-plan.yml";
+  if (!planPath || !existsSync(planPath)) fail(`plan file not found: ${planPath ?? "(none)"}`);
+
+  const modelIdx = args.indexOf("--model");
+  const modelOverride = modelIdx >= 0 ? args[modelIdx + 1] : undefined;
+
+  const execIdx = args.indexOf("--exec");
+  const executionId = (execIdx >= 0 ? args[execIdx + 1] : undefined) ?? engine.newExecutionId();
+
+  // Workspace isolation (v4.3): --workspace pins file-writing nodes to an
+  // isolated directory; --in-place opts out and runs in Aegis's own cwd.
+  const wsIdx = args.indexOf("--workspace");
+  const workspace = wsIdx >= 0 ? args[wsIdx + 1] : undefined;
+
+  const plan = engine.loadPlanFromYaml(planPath);
+
+  // Make sure outputs/ (and the project root) exist before reading deps / saving.
+  engine.ensureProjectDirs(ctx);
+
+  const auditLog = new engine.AuditLog(process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath);
+  const policyConfig = engine.loadPolicyConfig(process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath);
+  const ledger = new engine.CostLedger(ctx.costLedgerPath);
+
+  const result = await engine.executeNode({
+    plan,
+    nodeId,
+    executionId,
+    auditLog,
+    outputsDir: ctx.outputsDir,
+    policyConfig,
+    ledger,
+    ...(modelOverride ? { modelOverride } : {}),
+    ...(workspace ? { workspace } : {}),
+    // executor omitted → the bridge uses the real claudeCliExecutor (claude -p).
   });
+
+  out({ ...result, ...(workspace ? { workspace } : {}) });
 }
 
 /** verify-chain — verify the HMAC chain integrity of the audit log (P4). */
@@ -642,6 +760,76 @@ async function cmdProject(engine, args) {
   }
 }
 
+/**
+ * workspace <create|list|clean> <execution_id> — manage isolated worktrees for
+ * external-project execution (v4.3). `create` makes a git worktree (inside a
+ * repo) or a plain dir and logs WORKSPACE_CREATED; `list` reports the path from
+ * the audit log; `clean` removes it and logs WORKSPACE_CLEANED.
+ */
+async function cmdWorkspace(engine, args, ctx) {
+  const [sub, ...rest] = args;
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
+
+  /** Latest WORKSPACE_CREATED for an execution — the audit log is the source of truth (P4). */
+  function latestWorkspace(executionId, log) {
+    const events = log.read(executionId).filter((e) => e.event === "WORKSPACE_CREATED");
+    return events.length > 0 ? events[events.length - 1] : undefined;
+  }
+
+  switch (sub) {
+    case "create": {
+      const executionId = rest[0];
+      if (!executionId) fail("missing execution_id — usage: aegis workspace create <execution_id> [--target <dir>] [--in-place]");
+      if (rest.includes("--in-place")) {
+        out({ created: false, in_place: true, execution_id: executionId, path: process.cwd() });
+        return;
+      }
+      engine.ensureProjectDirs(ctx);
+      const targetIdx = rest.indexOf("--target");
+      const targetDir = targetIdx >= 0 ? rest[targetIdx + 1] : process.cwd();
+      const wctx = engine.createWorktree(executionId, { workspacesRoot: ctx.workspacesDir, targetDir });
+      const log = new engine.AuditLog(logPath);
+      log.append("WORKSPACE_CREATED", executionId, {
+        path: wctx.worktreePath,
+        is_git_worktree: wctx.isGitWorktree,
+        ...(wctx.baseBranch ? { base_branch: wctx.baseBranch } : {}),
+      });
+      out({ created: true, execution_id: executionId, path: wctx.worktreePath, is_git_worktree: wctx.isGitWorktree });
+      return;
+    }
+    case "list": {
+      const executionId = rest[0];
+      if (!executionId) fail("missing execution_id — usage: aegis workspace list <execution_id>");
+      const log = new engine.AuditLog(logPath);
+      const ev = latestWorkspace(executionId, log);
+      if (!ev) fail(`no workspace found for execution ${executionId}`);
+      out({ execution_id: executionId, path: ev.path, is_git_worktree: !!ev.is_git_worktree, exists: existsSync(ev.path) });
+      return;
+    }
+    case "clean": {
+      const executionId = rest[0];
+      if (!executionId) fail("missing execution_id — usage: aegis workspace clean <execution_id> [--force]");
+      if (!rest.includes("--force")) {
+        fail("refusing to remove a workspace without --force (it may hold the deliverable)");
+      }
+      const log = new engine.AuditLog(logPath);
+      const ev = latestWorkspace(executionId, log);
+      if (!ev) fail(`no workspace found for execution ${executionId}`);
+      const targetIdx = rest.indexOf("--target");
+      const targetDir = targetIdx >= 0 ? rest[targetIdx + 1] : process.cwd();
+      engine.cleanupWorktree(
+        { executionId, worktreePath: ev.path, isGitWorktree: !!ev.is_git_worktree, ...(ev.base_branch ? { baseBranch: ev.base_branch } : {}) },
+        { targetDir }
+      );
+      log.append("WORKSPACE_CLEANED", executionId, { path: ev.path });
+      out({ cleaned: true, execution_id: executionId, path: ev.path });
+      return;
+    }
+    default:
+      fail(`unknown workspace subcommand "${sub ?? ""}"\n\nUsage: aegis workspace <create|list|clean> <execution_id>`);
+  }
+}
+
 /** pattern <share> — pattern store maintenance (v4.0). */
 async function cmdPattern(engine, args, ctx) {
   const [sub, ...rest] = args;
@@ -669,7 +857,12 @@ Commands:
   audit-append <event.json>       append one HMAC-chained event to the audit log
   pattern-lookup <keywords>       query the pattern store (--risk L2)
   pattern share <pattern-id>      promote a project pattern into the shared store
-  cost-summary <execution_id>     per-node token summary (measured/estimated)
+  cost-summary <execution_id>     human-readable per-model/harness cost breakdown (--json)
+  finalize-cost <execution_id>    roll up NODE_COMPLETED into a COST_SUMMARY event (v4.2 §C)
+  execute-node <node_id>          forced-spawn one node (--plan, --model, --exec, --workspace); JSON result
+  workspace create <exec_id>      create an isolated worktree/dir (--target, --in-place)
+  workspace list <exec_id>        show the workspace path for an execution
+  workspace clean <exec_id>       remove the workspace (--force)
   quality-score <execution_id>    print badge and quality score (0-100)
   strategy-status <goal>          show the adapted strategy for a goal (P4)
   replay <execution_id>           reconstruct snapshot + parallel waves
@@ -714,6 +907,9 @@ async function main() {
     case "pattern-lookup": return cmdPatternLookup(engine, args, ctx);
     case "pattern": return cmdPattern(engine, args, ctx);
     case "cost-summary": return cmdCostSummary(engine, args, ctx);
+    case "finalize-cost": return cmdFinalizeCost(engine, args, ctx);
+    case "execute-node": return cmdExecuteNode(engine, args, ctx);
+    case "workspace": return cmdWorkspace(engine, args, ctx);
     case "quality-score": return cmdQualityScore(engine, args, ctx);
     case "strategy-status": return cmdStrategyStatus(engine, args, ctx);
     case "replay": return cmdReplay(engine, args, ctx);

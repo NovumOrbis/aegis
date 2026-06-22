@@ -26,6 +26,9 @@ export interface ExecutionSummary {
   startedAt: string;
   completedAt?: string;
   status: ExecutionStatus;
+  // ── v4.2 §D.6 measured cost + model mix ──
+  costUsd: number;                      // sum of measured per-node cost_usd (0 on legacy logs)
+  modelMix: Record<string, number>;     // tier → fraction of tokens (0–1), e.g. { opus: 0.72, sonnet: 0.28 }
 }
 
 export interface CanvasState {
@@ -112,6 +115,15 @@ function num(e: Ev, key: string): number {
   return typeof v === "number" ? v : 0;
 }
 
+/** Infer a model tier from a concrete model id (e.g. "claude-opus-4-8" → "opus"). */
+function tierOf(model: string): string {
+  const l = (model ?? "").toLowerCase();
+  if (l.includes("opus")) return "opus";
+  if (l.includes("sonnet")) return "sonnet";
+  if (l.includes("haiku")) return "haiku";
+  return model || "unknown";
+}
+
 // ─── Grouping ─────────────────────────────────────────────────────────────────
 
 function groupByExecution(events: AuditEvent[]): Map<string, AuditEvent[]> {
@@ -141,6 +153,9 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
   let hasCompleted = false;
   let hasAborted = false;
   let completedDurationSeconds: number | undefined;
+  let measuredCost = 0;                          // sum of per-node cost_usd
+  let summaryCost: number | undefined;           // total_cost_usd from COST_SUMMARY (authoritative)
+  const tierTokens: Record<string, number> = {}; // tier → tokens, for modelMix
 
   for (const rawEvent of events) {
     const e = rawEvent as Ev;
@@ -154,7 +169,18 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
         break;
       }
       case "NODE_COMPLETED": {
-        totalTokens += num(e, "tokens_used");
+        const tokens = num(e, "tokens_used");
+        totalTokens += tokens;
+        measuredCost += num(e, "cost_usd");
+        const model = str(e, "model");
+        if (model && tokens > 0) {
+          const tier = tierOf(model);
+          tierTokens[tier] = (tierTokens[tier] ?? 0) + tokens;
+        }
+        break;
+      }
+      case "COST_SUMMARY": {
+        summaryCost = num(e, "total_cost_usd");
         break;
       }
       case "EXECUTION_COMPLETED": {
@@ -204,7 +230,20 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
     badge = computed.badge;
   }
 
-  const estimatedCost = (totalTokens / 1000) * DEFAULT_RATE_PER_1K;
+  // Prefer real measured dollars (COST_SUMMARY total, else summed per-node
+  // cost_usd); fall back to the token heuristic only for legacy logs that
+  // carry no measured cost at all.
+  const costUsd = summaryCost ?? measuredCost;
+  const estimatedCost = costUsd > 0 ? costUsd : (totalTokens / 1000) * DEFAULT_RATE_PER_1K;
+
+  // modelMix: tier → fraction of tokens (0–1).
+  const mixTotal = Object.values(tierTokens).reduce((a, b) => a + b, 0);
+  const modelMix: Record<string, number> = {};
+  if (mixTotal > 0) {
+    for (const [tier, tokens] of Object.entries(tierTokens)) {
+      modelMix[tier] = tokens / mixTotal;
+    }
+  }
 
   return {
     executionId,
@@ -219,6 +258,8 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
     startedAt,
     ...(completedAt !== undefined ? { completedAt } : {}),
     status,
+    costUsd,
+    modelMix,
   };
 }
 

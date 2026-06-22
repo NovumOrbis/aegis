@@ -442,6 +442,83 @@ describe("AuditLog — SPLIT_PATTERN_SAVED event", () => {
   });
 });
 
+describe("AuditLog — v4.2 cost accounting events (§C)", () => {
+  const TEST_LOG = ".aegis/test-audit-cost.jsonl";
+
+  beforeEach(() => { if (existsSync(TEST_LOG)) rmSync(TEST_LOG); });
+  afterEach(() => { if (existsSync(TEST_LOG)) rmSync(TEST_LOG); });
+
+  it("round-trips all NodeCompletedFields through NODE_COMPLETED", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("NODE_COMPLETED", id, {
+      node_id: "n1", node_name: "Implement API", status: "completed",
+      tokens_used: 20000, input_tokens: 12000, output_tokens: 8000,
+      tokens_estimated: false, model: "claude-haiku-4-5-20251001",
+      cost_usd: 0.052, duration_seconds: 12, output_preview: "done",
+    });
+    const [entry] = log.read(id);
+    expect(entry!.node_id).toBe("n1");
+    expect(entry!.input_tokens).toBe(12000);
+    expect(entry!.output_tokens).toBe(8000);
+    expect(entry!.tokens_estimated).toBe(false);
+    expect(entry!.model).toBe("claude-haiku-4-5-20251001");
+    expect(entry!.cost_usd).toBeCloseTo(0.052, 6);
+    expect(entry!.status).toBe("completed");
+  });
+
+  it("appends and reads back a COST_SUMMARY event", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("COST_SUMMARY", id, {
+      execution_id: id, total_input_tokens: 26300, total_output_tokens: 65300,
+      total_cost_usd: 2.17, estimated_fraction: 0,
+      by_model: { "claude-opus-4-8": { tokens: 32400, cost: 1.95, node_count: 1 } },
+      by_harness: { claude: { tokens: 91600, cost: 2.17, node_count: 2 } },
+    });
+    const [entry] = log.read(id);
+    expect(entry!.event).toBe("COST_SUMMARY");
+    expect(entry!.total_cost_usd).toBeCloseTo(2.17, 6);
+    expect(entry!.estimated_fraction).toBe(0);
+    expect(log.verify().valid).toBe(true);
+  });
+
+  it("preserves the by_model breakdown structure through round-trip", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("COST_SUMMARY", id, {
+      execution_id: id, total_input_tokens: 1000, total_output_tokens: 2000,
+      total_cost_usd: 0.5, estimated_fraction: 0.5,
+      by_model: {
+        opus: { tokens: 1500, cost: 0.4, node_count: 1 },
+        haiku: { tokens: 1500, cost: 0.1, node_count: 1 },
+      },
+      by_harness: { claude: { tokens: 3000, cost: 0.5, node_count: 2 } },
+    });
+    const [entry] = log.read(id);
+    const byModel = entry!.by_model as Record<string, { tokens: number; cost: number; node_count: number }>;
+    expect(byModel.opus!.tokens).toBe(1500);
+    expect(byModel.opus!.node_count).toBe(1);
+    expect(byModel.haiku!.cost).toBeCloseTo(0.1, 6);
+  });
+
+  it("keeps the HMAC chain intact across NODE_COMPLETED and COST_SUMMARY", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("NODE_COMPLETED", id, {
+      node_id: "n1", node_name: "n", status: "completed", tokens_used: 100,
+      input_tokens: 60, output_tokens: 40, tokens_estimated: false,
+      model: "claude-haiku-4-5-20251001", cost_usd: 0.001,
+    });
+    log.append("COST_SUMMARY", id, {
+      execution_id: id, total_input_tokens: 60, total_output_tokens: 40,
+      total_cost_usd: 0.001, estimated_fraction: 0,
+      by_model: {}, by_harness: {},
+    });
+    expect(log.verify().valid).toBe(true);
+  });
+});
+
 // ─── Static Audit tests ───────────────────────────────────
 
 describe("runStaticAudit", () => {

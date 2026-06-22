@@ -67,12 +67,25 @@ table.policy-table th{text-align:left;color:var(--text2);font-weight:600;font-si
 table.policy-table td{padding:9px 10px;border-bottom:1px solid var(--border)}
 table.policy-table tr:last-child td{border-bottom:none}
 .badge-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:700;background:var(--surface2)}
-.badge-pill.model-haiku{color:var(--text2)}
-.badge-pill.model-sonnet{color:var(--accent)}
-.badge-pill.model-opus{color:var(--paused)}
+/* Model-tier colors (v4.2 §D.6): opus=purple, sonnet=blue, haiku=green. */
+.badge-pill.model-haiku{color:#15803d;background:rgba(34,197,94,.13)}
+.badge-pill.model-sonnet{color:#2563eb;background:rgba(59,130,246,.13)}
+.badge-pill.model-opus{color:#7c3aed;background:rgba(139,92,246,.15)}
 .badge-pill.type-tag{color:var(--text2);font-weight:600}
+.badge-pill.harness-tag{color:var(--text2);font-weight:600;opacity:.85}
+.node-card .node-cost{font-size:11px;font-family:var(--mono);color:var(--text2);margin-bottom:5px}
+.node-card .node-rationale{font-size:10.5px;font-style:italic;color:var(--text-dim);margin-bottom:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* Model-tier bar fills for the cost tracker breakdown. */
+.cost-bar-fill.tier-opus{background:#7c3aed}
+.cost-bar-fill.tier-sonnet{background:#2563eb}
+.cost-bar-fill.tier-haiku{background:#22c55e}
 .tool-tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:10px;background:var(--surface2);color:var(--text2);margin:1px}
 .approval-required{color:var(--warning);font-size:11px;font-weight:600}
+.src-tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:10px;background:var(--surface2);color:var(--text2);font-family:var(--mono)}
+.rationale-cell{display:inline-block;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;font-style:italic;color:var(--text2);vertical-align:bottom}
+tr.subtask-row td{color:var(--text-dim);background:var(--surface2)}
+tr.subtask-row td:first-child{padding-left:20px}
+.subtask-branch{color:var(--text-dim)}
 
 .approval-controls{display:flex;gap:14px;align-items:center;margin-top:6px;flex-wrap:wrap}
 .btn{padding:10px 26px;border-radius:var(--radius-sm);font-size:14px;font-weight:700;transition:all .15s;letter-spacing:.02em}
@@ -152,7 +165,13 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 .cost-row .label{color:var(--text2)}
 .cost-row .value{font-weight:700;font-family:var(--mono);font-size:15px}
 .estimated-badge{font-size:10px;color:var(--warning);font-weight:600}
-#cost-breakdown{margin-top:10px;display:flex;flex-direction:column;gap:7px}
+.cost-measured{font-size:11px;color:var(--text-dim);margin-bottom:4px}
+.cost-section-label{margin-top:12px;margin-bottom:6px;font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--text-dim);font-weight:700}
+#cost-by-model{display:flex;flex-direction:column;gap:7px}
+.cost-model-row{font-size:11px}
+.cost-model-row .cbr-top{display:flex;justify-content:space-between;color:var(--text2);margin-bottom:3px;font-family:var(--mono)}
+.cost-model-row .cbr-top .tier-name{font-weight:700;text-transform:capitalize}
+#cost-breakdown{margin-top:6px;display:flex;flex-direction:column;gap:7px}
 .cost-bar-row{font-size:11px}
 .cost-bar-row .cbr-top{display:flex;justify-content:space-between;color:var(--text2);margin-bottom:3px}
 .cost-bar-track{height:5px;border-radius:3px;background:var(--surface2);overflow:hidden}
@@ -239,6 +258,7 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 .status-pill.failed{background:var(--error-dim);color:var(--error)}
 .exec-card .card-goal{font-weight:600;font-size:14px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
 .exec-card .card-meta{display:flex;gap:12px;flex-wrap:wrap;font-size:11.5px;color:var(--text2);font-family:var(--mono)}
+.exec-card .card-mix{font-size:11px;color:var(--text-dim);font-family:var(--mono)}
 .exec-card .card-bottom{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--text-dim)}
 .badge-chip{font-size:11px;font-weight:700;padding:2px 8px;border-radius:10px;background:var(--surface2)}
 
@@ -341,11 +361,11 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
       <table class="policy-table" id="policy-table">
         <thead>
           <tr>
-            <th>Node</th><th>Type</th><th>Risk</th><th>Model</th><th>Tools</th><th>Approval</th>
+            <th>Node</th><th>Type</th><th>Risk</th><th>Model</th><th>Harness</th><th>Source</th><th>Rationale</th><th>Tools</th><th>Approval</th>
           </tr>
         </thead>
         <tbody id="policy-tbody">
-          <tr><td colspan="6" style="color:var(--text-dim);text-align:center;padding:20px">Waiting for plan…</td></tr>
+          <tr><td colspan="9" style="color:var(--text-dim);text-align:center;padding:20px">Waiting for plan…</td></tr>
         </tbody>
       </table>
     </div>
@@ -383,9 +403,13 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
         <div id="cost-tracker">
           <h2 class="section-title">Cost Tracker</h2>
           <div class="cost-row"><span class="label">Tokens</span><span class="value" id="cost-tokens">0</span></div>
-          <div class="cost-row"><span class="label">Est. cost</span><span class="value" id="cost-usd">$0.000</span></div>
+          <div class="cost-row"><span class="label">Cost</span><span class="value" id="cost-usd">$0.000</span></div>
           <div class="cost-row"><span class="label">Burn rate</span><span class="value" id="cost-burn">—</span></div>
+          <div class="cost-measured" id="cost-measured"></div>
           <div><span class="estimated-badge" id="cost-est-badge"></span></div>
+          <div class="cost-section-label" id="cost-model-label" style="display:none">By model</div>
+          <div id="cost-by-model"></div>
+          <div class="cost-section-label" id="cost-node-label" style="display:none">Per-node</div>
           <div id="cost-breakdown"></div>
         </div>
 
@@ -642,6 +666,14 @@ function formatElapsed(ms) {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
+/** Compact token count: 20000 → "20K", 1500000 → "1.5M". */
+function formatTokens(t) {
+  if (t == null) return '';
+  if (t >= 1_000_000) return (t / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (t >= 1000) return Math.round(t / 1000) + 'K';
+  return String(t);
+}
+
 // ── Render: review panel ──────────────────────────────────────────────────────
 function renderReviewPanel() {
   if (!state) return;
@@ -660,22 +692,54 @@ function renderReviewPanel() {
   renderPolicyTable();
 }
 
+function modelBadge(model) {
+  const label = shortModel(model);
+  if (!label) return '<span style="color:var(--text-dim)">—</span>';
+  return `<span class="badge-pill model-${esc(label.toLowerCase())}" title="${esc(model)}">${esc(label)}</span>`;
+}
+
+/** Render one sub-task row indented under its parent node (v4.2 §D.6). */
+function subTaskRow(st) {
+  return `<tr class="subtask-row">
+    <td><span class="subtask-branch">└</span> <code>${esc(st.subId || st.scope || 'sub')}</code></td>
+    <td><span class="badge-pill type-tag">sub-task</span></td>
+    <td>—</td>
+    <td>${modelBadge(st.model_hint || st.model || '')}</td>
+    <td>${st.harness_hint || st.harness ? esc(st.harness_hint || st.harness) : '<span style="color:var(--text-dim)">—</span>'}</td>
+    <td><span class="src-tag">plan_hint</span></td>
+    <td class="rationale-cell" title="${esc(st.model_rationale || '')}">${esc(st.model_rationale || '—')}</td>
+    <td>—</td>
+    <td>—</td>
+  </tr>`;
+}
+
 function renderPolicyTable() {
   if (!state || !state.policy) return;
   const tbody = document.getElementById('policy-tbody');
-  const rows = Object.values(state.nodes).map(n => {
+  const rows = [];
+  for (const n of Object.values(state.nodes)) {
     const tools = n.toolsAllowed.map(t => `<span class="tool-tag">${esc(t)}</span>`).join('');
-    const modelLabel = shortModel(n.model);
-    return `<tr>
+    const harness = n.harness ? esc(n.harness) : '<span style="color:var(--text-dim)">—</span>';
+    const source = n.modelSource ? `<span class="src-tag">${esc(n.modelSource)}</span>` : '<span style="color:var(--text-dim)">—</span>';
+    const rationale = n.modelRationale
+      ? `<span class="rationale-cell" title="${esc(n.modelRationale)}">${esc(n.modelRationale)}</span>`
+      : '<span style="color:var(--text-dim)">—</span>';
+    rows.push(`<tr>
       <td><code>${esc(n.nodeId)}</code> ${esc(n.name)}</td>
       <td><span class="badge-pill type-tag">${esc(n.type)}</span></td>
       <td>${esc(n.effectiveRisk)}</td>
-      <td><span class="badge-pill model-${esc(modelLabel.toLowerCase())}" title="${esc(n.model)}">${esc(modelLabel)}</span></td>
+      <td>${modelBadge(n.model)}</td>
+      <td>${harness}</td>
+      <td>${source}</td>
+      <td>${rationale}</td>
       <td>${tools || '<span style="color:var(--text-dim)">none</span>'}</td>
       <td>${n.requireHumanApproval ? '<span class="approval-required">⚠ Required</span>' : '<span style="color:var(--text-dim)">—</span>'}</td>
-    </tr>`;
-  });
-  tbody.innerHTML = rows.length ? rows.join('') : '<tr><td colspan="6" style="color:var(--text-dim);text-align:center;padding:20px">No policy data yet</td></tr>';
+    </tr>`);
+    // Sub-tasks (parallel-split / pipeline / debate), if the plan provided them.
+    const subTasks = (n.subTasks || (n.executionPlan && n.executionPlan.subTasks)) || [];
+    for (const st of subTasks) rows.push(subTaskRow(st));
+  }
+  tbody.innerHTML = rows.length ? rows.join('') : '<tr><td colspan="9" style="color:var(--text-dim);text-align:center;padding:20px">No policy data yet</td></tr>';
 }
 
 // ── Render: phase switch ──────────────────────────────────────────────────────
@@ -766,24 +830,44 @@ function nodeElapsed(n) {
   return formatElapsed(Math.max(0, end - start));
 }
 
+/** Tokens label for a node, with a `~` prefix when the count was estimated (rare). */
+function nodeTokensLabel(n) {
+  if (!n.tokensUsed) return '';
+  return (n.tokensEstimated ? '~' : '') + formatTokens(n.tokensUsed) + ' tok';
+}
+
+/** Shared inner HTML for a node card (used on first render and on patch). */
+function nodeCardInner(n, nodeId) {
+  const ds = displayStatus(n);
+  const modelLabel = shortModel(n.model);
+  const harness = n.harness ? `<span class="badge-pill harness-tag" title="harness">${esc(n.harness)}</span>` : '';
+  const tokens = nodeTokensLabel(n);
+  const cost = (typeof n.costUsd === 'number' && n.costUsd > 0) ? '$' + n.costUsd.toFixed(3) : '';
+  const costLine = (tokens || cost)
+    ? `<div class="node-cost">${esc(tokens)}${tokens && cost ? ' · ' : ''}${esc(cost)}</div>` : '';
+  const rationale = n.modelRationale
+    ? `<div class="node-rationale" title="${esc(n.modelRationale)}">${esc(n.modelRationale)}</div>` : '';
+  return `<div class="node-name"><span class="status-dot ${ds}"></span>${esc(n.name || nodeId)}</div>
+    <div class="node-badges">
+      ${modelLabel ? `<span class="badge-pill model-${esc(modelLabel.toLowerCase())}">${esc(modelLabel)}</span>` : ''}
+      ${harness}
+      <span class="badge-pill type-tag">${esc(n.type)}</span>
+      ${auditIndicators(n)}
+    </div>
+    ${costLine}
+    ${rationale}
+    <div class="node-foot">
+      <span></span>
+      <span>${nodeElapsed(n)}</span>
+    </div>`;
+}
+
 function nodeCardHtml(nodeId) {
   const n = state.nodes[nodeId];
   if (!n) return '';
   const ds = displayStatus(n);
   const selected = selectedNodeId === nodeId ? ' selected' : '';
-  const modelLabel = shortModel(n.model);
-  return `<div class="node-card status-${ds}${selected}" data-node="${esc(nodeId)}">
-    <div class="node-name"><span class="status-dot ${ds}"></span>${esc(n.name || nodeId)}</div>
-    <div class="node-badges">
-      ${modelLabel ? `<span class="badge-pill model-${esc(modelLabel.toLowerCase())}">${esc(modelLabel)}</span>` : ''}
-      <span class="badge-pill type-tag">${esc(n.type)}</span>
-      ${auditIndicators(n)}
-    </div>
-    <div class="node-foot">
-      <span>${n.tokensUsed ? n.tokensUsed.toLocaleString() + ' tok' : ''}</span>
-      <span>${nodeElapsed(n)}</span>
-    </div>
-  </div>`;
+  return `<div class="node-card status-${ds}${selected}" data-node="${esc(nodeId)}">${nodeCardInner(n, nodeId)}</div>`;
 }
 
 function renderNodeCard(nodeId) {
@@ -791,18 +875,8 @@ function renderNodeCard(nodeId) {
   if (!el) { renderWaves(); return; }
   const n = state.nodes[nodeId];
   const ds = displayStatus(n);
-  const modelLabel = shortModel(n.model);
   el.className = `node-card status-${ds}${selectedNodeId===nodeId?' selected':''}`;
-  el.innerHTML = `<div class="node-name"><span class="status-dot ${ds}"></span>${esc(n.name||nodeId)}</div>
-    <div class="node-badges">
-      ${modelLabel ? `<span class="badge-pill model-${esc(modelLabel.toLowerCase())}">${esc(modelLabel)}</span>` : ''}
-      <span class="badge-pill type-tag">${esc(n.type)}</span>
-      ${auditIndicators(n)}
-    </div>
-    <div class="node-foot">
-      <span>${n.tokensUsed ? n.tokensUsed.toLocaleString() + ' tok' : ''}</span>
-      <span>${nodeElapsed(n)}</span>
-    </div>`;
+  el.innerHTML = nodeCardInner(n, nodeId);
   el.onclick = () => selectNode(nodeId);
 }
 
@@ -859,24 +933,79 @@ function renderCost() {
   document.getElementById('cost-usd').textContent = '$' + (c.estimatedCostUsd||0).toFixed(4);
   document.getElementById('cost-burn').textContent = c.burnRateTokensPerMin
     ? Math.round(c.burnRateTokensPerMin) + ' tok/min' : '—';
-  document.getElementById('cost-est-badge').textContent = c.anyEstimated ? '⚠ Estimated — not billed' : '';
+
+  // "100% measured" (or "85% measured (15% estimated)") from estimatedFraction.
+  const measuredEl = document.getElementById('cost-measured');
+  if (c.totalTokens > 0) {
+    const estPct = Math.round((c.estimatedFraction || 0) * 100);
+    const measuredPct = 100 - estPct;
+    measuredEl.textContent = estPct > 0
+      ? `${measuredPct}% measured (${estPct}% estimated)`
+      : `100% measured`;
+  } else {
+    measuredEl.textContent = '';
+  }
+  document.getElementById('cost-est-badge').textContent = c.anyEstimated ? '⚠ Some tokens estimated — not billed' : '';
+
+  renderCostByModel();
   renderCostBreakdown();
+}
+
+const TIER_ORDER = { opus: 0, sonnet: 1, haiku: 2 };
+
+function renderCostByModel() {
+  if (!state) return;
+  const byModel = state.cost.costByModel || {};
+  const label = document.getElementById('cost-model-label');
+  const el = document.getElementById('cost-by-model');
+  const totalTokens = state.cost.totalTokens || 0;
+
+  // Roll the per-model (concrete id keyed) map up to tiers for a compact display.
+  const tierAgg = {};
+  for (const [model, stats] of Object.entries(byModel)) {
+    const tier = shortModel(model).toLowerCase() || 'other';
+    const t = tierAgg[tier] || { tokens: 0, cost: 0 };
+    t.tokens += stats.tokens || 0;
+    t.cost += stats.cost || 0;
+    tierAgg[tier] = t;
+  }
+  const entries = Object.entries(tierAgg).sort(
+    (a, b) => (TIER_ORDER[a[0]] ?? 9) - (TIER_ORDER[b[0]] ?? 9)
+  );
+
+  if (entries.length === 0 || totalTokens === 0) {
+    label.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  label.style.display = '';
+  el.innerHTML = entries.map(([tier, stats]) => {
+    const pct = Math.round((stats.tokens / totalTokens) * 100);
+    return `<div class="cost-model-row">
+      <div class="cbr-top"><span class="tier-name">${esc(tier)}</span><span>$${stats.cost.toFixed(2)} (${pct}%)</span></div>
+      <div class="cost-bar-track"><div class="cost-bar-fill tier-${esc(tier)}" style="width:${pct}%"></div></div>
+    </div>`;
+  }).join('');
 }
 
 function renderCostBreakdown() {
   if (!state) return;
   const total = state.cost.totalTokens || 0;
+  const label = document.getElementById('cost-node-label');
   const el = document.getElementById('cost-breakdown');
-  const rows = Object.values(state.nodes)
+  const nodes = Object.values(state.nodes)
     .filter(n => n.tokensUsed > 0)
-    .sort((a, b) => b.tokensUsed - a.tokensUsed)
-    .map(n => {
-      const pct = total > 0 ? Math.round((n.tokensUsed / total) * 100) : 0;
-      return `<div class="cost-bar-row">
-        <div class="cbr-top"><span>${esc(n.name || n.nodeId)}</span><span>${n.tokensUsed.toLocaleString()} (${pct}%)</span></div>
-        <div class="cost-bar-track"><div class="cost-bar-fill" style="width:${pct}%"></div></div>
-      </div>`;
-    });
+    .sort((a, b) => (b.costUsd || 0) - (a.costUsd || 0) || b.tokensUsed - a.tokensUsed);
+  label.style.display = nodes.length ? '' : 'none';
+  const rows = nodes.map(n => {
+    const pct = total > 0 ? Math.round((n.tokensUsed / total) * 100) : 0;
+    const cost = (typeof n.costUsd === 'number' && n.costUsd > 0) ? ' · $' + n.costUsd.toFixed(2) : '';
+    const tok = (n.tokensEstimated ? '~' : '') + n.tokensUsed.toLocaleString();
+    return `<div class="cost-bar-row">
+      <div class="cbr-top"><span>${esc(n.name || n.nodeId)}</span><span>${tok} (${pct}%)${cost}</span></div>
+      <div class="cost-bar-track"><div class="cost-bar-fill" style="width:${pct}%"></div></div>
+    </div>`;
+  });
   el.innerHTML = rows.join('');
 }
 
@@ -1107,8 +1236,21 @@ function formatRelativeTime(iso) {
   return `${Math.round(hours / 24)}d ago`;
 }
 
+/** Compact "opus 72% · sonnet 28%" line from an ExecutionSummary.modelMix. */
+function modelMixLabel(mix) {
+  if (!mix) return '';
+  const entries = Object.entries(mix).sort(
+    (a, b) => (TIER_ORDER[a[0]] ?? 9) - (TIER_ORDER[b[0]] ?? 9)
+  );
+  if (entries.length === 0) return '';
+  return entries.map(([tier, frac]) => `${esc(tier)} ${Math.round(frac * 100)}%`).join(' · ');
+}
+
 function execCardHtml(card) {
   const badge = card.badge ? `<span class="badge-chip">${BADGE_ICON[card.badge] || ''} ${esc(card.badge)}</span>` : '<span></span>';
+  const cost = typeof card.costUsd === 'number' && card.costUsd > 0 ? card.costUsd : (card.estimatedCost || 0);
+  const mix = modelMixLabel(card.modelMix);
+  const mixLine = mix ? `<div class="card-mix">${mix}</div>` : '';
   return `<div class="exec-card" data-exec="${esc(card.executionId)}">
     <div class="card-top">
       <span class="risk-badge ${esc(card.riskLevel)}">${esc(card.riskLevel)}</span>
@@ -1118,9 +1260,10 @@ function execCardHtml(card) {
     <div class="card-meta">
       <span>${card.nodeCount} nodes</span>
       <span>${(card.totalTokens||0).toLocaleString()} tok</span>
-      <span>$${(card.estimatedCost||0).toFixed(4)}</span>
+      <span>$${cost.toFixed(cost >= 0.01 ? 2 : 4)}</span>
       <span>${formatElapsed(card.durationSeconds * 1000)}</span>
     </div>
+    ${mixLine}
     <div class="card-bottom">
       ${badge}
       <span>${formatRelativeTime(card.startedAt)}</span>

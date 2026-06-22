@@ -20,9 +20,11 @@ const BRANCH_NAME_RE = /^[a-zA-Z0-9/_.-]+$/;
 /**
  * Resolve `fileName` against `baseDir` and reject the result unless it stays
  * inside `baseDir` — blocks `..` segments, absolute paths, and symlink-style
- * escapes regardless of how the path string is spelled (SEC-3).
+ * escapes regardless of how the path string is spelled (SEC-3). Exported so the
+ * workspace layer (worktree-manager) reuses the exact same guard for files
+ * written inside an isolated workspace.
  */
-function safePath(baseDir: string, fileName: string): string {
+export function safePath(baseDir: string, fileName: string): string {
   if (!fileName || fileName.trim().length === 0) {
     throw new Error("Path traversal detected: empty filename");
   }

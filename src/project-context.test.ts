@@ -70,6 +70,7 @@ describe("contextForProject", () => {
       checkpointsDir: join(root, "checkpoints"),
       outputsDir: join(root, "outputs"),
       approvalsDir: join(root, "approvals"),
+      workspacesDir: join(root, "workspaces"),
       policyPath: join(root, "policy.json"),
       keyfilePath: join(root, "keyfile"),
     });

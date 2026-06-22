@@ -269,4 +269,60 @@ describe("buildCanvasState", () => {
     const state = buildCanvasState([malformed], "my-project");
     expect(state.executions).toEqual([]);
   });
+
+  // ── v4.2 PR4 — measured cost + model mix (§D.6) ──
+
+  it("21. costUsd sums measured per-node cost_usd from NODE_COMPLETED", () => {
+    const events = [
+      planCreated("e1", "2026-06-20T09:00:00Z"),
+      ev("e1", "NODE_COMPLETED", "2026-06-20T09:01:00Z", { node_id: "n1", tokens_used: 2000, model: "claude-opus-4-8", cost_usd: 0.13 }),
+      ev("e1", "NODE_COMPLETED", "2026-06-20T09:02:00Z", { node_id: "n2", tokens_used: 1000, model: "claude-sonnet-4-6", cost_usd: 0.08 }),
+    ];
+    const state = buildCanvasState(events, "p");
+    expect(state.executions[0]!.costUsd).toBeCloseTo(0.21, 6);
+    expect(state.executions[0]!.estimatedCost).toBeCloseTo(0.21, 6);
+  });
+
+  it("22. costUsd prefers COST_SUMMARY total_cost_usd when present", () => {
+    const events = [
+      planCreated("e1", "2026-06-20T09:00:00Z"),
+      ev("e1", "NODE_COMPLETED", "2026-06-20T09:01:00Z", { node_id: "n1", tokens_used: 2000, model: "claude-opus-4-8", cost_usd: 0.13 }),
+      ev("e1", "COST_SUMMARY", "2026-06-20T09:03:00Z", { total_cost_usd: 0.4055, by_model: {}, by_harness: {} }),
+    ];
+    expect(buildCanvasState(events, "p").executions[0]!.costUsd).toBeCloseTo(0.4055, 6);
+  });
+
+  it("23. modelMix is the per-tier fraction of tokens", () => {
+    const events = [
+      planCreated("e1", "2026-06-20T09:00:00Z"),
+      ev("e1", "NODE_COMPLETED", "2026-06-20T09:01:00Z", { node_id: "n1", tokens_used: 7200, model: "claude-opus-4-8", cost_usd: 0.3 }),
+      ev("e1", "NODE_COMPLETED", "2026-06-20T09:02:00Z", { node_id: "n2", tokens_used: 2800, model: "claude-sonnet-4-6", cost_usd: 0.05 }),
+    ];
+    const mix = buildCanvasState(events, "p").executions[0]!.modelMix;
+    expect(mix["opus"]).toBeCloseTo(0.72, 6);
+    expect(mix["sonnet"]).toBeCloseTo(0.28, 6);
+  });
+
+  it("24b. modelMix folds multiple concrete ids of the same tier together", () => {
+    const events = [
+      planCreated("e1", "2026-06-20T09:00:00Z"),
+      ev("e1", "NODE_COMPLETED", "2026-06-20T09:01:00Z", { node_id: "n1", tokens_used: 5000, model: "claude-opus-4-8", cost_usd: 0.2 }),
+      ev("e1", "NODE_COMPLETED", "2026-06-20T09:02:00Z", { node_id: "n2", tokens_used: 5000, model: "claude-opus-4-8", cost_usd: 0.2 }),
+    ];
+    const mix = buildCanvasState(events, "p").executions[0]!.modelMix;
+    expect(mix["opus"]).toBeCloseTo(1, 6);
+    expect(Object.keys(mix)).toEqual(["opus"]);
+  });
+
+  it("24. modelMix is empty and costUsd is 0 for a legacy log with no cost_usd/model", () => {
+    const events = [
+      planCreated("e1", "2026-06-20T09:00:00Z"),
+      nodeCompleted("e1", "2026-06-20T09:01:00Z", 1000),
+    ];
+    const summary = buildCanvasState(events, "p").executions[0]!;
+    expect(summary.costUsd).toBe(0);
+    expect(summary.modelMix).toEqual({});
+    // Falls back to the token heuristic so the card still shows a non-zero cost.
+    expect(summary.estimatedCost).toBeGreaterThan(0);
+  });
 });

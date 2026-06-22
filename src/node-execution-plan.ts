@@ -49,6 +49,13 @@ export interface SubTaskSpec {
   role: SubAgentRole;
   /** The slice prompt or the round instruction. */
   description: string;
+  /**
+   * v4.2 intelligent selection (design §D.1): per-sub-task overrides of the
+   * node's model/harness suggestion. Optional/additive — absent sub-tasks
+   * inherit the node-level hint.
+   */
+  model_hint?: string;
+  harness_hint?: string;
 }
 
 /** The complete plan for how one DAG node executes internally. */

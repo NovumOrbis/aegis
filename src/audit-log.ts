@@ -33,6 +33,8 @@ export type EventType =
   | "EXECUTION_COMPLETED"
   | "ABORTED"
   | "POLICY_DECISION"
+  // ── v4.2 measured cost accounting (design §C) ──
+  | "COST_SUMMARY"          // execution-level token/cost rollup, written by finalize-cost
   // ── v3.2 multi-agent intra-node execution ──
   | "NODE_ROUND_STARTED"      // a deliberate round (pipeline/debate) began
   | "NODE_ROUND_COMPLETED"    // a deliberate round finished
@@ -42,7 +44,10 @@ export type EventType =
   | "CHECKPOINT_SAVED"        // a node's partial state was persisted for later resume
   | "CHECKPOINT_RESUMED"      // a saved checkpoint was loaded and execution continued
   // ── v3.2.x SplitPattern learning (design §13) ──
-  | "SPLIT_PATTERN_SAVED";    // a high-quality, well-aligned parallel-split was learned
+  | "SPLIT_PATTERN_SAVED"     // a high-quality, well-aligned parallel-split was learned
+  // ── v4.3 git-worktree isolation (external-project execution) ──
+  | "WORKSPACE_CREATED"       // an isolated worktree/dir was created for this execution
+  | "WORKSPACE_CLEANED";      // that workspace was removed
 
 export interface AuditEvent {
   ts: string;               // ISO-8601 UTC
@@ -75,9 +80,26 @@ export interface NodeStartedFields {
 export interface NodeCompletedFields {
   node_id: string;
   node_name: string;
+  status: string;
   tokens_used: number;
-  duration_seconds: number;
-  output_preview: string;   // first 200 chars of output
+  // NEW (v4.2 §C — already emitted at runtime by execute-node, now formalized)
+  input_tokens: number;
+  output_tokens: number;
+  tokens_estimated: boolean;  // false on every healthy node; true only on the rare fallback
+  model: string;              // concrete id of the model that ran this node
+  cost_usd: number;            // computeCost(input, output, model)
+  duration_seconds?: number;
+  output_preview?: string;    // first 200 chars of output
+}
+
+export interface CostSummaryFields {
+  execution_id: string;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cost_usd: number;
+  by_model: Record<string, { tokens: number; cost: number; node_count: number }>;
+  by_harness: Record<string, { tokens: number; cost: number; node_count: number }>;
+  estimated_fraction: number;  // 0–1; expected 0.00 under forced spawn
 }
 
 export interface NodeFailedFields {
@@ -165,6 +187,20 @@ export interface SplitPatternSavedFields {
   task_type: string;
   sub_agent_count: number;
   execution_id: string;
+}
+
+// ── v4.3 git-worktree isolation field shapes ──
+
+export interface WorkspaceCreatedFields {
+  execution_id: string;
+  path: string;
+  is_git_worktree: boolean;
+  base_branch?: string;
+}
+
+export interface WorkspaceCleanedFields {
+  execution_id: string;
+  path: string;
 }
 
 // ─── AuditLog class ───────────────────────────────────────

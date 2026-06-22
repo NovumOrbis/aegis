@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { rmSync, existsSync, readFileSync } from "fs";
+import { rmSync, existsSync, readFileSync, writeFileSync } from "fs";
 import {
   validateDAG,
   savePlanToYaml,
@@ -426,3 +426,170 @@ describe("savePlanToYaml / loadPlanFromYaml — executionPlan round-trip", () =>
 function afterEachCleanup(path: string): void {
   afterEach(() => { if (existsSync(path)) rmSync(path); });
 }
+
+// ─── YAML quote-stripping regression (fix/yaml-quote-parsing) ─────────────────
+
+describe("loadPlanFromYaml — quoted scalar values", () => {
+  const TMP = ".aegis/test-quote-parsing.yml";
+  afterEachCleanup(TMP);
+
+  it('model_hint: "sonnet" (double-quoted) parses to sonnet, no quotes', () => {
+    const yaml = [
+      "goal: quote test",
+      "risk_level: L2",
+      "nodes:",
+      "  - id: n1",
+      "    name: A",
+      "    description: do a",
+      "    type: implement",
+      "    depends_on: []",
+      "    risk_level: L1",
+      "    estimated_tokens: 1000",
+      '    model_hint: "sonnet"',
+      "  - id: n2",
+      "    name: B",
+      "    description: do b",
+      "    type: deliver",
+      "    depends_on: [n1]",
+      "    risk_level: L1",
+      "    estimated_tokens: 500",
+      "",
+    ].join("\n");
+    writeFileSync(TMP, yaml, "utf8");
+    const loaded = loadPlanFromYaml(TMP);
+    expect(loaded.nodes[0]!.model_hint).toBe("sonnet");
+  });
+
+  it("model_hint: 'haiku' (single-quoted) parses to haiku, no quotes", () => {
+    const yaml = [
+      "goal: quote test",
+      "risk_level: L2",
+      "nodes:",
+      "  - id: n1",
+      "    name: A",
+      "    description: do a",
+      "    type: implement",
+      "    depends_on: []",
+      "    risk_level: L1",
+      "    estimated_tokens: 1000",
+      "    model_hint: 'haiku'",
+      "  - id: n2",
+      "    name: B",
+      "    description: do b",
+      "    type: deliver",
+      "    depends_on: [n1]",
+      "    risk_level: L1",
+      "    estimated_tokens: 500",
+      "",
+    ].join("\n");
+    writeFileSync(TMP, yaml, "utf8");
+    const loaded = loadPlanFromYaml(TMP);
+    expect(loaded.nodes[0]!.model_hint).toBe("haiku");
+  });
+
+  it("model_hint: opus (unquoted) is unchanged", () => {
+    const yaml = [
+      "goal: quote test",
+      "risk_level: L2",
+      "nodes:",
+      "  - id: n1",
+      "    name: A",
+      "    description: do a",
+      "    type: implement",
+      "    depends_on: []",
+      "    risk_level: L1",
+      "    estimated_tokens: 1000",
+      "    model_hint: opus",
+      "  - id: n2",
+      "    name: B",
+      "    description: do b",
+      "    type: deliver",
+      "    depends_on: [n1]",
+      "    risk_level: L1",
+      "    estimated_tokens: 500",
+      "",
+    ].join("\n");
+    writeFileSync(TMP, yaml, "utf8");
+    const loaded = loadPlanFromYaml(TMP);
+    expect(loaded.nodes[0]!.model_hint).toBe("opus");
+  });
+
+  it("quoted model_hint/harness_hint inside sub_tasks parse without quotes", () => {
+    const yaml = [
+      "goal: quote test",
+      "risk_level: L2",
+      "nodes:",
+      "  - id: n1",
+      "    name: A",
+      "    description: do a",
+      "    type: implement",
+      "    depends_on: []",
+      "    risk_level: L3",
+      "    estimated_tokens: 4000",
+      "    strategy: parallel-split",
+      "    sub_tasks:",
+      "      - sub_id: s1",
+      '        scope: ["src/a.ts", "src/b.ts"]',
+      "        role: worker",
+      '        description: "do the sub thing"',
+      '        model_hint: "haiku"',
+      '        harness_hint: "claude"',
+      "  - id: n2",
+      "    name: B",
+      "    description: do b",
+      "    type: deliver",
+      "    depends_on: [n1]",
+      "    risk_level: L1",
+      "    estimated_tokens: 500",
+      "",
+    ].join("\n");
+    writeFileSync(TMP, yaml, "utf8");
+    const loaded = loadPlanFromYaml(TMP);
+    const sub = loaded.nodes[0]!.executionPlan!.subTasks![0]!;
+    expect(sub.model_hint).toBe("haiku");
+    expect(sub.harness_hint).toBe("claude");
+    expect(sub.scope).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(sub.description).toBe("do the sub thing");
+  });
+
+  it("a description with escaped quotes inside parses correctly", () => {
+    const yaml = [
+      "goal: quote test",
+      "risk_level: L2",
+      "nodes:",
+      "  - id: n1",
+      "    name: A",
+      '    description: "say \\"hello\\" to the user"',
+      "    type: implement",
+      "    depends_on: []",
+      "    risk_level: L1",
+      "    estimated_tokens: 1000",
+      "  - id: n2",
+      "    name: B",
+      "    description: do b",
+      "    type: deliver",
+      "    depends_on: [n1]",
+      "    risk_level: L1",
+      "    estimated_tokens: 500",
+      "",
+    ].join("\n");
+    writeFileSync(TMP, yaml, "utf8");
+    const loaded = loadPlanFromYaml(TMP);
+    expect(loaded.nodes[0]!.description).toBe('say "hello" to the user');
+  });
+
+  it("round-trips a plan with model_hint/harness_hint through save+load with unchanged values", () => {
+    const plan: DAGPlan = {
+      goal: "round trip quoted hints",
+      risk_level: "L2",
+      nodes: [
+        { id: "n1", name: "A", description: "do a", type: "implement", depends_on: [], risk_level: "L1", estimated_tokens: 1000, model_hint: "sonnet", harness_hint: "claude" },
+        { id: "n2", name: "B", description: "do b", type: "deliver", depends_on: ["n1"], risk_level: "L1", estimated_tokens: 500 },
+      ],
+    };
+    savePlanToYaml(plan, TMP);
+    const loaded = loadPlanFromYaml(TMP);
+    expect(loaded.nodes[0]!.model_hint).toBe("sonnet");
+    expect(loaded.nodes[0]!.harness_hint).toBe("claude");
+  });
+});

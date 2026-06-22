@@ -670,3 +670,154 @@ describe("buildDashboardState", () => {
     }
   });
 });
+
+// ─── v4.2 PR4 — model decision + measured cost (§D.6) ──────────────────────────
+
+describe("buildDashboardState — v4.2 model decision & cost", () => {
+  it("captures harness, model_tier, source, and rationale from NODE_STARTED", () => {
+    const events = [
+      makeEvent({
+        event: "NODE_STARTED", seq: 1, node_id: "n1", node_name: "Implement",
+        node_type: "implement", model: "claude-haiku-4-5-20251001", model_tier: "haiku",
+        model_source: "plan_hint", harness: "claude", model_rationale: "Mechanical CRUD",
+      }),
+    ];
+    const node = buildDashboardState(events).nodes["n1"]!;
+    expect(node.model).toBe("claude-haiku-4-5-20251001");
+    expect(node.modelTier).toBe("haiku");
+    expect(node.modelSource).toBe("plan_hint");
+    expect(node.harness).toBe("claude");
+    expect(node.modelRationale).toBe("Mechanical CRUD");
+  });
+
+  it("accepts the widened v4.2 model sources (user override)", () => {
+    const events = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", model: "claude-opus-4-8", model_source: "user" }),
+    ];
+    expect(buildDashboardState(events).nodes["n1"]!.modelSource).toBe("user");
+  });
+
+  it("captures measured input/output tokens and cost from NODE_COMPLETED", () => {
+    const events = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", model: "claude-haiku-4-5-20251001", harness: "claude" }),
+      makeEvent({
+        event: "NODE_COMPLETED", seq: 2, ts: "2026-01-01T00:01:00Z", node_id: "n1",
+        node_name: "Implement", status: "completed", tokens_used: 20000, input_tokens: 12000,
+        output_tokens: 8000, tokens_estimated: false, model: "claude-haiku-4-5-20251001", cost_usd: 0.052,
+      }),
+    ];
+    const node = buildDashboardState(events).nodes["n1"]!;
+    expect(node.inputTokens).toBe(12000);
+    expect(node.outputTokens).toBe(8000);
+    expect(node.costUsd).toBeCloseTo(0.052, 6);
+    expect(node.tokensEstimated).toBe(false);
+  });
+
+  it("uses summed per-node cost_usd as the total estimatedCostUsd (not the heuristic)", () => {
+    const events = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", model: "claude-opus-4-8", harness: "claude" }),
+      makeEvent({
+        event: "NODE_COMPLETED", seq: 2, node_id: "n1", tokens_used: 1000, input_tokens: 500,
+        output_tokens: 500, tokens_estimated: false, model: "claude-opus-4-8", cost_usd: 0.045,
+      }),
+    ];
+    expect(buildDashboardState(events).cost.estimatedCostUsd).toBeCloseTo(0.045, 6);
+  });
+
+  it("aggregates costByModel across nodes with tokens, cost, and nodeCount", () => {
+    const events = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", model: "claude-opus-4-8", harness: "claude" }),
+      makeEvent({ event: "NODE_COMPLETED", seq: 2, node_id: "n1", tokens_used: 2000, model: "claude-opus-4-8", cost_usd: 0.09 }),
+      makeEvent({ event: "NODE_STARTED", seq: 3, node_id: "n2", model: "claude-opus-4-8", harness: "claude" }),
+      makeEvent({ event: "NODE_COMPLETED", seq: 4, node_id: "n2", tokens_used: 4000, model: "claude-opus-4-8", cost_usd: 0.18 }),
+    ];
+    const m = buildDashboardState(events).cost.costByModel!["claude-opus-4-8"]!;
+    expect(m.tokens).toBe(6000);
+    expect(m.cost).toBeCloseTo(0.27, 6);
+    expect(m.nodeCount).toBe(2);
+  });
+
+  it("aggregates costByHarness from the resolved harness", () => {
+    const events = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", model: "claude-haiku-4-5-20251001", harness: "claude" }),
+      makeEvent({ event: "NODE_COMPLETED", seq: 2, node_id: "n1", tokens_used: 1000, model: "claude-haiku-4-5-20251001", cost_usd: 0.006 }),
+    ];
+    const h = buildDashboardState(events).cost.costByHarness!["claude"]!;
+    expect(h.tokens).toBe(1000);
+    expect(h.nodeCount).toBe(1);
+  });
+
+  it("computes estimatedFraction = 0 when all nodes are measured", () => {
+    const events = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", model: "claude-haiku-4-5-20251001", harness: "claude" }),
+      makeEvent({ event: "NODE_COMPLETED", seq: 2, node_id: "n1", tokens_used: 1000, tokens_estimated: false, model: "claude-haiku-4-5-20251001", cost_usd: 0.006 }),
+    ];
+    expect(buildDashboardState(events).cost.estimatedFraction).toBe(0);
+  });
+
+  it("computes a non-zero estimatedFraction when a node falls back to estimation", () => {
+    const events = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", model: "claude-haiku-4-5-20251001", harness: "claude" }),
+      makeEvent({ event: "NODE_COMPLETED", seq: 2, node_id: "n1", tokens_used: 1000, tokens_estimated: true, model: "claude-haiku-4-5-20251001", cost_usd: 0.006 }),
+      makeEvent({ event: "NODE_STARTED", seq: 3, node_id: "n2", model: "claude-haiku-4-5-20251001", harness: "claude" }),
+      makeEvent({ event: "NODE_COMPLETED", seq: 4, node_id: "n2", tokens_used: 1000, tokens_estimated: false, model: "claude-haiku-4-5-20251001", cost_usd: 0.006 }),
+    ];
+    const state = buildDashboardState(events);
+    expect(state.cost.estimatedFraction).toBeCloseTo(0.5, 6);
+    expect(state.cost.anyEstimated).toBe(true);
+  });
+
+  it("a COST_SUMMARY event populates the authoritative cost breakdown", () => {
+    const events = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", model: "claude-opus-4-8", harness: "claude" }),
+      makeEvent({ event: "NODE_COMPLETED", seq: 2, node_id: "n1", tokens_used: 2000, model: "claude-opus-4-8", cost_usd: 0.09 }),
+      makeEvent({
+        event: "COST_SUMMARY", seq: 3, execution_id: "exec_test",
+        total_input_tokens: 1000, total_output_tokens: 1000, total_cost_usd: 0.42,
+        estimated_fraction: 0,
+        by_model: { "claude-opus-4-8": { tokens: 58008, cost: 0.29, node_count: 2 } },
+        by_harness: { claude: { tokens: 58008, cost: 0.42, node_count: 2 } },
+      }),
+    ];
+    const cost = buildDashboardState(events).cost;
+    expect(cost.estimatedCostUsd).toBeCloseTo(0.42, 6);
+    expect(cost.costByModel!["claude-opus-4-8"]!.cost).toBeCloseTo(0.29, 6);
+    expect(cost.costByModel!["claude-opus-4-8"]!.nodeCount).toBe(2);
+    expect(cost.costByHarness!["claude"]!.tokens).toBe(58008);
+    expect(cost.estimatedFraction).toBe(0);
+  });
+
+  it("infers the model tier from the concrete model id when model_tier is absent", () => {
+    const events = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", model: "claude-opus-4-8", model_source: "node_type" }),
+    ];
+    expect(buildDashboardState(events).nodes["n1"]!.modelTier).toBe("opus");
+  });
+
+  it("leaves modelRationale undefined when NODE_STARTED carries none", () => {
+    const events = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", model: "claude-sonnet-4-6", harness: "claude" }),
+    ];
+    expect(buildDashboardState(events).nodes["n1"]!.modelRationale).toBeUndefined();
+  });
+
+  it("toSseMessages emits the measured cost fields in a node patch", () => {
+    const started = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", model: "claude-haiku-4-5-20251001", harness: "claude" }),
+    ];
+    const prev = buildDashboardState(started);
+    const completedEv = makeEvent({
+      event: "NODE_COMPLETED", seq: 2, node_id: "n1", tokens_used: 1000, input_tokens: 600,
+      output_tokens: 400, tokens_estimated: false, model: "claude-haiku-4-5-20251001", cost_usd: 0.0026,
+    });
+    const next = buildDashboardState([...started, completedEv]);
+    const messages = toSseMessages(completedEv, prev, next);
+    const patch = messages.find(m => m.type === "patch");
+    expect(patch).toBeDefined();
+    if (patch?.type === "patch") {
+      expect(patch.node.costUsd).toBeCloseTo(0.0026, 6);
+      expect(patch.node.inputTokens).toBe(600);
+      expect(patch.node.outputTokens).toBe(400);
+    }
+  });
+});
