@@ -63,12 +63,20 @@ export interface DashboardNodeState {
   audit: { static?: LayerResult; llm_judge?: LayerResult; consistency?: LayerResult };
   tokensUsed: number;
   tokensEstimated: boolean;
+  // ── v4.5 real-time tracking (design §10) ──
+  tokensEstimate: number;    // planned token budget for the live progress bar (0 if unknown)
+  liveTokens: number;        // running tally from NODE_ROUND_COMPLETED; equals tokensUsed once done
+  errorStack: string | null; // full stack trace from NODE_FAILED (error panel)
+  paused: boolean;           // a human paused this node from the dashboard (NODE_PAUSED)
   // ── v4.2 §D.6 model decision + measured cost ──
   harness?: string;          // resolved harness (from NODE_STARTED)
   modelRationale?: string;   // Plan Agent's reasoning (from NODE_STARTED)
   inputTokens?: number;      // measured input tokens (from NODE_COMPLETED)
   outputTokens?: number;     // measured output tokens (from NODE_COMPLETED)
   costUsd?: number;          // per-node USD cost (from NODE_COMPLETED)
+  // ── v4.6 execution-level checkpoint & resume (design dashboard) ──
+  /** This node had already completed as of the last EXECUTION_RESUMED event. */
+  resumedBeforeCheckpoint: boolean;
 }
 
 export interface CostState {
@@ -113,6 +121,68 @@ export interface PlanSummary {
   }>;
 }
 
+/** A node currently paused awaiting approval (from an AUTONOMY_DECISION event). */
+export interface PendingApproval {
+  nodeId: string;
+  reason: string;
+}
+
+/**
+ * v4.5 live progress for one node: consumed vs estimated tokens plus a derived
+ * percentage. `pct` may exceed 100 when a node runs over its estimate (the bar
+ * clamps; the color goes red). Drives the per-node progress bar.
+ */
+export interface NodeProgressEntry {
+  used: number;
+  estimate: number;
+  pct: number;
+}
+
+/** Map a progress percentage to its bar color band (green ≤70 < yellow ≤90 < red). */
+export function progressColor(pct: number): "green" | "yellow" | "red" {
+  if (pct >= 90) return "red";
+  if (pct >= 70) return "yellow";
+  return "green";
+}
+
+/**
+ * v4.3 spec-refinement panel state, reduced from the SPEC_* events. Drives the
+ * refinement Q&A panel and the confirmed-spec card (design §8). Absent when the
+ * execution never engaged refinement.
+ */
+export interface SpecRefinementState {
+  phase: "asking" | "refining" | "confirmed" | "skipped";
+  goal: string;
+  triggerScore?: number;
+  triggerReason?: string;
+  /** Each asked round, in order (from SPEC_QUESTION events). */
+  rounds: Array<{ round: number; questions: string[] }>;
+  refinedGoal?: string;
+  openQuestions: number;
+  confirmed: boolean;
+  specHash?: string;
+  /** The full confirmed spec, present once SPEC_CONFIRMED lands. */
+  spec?: Record<string, unknown>;
+}
+
+/**
+ * v4.6 execution-level checkpoint, anchored to a completed node. Each completed
+ * node is a valid resume point for the whole DAG execution (not to be confused
+ * with the per-node intra-execution checkpoints in checkpoint-store.ts, which
+ * resume a single node's budget-exhausted rounds). Derived purely from the
+ * audit log — one entry per NODE_COMPLETED event.
+ */
+export interface ExecutionCheckpoint {
+  checkpointId: string;
+  createdAt: string;
+  /** The node whose completion produced this checkpoint. */
+  afterNodeId: string;
+  /** Count of distinct nodes completed as of this checkpoint. */
+  nodesCompleted: number;
+  /** Quality score (0-100) computed from the audit log truncated to this point. */
+  qualityScore: number;
+}
+
 export interface DashboardState {
   executionId: string;
   phase: DashboardPhase;
@@ -123,6 +193,30 @@ export interface DashboardState {
   cost: CostState;
   approval: ApprovalRecord | null;
   badge: QualityBadgeState | null;
+  // ── v4.4 autonomy (design §8) ──
+  /** The current autonomy level, from the latest AUTONOMY_DECISION event. */
+  autonomyLevel?: string;
+  /** Nodes whose latest AUTONOMY_DECISION still has paused:true. */
+  pendingApprovals?: PendingApproval[];
+  // ── v4.3 spec refinement (design §8) ──
+  /** Refinement-panel state, present only when the execution engaged refinement. */
+  spec?: SpecRefinementState;
+  // ── v4.5 real-time tracking (design §10) ──
+  /** The node currently executing (latest-started RUNNING node), or null. */
+  currentNode: string | null;
+  /** Per-node live progress (tokens used vs estimate), keyed by node id. */
+  nodeProgress: Record<string, NodeProgressEntry>;
+  // ── v4.6 execution-level checkpoint & resume ──
+  /** Every completed node, in order, as a resumable checkpoint. */
+  checkpointList: ExecutionCheckpoint[];
+  /**
+   * The checkpoint currently highlighted in the dashboard UI. Purely
+   * client-driven (the browser owns this selection); the reducer never sets
+   * it itself, but the field lives here for SSE/snapshot type parity.
+   */
+  selectedCheckpoint: string | null;
+  /** Set once an EXECUTION_RESUMED event lands; null for a fresh run. */
+  resumedFromCheckpoint: { checkpointId: string; nodesCompleted: number } | null;
   lastSeq: number;
   updatedAt: string;
 }
@@ -130,9 +224,11 @@ export interface DashboardState {
 export type SseMessage =
   | { type: "snapshot"; state: DashboardState }
   | { type: "event"; event: AuditEvent }
-  | { type: "patch"; nodeId: string; node: Partial<DashboardNodeState>; cost?: CostState }
+  | { type: "patch"; nodeId: string; node: Partial<DashboardNodeState>; cost?: CostState; currentNode?: string | null; progress?: NodeProgressEntry }
   | { type: "approval"; approval: ApprovalRecord }
   | { type: "quality"; badge: QualityBadgeState }
+  | { type: "checkpoints"; checkpoints: ExecutionCheckpoint[] }
+  | { type: "resumed"; resumedFromCheckpoint: { checkpointId: string; nodesCompleted: number }; resumedNodeIds: string[] }
   | { type: "shutdown"; reason: "completed" | "aborted" | "signal" };
 
 export interface ApproveRequest { executionId: string; decision: "go" | "abort"; }
@@ -199,6 +295,11 @@ function blankNodeState(nodeId: string): DashboardNodeState {
     audit: {},
     tokensUsed: 0,
     tokensEstimated: false,
+    tokensEstimate: 0,
+    liveTokens: 0,
+    errorStack: null,
+    paused: false,
+    resumedBeforeCheckpoint: false,
   };
 }
 
@@ -398,6 +499,50 @@ function readCostSummary(e: Ev): {
   };
 }
 
+/**
+ * Quality score (0-100) as of a prefix of the event log. Mirrors
+ * quality-scorer.ts's scoreExecution formula (and canvas-state.ts's
+ * computeQualityScore), but operates on an in-memory slice instead of
+ * re-reading the audit log from disk — used to stamp each v4.6 execution
+ * checkpoint with the score "as it stood" at that point in the run.
+ */
+function checkpointQualityScore(events: AuditEvent[]): number {
+  let auditPass = 0;
+  let auditFail = 0;
+  let remediationCount = 0;
+  let humanInterventions = 0;
+  let estimatedTokens = 0;
+  let actualTokens = 0;
+
+  for (const event of events) {
+    const e = event as Ev;
+    if (e.event === "AUDIT_PASS") {
+      auditPass++;
+    } else if (e.event === "AUDIT_FAIL") {
+      auditFail++;
+      const action = e["remediation_action"];
+      if (action !== undefined) {
+        remediationCount++;
+        if (action === "human_required") humanInterventions++;
+      }
+    } else if (e.event === "NODE_COMPLETED") {
+      actualTokens += num(e, "tokens_used");
+    } else if (e.event === "PLAN_CREATED") {
+      const est = numOrUndef(e, "estimated_tokens");
+      if (est !== undefined) estimatedTokens += est;
+    }
+  }
+
+  const totalAuditEvents = auditPass + auditFail;
+  const auditPassRate = totalAuditEvents > 0 ? auditPass / totalAuditEvents : 1;
+  const costVariance = estimatedTokens > 0
+    ? Math.abs(actualTokens - estimatedTokens) / estimatedTokens
+    : 0;
+
+  const raw = 50 + auditPassRate * 50 - remediationCount * 5 - humanInterventions * 10 - costVariance * 20;
+  return Math.round(Math.max(0, Math.min(100, raw)));
+}
+
 // ─── buildDashboardState ──────────────────────────────────────────────────────
 
 export function buildDashboardState(
@@ -409,6 +554,7 @@ export function buildDashboardState(
     waves?: string[][];
     badge?: QualityBadgeState;
     executionId?: string;
+    selectedCheckpoint?: string;
   } = {}
 ): DashboardState {
   // ── Seed initial state ──
@@ -430,6 +576,8 @@ export function buildDashboardState(
       nodeState.type = pn.type;
       nodeState.dependsOn = pn.dependsOn;
       nodeState.effectiveRisk = pn.riskLevel;
+      // v4.5: seed the live progress-bar budget from the plan's estimate.
+      if (typeof pn.estimatedTokens === "number") nodeState.tokensEstimate = pn.estimatedTokens;
 
       // Overlay policy if available
       const nodePolicy = opts.policy?.nodes[pn.id];
@@ -460,6 +608,13 @@ export function buildDashboardState(
   let hasCompleted = false;
   let updatedAt = new Date().toISOString();
 
+  // v4.4 autonomy: track the latest AUTONOMY_DECISION per node + the latest level.
+  let autonomyLevel: string | undefined;
+  const latestDecision = new Map<string, { paused: boolean; reason: string }>();
+
+  // v4.3 spec refinement: reduced from the SPEC_* events (design §8).
+  let spec: SpecRefinementState | undefined;
+
   // Populated if a COST_SUMMARY event lands (the authoritative final rollup).
   let costSummary: {
     costByModel: Record<string, CostBreakdownEntry>;
@@ -468,9 +623,14 @@ export function buildDashboardState(
     totalCostUsd: number;
   } | null = null;
 
+  // v4.6 execution-level checkpoint & resume.
+  const checkpointList: ExecutionCheckpoint[] = [];
+  let completedNodeCount = 0;
+  let resumedFromCheckpoint: { checkpointId: string; nodesCompleted: number } | null = null;
+
   // ── Walk events ──
 
-  for (const rawEvent of events) {
+  for (const [idx, rawEvent] of events.entries()) {
     const e = rawEvent as Ev;
     if (e.seq > lastSeq) lastSeq = e.seq;
     updatedAt = e.ts;
@@ -506,6 +666,12 @@ export function buildDashboardState(
         node.status = "RUNNING";
         node.startedAt = e.ts;
         node.currentLayer = null;
+        node.paused = false;
+
+        // v4.5: the executor may carry an explicit token budget; it overrides
+        // the plan estimate seeded above.
+        const estTokens = num(e, "estimated_tokens");
+        if (estTokens > 0) node.tokensEstimate = estTokens;
 
         const modelVal = str(e, "model");
         if (modelVal) node.model = modelVal;
@@ -560,6 +726,9 @@ export function buildDashboardState(
 
         const tokensUsed = num(e, "tokens_used");
         node.tokensUsed = tokensUsed;
+        // v4.5: the authoritative total also settles the live progress bar.
+        node.liveTokens = tokensUsed;
+        node.paused = false;
 
         // v4.2: capture measured per-node breakdown + cost from the executor.
         const inputTokens = numOrUndef(e, "input_tokens");
@@ -583,6 +752,15 @@ export function buildDashboardState(
         cost.totalTokens += tokensUsed;
         cost.estimatedCostUsd = computeCostUsd(nodes, cost.totalTokens);
         cost.burnRateTokensPerMin = computeBurnRate(cost.totalTokens, cost.firstStartedAt);
+
+        completedNodeCount += 1;
+        checkpointList.push({
+          checkpointId: `ckpt_${nodeId}`,
+          createdAt: e.ts,
+          afterNodeId: nodeId,
+          nodesCompleted: completedNodeCount,
+          qualityScore: checkpointQualityScore(events.slice(0, idx + 1)),
+        });
         break;
       }
 
@@ -595,6 +773,36 @@ export function buildDashboardState(
 
         node.status = "FAILED";
         node.error = str(e, "error");
+        // v4.5: prefer a full stack trace for the error panel; fall back to the message.
+        const stack = str(e, "error_stack") || str(e, "stack") || str(e, "error");
+        node.errorStack = stack || null;
+        node.paused = false;
+        break;
+      }
+
+      case "NODE_ROUND_COMPLETED": {
+        // v4.5: accumulate per-round tokens so the progress bar advances live,
+        // before the node's authoritative NODE_COMPLETED total lands.
+        const nodeId = str(e, "node_id");
+        if (!nodeId) break;
+        if (!nodes[nodeId]) nodes[nodeId] = blankNodeState(nodeId);
+        nodes[nodeId]!.liveTokens += num(e, "tokens_used");
+        break;
+      }
+
+      case "NODE_PAUSED": {
+        const nodeId = str(e, "node_id");
+        if (!nodeId) break;
+        if (!nodes[nodeId]) nodes[nodeId] = blankNodeState(nodeId);
+        nodes[nodeId]!.paused = true;
+        break;
+      }
+
+      case "NODE_RESUMED": {
+        const nodeId = str(e, "node_id");
+        if (!nodeId) break;
+        if (!nodes[nodeId]) nodes[nodeId] = blankNodeState(nodeId);
+        nodes[nodeId]!.paused = false;
         break;
       }
 
@@ -697,6 +905,97 @@ export function buildDashboardState(
         break;
       }
 
+      case "AUTONOMY_DECISION": {
+        const lvl = str(e, "level");
+        if (lvl) autonomyLevel = lvl;
+        const nodeId = str(e, "node_id");
+        if (nodeId) {
+          latestDecision.set(nodeId, {
+            paused: e["paused"] === true,
+            reason: str(e, "reason"),
+          });
+        }
+        break;
+      }
+
+      // ── v4.3 spec refinement (design §8) ──
+      case "SPEC_STARTED": {
+        spec = {
+          phase: "asking",
+          goal: str(e, "goal"),
+          triggerScore: num(e, "trigger_score"),
+          triggerReason: str(e, "trigger_reason"),
+          rounds: [],
+          openQuestions: 0,
+          confirmed: false,
+        };
+        break;
+      }
+
+      case "SPEC_SKIPPED": {
+        spec = {
+          phase: "skipped",
+          goal: str(e, "goal"),
+          triggerReason: str(e, "reason"),
+          rounds: [],
+          openQuestions: 0,
+          confirmed: false,
+        };
+        break;
+      }
+
+      case "SPEC_QUESTION": {
+        if (!spec) break;
+        const questions = Array.isArray(e["questions"])
+          ? (e["questions"] as unknown[]).filter((q): q is string => typeof q === "string")
+          : [];
+        spec.rounds.push({ round: num(e, "round"), questions });
+        spec.phase = "asking";
+        break;
+      }
+
+      case "SPEC_REFINED": {
+        if (!spec) break;
+        const summary = str(e, "spec_summary");
+        if (summary) spec.refinedGoal = summary;
+        spec.openQuestions = num(e, "open_questions");
+        spec.phase = spec.openQuestions === 0 ? "refining" : "asking";
+        break;
+      }
+
+      case "SPEC_CONFIRMED": {
+        if (!spec) {
+          spec = { phase: "confirmed", goal: "", rounds: [], openQuestions: 0, confirmed: false };
+        }
+        spec.phase = "confirmed";
+        spec.confirmed = true;
+        spec.openQuestions = 0;
+        const specHash = str(e, "spec_hash");
+        if (specHash) spec.specHash = specHash;
+        const full = e["spec"];
+        if (full && typeof full === "object") {
+          spec.spec = full as Record<string, unknown>;
+          const rg = (full as Record<string, unknown>)["refinedGoal"];
+          if (typeof rg === "string") spec.refinedGoal = rg;
+          if (!spec.goal) {
+            const g = (full as Record<string, unknown>)["goal"];
+            if (typeof g === "string") spec.goal = g;
+          }
+        }
+        break;
+      }
+
+      // ── v4.6 execution-level checkpoint & resume ──
+      case "EXECUTION_RESUMED": {
+        const checkpointId = str(e, "checkpoint_id");
+        const nodesCompleted = num(e, "nodes_completed");
+        resumedFromCheckpoint = { checkpointId, nodesCompleted };
+        for (const n of Object.values(nodes)) {
+          if (n.status === "COMPLETED") n.resumedBeforeCheckpoint = true;
+        }
+        break;
+      }
+
       case "EXECUTION_COMPLETED": {
         hasCompleted = true;
         break;
@@ -747,6 +1046,32 @@ export function buildDashboardState(
     cost.estimatedCostUsd = computeCostUsd(nodes, cost.totalTokens);
   }
 
+  // ── Derive autonomy pending-approvals from the latest per-node decisions ──
+  const pendingApprovals: PendingApproval[] = [];
+  for (const [nodeId, d] of latestDecision) {
+    if (d.paused) pendingApprovals.push({ nodeId, reason: d.reason });
+  }
+
+  // ── v4.5: derive the current (latest-started RUNNING) node + per-node progress ──
+  let currentNode: string | null = null;
+  let latestStart = -1;
+  const nodeProgress: Record<string, NodeProgressEntry> = {};
+  for (const n of Object.values(nodes)) {
+    if (n.status === "RUNNING") {
+      const t = n.startedAt ? new Date(n.startedAt).getTime() : 0;
+      if (t >= latestStart) {
+        latestStart = t;
+        currentNode = n.nodeId;
+      }
+    }
+    const used = n.tokensUsed > 0 ? n.tokensUsed : n.liveTokens;
+    const estimate = n.tokensEstimate;
+    if (used > 0 || estimate > 0) {
+      const pct = estimate > 0 ? Math.round((used / estimate) * 100) : 0;
+      nodeProgress[n.nodeId] = { used, estimate, pct };
+    }
+  }
+
   return {
     executionId,
     phase,
@@ -761,6 +1086,14 @@ export function buildDashboardState(
     cost,
     approval: opts.approval ?? null,
     badge: opts.badge ?? null,
+    ...(autonomyLevel !== undefined ? { autonomyLevel } : {}),
+    ...(latestDecision.size > 0 ? { pendingApprovals } : {}),
+    ...(spec !== undefined ? { spec } : {}),
+    currentNode,
+    nodeProgress,
+    checkpointList,
+    selectedCheckpoint: opts.selectedCheckpoint ?? null,
+    resumedFromCheckpoint,
     lastSeq,
     updatedAt,
   };
@@ -775,6 +1108,9 @@ const NODE_EVENTS = new Set<string>([
   "NODE_FAILED",
   "NODE_BLOCKED",
   "NODE_TIMEOUT",
+  "NODE_ROUND_COMPLETED",
+  "NODE_PAUSED",
+  "NODE_RESUMED",
   "AUDIT_PASS",
   "AUDIT_FAIL",
 ]);
@@ -811,6 +1147,11 @@ export function toSseMessages(
         if (nextNode.outputTokens !== undefined && (!prevNode || prevNode.outputTokens !== nextNode.outputTokens)) patch.outputTokens = nextNode.outputTokens;
         if (nextNode.costUsd !== undefined && (!prevNode || prevNode.costUsd !== nextNode.costUsd)) patch.costUsd = nextNode.costUsd;
         if (!prevNode || prevNode.tokensEstimated !== nextNode.tokensEstimated) patch.tokensEstimated = nextNode.tokensEstimated;
+        // v4.5 real-time fields
+        if (!prevNode || prevNode.tokensEstimate !== nextNode.tokensEstimate) patch.tokensEstimate = nextNode.tokensEstimate;
+        if (!prevNode || prevNode.liveTokens !== nextNode.liveTokens) patch.liveTokens = nextNode.liveTokens;
+        if (!prevNode || prevNode.errorStack !== nextNode.errorStack) patch.errorStack = nextNode.errorStack;
+        if (!prevNode || prevNode.paused !== nextNode.paused) patch.paused = nextNode.paused;
 
         // Always include audit if changed
         if (!prevNode || JSON.stringify(prevNode.audit) !== JSON.stringify(nextNode.audit)) {
@@ -822,16 +1163,38 @@ export function toSseMessages(
           prevState.cost.totalTokens !== nextState.cost.totalTokens ||
           prevState.cost.estimatedCostUsd !== nextState.cost.estimatedCostUsd;
 
+        // v4.5: ride the per-node progress entry and any current-node change
+        // along with the patch so the UI updates the bar without a full rebuild.
+        const progress = nextState.nodeProgress[nodeId];
+        const currentNodeChanged = prevState.currentNode !== nextState.currentNode;
+
         const patchMsg: SseMessage = {
           type: "patch",
           nodeId,
           node: patch,
           ...(costChanged ? { cost: nextState.cost } : {}),
+          ...(currentNodeChanged ? { currentNode: nextState.currentNode } : {}),
+          ...(progress ? { progress } : {}),
         };
 
         messages.push(patchMsg);
       }
     }
+  }
+
+  if (event.event === "NODE_COMPLETED") {
+    messages.push({ type: "checkpoints", checkpoints: nextState.checkpointList });
+  }
+
+  if (event.event === "EXECUTION_RESUMED" && nextState.resumedFromCheckpoint) {
+    const resumedNodeIds = Object.values(nextState.nodes)
+      .filter((n) => n.resumedBeforeCheckpoint)
+      .map((n) => n.nodeId);
+    messages.push({
+      type: "resumed",
+      resumedFromCheckpoint: nextState.resumedFromCheckpoint,
+      resumedNodeIds,
+    });
   }
 
   if (event.event === "EXECUTION_COMPLETED") {

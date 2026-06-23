@@ -821,3 +821,209 @@ describe("buildDashboardState — v4.2 model decision & cost", () => {
     }
   });
 });
+
+// ─── v4.4 autonomy plumbing ──────────────────────────────────────────────────
+
+describe("buildDashboardState — autonomy", () => {
+  it("captures autonomyLevel from the latest AUTONOMY_DECISION event", () => {
+    const events = [
+      makeEvent({ event: "AUTONOMY_DECISION", seq: 1, node_id: "n1", level: "guarded", paused: true, reason: "guarded: L3" }),
+      makeEvent({ event: "AUTONOMY_DECISION", seq: 2, node_id: "n2", level: "full", paused: false, reason: "proceed" }),
+    ];
+    const state = buildDashboardState(events);
+    expect(state.autonomyLevel).toBe("full");
+  });
+
+  it("populates pendingApprovals from paused decisions, with their reason", () => {
+    const events = [
+      makeEvent({ event: "AUTONOMY_DECISION", seq: 1, node_id: "n1", level: "guarded", paused: true, reason: "guarded: L3" }),
+      makeEvent({ event: "AUTONOMY_DECISION", seq: 2, node_id: "n2", level: "guarded", paused: false, reason: "proceed" }),
+    ];
+    const state = buildDashboardState(events);
+    expect(state.pendingApprovals).toEqual([{ nodeId: "n1", reason: "guarded: L3" }]);
+  });
+
+  it("drops a node from pendingApprovals once its latest decision flips to proceed", () => {
+    const events = [
+      makeEvent({ event: "AUTONOMY_DECISION", seq: 1, node_id: "n1", level: "guarded", paused: true, reason: "guarded: L3" }),
+      makeEvent({ event: "AUTONOMY_DECISION", seq: 2, node_id: "n1", level: "guarded", paused: false, reason: "batch_approved" }),
+    ];
+    const state = buildDashboardState(events);
+    expect(state.pendingApprovals).toEqual([]);
+  });
+
+  it("leaves autonomy fields undefined when no AUTONOMY_DECISION event is present", () => {
+    const state = buildDashboardState([makeEvent({ event: "PLAN_CREATED", seq: 1, goal: "g", risk_level: "L2", node_count: 1 })]);
+    expect(state.autonomyLevel).toBeUndefined();
+    expect(state.pendingApprovals).toBeUndefined();
+  });
+});
+
+// ─── v4.3 spec refinement panel ──────────────────────────────────────────────
+
+describe("buildDashboardState — spec refinement", () => {
+  it("SPEC_STARTED creates a spec panel in 'asking' with the trigger score", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "SPEC_STARTED", seq: 1, goal: "build a Todo API", trigger_score: 90, trigger_reason: "engage", max_rounds: 5 }),
+    ]);
+    expect(state.spec).toBeDefined();
+    expect(state.spec!.phase).toBe("asking");
+    expect(state.spec!.goal).toBe("build a Todo API");
+    expect(state.spec!.triggerScore).toBe(90);
+  });
+
+  it("SPEC_QUESTION appends rounds of questions", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "SPEC_STARTED", seq: 1, goal: "g", trigger_score: 70, trigger_reason: "r", max_rounds: 5 }),
+      makeEvent({ event: "SPEC_QUESTION", seq: 2, round: 1, questions: ["What storage?", "Auth?"] }),
+    ]);
+    expect(state.spec!.rounds).toHaveLength(1);
+    expect(state.spec!.rounds[0]!.questions).toEqual(["What storage?", "Auth?"]);
+  });
+
+  it("SPEC_REFINED with no open questions moves the panel to 'refining'", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "SPEC_STARTED", seq: 1, goal: "g", trigger_score: 70, trigger_reason: "r", max_rounds: 5 }),
+      makeEvent({ event: "SPEC_REFINED", seq: 2, round: 1, spec_summary: "A REST Todo API", open_questions: 0 }),
+    ]);
+    expect(state.spec!.phase).toBe("refining");
+    expect(state.spec!.refinedGoal).toBe("A REST Todo API");
+    expect(state.spec!.openQuestions).toBe(0);
+  });
+
+  it("SPEC_REFINED with open questions keeps the panel in 'asking'", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "SPEC_STARTED", seq: 1, goal: "g", trigger_score: 70, trigger_reason: "r", max_rounds: 5 }),
+      makeEvent({ event: "SPEC_REFINED", seq: 2, round: 1, spec_summary: "partial", open_questions: 2 }),
+    ]);
+    expect(state.spec!.phase).toBe("asking");
+    expect(state.spec!.openQuestions).toBe(2);
+  });
+
+  it("SPEC_CONFIRMED marks the spec confirmed with hash + full spec", () => {
+    const spec = { goal: "g", refinedGoal: "A REST Todo API", acceptanceCriteria: ["create", "list"], confirmed: true };
+    const state = buildDashboardState([
+      makeEvent({ event: "SPEC_STARTED", seq: 1, goal: "g", trigger_score: 70, trigger_reason: "r", max_rounds: 5 }),
+      makeEvent({ event: "SPEC_CONFIRMED", seq: 2, spec, rounds: 2, spec_hash: "abc123def456" }),
+    ]);
+    expect(state.spec!.phase).toBe("confirmed");
+    expect(state.spec!.confirmed).toBe(true);
+    expect(state.spec!.specHash).toBe("abc123def456");
+    expect(state.spec!.refinedGoal).toBe("A REST Todo API");
+    expect(state.spec!.spec).toBeDefined();
+  });
+
+  it("SPEC_SKIPPED records a skipped panel", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "SPEC_SKIPPED", seq: 1, goal: "fix typo in README", reason: "skip (precise)" }),
+    ]);
+    expect(state.spec!.phase).toBe("skipped");
+    expect(state.spec!.confirmed).toBe(false);
+  });
+
+  it("leaves spec undefined when no SPEC_* event is present", () => {
+    const state = buildDashboardState([makeEvent({ event: "PLAN_CREATED", seq: 1, goal: "g", risk_level: "L2", node_count: 1 })]);
+    expect(state.spec).toBeUndefined();
+  });
+});
+
+describe("buildDashboardState — v4.6 execution checkpoints", () => {
+  it("checkpointList is empty when no node has completed", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1", node_name: "Research", node_type: "research", model: "claude-sonnet-4-6" }),
+    ]);
+    expect(state.checkpointList).toEqual([]);
+  });
+
+  it("a NODE_COMPLETED produces a checkpoint anchored to that node", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "NODE_COMPLETED", seq: 1, node_id: "n1", tokens_used: 500 }),
+    ]);
+    expect(state.checkpointList).toHaveLength(1);
+    const cp = state.checkpointList[0]!;
+    expect(cp.checkpointId).toBe("ckpt_n1");
+    expect(cp.afterNodeId).toBe("n1");
+    expect(cp.nodesCompleted).toBe(1);
+    expect(cp.createdAt).toBe("2026-01-01T00:00:00Z");
+    expect(cp.qualityScore).toBe(100); // no audit events → auditPassRate 1
+  });
+
+  it("nodesCompleted increments across multiple completions, each with a distinct checkpointId", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "NODE_COMPLETED", seq: 1, node_id: "n1", tokens_used: 100 }),
+      makeEvent({ event: "NODE_COMPLETED", seq: 2, node_id: "n2", tokens_used: 200 }),
+    ]);
+    expect(state.checkpointList).toHaveLength(2);
+    expect(state.checkpointList[0]).toMatchObject({ checkpointId: "ckpt_n1", nodesCompleted: 1 });
+    expect(state.checkpointList[1]).toMatchObject({ checkpointId: "ckpt_n2", nodesCompleted: 2 });
+  });
+
+  it("each checkpoint's qualityScore reflects only the audit log truncated to that point", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "AUDIT_FAIL", seq: 1, node_id: "n1", audit_layer: "static" }),
+      makeEvent({ event: "NODE_COMPLETED", seq: 2, node_id: "n1", tokens_used: 100 }),
+      makeEvent({ event: "AUDIT_PASS", seq: 3, node_id: "n2", audit_layer: "static" }),
+      makeEvent({ event: "NODE_COMPLETED", seq: 4, node_id: "n2", tokens_used: 100 }),
+    ]);
+    expect(state.checkpointList[0]!.qualityScore).toBe(50); // 1 fail, 0 pass so far
+    expect(state.checkpointList[1]!.qualityScore).toBe(75); // 1 fail, 1 pass so far
+  });
+
+  it("selectedCheckpoint defaults to null and is never set by the reducer itself", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "NODE_COMPLETED", seq: 1, node_id: "n1", tokens_used: 100 }),
+    ]);
+    expect(state.selectedCheckpoint).toBeNull();
+  });
+
+  it("opts.selectedCheckpoint threads through to the snapshot for SSE/UI type parity", () => {
+    const state = buildDashboardState([], { selectedCheckpoint: "ckpt_n1" });
+    expect(state.selectedCheckpoint).toBe("ckpt_n1");
+  });
+
+  it("resumedFromCheckpoint is null on a fresh run", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "NODE_COMPLETED", seq: 1, node_id: "n1", tokens_used: 100 }),
+    ]);
+    expect(state.resumedFromCheckpoint).toBeNull();
+  });
+
+  it("EXECUTION_RESUMED sets resumedFromCheckpoint and marks already-completed nodes", () => {
+    const state = buildDashboardState([
+      makeEvent({ event: "NODE_COMPLETED", seq: 1, node_id: "n1", tokens_used: 100 }),
+      makeEvent({ event: "NODE_STARTED", seq: 2, node_id: "n2", node_name: "Implement", node_type: "implement", model: "claude-sonnet-4-6" }),
+      makeEvent({ event: "EXECUTION_RESUMED", seq: 3, checkpoint_id: "ckpt_n1", nodes_completed: 1, source: "dashboard" }),
+    ]);
+    expect(state.resumedFromCheckpoint).toEqual({ checkpointId: "ckpt_n1", nodesCompleted: 1 });
+    expect(state.nodes.n1!.resumedBeforeCheckpoint).toBe(true);
+    expect(state.nodes.n2!.resumedBeforeCheckpoint).toBe(false);
+  });
+});
+
+describe("toSseMessages — v4.6 checkpoint & resume", () => {
+  it("a NODE_COMPLETED event emits a checkpoints message with the updated list", () => {
+    const events = [makeEvent({ event: "NODE_COMPLETED", seq: 1, node_id: "n1", tokens_used: 100 })];
+    const prevState = buildDashboardState([]);
+    const nextState = buildDashboardState(events);
+    const messages = toSseMessages(events[0]!, prevState, nextState);
+    const cpMsg = messages.find((m) => m.type === "checkpoints");
+    expect(cpMsg).toBeDefined();
+    expect((cpMsg as { checkpoints: unknown[] }).checkpoints).toHaveLength(1);
+  });
+
+  it("an EXECUTION_RESUMED event emits a resumed message with resumedNodeIds", () => {
+    const prior = [
+      makeEvent({ event: "NODE_COMPLETED", seq: 1, node_id: "n1", tokens_used: 100 }),
+    ];
+    const resumeEvent = makeEvent({ event: "EXECUTION_RESUMED", seq: 2, checkpoint_id: "ckpt_n1", nodes_completed: 1, source: "dashboard" });
+    const prevState = buildDashboardState(prior);
+    const nextState = buildDashboardState([...prior, resumeEvent]);
+    const messages = toSseMessages(resumeEvent, prevState, nextState);
+    const resumedMsg = messages.find((m) => m.type === "resumed");
+    expect(resumedMsg).toBeDefined();
+    expect((resumedMsg as { resumedFromCheckpoint: unknown }).resumedFromCheckpoint).toEqual({
+      checkpointId: "ckpt_n1", nodesCompleted: 1,
+    });
+    expect((resumedMsg as { resumedNodeIds: string[] }).resumedNodeIds).toEqual(["n1"]);
+  });
+});

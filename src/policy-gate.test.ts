@@ -297,3 +297,94 @@ describe("evaluatePolicy — harness selection (§15.7)", () => {
     expect(decision.nodes["n2"]!.harness).toBe("pi");
   });
 });
+
+// ─── v4.4 autonomy integration (shouldPause wired into evaluateNode) ──────────
+
+describe("evaluatePolicy — autonomy integration", () => {
+  const l3Plan = plan({
+    risk_level: "L3",
+    nodes: [
+      { id: "n1", name: "Refactor", description: "refactor the module", type: "implement", depends_on: [], risk_level: "L3", estimated_tokens: 1000 },
+    ],
+  });
+  const l4Plan = plan({
+    risk_level: "L4",
+    nodes: [
+      { id: "n1", name: "Ship", description: "finalize the change", type: "deliver", depends_on: [], risk_level: "L4", estimated_tokens: 1000 },
+    ],
+  });
+  const writePolicy = (cfg: unknown): string => {
+    const p = join(TMP, "policy.json");
+    writeFileSync(p, JSON.stringify(cfg), "utf8");
+    return p;
+  };
+
+  it("is opt-in: with no autonomy block an L3 node keeps today's baseline (no approval)", () => {
+    const decision = evaluatePolicy(l3Plan, undefined, join(TMP, "missing.json"));
+    expect(decision.nodes["n1"]!.requireHumanApproval).toBe(false);
+  });
+
+  it("guarded autonomy pauses an L3 node (reproduces 'L3 approve')", () => {
+    const decision = evaluatePolicy(l3Plan, undefined, writePolicy({ autonomy: { level: "guarded" } }));
+    expect(decision.nodes["n1"]!.requireHumanApproval).toBe(true);
+    expect(decision.autoExecute).toBe(false);
+  });
+
+  it("full autonomy REMOVES the L3 risk-baseline pause", () => {
+    const decision = evaluatePolicy(l3Plan, undefined, writePolicy({ autonomy: { level: "full" } }));
+    expect(decision.nodes["n1"]!.requireHumanApproval).toBe(false);
+    expect(decision.autoExecute).toBe(true);
+  });
+
+  it("L4 still pauses under full autonomy AND keeps the opus model floor (independent axes)", () => {
+    const decision = evaluatePolicy(l4Plan, undefined, writePolicy({ autonomy: { level: "full" } }));
+    expect(decision.nodes["n1"]!.requireHumanApproval).toBe(true);
+    expect(decision.nodes["n1"]!.modelTier).toBe("opus");
+    expect(decision.nodes["n1"]!.model).toBe("opus");
+  });
+
+  it("a hard-floor op (credential_access) always pauses under full, even with an empty alwaysConfirm", () => {
+    const credPlan = plan({
+      risk_level: "L2",
+      nodes: [
+        { id: "n1", name: "Read creds", description: "read the api key from .env", type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 800 },
+      ],
+    });
+    const decision = evaluatePolicy(credPlan, undefined, writePolicy({ autonomy: { level: "full", alwaysConfirm: [] } }));
+    expect(decision.nodes["n1"]!.requireHumanApproval).toBe(true);
+  });
+
+  it("a failure-history pause SURVIVES full autonomy (autonomy never loosens a raised tightening)", () => {
+    const storePath = join(TMP, "patterns-autonomy.jsonl");
+    const store = new PatternStore(storePath);
+    for (let i = 0; i < 2; i++) {
+      store.recordFailure(`exec_${i}`, "refactor the auth module", "L2", "timeout", "agent stalled", "increase timeout", ["implement"]);
+    }
+    // plan() goal is "refactor the auth module"; n2 is an L2 implement node that
+    // full autonomy would otherwise auto-run.
+    const decision = evaluatePolicy(plan(), store, writePolicy({ autonomy: { level: "full" } }));
+    expect(decision.nodes["n2"]!.requireHumanApproval).toBe(true);
+    expect(decision.nodes["n2"]!.provenance.approval).toBe("failure_history");
+  });
+
+  it("a requireApprovalForTypes tightening SURVIVES full autonomy", () => {
+    const decision = evaluatePolicy(
+      plan(),
+      undefined,
+      writePolicy({ autonomy: { level: "full" }, requireApprovalForTypes: ["implement"] })
+    );
+    expect(decision.nodes["n2"]!.requireHumanApproval).toBe(true);
+  });
+
+  it("does not touch capability grants or model tier (autonomy is layered after PolicyGate)", () => {
+    const withAutonomy = evaluatePolicy(l3Plan, undefined, writePolicy({ autonomy: { level: "full" } }));
+    const without = evaluatePolicy(l3Plan, undefined, join(TMP, "missing.json"));
+    const a = withAutonomy.nodes["n1"]!;
+    const b = without.nodes["n1"]!;
+    expect(a.allowFileWrite).toBe(b.allowFileWrite);
+    expect(a.allowShell).toBe(b.allowShell);
+    expect(a.allowNetwork).toBe(b.allowNetwork);
+    expect(a.allowGitOps).toBe(b.allowGitOps);
+    expect(a.modelTier).toBe(b.modelTier);
+  });
+});

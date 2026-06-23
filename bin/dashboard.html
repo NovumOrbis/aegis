@@ -57,6 +57,15 @@ code{font-family:var(--mono);font-size:12px;background:var(--surface2);padding:1
 #review-panel{width:100%;padding:24px;overflow-y:auto}
 .review-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:18px 20px;margin-bottom:18px;max-width:980px}
 .review-card h3{font-size:12px;font-weight:700;color:var(--text2);text-transform:uppercase;letter-spacing:.08em;margin-bottom:12px}
+.spec-phase-badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:10px;font-weight:700;background:var(--surface2);color:var(--text2);margin-left:6px;text-transform:none}
+.spec-phase-badge.asking{background:var(--accent-dim);color:var(--accent)}
+.spec-phase-badge.refining{background:var(--warning-dim);color:var(--warning)}
+.spec-phase-badge.confirmed{background:var(--success-dim);color:var(--success)}
+.spec-phase-badge.skipped{background:var(--surface2);color:var(--text-dim)}
+.spec-dialogue{margin-top:10px;display:flex;flex-direction:column;gap:6px}
+.spec-qa{font-size:12.5px;background:var(--surface2);border-radius:var(--radius-sm);padding:8px 10px}
+.spec-qa .spec-round{color:var(--text-dim);font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.04em}
+.spec-qa .spec-q{color:var(--text2);margin-top:2px}
 .plan-meta{display:flex;gap:20px;flex-wrap:wrap;margin-bottom:8px}
 .plan-meta span{color:var(--text2);font-size:13px}
 .plan-meta span strong{color:var(--text)}
@@ -143,6 +152,42 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 .audit-chip.pass{color:var(--success);background:var(--success-dim)}
 .audit-chip.fail{color:var(--error);background:var(--error-dim)}
 
+/* ── v4.5 Node progress bar (tokens used vs estimate) ──── */
+.node-progress{margin:6px 0 4px}
+.node-progress-track{height:5px;border-radius:3px;background:var(--surface2);overflow:hidden}
+.node-progress-fill{height:100%;border-radius:3px;transition:width .4s ease,background .3s}
+.node-progress-fill.green{background:var(--success)}
+.node-progress-fill.yellow{background:var(--warning)}
+.node-progress-fill.red{background:var(--error)}
+.node-progress-label{font-size:10px;font-family:var(--mono);color:var(--text-dim);margin-top:3px}
+.node-card.status-running.is-current{border-left-color:var(--accent);box-shadow:0 0 0 2px rgba(59,130,246,.4),var(--shadow)}
+.node-pause-icon{font-size:11px;color:var(--paused)}
+
+/* ── v4.5 Node stream panel (current node + live output + controls) ── */
+#node-stream{padding:14px 18px;margin-top:14px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);flex-shrink:0;display:none;flex-direction:column;gap:10px}
+#node-stream.visible{display:flex}
+.current-node-banner{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--text2)}
+.current-node-banner .nb-state{font-family:var(--mono);font-size:11px;padding:2px 8px;border-radius:10px;background:var(--accent-dim);color:var(--accent)}
+.current-node-banner .nb-state.paused{background:var(--paused-dim);color:var(--paused)}
+.current-node-banner .nb-state.failed{background:var(--error-dim);color:var(--error)}
+.current-node-banner .nb-state.done{background:var(--success-dim);color:var(--success)}
+.node-controls{display:flex;gap:10px;align-items:center}
+.btn-pause,.btn-resume{padding:6px 16px;border-radius:var(--radius-sm);font-size:12px;font-weight:700;transition:all .15s}
+.btn-pause{background:var(--paused-dim);color:var(--paused);border:1px solid rgba(168,85,247,.4)}
+.btn-pause:hover:not(:disabled){background:rgba(168,85,247,.28)}
+.btn-resume{background:var(--success);color:#04140a}
+.btn-resume:hover:not(:disabled){background:#2fdc71}
+.btn-pause:disabled,.btn-resume:disabled{opacity:.4;cursor:not-allowed}
+.node-output-stream{font-family:var(--mono);font-size:11.5px;line-height:1.45;color:var(--text2);background:var(--bg);border:1px solid var(--border2);border-radius:var(--radius-sm);padding:10px 12px;max-height:200px;overflow-y:auto;white-space:pre-wrap;word-break:break-word}
+.node-output-stream:empty::before{content:'Waiting for output…';color:var(--text-dim);font-style:italic}
+.node-error-panel{border:1px solid rgba(239,68,68,.4);border-radius:var(--radius-sm);background:var(--error-dim);overflow:hidden;display:none}
+.node-error-panel.visible{display:block}
+.node-error-head{display:flex;align-items:center;gap:8px;padding:8px 12px;cursor:pointer;font-size:12.5px;font-weight:700;color:var(--error)}
+.node-error-head .err-caret{transition:transform .2s}
+.node-error-panel.open .err-caret{transform:rotate(90deg)}
+.node-error-stack{display:none;font-family:var(--mono);font-size:11px;color:var(--text2);background:var(--bg);padding:10px 12px;max-height:200px;overflow:auto;white-space:pre-wrap;word-break:break-word;border-top:1px solid rgba(239,68,68,.3)}
+.node-error-panel.open .node-error-stack{display:block}
+
 /* ── Audit Detail ─────────────────────────────────────── */
 #audit-detail{padding:16px 18px;margin-top:14px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);flex-shrink:0;max-height:240px;overflow-y:auto}
 #audit-detail h3{font-size:12px;color:var(--text2);font-weight:700;margin-bottom:10px;text-transform:uppercase;letter-spacing:.04em}
@@ -176,6 +221,29 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 .cost-bar-row .cbr-top{display:flex;justify-content:space-between;color:var(--text2);margin-bottom:3px}
 .cost-bar-track{height:5px;border-radius:3px;background:var(--surface2);overflow:hidden}
 .cost-bar-fill{height:100%;border-radius:3px;background:var(--accent);transition:width .5s ease}
+
+/* ── Checkpoints (v4.6) ─────────────────────────────────── */
+#checkpoint-panel{padding:18px 20px;border-bottom:1px solid var(--border);flex-shrink:0}
+.ckpt-filter{margin-bottom:10px}
+.ckpt-filter select{width:100%;background:var(--surface2);color:var(--text);border:1px solid var(--border2);border-radius:var(--radius-sm);padding:6px 8px;font-size:12px}
+#ckpt-list{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto}
+.ckpt-empty{color:var(--text-dim);font-size:12px;padding:8px 0}
+.ckpt-item{background:var(--surface2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px 10px;cursor:pointer;transition:border-color .15s}
+.ckpt-item:hover{border-color:var(--border2)}
+.ckpt-item.selected{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.ckpt-item .ckpt-top{display:flex;justify-content:space-between;font-size:12px;font-weight:700}
+.ckpt-item .ckpt-id{font-family:var(--mono);color:var(--text)}
+.ckpt-item .ckpt-score{font-family:var(--mono);color:var(--text2)}
+.ckpt-item .ckpt-meta{display:flex;justify-content:space-between;font-size:10.5px;color:var(--text-dim);margin-top:3px}
+.btn-resume{width:100%;margin-top:10px;background:var(--accent);color:#fff;padding:9px;border-radius:var(--radius-sm);font-size:13px;font-weight:700}
+.btn-resume:disabled{opacity:.4;cursor:not-allowed}
+.btn-resume:hover:not(:disabled){background:#5a96f8}
+
+#resume-banner{display:none;align-items:center;gap:8px;background:var(--accent-dim);color:var(--accent);border:1px solid rgba(59,130,246,.3);border-radius:var(--radius);padding:10px 14px;font-size:13px;font-weight:600;margin-bottom:14px}
+#resume-banner.visible{display:flex}
+
+.node-card.resumed{opacity:.55}
+.node-card .resumed-check{color:var(--success);font-weight:700;margin-left:4px}
 
 /* ── Quality Badge ─────────────────────────────────────── */
 #quality-badge{padding:24px 20px;border-bottom:1px solid var(--border);flex-shrink:0;display:none}
@@ -344,6 +412,18 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 
   <!-- Review Panel -->
   <div id="review-panel">
+    <!-- v4.3 Spec Refinement (pre-decomposition dialogue + confirmed spec) -->
+    <div class="review-card" id="spec-card" style="display:none">
+      <h3>Spec Refinement <span class="spec-phase-badge" id="spec-phase"></span></h3>
+      <div class="plan-meta">
+        <span>Goal: <strong id="spec-goal">—</strong></span>
+        <span>Refined: <strong id="spec-refined">—</strong></span>
+        <span>Open questions: <strong id="spec-open">0</strong></span>
+      </div>
+      <div class="spec-dialogue" id="spec-dialogue"></div>
+      <div class="rationale" id="spec-confirmed" style="display:none"></div>
+    </div>
+
     <div class="review-card">
       <h3>Execution Plan</h3>
       <div class="plan-meta" id="plan-meta">
@@ -387,6 +467,7 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 
       <!-- Waves + audit detail -->
       <div id="waves-panel">
+        <div id="resume-banner"></div>
         <h2 class="section-title">Execution Waves</h2>
         <div class="waves" id="waves-container">
           <div style="color:var(--text-dim);font-size:13px">Waiting for execution to begin…</div>
@@ -395,6 +476,22 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
         <div id="audit-detail" style="display:none">
           <h3 id="audit-detail-title">Audit — </h3>
           <div class="audit-layers" id="audit-layers-list"></div>
+        </div>
+
+        <!-- v4.5 live node stream: current node + output + pause/resume + error -->
+        <div id="node-stream">
+          <div class="current-node-banner" id="node-stream-banner"></div>
+          <div class="node-controls" id="node-stream-controls">
+            <button class="btn-pause" id="btn-node-pause" onclick="pauseSelectedNode()">⏸ Pause</button>
+            <button class="btn-resume" id="btn-node-resume" onclick="resumeSelectedNode()">▶ Resume</button>
+          </div>
+          <div class="node-error-panel" id="node-error-panel">
+            <div class="node-error-head" onclick="toggleErrorStack()">
+              <span class="err-caret">▶</span><span>✕ Node failed — show error stack</span>
+            </div>
+            <div class="node-error-stack" id="node-error-stack"></div>
+          </div>
+          <div class="node-output-stream" id="node-output-stream"></div>
         </div>
       </div>
 
@@ -411,6 +508,17 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
           <div id="cost-by-model"></div>
           <div class="cost-section-label" id="cost-node-label" style="display:none">Per-node</div>
           <div id="cost-breakdown"></div>
+        </div>
+
+        <div id="checkpoint-panel">
+          <h2 class="section-title">Checkpoints</h2>
+          <div class="ckpt-filter">
+            <select id="ckpt-filter-select" onchange="onCkptFilterChange()">
+              <option value="all">All</option>
+            </select>
+          </div>
+          <div id="ckpt-list"><div class="ckpt-empty">No checkpoints yet</div></div>
+          <button class="btn-resume" id="btn-resume" onclick="resumeFromCheckpoint()" disabled>Resume from here</button>
         </div>
 
         <div id="quality-badge">
@@ -446,6 +554,14 @@ let executionId = null;
 let liveClockTimer = null;
 let expandedTimelineRows = new Set();
 let timelineRowSeq = 0;
+// v4.5 real-time node stream
+let streamNodeId = null;     // node whose output panel is open
+let nodeOutputEs = null;     // EventSource for /api/node/:id/output
+
+// ── v4.6 checkpoint & resume (client-owned selection) ─────────────────────────
+let checkpointList = [];
+let selectedCheckpointId = null;
+let ckptFilterNodeId = 'all';
 
 // ── Cost rate table (display heuristic only, not billed) ─────────────────────
 const RATE_PER_1K = { haiku: 0.001, sonnet: 0.003, opus: 0.015 };
@@ -513,6 +629,11 @@ function resetDetailState() {
   userScrolledUp = false;
   executionId = null;
   expandedTimelineRows = new Set();
+  // v4.5: tear down the live node stream
+  disconnectNodeOutput();
+  streamNodeId = null;
+  document.getElementById('node-stream').classList.remove('visible');
+  document.getElementById('node-output-stream').textContent = '';
   document.getElementById('timeline-list').innerHTML = '';
   document.getElementById('waves-container').innerHTML = '<div style="color:var(--text-dim);font-size:13px">Waiting for execution to begin…</div>';
   document.getElementById('quality-badge').classList.remove('visible');
@@ -523,6 +644,12 @@ function resetDetailState() {
   document.getElementById('approval-controls').style.display = '';
   document.getElementById('btn-go').disabled = false;
   document.getElementById('btn-abort').disabled = false;
+  checkpointList = [];
+  selectedCheckpointId = null;
+  ckptFilterNodeId = 'all';
+  document.getElementById('ckpt-list').innerHTML = '<div class="ckpt-empty">No checkpoints yet</div>';
+  document.getElementById('btn-resume').disabled = true;
+  document.getElementById('resume-banner').classList.remove('visible');
 }
 
 function setConnStatus(s) {
@@ -542,6 +669,8 @@ function handleMessage(msg) {
     case 'approval': applyApproval(msg.approval); break;
     case 'quality':  renderBadge(msg.badge); break;
     case 'shutdown': handleShutdown(msg.reason); break;
+    case 'checkpoints': checkpointList = msg.checkpoints || []; renderCheckpointPanel(); break;
+    case 'resumed':  handleResumedMessage(msg); break;
   }
 }
 
@@ -553,12 +682,25 @@ function applySnapshot(s) {
   renderPhase();
   renderCost();
   renderWaves();
+  checkpointList = s.checkpointList || [];
+  renderCheckpointPanel();
+  renderResumeBanner();
   if (s.approval) applyApproval(s.approval, /*fromSnapshot*/true);
   if (s.badge) renderBadge(s.badge);
+  // v4.5: during execution, open the live stream on the current node by default.
+  if (s.phase === 'executing' && s.currentNode && !selectedNodeId) streamNode(s.currentNode);
 }
 
 function applyPatch(msg) {
   if (!state) return;
+  // v4.5: fold in the per-node progress entry and current-node change.
+  if (msg.progress && msg.nodeId) {
+    state.nodeProgress = state.nodeProgress || {};
+    state.nodeProgress[msg.nodeId] = msg.progress;
+  }
+  const currentChanged = msg.currentNode !== undefined && msg.currentNode !== state.currentNode;
+  if (msg.currentNode !== undefined) state.currentNode = msg.currentNode;
+
   if (msg.nodeId && state.nodes[msg.nodeId]) {
     Object.assign(state.nodes[msg.nodeId], msg.node);
     renderNodeCard(msg.nodeId);
@@ -568,6 +710,18 @@ function applyPatch(msg) {
     state.cost = msg.cost;
     renderCost();
   }
+
+  // v4.5: keep the "current node" highlight in sync across all cards.
+  if (currentChanged) {
+    document.querySelectorAll('.node-card').forEach(el => {
+      el.classList.toggle('is-current', el.dataset.node === state.currentNode);
+    });
+    // Auto-follow the live node with the stream panel unless the user picked one.
+    if (!selectedNodeId && state.currentNode) streamNode(state.currentNode);
+  }
+  // Refresh the stream panel when its node changed.
+  if (streamNodeId && (msg.nodeId === streamNodeId || currentChanged)) renderNodeStream(streamNodeId);
+
   renderHeaderMeta();
 }
 
@@ -677,6 +831,7 @@ function formatTokens(t) {
 // ── Render: review panel ──────────────────────────────────────────────────────
 function renderReviewPanel() {
   if (!state) return;
+  renderSpecCard();
   document.getElementById('plan-goal').textContent = state.plan.goal || '—';
   document.getElementById('plan-risk').textContent = state.plan.riskLevel || '—';
   document.getElementById('plan-nodes').textContent = state.plan.nodeCount || '—';
@@ -690,6 +845,39 @@ function renderReviewPanel() {
   }
 
   renderPolicyTable();
+}
+
+/** v4.3: render the spec-refinement card (dialogue + confirmed spec). */
+function renderSpecCard() {
+  const card = document.getElementById('spec-card');
+  const s = state && state.spec;
+  if (!s) { card.style.display = 'none'; return; }
+  card.style.display = '';
+
+  const phaseEl = document.getElementById('spec-phase');
+  phaseEl.textContent = s.phase;
+  phaseEl.className = 'spec-phase-badge ' + s.phase;
+
+  document.getElementById('spec-goal').textContent = s.goal || '—';
+  document.getElementById('spec-refined').textContent = s.refinedGoal || '—';
+  document.getElementById('spec-open').textContent = s.openQuestions || 0;
+
+  const dlg = document.getElementById('spec-dialogue');
+  dlg.innerHTML = (s.rounds || []).map(r =>
+    `<div class="spec-qa"><div class="spec-round">Round ${r.round}</div>` +
+    (r.questions || []).map(q => `<div class="spec-q">${esc(q)}</div>`).join('') +
+    `</div>`
+  ).join('');
+
+  const confirmedEl = document.getElementById('spec-confirmed');
+  if (s.confirmed && s.spec) {
+    const crit = Array.isArray(s.spec.acceptanceCriteria) ? s.spec.acceptanceCriteria : [];
+    confirmedEl.style.display = '';
+    confirmedEl.textContent = 'Confirmed spec — ' + crit.length + ' acceptance criteria'
+      + (s.specHash ? ' · ' + s.specHash.slice(0, 12) : '');
+  } else {
+    confirmedEl.style.display = 'none';
+  }
 }
 
 function modelBadge(model) {
@@ -787,6 +975,8 @@ function inferWaves() {
 /** Map raw node status + audit progress to one of the 6 visual states. */
 function displayStatus(n) {
   if (n.status === 'PENDING') return n.requireHumanApproval ? 'paused' : 'pending';
+  // A human-paused running node shows the (purple) paused state (v4.5).
+  if (n.status === 'RUNNING' && n.paused) return 'paused';
   // A node still running but mid-audit shows the (yellow) auditing state.
   if (n.status === 'RUNNING') return n.currentLayer ? 'auditing' : 'running';
   if (n.status === 'FAILED' || n.status === 'BLOCKED' || n.status === 'TIMED_OUT') return 'failed';
@@ -836,6 +1026,31 @@ function nodeTokensLabel(n) {
   return (n.tokensEstimated ? '~' : '') + formatTokens(n.tokensUsed) + ' tok';
 }
 
+/** v4.5: map a progress percentage to its colour band (green ≤70 < yellow ≤90 < red). */
+function progressColorClass(pct) {
+  if (pct >= 90) return 'red';
+  if (pct >= 70) return 'yellow';
+  return 'green';
+}
+
+/** v4.5: per-node progress bar — "12,345 / 50,000 tokens (25%)" with a colored fill. */
+function nodeProgressHtml(nodeId, n) {
+  const p = (state && state.nodeProgress && state.nodeProgress[nodeId]) || null;
+  const used = p ? p.used : (n.tokensUsed || n.liveTokens || 0);
+  const est = p ? p.estimate : (n.tokensEstimate || 0);
+  if (!used && !est) return '';
+  const pct = est > 0 ? Math.round((used / est) * 100) : 0;
+  const cls = progressColorClass(pct);
+  const width = Math.min(100, pct);
+  const label = est > 0
+    ? `${used.toLocaleString()} / ${est.toLocaleString()} tokens (${pct}%)`
+    : `${used.toLocaleString()} tokens`;
+  return `<div class="node-progress">
+    <div class="node-progress-track"><div class="node-progress-fill ${cls}" style="width:${width}%"></div></div>
+    <div class="node-progress-label">${esc(label)}</div>
+  </div>`;
+}
+
 /** Shared inner HTML for a node card (used on first render and on patch). */
 function nodeCardInner(n, nodeId) {
   const ds = displayStatus(n);
@@ -847,7 +1062,9 @@ function nodeCardInner(n, nodeId) {
     ? `<div class="node-cost">${esc(tokens)}${tokens && cost ? ' · ' : ''}${esc(cost)}</div>` : '';
   const rationale = n.modelRationale
     ? `<div class="node-rationale" title="${esc(n.modelRationale)}">${esc(n.modelRationale)}</div>` : '';
-  return `<div class="node-name"><span class="status-dot ${ds}"></span>${esc(n.name || nodeId)}</div>
+  const pauseIcon = n.paused ? '<span class="node-pause-icon" title="paused">⏸</span>' : '';
+  const resumedCheck = n.resumedBeforeCheckpoint ? '<span class="resumed-check" title="completed before resume checkpoint">✓</span>' : '';
+  return `<div class="node-name"><span class="status-dot ${ds}"></span>${esc(n.name || nodeId)}${pauseIcon}${resumedCheck}</div>
     <div class="node-badges">
       ${modelLabel ? `<span class="badge-pill model-${esc(modelLabel.toLowerCase())}">${esc(modelLabel)}</span>` : ''}
       ${harness}
@@ -856,6 +1073,7 @@ function nodeCardInner(n, nodeId) {
     </div>
     ${costLine}
     ${rationale}
+    ${nodeProgressHtml(nodeId, n)}
     <div class="node-foot">
       <span></span>
       <span>${nodeElapsed(n)}</span>
@@ -867,7 +1085,9 @@ function nodeCardHtml(nodeId) {
   if (!n) return '';
   const ds = displayStatus(n);
   const selected = selectedNodeId === nodeId ? ' selected' : '';
-  return `<div class="node-card status-${ds}${selected}" data-node="${esc(nodeId)}">${nodeCardInner(n, nodeId)}</div>`;
+  const current = state.currentNode === nodeId ? ' is-current' : '';
+  const resumed = n.resumedBeforeCheckpoint ? ' resumed' : '';
+  return `<div class="node-card status-${ds}${selected}${current}${resumed}" data-node="${esc(nodeId)}">${nodeCardInner(n, nodeId)}</div>`;
 }
 
 function renderNodeCard(nodeId) {
@@ -875,7 +1095,8 @@ function renderNodeCard(nodeId) {
   if (!el) { renderWaves(); return; }
   const n = state.nodes[nodeId];
   const ds = displayStatus(n);
-  el.className = `node-card status-${ds}${selectedNodeId===nodeId?' selected':''}`;
+  const current = state.currentNode === nodeId ? ' is-current' : '';
+  el.className = `node-card status-${ds}${selectedNodeId===nodeId?' selected':''}${current}${n.resumedBeforeCheckpoint?' resumed':''}`;
   el.innerHTML = nodeCardInner(n, nodeId);
   el.onclick = () => selectNode(nodeId);
 }
@@ -886,6 +1107,109 @@ function selectNode(nodeId) {
     el.classList.toggle('selected', el.dataset.node === nodeId);
   });
   renderAuditDetail(nodeId);
+  streamNode(nodeId); // v4.5: open the live output stream for the picked node
+}
+
+// ── v4.5: live node stream (output + current-node banner + pause/resume) ──────
+function streamNode(nodeId) {
+  if (!nodeId || !state || !state.nodes[nodeId]) return;
+  if (streamNodeId === nodeId) { renderNodeStream(nodeId); return; }
+  streamNodeId = nodeId;
+  renderNodeStream(nodeId);
+  connectNodeOutput(nodeId);
+}
+
+function renderNodeStream(nodeId) {
+  const panel = document.getElementById('node-stream');
+  const n = state && nodeId && state.nodes[nodeId];
+  if (!n) { panel.classList.remove('visible'); return; }
+  panel.classList.add('visible');
+
+  const banner = document.getElementById('node-stream-banner');
+  const running = n.status === 'RUNNING';
+  const failed = n.status === 'FAILED' || n.status === 'BLOCKED' || n.status === 'TIMED_OUT';
+  let label = 'pending', cls = '';
+  if (running && n.paused) { label = 'paused'; cls = 'paused'; }
+  else if (running) { label = 'running'; cls = ''; }
+  else if (failed) { label = 'failed'; cls = 'failed'; }
+  else if (n.status === 'COMPLETED') { label = 'done'; cls = 'done'; }
+  const icon = running ? (n.paused ? '⏸' : '⏳') : (n.status === 'COMPLETED' ? '✓' : (failed ? '✕' : '•'));
+  const verb = running && !n.paused ? 'Running' : 'Node';
+  banner.innerHTML =
+    `<span>${icon} ${esc(verb)} ${esc(n.name || nodeId)}</span>` +
+    `<span class="nb-state ${cls}">${esc(label)}</span>` +
+    (running ? `<span style="color:var(--text-dim);font-family:var(--mono);font-size:11px">(${esc(nodeElapsed(n))} elapsed)</span>` : '');
+
+  const pauseBtn = document.getElementById('btn-node-pause');
+  const resumeBtn = document.getElementById('btn-node-resume');
+  pauseBtn.style.display = running && !n.paused ? '' : 'none';
+  resumeBtn.style.display = running && n.paused ? '' : 'none';
+  pauseBtn.disabled = !running || n.paused;
+  resumeBtn.disabled = !running || !n.paused;
+
+  const errPanel = document.getElementById('node-error-panel');
+  if (failed && (n.errorStack || n.error)) {
+    errPanel.classList.add('visible');
+    document.getElementById('node-error-stack').textContent = n.errorStack || n.error || '';
+  } else {
+    errPanel.classList.remove('visible', 'open');
+  }
+}
+
+function connectNodeOutput(nodeId) {
+  disconnectNodeOutput();
+  document.getElementById('node-output-stream').textContent = '';
+  const path = `/api/node/${encodeURIComponent(nodeId)}/output`;
+  const url = appMode === 'canvas' && executionId
+    ? `${path}?exec=${encodeURIComponent(executionId)}` : path;
+  try {
+    nodeOutputEs = new EventSource(url);
+  } catch { return; }
+  nodeOutputEs.onmessage = (e) => {
+    try {
+      const msg = JSON.parse(e.data);
+      if (msg.type === 'node-output' && msg.chunk) appendNodeOutput(msg.chunk);
+    } catch (err) { console.error('node-output parse', err); }
+  };
+  nodeOutputEs.onerror = () => { /* EventSource auto-retries; keep the panel as-is */ };
+}
+
+function appendNodeOutput(chunk) {
+  const out = document.getElementById('node-output-stream');
+  const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 30;
+  out.textContent += (out.textContent ? '\n' : '') + chunk;
+  if (atBottom) out.scrollTop = out.scrollHeight;
+}
+
+function disconnectNodeOutput() {
+  if (nodeOutputEs) { nodeOutputEs.close(); nodeOutputEs = null; }
+}
+
+function toggleErrorStack() {
+  document.getElementById('node-error-panel').classList.toggle('open');
+}
+
+async function pauseSelectedNode() { await sendNodeControl(streamNodeId, 'pause'); }
+async function resumeSelectedNode() { await sendNodeControl(streamNodeId, 'resume'); }
+
+async function sendNodeControl(nodeId, action) {
+  if (!nodeId) return;
+  const pauseBtn = document.getElementById('btn-node-pause');
+  const resumeBtn = document.getElementById('btn-node-resume');
+  pauseBtn.disabled = true; resumeBtn.disabled = true;
+  const path = `/api/node/${encodeURIComponent(nodeId)}/${action}`;
+  const url = appMode === 'canvas' && executionId
+    ? `${path}?exec=${encodeURIComponent(executionId)}` : path;
+  try {
+    const resp = await fetch(url, { method: 'POST' });
+    if (!resp.ok) alert(`${action} failed: ${resp.status}`);
+    // The NODE_PAUSED/NODE_RESUMED event streams back as a patch → renderNodeStream
+    // re-enables the correct button. Re-render now in case SSE is slow.
+    if (streamNodeId) renderNodeStream(streamNodeId);
+  } catch (err) {
+    alert('Network error: ' + err.message);
+    if (streamNodeId) renderNodeStream(streamNodeId);
+  }
 }
 
 // ── Render: audit detail ──────────────────────────────────────────────────────
@@ -1027,6 +1351,10 @@ function startLiveClock() {
       const n = card && state.nodes[card.dataset.node];
       if (n) span.textContent = nodeElapsed(n);
     });
+    // v4.5: tick the live stream banner's "(Ns elapsed)" while its node runs.
+    if (streamNodeId && state.nodes[streamNodeId] && state.nodes[streamNodeId].status === 'RUNNING') {
+      renderNodeStream(streamNodeId);
+    }
   }, 1000);
 }
 
@@ -1155,6 +1483,114 @@ async function sendApproval(decision) {
 
 function showApprovalResult(approval) {
   applyApproval(approval);
+}
+
+// ── Checkpoint & resume (v4.6) ──────────────────────────────────────────────────
+/** Distinct afterNodeId values, in completion order, for the filter dropdown. */
+function checkpointFilterOptions() {
+  const seen = new Set();
+  const opts = [];
+  for (const c of checkpointList) {
+    if (!seen.has(c.afterNodeId)) { seen.add(c.afterNodeId); opts.push(c.afterNodeId); }
+  }
+  return opts;
+}
+
+function onCkptFilterChange() {
+  ckptFilterNodeId = document.getElementById('ckpt-filter-select').value;
+  renderCheckpointList();
+}
+
+function renderCheckpointFilterSelect() {
+  const sel = document.getElementById('ckpt-filter-select');
+  const opts = checkpointFilterOptions();
+  const prev = ckptFilterNodeId;
+  sel.innerHTML = '<option value="all">All</option>' +
+    opts.map(id => `<option value="${esc(id)}">Before ${esc(id)}</option>`).join('');
+  sel.value = opts.includes(prev) ? prev : 'all';
+  ckptFilterNodeId = sel.value;
+}
+
+/** Most-recent-first, optionally truncated to "as of node N" via ckptFilterNodeId. */
+function filteredCheckpoints() {
+  const sorted = checkpointList.slice().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  if (ckptFilterNodeId === 'all') return sorted;
+  const anchor = checkpointList.find(c => c.afterNodeId === ckptFilterNodeId);
+  if (!anchor) return sorted;
+  return sorted.filter(c => c.nodesCompleted <= anchor.nodesCompleted);
+}
+
+function renderCheckpointList() {
+  const list = document.getElementById('ckpt-list');
+  const items = filteredCheckpoints();
+  if (!items.length) {
+    list.innerHTML = '<div class="ckpt-empty">No checkpoints yet</div>';
+  } else {
+    list.innerHTML = items.map(c => `
+      <div class="ckpt-item${selectedCheckpointId === c.checkpointId ? ' selected' : ''}" data-ckpt="${esc(c.checkpointId)}">
+        <div class="ckpt-top"><span class="ckpt-id">${esc(c.checkpointId)}</span><span class="ckpt-score">Q ${c.qualityScore}</span></div>
+        <div class="ckpt-meta"><span>${esc(hhmm(c.createdAt))}</span><span>${c.nodesCompleted} nodes done</span></div>
+      </div>`).join('');
+    list.querySelectorAll('.ckpt-item').forEach(el => {
+      el.onclick = () => selectCheckpoint(el.dataset.ckpt);
+    });
+  }
+  document.getElementById('btn-resume').disabled = !selectedCheckpointId;
+}
+
+function renderCheckpointPanel() {
+  renderCheckpointFilterSelect();
+  renderCheckpointList();
+}
+
+function selectCheckpoint(id) {
+  selectedCheckpointId = id;
+  document.querySelectorAll('.ckpt-item').forEach(el => {
+    el.classList.toggle('selected', el.dataset.ckpt === id);
+  });
+  document.getElementById('btn-resume').disabled = !selectedCheckpointId;
+}
+
+async function resumeFromCheckpoint() {
+  if (!selectedCheckpointId || !executionId) return;
+  const btn = document.getElementById('btn-resume');
+  btn.disabled = true;
+  try {
+    const resp = await fetch(`/api/execution/${encodeURIComponent(executionId)}/resume`, {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ checkpoint_id: selectedCheckpointId }),
+    });
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => ({}));
+      alert('Resume failed: ' + (body.error || resp.status));
+      btn.disabled = !selectedCheckpointId;
+      return;
+    }
+    // Success: the server appends EXECUTION_RESUMED to the audit log; the
+    // tailer picks it up and the SSE "resumed" message drives the UI update.
+  } catch (err) {
+    alert('Network error: ' + err.message);
+    btn.disabled = !selectedCheckpointId;
+  }
+}
+
+function handleResumedMessage(msg) {
+  if (!state) return;
+  state.resumedFromCheckpoint = msg.resumedFromCheckpoint;
+  for (const nodeId of msg.resumedNodeIds || []) {
+    if (state.nodes[nodeId]) state.nodes[nodeId].resumedBeforeCheckpoint = true;
+  }
+  renderResumeBanner();
+  renderWaves();
+}
+
+function renderResumeBanner() {
+  const banner = document.getElementById('resume-banner');
+  const r = state && state.resumedFromCheckpoint;
+  if (!r) { banner.classList.remove('visible'); return; }
+  banner.textContent = `↻ Resuming from checkpoint ${r.checkpointId} (${r.nodesCompleted} nodes completed)`;
+  banner.classList.add('visible');
 }
 
 // ── Canvas view (v4.1 — project-level grid of executions) ────────────────────

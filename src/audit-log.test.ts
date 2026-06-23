@@ -613,3 +613,46 @@ describe("runStaticAudit", () => {
     expect(r.passed).toBe(true);
   });
 });
+
+// ─── v4.4 AUTONOMY_DECISION event ─────────────────────────
+
+describe("AuditLog — AUTONOMY_DECISION", () => {
+  const LOG = ".aegis/test-autonomy-audit.jsonl";
+  beforeEach(() => { if (existsSync(LOG)) rmSync(LOG); });
+  afterEach(() => { if (existsSync(LOG)) rmSync(LOG); });
+
+  it("round-trips an AUTONOMY_DECISION pause with node_id/level/paused/reason", () => {
+    const log = new AuditLog(LOG);
+    const id = newExecutionId();
+    log.append("AUTONOMY_DECISION", id, {
+      node_id: "n1", level: "guarded", paused: true, reason: "guarded: L3",
+    });
+    const events = log.read(id);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.event).toBe("AUTONOMY_DECISION");
+    expect(events[0]!.node_id).toBe("n1");
+    expect(events[0]!.level).toBe("guarded");
+    expect(events[0]!.paused).toBe(true);
+    expect(events[0]!.reason).toBe("guarded: L3");
+  });
+
+  it("captures a proceed decision (paused:false) — every decision is logged, not just pauses", () => {
+    const log = new AuditLog(LOG);
+    const id = newExecutionId();
+    log.append("AUTONOMY_DECISION", id, {
+      node_id: "n2", level: "full", paused: false, reason: "proceed",
+    });
+    const e = log.read(id)[0]!;
+    expect(e.paused).toBe(false);
+    expect(e.reason).toBe("proceed");
+  });
+
+  it("keeps the HMAC chain valid across AUTONOMY_DECISION entries", () => {
+    const log = new AuditLog(LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, { goal: "g" });
+    log.append("AUTONOMY_DECISION", id, { node_id: "n1", level: "full", paused: true, reason: "hard_floor: production_deploy" });
+    log.append("AUTONOMY_DECISION", id, { node_id: "n2", level: "full", paused: false, reason: "proceed" });
+    expect(log.verify().valid).toBe(true);
+  });
+});

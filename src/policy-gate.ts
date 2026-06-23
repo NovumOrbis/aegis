@@ -20,6 +20,7 @@ import type { PatternStore } from "./pattern-store.js";
 import { resolveHmacSecret } from "./audit-log.js";
 import { resolveNodeModel, type ModelStrategy } from "./model-tiering.js";
 import { resolveHarnessWithFallback } from "./harness-registry.js";
+import { type AutonomyConfig, sanitizeAutonomyConfig, shouldPause } from "./autonomy.js";
 
 // ─── Shared types ────────────────────────────────────────────────────────────
 
@@ -72,6 +73,13 @@ export interface PolicyConfig {
   allowedModels?: string[];
   /** Hard allow-list of harnesses; a resolved harness outside it falls back to "claude". Default ["claude"]. */
   allowedHarnesses?: string[];
+  /**
+   * NEW (v4.4): the autonomy dial. When present, shouldPause() re-derives each
+   * node's pause decision (it can REMOVE an L3/L4 risk-baseline pause under
+   * "full", but never a deliberately-raised failure-history/approval-type
+   * tightening). Absent → exactly today's behavior (the layer is opt-in).
+   */
+  autonomy?: AutonomyConfig;
 }
 
 export const POLICY_DEFAULTS = {
@@ -445,6 +453,13 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
     }
   }
 
+  // v4.4 autonomy block. Presence of the key engages the layer; a malformed
+  // block fails closed to the "guarded" default (sanitizeAutonomyConfig), never
+  // "full". The hard floor (§10) is enforced in code regardless of this parse.
+  if ("autonomy" in raw) {
+    config.autonomy = sanitizeAutonomyConfig(raw.autonomy);
+  }
+
   // Unknown keys are silently ignored (forward compat) — only recognized keys
   // above are ever copied from `raw` into `config`.
   return config;
@@ -560,6 +575,25 @@ function evaluateNode(
       if (!requireHumanApproval) provenance.approval = "failure_history";
       requireHumanApproval = true;
     }
+  }
+
+  // v4.4 autonomy: when an autonomy block is configured, shouldPause() re-derives
+  // the pause decision (most-dangerous-first: hard floor → op gates → signals →
+  // level×risk). It can REMOVE the risk-baseline pause (e.g. "full" auto-runs an
+  // L3 that "guarded" would pause), but any tightening already raised by
+  // requireApprovalForTypes ("policy_file") or failure history ("failure_history")
+  // is PRESERVED — autonomy never loosens a deliberately-raised pause. The L4
+  // model floor below is a separate axis and is untouched (design §3.2).
+  if (config.autonomy) {
+    const tightened =
+      requireHumanApproval &&
+      (provenance.approval === "policy_file" || provenance.approval === "failure_history");
+    // Runtime signals (audit/budget) are empty at policy-eval time; the conductor
+    // applies those at dispatch. Here only the static hard-floor/op-gate/level
+    // checks fire.
+    const autonomyPause = shouldPause(node, config.autonomy, {}).pause;
+    requireHumanApproval = autonomyPause || tightened;
+    if (!tightened) provenance.approval = autonomyPause ? "policy_file" : "risk_baseline";
   }
 
   // Model tier: hard override only for L4 (floor) or an explicit modelTierByRisk entry.

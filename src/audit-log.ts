@@ -47,7 +47,21 @@ export type EventType =
   | "SPLIT_PATTERN_SAVED"     // a high-quality, well-aligned parallel-split was learned
   // ── v4.3 git-worktree isolation (external-project execution) ──
   | "WORKSPACE_CREATED"       // an isolated worktree/dir was created for this execution
-  | "WORKSPACE_CLEANED";      // that workspace was removed
+  | "WORKSPACE_CLEANED"       // that workspace was removed
+  // ── v4.4 autonomy policy (design §9) ──
+  | "AUTONOMY_DECISION"       // a shouldPause() outcome (pause or proceed), or a level change
+  | "BATCH_APPROVAL"          // resolution of a batch/scoped approval prompt
+  // ── v4.5 real-time execution control (dashboard pause/resume) ──
+  | "NODE_PAUSED"             // a human paused a running node from the dashboard
+  | "NODE_RESUMED"            // a paused node was resumed from the dashboard
+  // ── v4.3 spec refinement (design docs/design/spec-refinement.md §7) ──
+  | "SPEC_STARTED"            // refinement engaged: goal + deterministic trigger score
+  | "SPEC_QUESTION"           // the Spec Agent asked a round of clarifying questions
+  | "SPEC_REFINED"            // a round's answers were ingested → refined spec
+  | "SPEC_CONFIRMED"          // user locked the spec (ground truth for the audit)
+  | "SPEC_SKIPPED"            // refinement was not engaged (observability)
+  // ── v4.6 execution-level checkpoint & resume (dashboard) ──
+  | "EXECUTION_RESUMED";      // a whole DAG execution was resumed from a checkpoint
 
 export interface AuditEvent {
   ts: string;               // ISO-8601 UTC
@@ -106,6 +120,21 @@ export interface NodeFailedFields {
   node_id: string;
   node_name: string;
   error: string;
+  error_stack?: string;       // v4.5: full stack trace for the dashboard error panel
+}
+
+// ── v4.5 real-time execution control field shapes ──
+// A pause/resume is a human action that happened during the run, so it joins
+// the tamper-evident chain (P1) exactly like an approval does.
+
+export interface NodePausedFields {
+  node_id: string;
+  source: string;             // "dashboard" | "terminal"
+}
+
+export interface NodeResumedFields {
+  node_id: string;
+  source: string;
 }
 
 export interface AuditResultFields {
@@ -201,6 +230,63 @@ export interface WorkspaceCreatedFields {
 export interface WorkspaceCleanedFields {
   execution_id: string;
   path: string;
+}
+
+// ── v4.4 autonomy policy field shape (design §9) ──
+
+export interface AutonomyDecisionFields {
+  node_id: string;            // "" for an execution-wide level change
+  level: string;              // AutonomyLevel — kept a plain string to keep this base module decoupled
+  paused: boolean;            // every pause AND every proceed is logged (P1)
+  reason: string;             // PauseDecision.reason, e.g. "hard_floor: production_deploy"
+}
+
+export interface BatchApprovalFields {
+  node_ids: string[];                 // the nodes the batch prompt covered
+  decision: string;                   // "approve_all" | "approve_selective" | "abort"
+  approved_ids?: string[];            // when selective
+  scope_grant?: { node_type: string; scope: string } | null; // category-wide grant, if any
+}
+
+// ── v4.3 spec refinement field shapes (design §7) ──
+// Payloads are snake_case by convention; the camelCase RefinedSpec serializes
+// into `spec` on SPEC_CONFIRMED verbatim.
+
+export interface SpecStartedFields {
+  goal: string;
+  trigger_score: number;      // deterministic shouldRefineSpec score (0–100)
+  trigger_reason: string;
+  max_rounds: number;
+}
+
+export interface SpecQuestionFields {
+  round: number;
+  questions: string[];
+}
+
+export interface SpecRefinedFields {
+  round: number;
+  spec_summary: string;       // one-line refinedGoal snapshot
+  open_questions: number;     // remaining unresolved count
+}
+
+export interface SpecConfirmedFields {
+  spec: Record<string, unknown>;  // the full RefinedSpec, verbatim
+  rounds: number;
+  spec_hash: string;          // sha256 of the canonical spec (tamper-evidence)
+}
+
+export interface SpecSkippedFields {
+  goal: string;
+  reason: string;
+}
+
+// ── v4.6 execution-level checkpoint & resume field shapes ──
+
+export interface ExecutionResumedFields {
+  checkpoint_id: string;
+  nodes_completed: number;
+  source: "dashboard" | "terminal";
 }
 
 // ─── AuditLog class ───────────────────────────────────────

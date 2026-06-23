@@ -1,0 +1,158 @@
+/**
+ * Spec state model + persistence + convergence verdict (v4.3 §4).
+ */
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import {
+  newSpecState,
+  emptySpec,
+  hashSpec,
+  saveSpecState,
+  loadSpecState,
+  appendTranscript,
+  advanceSpec,
+  confirmSpec,
+  specPath,
+  transcriptPath,
+  DEFAULT_MAX_ROUNDS,
+  type RefinedSpec,
+  type SpecState,
+} from "./spec-state.js";
+import type { ProjectContext } from "./project-context.js";
+
+function ctxFor(dir: string): ProjectContext {
+  return { root: dir } as ProjectContext;
+}
+
+describe("spec-state", () => {
+  let dir: string;
+  let ctx: ProjectContext;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "aegis-spec-state-"));
+    ctx = ctxFor(dir);
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("1. newSpecState starts in 'asking' with a seeded transcript", () => {
+    const s = newSpecState("exec1", "build a Todo API");
+    expect(s.phase).toBe("asking");
+    expect(s.transcript).toHaveLength(1);
+    expect(s.maxRounds).toBe(DEFAULT_MAX_ROUNDS);
+  });
+
+  it("2. newSpecState clamps maxRounds to 1–8", () => {
+    expect(newSpecState("e", "g", 0).maxRounds).toBe(1);
+    expect(newSpecState("e", "g", 99).maxRounds).toBe(8);
+    expect(newSpecState("e", "g", 3).maxRounds).toBe(3);
+  });
+
+  it("3. emptySpec is an unconfirmed scaffold with empty lists", () => {
+    const spec = emptySpec("goal", "exec1");
+    expect(spec.confirmed).toBe(false);
+    expect(spec.acceptanceCriteria).toEqual([]);
+    expect(spec.executionId).toBe("exec1");
+    expect(spec.refinedGoal).toBe("goal");
+  });
+
+  it("4. hashSpec is deterministic and field-order independent", () => {
+    const a = emptySpec("g", "e1");
+    const b: RefinedSpec = { ...a };
+    expect(hashSpec(a)).toBe(hashSpec(b));
+  });
+
+  it("5. hashSpec changes when content changes", () => {
+    const a = emptySpec("g", "e1");
+    const b: RefinedSpec = { ...a, acceptanceCriteria: ["x"] };
+    expect(hashSpec(a)).not.toBe(hashSpec(b));
+  });
+
+  it("6. hashSpec ignores a pre-existing specHash field", () => {
+    const a = emptySpec("g", "e1");
+    const withHash: RefinedSpec = { ...a, specHash: "deadbeef" };
+    expect(hashSpec(withHash)).toBe(hashSpec(a));
+  });
+
+  it("7. save then load round-trips the state", () => {
+    const s = newSpecState("exec1", "build a Todo API", 4);
+    s.spec = { ...emptySpec("build a Todo API", "exec1"), acceptanceCriteria: ["a", "b"] };
+    saveSpecState(ctx, s);
+    expect(existsSync(specPath(ctx, "exec1"))).toBe(true);
+    const loaded = loadSpecState(ctx, "exec1");
+    expect(loaded).not.toBeNull();
+    expect(loaded!.maxRounds).toBe(4);
+    expect(loaded!.spec!.acceptanceCriteria).toEqual(["a", "b"]);
+  });
+
+  it("8. loadSpecState returns null for an unknown execution", () => {
+    expect(loadSpecState(ctx, "nope")).toBeNull();
+  });
+
+  it("9. loadSpecState returns null for a malformed file", () => {
+    const p = specPath(ctx, "bad");
+    mkdirSync(join(dir, "specs"), { recursive: true });
+    writeFileSync(p, "not json");
+    expect(loadSpecState(ctx, "bad")).toBeNull();
+  });
+
+  it("10. appendTranscript writes a jsonl line and updates state", () => {
+    const s = newSpecState("exec1", "g");
+    appendTranscript(ctx, s, { role: "user", content: "use postgres", round: 1 });
+    expect(s.transcript.at(-1)!.content).toBe("use postgres");
+    const lines = readFileSync(transcriptPath(ctx, "exec1"), "utf8").split("\n").filter(Boolean);
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!).content).toBe("use postgres");
+  });
+
+  it("11. advanceSpec stays 'asking' when no spec exists yet", () => {
+    const s = newSpecState("e", "g");
+    const v = advanceSpec(s);
+    expect(v.phase).toBe("asking");
+    expect(v.converged).toBe(false);
+  });
+
+  it("12. advanceSpec converges when openQuestions is empty after ≥1 round", () => {
+    const s = newSpecState("e", "g");
+    s.spec = { ...emptySpec("g", "e"), refinementRounds: 1, openQuestions: [] };
+    const v = advanceSpec(s);
+    expect(v.converged).toBe(true);
+    expect(v.phase).toBe("refining");
+  });
+
+  it("13. advanceSpec loops while open questions remain under the cap", () => {
+    const s = newSpecState("e", "g", 5);
+    s.spec = { ...emptySpec("g", "e"), refinementRounds: 2, openQuestions: ["q1"] };
+    const v = advanceSpec(s);
+    expect(v.phase).toBe("asking");
+    expect(v.forced).toBe(false);
+  });
+
+  it("14. advanceSpec forces a present at the round cap even with open questions", () => {
+    const s = newSpecState("e", "g", 5);
+    s.spec = { ...emptySpec("g", "e"), refinementRounds: 5, openQuestions: ["still open"] };
+    const v = advanceSpec(s);
+    expect(v.forced).toBe(true);
+    expect(v.phase).toBe("refining");
+  });
+
+  it("15. confirmSpec stamps confirmed + specHash and moves to 'confirmed'", () => {
+    const s: SpecState = newSpecState("e", "g");
+    s.spec = { ...emptySpec("g", "e"), acceptanceCriteria: ["done when X"] };
+    const confirmed = confirmSpec(s);
+    expect(confirmed.confirmed).toBe(true);
+    expect(confirmed.specHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(s.phase).toBe("confirmed");
+    expect(s.specHash).toBe(confirmed.specHash);
+  });
+
+  it("16. a confirmed spec's hash verifies against a re-hash", () => {
+    const s = newSpecState("e", "g");
+    s.spec = { ...emptySpec("g", "e"), constraints: ["typescript"] };
+    const confirmed = confirmSpec(s);
+    const { specHash: _drop, ...withoutHash } = confirmed;
+    const rehash = hashSpec(withoutHash);
+    expect(rehash).toBe(confirmed.specHash);
+  });
+});

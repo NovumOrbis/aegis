@@ -18,6 +18,35 @@ result, and write every decision to the append-only audit log.
 
 ---
 
+## Step 0.5 — Autonomy & permission alignment (v4.4)
+
+Read the resolved autonomy level — the `--autonomy <level>` flag (highest
+priority) or the `autonomy` block in `policy.json`. `aegis schedule` prints the
+resolved config under the `autonomy` key; `aegis autonomy-status <exec_id>`
+shows the current level at any time.
+
+**If `autonomy.level == "full"`:**
+Check whether Claude Code's accept-edits is ON. If you cannot auto-run shell/
+file operations without per-tool prompts, **WARN** the user:
+
+> "Aegis is set to FULL autonomy, but tool operations may still pause for Claude
+> Code's permission. For true hands-off: enable accept-edits (shift+tab to
+> cycle) OR keep autonomy at guarded. Aegis controls node-level approval; Claude
+> Code controls tool-level permission — both must be set for unattended runs."
+
+These are **two independent gates in series**: Aegis decides *whether a node is
+dispatched at all*; Claude Code decides *whether each tool call inside that node
+is permitted*. Setting only one still stops the run at the other.
+
+**If `autonomy.level == "guarded"` (default):**
+Note any `alwaysConfirm` operations present in the plan (e.g. `git_push`) — these
+pause regardless of risk level. The **hard floor** (`production_deploy`,
+`credential_access`, L4-destructive) always pauses and can never be disabled.
+
+**Display the autonomy level prominently before execution.**
+
+---
+
 ## Step 1 — Parse and classify
 
 Extract from `$ARGUMENTS`:
@@ -31,7 +60,54 @@ Extract from `$ARGUMENTS`:
 | L3 | Multi-module, schema changes, auth | new feature, migration |
 | L4 | Deployment, secrets, breaking changes | prod deploy, drop table |
 
+Also capture the spec flags `--spec` / `--no-spec` and whether the session is
+interactive (non-interactive when there is no TTY or `AEGIS_NO_INTERACTION=1`).
+
 If the task is ambiguous, ask **one** clarifying question before continuing.
+
+---
+
+## Step 1.5 — Spec Refinement (v4.3, if needed)
+
+Before decomposing, refine a vague goal into a precise, confirmed spec. The
+deterministic trigger decides engagement (P2) — the LLM never decides alone.
+
+1. **Classify and seed.** Run `aegis spec "<goal>" [--spec|--no-spec]`. It
+   computes `shouldRefineSpec` and either:
+   - **skips** (trivial/precise/`--no-spec`/non-interactive) — it prints the
+     one-line reason and writes `SPEC_SKIPPED`. **Proceed to Step 2.**
+   - **engages** — it seeds `specs/<exec_id>.json` (phase `asking`) and writes
+     `SPEC_STARTED { goal, trigger_score, trigger_reason, max_rounds }`.
+
+2. **Loop the dialogue (max `max_rounds`, default 5).** While the phase is
+   `asking`:
+   - Spawn the **opus Spec Agent** with the goal + full transcript. It returns
+     either 2–3 clarifying **questions** or a complete `RefinedSpec`. Write
+     `SPEC_QUESTION { round, questions }`.
+   - Present the questions to the user verbatim and **end the turn**. The turn
+     boundary *is* the wait.
+   - On the user's next message, append their answers to the transcript, then
+     run `aegis spec-advance <exec_id>`. It ingests the round (writing
+     `SPEC_REFINED`) and computes the convergence verdict: loop back to `asking`
+     while open questions remain and the round cap is not hit, else move to
+     `refining` (PRESENT).
+   - **Never answer your own questions**, and **never decompose before
+     `SPEC_CONFIRMED`.**
+
+3. **Present and confirm.** At phase `refining`, show the full spec (refined
+   goal, scope in/out, acceptance criteria, constraints) and ask the user to
+   type **confirm** / **edit** / **abort**:
+   - **confirm** → `aegis spec-confirm <exec_id>` → writes `SPEC_CONFIRMED
+     { spec, rounds, spec_hash }`. **Proceed to Step 2.**
+   - **edit** → ingest the change as one more round (not counted against the
+     cap) and re-present.
+   - **abort** → write `ABORTED` and stop.
+
+Spec confirmation (WHAT) and plan approval (HOW + cost, Step 3.5) stay **two
+separate gates** — confirm the spec before the DAG even exists.
+
+`aegis spec-status <exec_id>` reconstructs exactly where the dialogue stood
+across a compaction or a new session — the stage is resumable by construction.
 
 ---
 
@@ -168,11 +244,39 @@ plan-wide L4 check.
 
 ---
 
-## Step 4 — Show plan
+## Step 4 — Batch approval (autonomy-aware, v4.4)
 
-The plan table and approval flow now live in Step 3.5, driven by the
-`PolicyDecision`. This step is kept only as a label for downstream references
-to "the approved plan" — there is nothing further to do here.
+After PolicyGate evaluation, collect **all** nodes that `shouldPause` across the
+wave and approve them **together**, not one-by-one. Drive this through the CLI so
+every decision lands on the HMAC chain (P4):
+
+```bash
+# List what needs approval (pending batch + hard-floor nodes, shown separately):
+node bin/aegis.js batch-approve <exec_id> --plan <plan.yml> --autonomy <level>
+
+# Apply a decision (records scoped approvals + writes the audit events):
+node bin/aegis.js batch-approve <exec_id> --plan <plan.yml> --autonomy <level> \
+  --decision approve_all                         # or approve_selective / abort
+  [--select n2,n3]                               # subset for approve_selective
+  [--scope-type implement --scope execution]     # category-wide grant (Q3)
+```
+
+The flow:
+- **Present the batch**: "These N nodes need approval: [list with reasons]".
+- **Offer**: Approve all / Approve selectively / Abort.
+- **Offer scope**: "Approve all `<type>` nodes for this execution?" — a
+  category-wide grant (`--scope-type <type> --scope execution`) means the
+  remaining nodes of that type auto-proceed for the rest of the run.
+- **Hard-floor ops** (production deploy, credential access, L4-destructive) are
+  listed **separately** under `hard_floor_nodes` and **always require individual
+  approval** — they are never batched and never covered by a scope grant.
+- **Pre-approved nodes** (covered by an execution-/session-scoped grant) skip the
+  prompt automatically — `batch-approve` drops them from `pending_nodes`.
+
+`batch-approve` writes one `AUTONOMY_DECISION` per batched node plus a
+`BATCH_APPROVAL` event, and persists the scoped grants to
+`.../approvals/<exec_id>.ledger.json`. Use `autonomy-status <exec_id>` to see
+the current level and any nodes still pending.
 
 ---
 
@@ -441,6 +545,8 @@ Event types:
 - `COST_SUMMARY` — execution-level token/cost rollup written by `finalize-cost` (v4.2 §C; includes total_input_tokens, total_output_tokens, total_cost_usd, by_model, by_harness, estimated_fraction)
 - `WORKSPACE_CREATED` — an isolated worktree/dir was created for an external project (v4.3; includes path, is_git_worktree, base_branch)
 - `WORKSPACE_CLEANED` — that workspace was removed (includes path)
+- `AUTONOMY_DECISION` — a `shouldPause()` outcome per node, pause or proceed (v4.4; includes node_id, level, paused, reason)
+- `BATCH_APPROVAL` — resolution of a batch/scoped approval prompt (v4.4; includes node_ids, decision, approved_ids, scope_grant)
 - `ABORTED` — user or system stopped execution
 
 ---

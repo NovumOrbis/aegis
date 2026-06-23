@@ -21,10 +21,11 @@
  */
 
 import { existsSync, readFileSync } from "fs";
+import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -43,6 +44,13 @@ async function loadEngine() {
       import("../dist/cost-ledger.js"),
       import("../dist/cost-summary.js"),
       import("../dist/worktree-manager.js"),
+      import("../dist/autonomy.js"),
+      import("../dist/autonomy-config.js"),
+      import("../dist/approval-ledger.js"),
+      import("../dist/batch-approval.js"),
+      import("../dist/spec-state.js"),
+      import("../dist/spec-trigger.js"),
+      import("../dist/spec-agent.js"),
     ]);
     return {
       ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay,
@@ -50,6 +58,8 @@ async function loadEngine() {
       ...checkpointStore, ...subagentBridge, ...omnigentExecutor,
       ...projectContext, ...projectCommands, ...executeNode, ...costLedger,
       ...costSummary, ...worktreeManager,
+      ...autonomy, ...autonomyConfig, ...approvalLedger, ...batchApproval,
+      ...specState, ...specTrigger, ...specAgent,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -77,9 +87,18 @@ function readJsonArg(arg) {
 
 // ─── Commands ────────────────────────────────────────────────────────────────
 
-/** schedule <plan.yml> — compute deterministic execution waves (P2). */
-async function cmdSchedule(engine, args) {
-  const planPath = args[0];
+/** Path of the per-project current-autonomy snapshot (written by schedule --autonomy). */
+function autonomyStatePath(ctx) {
+  return `${ctx.root}/autonomy.json`;
+}
+
+/** schedule <plan.yml> [--autonomy <level>] — compute deterministic execution waves (P2). */
+async function cmdSchedule(engine, args, ctx) {
+  const autonomyIdx = args.indexOf("--autonomy");
+  const cliLevel = autonomyIdx >= 0 ? args[autonomyIdx + 1] : undefined;
+  const planArgs = autonomyIdx >= 0 ? [...args.slice(0, autonomyIdx), ...args.slice(autonomyIdx + 2)] : args;
+
+  const planPath = planArgs[0];
   if (!planPath || !existsSync(planPath)) fail(`plan file not found: ${planPath ?? "(none)"}`);
 
   const plan = engine.loadPlanFromYaml(planPath);
@@ -103,6 +122,20 @@ async function cmdSchedule(engine, args) {
     }
   }
 
+  // v4.4: resolve the autonomy dial (CLI flag highest priority, then this
+  // project's policy.json, then global, then the built-in default). When the
+  // operator passed --autonomy, persist the resolved config as this project's
+  // current autonomy so `autonomy-status` can report it.
+  const autonomy = engine.resolveAutonomyConfig({
+    cliLevel,
+    projectPolicyPath: ctx?.policyPath,
+  });
+  if (cliLevel !== undefined && ctx) {
+    const { mkdirSync, writeFileSync } = await import("fs");
+    mkdirSync(ctx.root, { recursive: true });
+    writeFileSync(autonomyStatePath(ctx), JSON.stringify(autonomy, null, 2), "utf8");
+  }
+
   out({
     goal: plan.goal,
     risk_level: plan.risk_level,
@@ -110,6 +143,7 @@ async function cmdSchedule(engine, args) {
     topological_order: sched.topologicalOrder(),
     execution_waves: waves,
     max_parallelism: waves.reduce((m, w) => Math.max(m, w.length), 0),
+    autonomy,
   });
 }
 
@@ -632,6 +666,150 @@ async function cmdAwaitApproval(_engine, args, ctx) {
 }
 
 /**
+ * batch-approve <execution_id> --plan <plan.yml> [--autonomy <level>]
+ *   [--decision approve_all|approve_selective|abort] [--select n1,n2]
+ *   [--scope-type <nodeType> --scope <once|execution|session>]
+ *
+ * Collects every node in the plan that shouldPause into a single batch
+ * (hard-floor ops are listed SEPARATELY and never batched, design §5.3). With
+ * a --decision it applies the decision: records the scoped approvals to the
+ * ledger and writes a BATCH_APPROVAL audit event plus one AUTONOMY_DECISION per
+ * batched node. Without --decision it just prints the pending batch for a caller
+ * (the skill / dashboard) to resolve.
+ */
+async function cmdBatchApprove(engine, args, ctx) {
+  const executionId = args[0];
+  if (!executionId) fail("missing execution_id");
+
+  const flag = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+  const planPath = flag("--plan");
+  if (!planPath || !existsSync(planPath)) fail(`--plan file not found: ${planPath ?? "(none)"}`);
+
+  const plan = engine.loadPlanFromYaml(planPath);
+  const autonomy = engine.resolveAutonomyConfig({ cliLevel: flag("--autonomy"), projectPolicyPath: ctx.policyPath });
+
+  const approvalsDir = process.env.AEGIS_APPROVALS_DIR ?? ctx.approvalsDir;
+  const ledgerFile = engine.ledgerPath(approvalsDir, executionId);
+  const ledger = engine.loadLedger(ledgerFile);
+
+  const request = engine.buildBatchRequest(plan.nodes, autonomy, executionId, {
+    isPreApproved: (node, exec) => engine.isPreApproved(ledger, node, exec),
+  });
+  const hardFloor = engine.collectHardFloorNodes(plan.nodes, autonomy);
+
+  const decisionKind = flag("--decision");
+  if (!decisionKind) {
+    // No decision supplied — surface the batch for an interactive caller.
+    out({ execution_id: executionId, level: autonomy.level, pending_nodes: request.pendingNodes, hard_floor_nodes: hardFloor });
+    return;
+  }
+  if (!["approve_all", "approve_selective", "abort"].includes(decisionKind)) {
+    fail(`--decision must be approve_all|approve_selective|abort (got "${decisionKind}")`);
+  }
+
+  const select = flag("--select");
+  const scopeType = flag("--scope-type");
+  const scope = flag("--scope");
+  const decision = { decision: decisionKind };
+  if (decisionKind === "approve_selective") decision.approvedNodeIds = select ? select.split(",").map((s) => s.trim()).filter(Boolean) : [];
+  if (scopeType && scope) decision.scopeGrant = { nodeType: scopeType, scope };
+
+  const nextLedger = engine.applyBatchDecision(request, decision, ledger);
+  engine.saveLedger(ledgerFile, nextLedger);
+
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
+  const log = new engine.AuditLog(logPath);
+
+  // One AUTONOMY_DECISION per batched node: approved → proceed, otherwise the
+  // node stays paused. Every decision is recorded (P1).
+  const approvedSet = new Set(
+    decisionKind === "approve_all"
+      ? request.pendingNodes.map((n) => n.nodeId)
+      : (decision.approvedNodeIds ?? [])
+  );
+  for (const pn of request.pendingNodes) {
+    const approved = decisionKind !== "abort" && approvedSet.has(pn.nodeId);
+    log.append("AUTONOMY_DECISION", executionId, {
+      node_id: pn.nodeId,
+      level: autonomy.level,
+      paused: !approved,
+      reason: approved ? "batch_approved" : pn.pauseReason,
+    });
+  }
+
+  log.append("BATCH_APPROVAL", executionId, {
+    node_ids: request.pendingNodes.map((n) => n.nodeId),
+    decision: decisionKind,
+    ...(decision.approvedNodeIds ? { approved_ids: decision.approvedNodeIds } : {}),
+    scope_grant: decision.scopeGrant ? { node_type: decision.scopeGrant.nodeType, scope: decision.scopeGrant.scope } : null,
+  });
+
+  out({
+    execution_id: executionId,
+    decision: decisionKind,
+    approved_node_ids: [...approvedSet],
+    scope_grant: decision.scopeGrant ?? null,
+    hard_floor_nodes: hardFloor.map((n) => n.nodeId),
+    ledger_size: nextLedger.approvals.length,
+  });
+}
+
+/**
+ * autonomy-status <execution_id> — show the current autonomy level plus the
+ * nodes still pending approval. Level comes from this project's persisted
+ * autonomy snapshot (schedule --autonomy), else the most recent
+ * AUTONOMY_DECISION, else the resolved default. Pending = nodes whose latest
+ * AUTONOMY_DECISION still has paused:true.
+ */
+async function cmdAutonomyStatus(engine, args, ctx) {
+  const executionId = args[0];
+  if (!executionId) fail("missing execution_id");
+
+  const { existsSync: exists, readFileSync: read } = await import("fs");
+
+  let level;
+  let alwaysConfirm;
+  const statePath = autonomyStatePath(ctx);
+  if (exists(statePath)) {
+    try {
+      const snap = JSON.parse(read(statePath, "utf8"));
+      level = snap.level;
+      alwaysConfirm = snap.alwaysConfirm;
+    } catch { /* ignore */ }
+  }
+
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
+  const log = new engine.AuditLog(logPath);
+  const events = log.read(executionId);
+
+  // Latest AUTONOMY_DECISION per node decides whether it is still pending.
+  const latest = new Map();
+  for (const e of events) {
+    if (e.event === "AUTONOMY_DECISION" && typeof e.node_id === "string" && e.node_id) {
+      latest.set(e.node_id, e);
+      if (level === undefined && typeof e.level === "string") level = e.level;
+    }
+  }
+  if (level === undefined) {
+    const resolved = engine.resolveAutonomyConfig({ projectPolicyPath: ctx.policyPath });
+    level = resolved.level;
+    alwaysConfirm = alwaysConfirm ?? resolved.alwaysConfirm;
+  }
+
+  const pending = [];
+  for (const [nodeId, e] of latest) {
+    if (e.paused === true) pending.push({ nodeId, reason: typeof e.reason === "string" ? e.reason : "" });
+  }
+
+  out({
+    execution_id: executionId,
+    level,
+    ...(alwaysConfirm ? { always_confirm: alwaysConfirm } : {}),
+    pending_approvals: pending,
+  });
+}
+
+/**
  * resume <execution_id> [--budget N] — list or continue checkpointed nodes (§14).
  *
  * Without --budget, lists every checkpoint for the execution (node, strategy,
@@ -703,6 +881,159 @@ async function cmdResume(engine, args, ctx) {
   }
 
   out({ execution_id: executionId, resumed });
+}
+
+// ─── Spec refinement (v4.3) ─────────────────────────────────────────────────
+
+/** Read a `--flag <value>` pair from args (returns undefined if absent). */
+function flagValue(args, flag) {
+  const idx = args.indexOf(flag);
+  if (idx < 0) return undefined;
+  return args[idx + 1];
+}
+
+/**
+ * spec <goal> [--exec <id>] [--max-rounds N] [--spec|--no-spec]
+ *
+ * Decide engagement with the deterministic `shouldRefineSpec` heuristic (P2),
+ * then seed the per-execution spec file in the ASK phase and write SPEC_STARTED.
+ * On skip, optionally write SPEC_SKIPPED and report the one-line reason. Works
+ * standalone and is what orchestrate Step 1.5 calls.
+ */
+async function cmdSpec(engine, args, ctx) {
+  // The goal is the first non-flag token; flags may follow.
+  const goal = args.find((a) => !a.startsWith("--"));
+  if (!goal) fail("missing goal — usage: aegis spec <goal> [--max-rounds N] [--spec|--no-spec]");
+
+  const executionId = flagValue(args, "--exec") ?? `exec_${randomUUID()}`;
+  const maxRoundsArg = flagValue(args, "--max-rounds");
+  const maxRounds = maxRoundsArg !== undefined ? Number(maxRoundsArg) : engine.DEFAULT_MAX_ROUNDS;
+  const interactive = process.env.AEGIS_NO_INTERACTION === "1" ? false : true;
+
+  const verdict = engine.evaluateSpecTrigger({
+    goal,
+    forceSpec: args.includes("--spec"),
+    noSpec: args.includes("--no-spec"),
+    interactive,
+  });
+
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
+  const log = new engine.AuditLog(logPath);
+
+  if (!verdict.engage) {
+    log.append("SPEC_SKIPPED", executionId, { goal, reason: verdict.reason });
+    out({ engaged: false, execution_id: executionId, score: verdict.score, reason: verdict.reason });
+    return;
+  }
+
+  const state = engine.newSpecState(executionId, goal, maxRounds);
+  engine.saveSpecState(ctx, state);
+  log.append("SPEC_STARTED", executionId, {
+    goal,
+    trigger_score: verdict.score,
+    trigger_reason: verdict.reason,
+    max_rounds: state.maxRounds,
+  });
+
+  out({
+    engaged: true,
+    execution_id: executionId,
+    phase: state.phase,
+    score: verdict.score,
+    reason: verdict.reason,
+    max_rounds: state.maxRounds,
+  });
+}
+
+/**
+ * spec-advance <exec_id> — recompute the convergence verdict from the persisted
+ * state (deterministic, no LLM, design §4.3) and move the phase to ASK (loop) or
+ * REFINING (present). Writes SPEC_REFINED when a spec round has landed.
+ */
+async function cmdSpecAdvance(engine, args, ctx) {
+  const executionId = args[0];
+  if (!executionId) fail("missing execution_id");
+
+  const state = engine.loadSpecState(ctx, executionId);
+  if (!state) fail(`no spec found for execution ${executionId}`);
+
+  const verdict = engine.advanceSpec(state);
+  state.phase = verdict.phase;
+  engine.saveSpecState(ctx, state);
+
+  if (state.spec) {
+    const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
+    const log = new engine.AuditLog(logPath);
+    log.append("SPEC_REFINED", executionId, {
+      round: verdict.round,
+      spec_summary: state.spec.refinedGoal,
+      open_questions: state.spec.openQuestions.length,
+    });
+  }
+
+  out({
+    execution_id: executionId,
+    phase: verdict.phase,
+    converged: verdict.converged,
+    forced: verdict.forced,
+    round: verdict.round,
+  });
+}
+
+/**
+ * spec-status <exec_id> — print the current spec, phase, open questions, and the
+ * dialogue transcript. The resume primitive: across a compaction or a new
+ * session this reconstructs exactly where the dialogue stood (design §4.4).
+ */
+async function cmdSpecStatus(engine, args, ctx) {
+  const executionId = args[0];
+  if (!executionId) fail("missing execution_id");
+
+  const state = engine.loadSpecState(ctx, executionId);
+  if (!state) fail(`no spec found for execution ${executionId}`);
+
+  out({
+    execution_id: executionId,
+    phase: state.phase,
+    max_rounds: state.maxRounds,
+    ...(state.spec ? { spec: state.spec } : {}),
+    open_questions: state.spec?.openQuestions ?? [],
+    transcript: state.transcript,
+    ...(state.specHash ? { spec_hash: state.specHash } : {}),
+  });
+}
+
+/**
+ * spec-confirm <exec_id> — lock the spec: stamp confirmed, compute specHash,
+ * write SPEC_CONFIRMED, gate decomposition. Only an explicit confirm reaches
+ * here (S5) — the agent never auto-confirms.
+ */
+async function cmdSpecConfirm(engine, args, ctx) {
+  const executionId = args[0];
+  if (!executionId) fail("missing execution_id");
+
+  const state = engine.loadSpecState(ctx, executionId);
+  if (!state) fail(`no spec found for execution ${executionId}`);
+  if (!state.spec) fail(`spec for ${executionId} has no refined content to confirm yet`);
+
+  const confirmed = engine.confirmSpec(state);
+  engine.saveSpecState(ctx, state);
+
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
+  const log = new engine.AuditLog(logPath);
+  log.append("SPEC_CONFIRMED", executionId, {
+    spec: confirmed,
+    rounds: confirmed.refinementRounds,
+    spec_hash: confirmed.specHash,
+  });
+
+  out({
+    execution_id: executionId,
+    phase: state.phase,
+    confirmed: true,
+    spec_hash: confirmed.specHash,
+    rounds: confirmed.refinementRounds,
+  });
 }
 
 /**
@@ -853,7 +1184,9 @@ async function cmdPattern(engine, args, ctx) {
 const USAGE = `aegis <command> [args] [--project <name>]
 
 Commands:
-  schedule <plan.yml>             print deterministic execution waves
+  schedule <plan.yml>             print deterministic execution waves (--autonomy <level>)
+  batch-approve <exec_id>         batch-approve paused nodes (--plan, --decision, --scope-type/--scope)
+  autonomy-status <exec_id>       show the autonomy level + nodes pending approval
   audit-append <event.json>       append one HMAC-chained event to the audit log
   pattern-lookup <keywords>       query the pattern store (--risk L2)
   pattern share <pattern-id>      promote a project pattern into the shared store
@@ -872,6 +1205,10 @@ Commands:
   dashboard [--exec <id>]         launch dashboard: canvas of all executions, or one (v4.1.0)
   await-approval <exec_id>        block until Go/Abort decision (terminal or dashboard)
   resume <exec_id> [--budget N]   list, or continue, checkpointed nodes (§14)
+  spec <goal>                     start spec refinement (--exec, --max-rounds N, --spec/--no-spec)
+  spec-advance <exec_id>          recompute convergence verdict + next phase (v4.3)
+  spec-status <exec_id>           print the current spec, phase, open questions + transcript
+  spec-confirm <exec_id>          lock the spec, write SPEC_CONFIRMED, gate decomposition
   project init <name>             create a new project (--description, --working-dir)
   project list                    list all initialized projects
   project switch <name>           set the active project
@@ -902,7 +1239,9 @@ async function main() {
   const ctx = engine.resolveProject({ project });
 
   switch (command) {
-    case "schedule": return cmdSchedule(engine, args);
+    case "schedule": return cmdSchedule(engine, args, ctx);
+    case "batch-approve": return cmdBatchApprove(engine, args, ctx);
+    case "autonomy-status": return cmdAutonomyStatus(engine, args, ctx);
     case "audit-append": return cmdAuditAppend(engine, args, ctx);
     case "pattern-lookup": return cmdPatternLookup(engine, args, ctx);
     case "pattern": return cmdPattern(engine, args, ctx);
@@ -919,6 +1258,10 @@ async function main() {
     case "dashboard": return cmdDashboard(engine, args, ctx);
     case "await-approval": return cmdAwaitApproval(engine, args, ctx);
     case "resume": return cmdResume(engine, args, ctx);
+    case "spec": return cmdSpec(engine, args, ctx);
+    case "spec-advance": return cmdSpecAdvance(engine, args, ctx);
+    case "spec-status": return cmdSpecStatus(engine, args, ctx);
+    case "spec-confirm": return cmdSpecConfirm(engine, args, ctx);
     case "project": return cmdProject(engine, args);
     default:
       fail(`unknown command "${command}"\n\n${USAGE}`);

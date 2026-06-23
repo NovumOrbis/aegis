@@ -393,9 +393,65 @@ async function runDetailMode(engine) {
   // ── SSE clients ──
   /** @type {Set<http.ServerResponse>} */
   const clients = new Set();
+  // v4.5: per-node output stream subscribers, keyed by node_id (GET /api/node/:id/output).
+  /** @type {Map<string, Set<http.ServerResponse>>} */
+  const nodeOutputClients = new Map();
   let browserIdleTimer = null;
   let lingerTimer = null;
   let isShuttingDown = false;
+
+  // ── v4.5 real-time node control + output helpers ──
+
+  /**
+   * Collect a node's output chunks from the events seen so far. Output text is
+   * carried by `output` (full) or `output_preview` (first 200 chars) fields, and
+   * a NODE_FAILED event contributes its error as a terminal chunk.
+   */
+  function collectNodeOutput(nodeId) {
+    const chunks = [];
+    for (const ev of events) {
+      if (ev.node_id !== nodeId) continue;
+      const text = typeof ev.output === "string" && ev.output
+        ? ev.output
+        : (typeof ev.output_preview === "string" ? ev.output_preview : "");
+      if (text) chunks.push(text);
+      if (ev.event === "NODE_FAILED" && typeof ev.error === "string" && ev.error) {
+        chunks.push(`[error] ${ev.error}`);
+      }
+    }
+    return chunks;
+  }
+
+  /** The output text contributed by a single new event (for live streaming). */
+  function eventOutputChunk(ev) {
+    if (typeof ev.output === "string" && ev.output) return ev.output;
+    if (typeof ev.output_preview === "string" && ev.output_preview) return ev.output_preview;
+    if (ev.event === "NODE_FAILED" && typeof ev.error === "string" && ev.error) return `[error] ${ev.error}`;
+    return "";
+  }
+
+  function broadcastNodeOutput(nodeId, msg) {
+    const set = nodeOutputClients.get(nodeId);
+    if (!set || set.size === 0) return;
+    const frame = formatSseMessage(msg, undefined);
+    for (const client of set) {
+      try { client.write(frame); } catch { set.delete(client); }
+    }
+  }
+
+  /**
+   * Append a NODE_PAUSED/NODE_RESUMED control event to the audit log. A fresh
+   * AuditLog re-reads seq + prevHash from disk so the HMAC chain (P4) stays
+   * intact even though the orchestrator is the usual writer. The tailer then
+   * picks the new line up and propagates the state change to every SSE client.
+   */
+  function appendNodeControl(nodeId, paused) {
+    const log = new AuditLog(AUDIT_LOG_PATH);
+    return log.append(paused ? "NODE_PAUSED" : "NODE_RESUMED", executionId, {
+      node_id: nodeId,
+      source: "dashboard",
+    });
+  }
 
   // ── Rebuild state from current events array ──
   function rebuildState() {
@@ -457,6 +513,11 @@ async function runDetailMode(engine) {
       try { client.end(); } catch { /* ignore */ }
     }
     clients.clear();
+    for (const set of nodeOutputClients.values()) {
+      for (const client of set) { try { client.end(); } catch { /* ignore */ } }
+      set.clear();
+    }
+    nodeOutputClients.clear();
 
     if (browserIdleTimer) { clearTimeout(browserIdleTimer); browserIdleTimer = null; }
     if (lingerTimer) { clearTimeout(lingerTimer); lingerTimer = null; }
@@ -518,6 +579,20 @@ async function runDetailMode(engine) {
       const sseMessages = toSseMessages(event, prevState, state);
       broadcast(sseMessages, event.seq);
 
+      // v4.5: fan new output out to any per-node stream subscribers.
+      if (event.node_id && nodeOutputClients.has(event.node_id)) {
+        const chunk = eventOutputChunk(event);
+        const node = state.nodes[event.node_id];
+        broadcastNodeOutput(event.node_id, {
+          type: "node-output",
+          nodeId: event.node_id,
+          event: event.event,
+          chunk,
+          status: node ? node.status : "UNKNOWN",
+          paused: node ? node.paused : false,
+        });
+      }
+
       // Handle terminal states
       if (event.event === "EXECUTION_COMPLETED") {
         handleExecutionCompleted();
@@ -528,6 +603,76 @@ async function runDetailMode(engine) {
       }
     }
     checkBrowserIdle();
+  }
+
+  // ── v4.6: GET/POST handlers for execution-level checkpoint listing + resume.
+  // Resume appends EXECUTION_RESUMED via a *fresh* AuditLog instance, mirroring
+  // how v4.5's node pause/resume re-reads seq/prevHash from disk so the
+  // dashboard-initiated write correctly continues the orchestrator's HMAC chain.
+  function handleExecutionCheckpointApi(req, res, method, id, sub) {
+    const decodedId = decodeURIComponent(id);
+    if (decodedId !== executionId) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "execution_not_found" }));
+      return;
+    }
+
+    if (method === "GET" && sub === "checkpoints") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ executionId, checkpoints: state.checkpointList }));
+      return;
+    }
+
+    if (method === "POST" && sub === "resume") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        let parsed;
+        try {
+          parsed = JSON.parse(body || "{}");
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_json" }));
+          return;
+        }
+
+        const checkpointId = parsed.checkpoint_id;
+        const cp = state.checkpointList.find((c) => c.checkpointId === checkpointId);
+        if (!cp) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "checkpoint_not_found" }));
+          return;
+        }
+
+        let fresh;
+        try {
+          fresh = new AuditLog(AUDIT_LOG_PATH);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "audit_log_unavailable", message: err?.message ?? String(err) }));
+          return;
+        }
+
+        const appended = fresh.append("EXECUTION_RESUMED", executionId, {
+          checkpoint_id: cp.checkpointId,
+          nodes_completed: cp.nodesCompleted,
+          source: "dashboard",
+        });
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          executionId,
+          checkpointId: cp.checkpointId,
+          nodesCompleted: cp.nodesCompleted,
+          seq: appended.seq,
+        }));
+      });
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not_found" }));
   }
 
   // ── Log tailer ──
@@ -620,6 +765,13 @@ async function runDetailMode(engine) {
       return;
     }
 
+    // ── v4.6: GET /api/execution/:id/checkpoints, POST /api/execution/:id/resume ──
+    const execApiMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(checkpoints|resume)$/);
+    if (execApiMatch) {
+      handleExecutionCheckpointApi(req, res, method, execApiMatch[1], execApiMatch[2]);
+      return;
+    }
+
     // ── GET /healthz → health check ──
     if (method === "GET" && pathname === "/healthz") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -684,6 +836,70 @@ async function runDetailMode(engine) {
       return;
     }
 
+    // ── GET /api/node/:id/output → per-node output SSE stream (v4.5) ──
+    if (method === "GET" && pathname.startsWith("/api/node/") && pathname.endsWith("/output")) {
+      const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -"/output".length));
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      res.flushHeaders?.();
+
+      // Replay buffered output, then a status frame, then keep the stream open.
+      const node = state.nodes[nodeId];
+      for (const chunk of collectNodeOutput(nodeId)) {
+        res.write(formatSseMessage({ type: "node-output", nodeId, chunk }, undefined));
+      }
+      res.write(formatSseMessage({
+        type: "node-status",
+        nodeId,
+        status: node ? node.status : "UNKNOWN",
+        paused: node ? node.paused : false,
+      }, undefined));
+
+      let set = nodeOutputClients.get(nodeId);
+      if (!set) { set = new Set(); nodeOutputClients.set(nodeId, set); }
+      set.add(res);
+
+      req.on("close", () => {
+        const s = nodeOutputClients.get(nodeId);
+        if (s) { s.delete(res); if (s.size === 0) nodeOutputClients.delete(nodeId); }
+      });
+      return;
+    }
+
+    // ── POST /api/node/:id/pause | /resume → control a node (v4.5) ──
+    if (
+      method === "POST" &&
+      pathname.startsWith("/api/node/") &&
+      (pathname.endsWith("/pause") || pathname.endsWith("/resume"))
+    ) {
+      const isPause = pathname.endsWith("/pause");
+      const suffix = isPause ? "/pause" : "/resume";
+      const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -suffix.length));
+
+      if (!state.nodes[nodeId]) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "node_not_found", nodeId }));
+        return;
+      }
+
+      let ev;
+      try {
+        ev = appendNodeControl(nodeId, isPause);
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "control_write_failed", message: err?.message ?? String(err) }));
+        return;
+      }
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, nodeId, state: isPause ? "paused" : "running", seq: ev.seq }));
+      return;
+    }
+
     // ── 404 fallthrough ──
     res.writeHead(404, { "Content-Type": "text/plain" });
     res.end("Not found");
@@ -742,7 +958,7 @@ async function runDetailMode(engine) {
 
 // ─── CANVAS mode (v4.1) ───────────────────────────────────────────────────────
 async function runCanvasMode(engine) {
-  const { buildDashboardState, toSseMessages, buildCanvasState } = engine;
+  const { buildDashboardState, toSseMessages, buildCanvasState, AuditLog } = engine;
 
   /** @type {Map<string, object[]>} execution_id → that execution's events, in arrival order. */
   const executionsMap = new Map();
@@ -755,6 +971,50 @@ async function runCanvasMode(engine) {
   const canvasClients = new Set();
   /** @type {Map<string, Set<http.ServerResponse>>} clients on the detail channel, keyed by execution_id. */
   const detailClients = new Map();
+  // v4.5: per-node output subscribers, keyed by `${execId} ${nodeId}`.
+  /** @type {Map<string, Set<http.ServerResponse>>} */
+  const nodeOutputClients = new Map();
+
+  const outKey = (execId, nodeId) => `${execId} ${nodeId}`;
+
+  function collectNodeOutput(execId, nodeId) {
+    const chunks = [];
+    for (const ev of executionsMap.get(execId) ?? []) {
+      if (ev.node_id !== nodeId) continue;
+      const text = typeof ev.output === "string" && ev.output
+        ? ev.output
+        : (typeof ev.output_preview === "string" ? ev.output_preview : "");
+      if (text) chunks.push(text);
+      if (ev.event === "NODE_FAILED" && typeof ev.error === "string" && ev.error) {
+        chunks.push(`[error] ${ev.error}`);
+      }
+    }
+    return chunks;
+  }
+
+  function eventOutputChunk(ev) {
+    if (typeof ev.output === "string" && ev.output) return ev.output;
+    if (typeof ev.output_preview === "string" && ev.output_preview) return ev.output_preview;
+    if (ev.event === "NODE_FAILED" && typeof ev.error === "string" && ev.error) return `[error] ${ev.error}`;
+    return "";
+  }
+
+  function broadcastNodeOutput(execId, nodeId, msg) {
+    const set = nodeOutputClients.get(outKey(execId, nodeId));
+    if (!set || set.size === 0) return;
+    const frame = formatSseMessage(msg, undefined);
+    for (const client of set) {
+      try { client.write(frame); } catch { set.delete(client); }
+    }
+  }
+
+  function appendNodeControl(execId, nodeId, paused) {
+    const log = new AuditLog(AUDIT_LOG_PATH);
+    return log.append(paused ? "NODE_PAUSED" : "NODE_RESUMED", execId, {
+      node_id: nodeId,
+      source: "dashboard",
+    });
+  }
 
   let browserIdleTimer = null;
   let isShuttingDown = false;
@@ -826,6 +1086,11 @@ async function runCanvasMode(engine) {
       }
       set.clear();
     }
+    for (const set of nodeOutputClients.values()) {
+      for (const client of set) { try { client.end(); } catch { /* ignore */ } }
+      set.clear();
+    }
+    nodeOutputClients.clear();
 
     if (browserIdleTimer) { clearTimeout(browserIdleTimer); browserIdleTimer = null; }
     if (heartbeatTimer) clearInterval(heartbeatTimer);
@@ -858,6 +1123,18 @@ async function runCanvasMode(engine) {
         detailState.set(execId, nextDetail);
         const msgs = toSseMessages(event, prevDetail, nextDetail);
         broadcastDetail(execId, msgs, event.seq);
+        // v4.5: fan node output out to per-node subscribers for this execution.
+        if (event.node_id && nodeOutputClients.has(outKey(execId, event.node_id))) {
+          const node = nextDetail.nodes[event.node_id];
+          broadcastNodeOutput(execId, event.node_id, {
+            type: "node-output",
+            nodeId: event.node_id,
+            event: event.event,
+            chunk: eventOutputChunk(event),
+            status: node ? node.status : "UNKNOWN",
+            paused: node ? node.paused : false,
+          });
+        }
       } else {
         // Keep detailState fresh even with no subscribers yet, so the first
         // subscriber's snapshot is immediately consistent.
@@ -886,6 +1163,77 @@ async function runCanvasMode(engine) {
       });
     }
     checkBrowserIdle();
+  }
+
+  // ── v4.6: GET/POST handlers for execution-level checkpoint listing + resume,
+  // scoped by the :id path segment (canvas mode serves many executions, so
+  // there is no implicit ?exec= the way node pause/resume needs one).
+  function handleExecutionCheckpointApi(req, res, method, id, sub) {
+    const execId = decodeURIComponent(id);
+    const group = executionsMap.get(execId);
+    if (!group) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "execution_not_found", executionId: execId }));
+      return;
+    }
+
+    if (method === "GET" && sub === "checkpoints") {
+      const ds = detailState.get(execId) ?? buildDashboardState(group, { executionId: execId });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ executionId: execId, checkpoints: ds.checkpointList }));
+      return;
+    }
+
+    if (method === "POST" && sub === "resume") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        let parsed;
+        try {
+          parsed = JSON.parse(body || "{}");
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_json" }));
+          return;
+        }
+
+        const ds = detailState.get(execId) ?? buildDashboardState(group, { executionId: execId });
+        const cp = ds.checkpointList.find((c) => c.checkpointId === parsed.checkpoint_id);
+        if (!cp) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "checkpoint_not_found" }));
+          return;
+        }
+
+        let fresh;
+        try {
+          fresh = new AuditLog(AUDIT_LOG_PATH);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "audit_log_unavailable", message: err?.message ?? String(err) }));
+          return;
+        }
+
+        const appended = fresh.append("EXECUTION_RESUMED", execId, {
+          checkpoint_id: cp.checkpointId,
+          nodes_completed: cp.nodesCompleted,
+          source: "dashboard",
+        });
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          executionId: execId,
+          checkpointId: cp.checkpointId,
+          nodesCompleted: cp.nodesCompleted,
+          seq: appended.seq,
+        }));
+      });
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not_found" }));
   }
 
   const tailer = new LogTailer(AUDIT_LOG_PATH, undefined, onNewEvents);
@@ -918,6 +1266,13 @@ async function runCanvasMode(engine) {
     if (method === "GET" && pathname === "/api/canvas") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(buildCanvas(), null, 2));
+      return;
+    }
+
+    // ── v4.6: GET /api/execution/:id/checkpoints, POST /api/execution/:id/resume ──
+    const execApiMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(checkpoints|resume)$/);
+    if (execApiMatch) {
+      handleExecutionCheckpointApi(req, res, method, execApiMatch[1], execApiMatch[2]);
       return;
     }
 
@@ -1036,6 +1391,81 @@ async function runCanvasMode(engine) {
           res.end(JSON.stringify({ error: "already_decided", existing: result.record }));
         }
       });
+      return;
+    }
+
+    // ── GET /api/node/:id/output?exec=<id> → per-node output SSE (v4.5) ──
+    if (method === "GET" && pathname.startsWith("/api/node/") && pathname.endsWith("/output")) {
+      const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -"/output".length));
+      const execId = parsedUrl.searchParams.get("exec");
+      if (!execId) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "missing_exec", hint: "append ?exec=<execution_id>" }));
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      res.flushHeaders?.();
+
+      const ds = detailState.get(execId);
+      const node = ds ? ds.nodes[nodeId] : undefined;
+      for (const chunk of collectNodeOutput(execId, nodeId)) {
+        res.write(formatSseMessage({ type: "node-output", nodeId, chunk }, undefined));
+      }
+      res.write(formatSseMessage({
+        type: "node-status",
+        nodeId,
+        status: node ? node.status : "UNKNOWN",
+        paused: node ? node.paused : false,
+      }, undefined));
+
+      const key = outKey(execId, nodeId);
+      let set = nodeOutputClients.get(key);
+      if (!set) { set = new Set(); nodeOutputClients.set(key, set); }
+      set.add(res);
+
+      req.on("close", () => {
+        const s = nodeOutputClients.get(key);
+        if (s) { s.delete(res); if (s.size === 0) nodeOutputClients.delete(key); }
+      });
+      return;
+    }
+
+    // ── POST /api/node/:id/pause | /resume?exec=<id> → control a node (v4.5) ──
+    if (
+      method === "POST" &&
+      pathname.startsWith("/api/node/") &&
+      (pathname.endsWith("/pause") || pathname.endsWith("/resume"))
+    ) {
+      const isPause = pathname.endsWith("/pause");
+      const suffix = isPause ? "/pause" : "/resume";
+      const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -suffix.length));
+      const execId = parsedUrl.searchParams.get("exec");
+      if (!execId) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "missing_exec", hint: "append ?exec=<execution_id>" }));
+        return;
+      }
+      const ds = detailState.get(execId);
+      if (!ds || !ds.nodes[nodeId]) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "node_not_found", execId, nodeId }));
+        return;
+      }
+      let ev;
+      try {
+        ev = appendNodeControl(execId, nodeId, isPause);
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "control_write_failed", message: err?.message ?? String(err) }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, nodeId, state: isPause ? "paused" : "running", seq: ev.seq }));
       return;
     }
 
