@@ -157,8 +157,16 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
   let summaryCost: number | undefined;           // total_cost_usd from COST_SUMMARY (authoritative)
   const tierTokens: Record<string, number> = {}; // tier → tokens, for modelMix
 
+  // M2: per-node latest lifecycle position (by event order, robust to missing
+  // seq) so we can tell a crashed/all-failed run apart from one still in flight.
+  let order = 0;
+  const lastStarted = new Map<string, number>();
+  const lastCompleted = new Map<string, number>();
+  const lastFailed = new Map<string, number>();
+
   for (const rawEvent of events) {
     const e = rawEvent as Ev;
+    order += 1;
 
     switch (e.event) {
       case "PLAN_CREATED": {
@@ -168,7 +176,14 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
         if (!startedAt) startedAt = e.ts;
         break;
       }
+      case "NODE_STARTED": {
+        const id = str(e, "node_id");
+        if (id) lastStarted.set(id, order);
+        break;
+      }
       case "NODE_COMPLETED": {
+        const id = str(e, "node_id");
+        if (id) lastCompleted.set(id, order);
         const tokens = num(e, "tokens_used");
         totalTokens += tokens;
         measuredCost += num(e, "cost_usd");
@@ -177,6 +192,11 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
           const tier = tierOf(model);
           tierTokens[tier] = (tierTokens[tier] ?? 0) + tokens;
         }
+        break;
+      }
+      case "NODE_FAILED": {
+        const id = str(e, "node_id");
+        if (id) lastFailed.set(id, order);
         break;
       }
       case "COST_SUMMARY": {
@@ -202,7 +222,30 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
 
   if (!startedAt && events.length > 0) startedAt = events[0]!.ts;
 
-  const status: ExecutionStatus = hasAborted ? "aborted" : hasCompleted ? "completed" : "running";
+  // M2: an execution with no EXECUTION_COMPLETED/ABORTED is "failed" (not stuck
+  // forever on "running") when it has stopped making progress on a failure: a
+  // node's latest lifecycle state is FAILED and nothing is still in flight (every
+  // started node has since reached a terminal completed/failed event). A node
+  // that failed then succeeded on retry (completed after failed) is NOT failed.
+  let anyInFlight = false;
+  let anyTerminallyFailed = false;
+  for (const [id, startedOrder] of lastStarted) {
+    const completedOrder = lastCompleted.get(id) ?? -1;
+    const failedOrder = lastFailed.get(id) ?? -1;
+    if (startedOrder > completedOrder && startedOrder > failedOrder) anyInFlight = true;
+  }
+  for (const [id, failedOrder] of lastFailed) {
+    if (failedOrder > (lastCompleted.get(id) ?? -1)) anyTerminallyFailed = true;
+  }
+  const isFailed = anyTerminallyFailed && !anyInFlight;
+
+  const status: ExecutionStatus = hasAborted
+    ? "aborted"
+    : hasCompleted
+      ? "completed"
+      : isFailed
+        ? "failed"
+        : "running";
 
   let durationSeconds: number;
   if (status === "completed" && completedDurationSeconds !== undefined) {

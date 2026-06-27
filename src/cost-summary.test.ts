@@ -8,10 +8,11 @@ import type { AuditEvent } from "./audit-log.js";
 
 const EXEC = "exec_cost1";
 
-function started(nodeId: string, harness = "claude"): AuditEvent {
+function started(nodeId: string, harness = "claude", provider?: string): AuditEvent {
   return {
     ts: "t", event: "NODE_STARTED", execution_id: EXEC, seq: 1, hmac: "h",
     node_id: nodeId, harness,
+    ...(provider !== undefined ? { provider } : {}),
   };
 }
 function completed(
@@ -108,6 +109,42 @@ describe("computeCostSummary", () => {
     expect(s.estimated_fraction).toBe(0);
     expect(s.by_model).toEqual({});
     expect(s.by_harness).toEqual({});
+  });
+
+  // ─── v4.7 by_provider (design: docs/design/multi-provider.md §3) ──────────
+
+  it("groups by provider read from NODE_STARTED's provider field", () => {
+    const events = [
+      started("n1", "deepseek", "deepseek"), completed("n1", "deepseek-chat", 1000, 1000, 0.001),
+      started("n2", "deepseek", "deepseek"), completed("n2", "deepseek-chat", 2000, 2000, 0.002),
+    ];
+    const s = computeCostSummary(events, EXEC);
+    expect(s.by_provider["deepseek"]).toEqual({ tokens: 6000, cost: 0.003, node_count: 2 });
+  });
+
+  it("excludes claude-harness nodes from by_provider (no provider field on NODE_STARTED)", () => {
+    const events = [
+      started("n1", "claude"), completed("n1", "claude-haiku-4-5-20251001", 1000, 1000, 0.006),
+    ];
+    const s = computeCostSummary(events, EXEC);
+    expect(s.by_provider).toEqual({});
+  });
+
+  it("splits by_provider across multiple providers independently of by_harness", () => {
+    const events = [
+      started("n1", "deepseek", "deepseek"), completed("n1", "deepseek-chat", 1000, 1000, 0.001),
+      started("n2", "openai", "openai"), completed("n2", "gpt-4o", 1000, 1000, 0.02),
+      started("n3", "claude"), completed("n3", "claude-opus-4-8", 1000, 1000, 0.09),
+    ];
+    const s = computeCostSummary(events, EXEC);
+    expect(Object.keys(s.by_provider).sort()).toEqual(["deepseek", "openai"]);
+    expect(s.by_provider["deepseek"]!.node_count).toBe(1);
+    expect(s.by_provider["openai"]!.node_count).toBe(1);
+  });
+
+  it("returns an empty by_provider object for an execution with no NODE_COMPLETED events", () => {
+    const s = computeCostSummary([], EXEC);
+    expect(s.by_provider).toEqual({});
   });
 
   it("filters events by execution_id, ignoring other executions", () => {

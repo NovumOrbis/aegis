@@ -188,6 +188,60 @@ describe("AuditLog", () => {
     expect(result!.brokenAt).toBe(2);
     expect(result!.reason).toBe("malformed JSON");
   });
+
+  // ─── L2: stableStringify truncates instead of throwing past max depth ──
+
+  it("appends an event with a very deeply nested field without throwing (fix L2)", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    // Build a structure 20 levels deep — past the old depth-10 throw point.
+    let nested: unknown = "bottom";
+    for (let i = 0; i < 20; i++) nested = { child: nested };
+
+    expect(() => log.append("SPEC_CONFIRMED", id, { spec: nested })).not.toThrow();
+    expect(log.verify().valid).toBe(true);
+  });
+
+  it("a deeply nested payload still produces a stable, reproducible HMAC (fix L2)", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    let nested: unknown = { leaf: true };
+    for (let i = 0; i < 20; i++) nested = { child: nested };
+    log.append("SPEC_CONFIRMED", id, { spec: nested });
+
+    // Re-opening a fresh instance against the same file must also verify —
+    // proves the truncation is deterministic, not order/run dependent.
+    const reopened = new AuditLog(TEST_LOG);
+    expect(reopened.verify().valid).toBe(true);
+  });
+
+  // ─── L3: read() surfaces malformed-line warnings, not just stderr ──────
+
+  it("readWithWarnings() reports one warning per malformed line, with a content preview (fix L3)", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, {});
+    log.append("NODE_STARTED", id, { node_id: "n1" });
+
+    const lines = readFileSync(TEST_LOG, "utf8").split("\n").filter(Boolean);
+    writeFileSync(TEST_LOG, [lines[0], "{not valid json", lines[1]].join("\n") + "\n");
+
+    const result = log.readWithWarnings();
+    expect(result.events).toHaveLength(2);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain("line 2");
+    expect(result.warnings[0]).toContain("{not valid json");
+  });
+
+  it("readWithWarnings() returns no warnings when every line parses cleanly (fix L3)", () => {
+    const log = new AuditLog(TEST_LOG);
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, {});
+
+    const result = log.readWithWarnings();
+    expect(result.events).toHaveLength(1);
+    expect(result.warnings).toEqual([]);
+  });
 });
 
 // ─── SEC-1: HMAC keyfile (no hardcoded fallback) ──────────────

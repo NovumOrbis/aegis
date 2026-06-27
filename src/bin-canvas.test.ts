@@ -49,7 +49,7 @@ function spawnCanvasServer(
 
     const child = spawn(
       process.execPath,
-      [SERVER_BIN, "--canvas"],
+      [SERVER_BIN, "--canvas", "--no-open"],
       {
         cwd: tmpDir,
         env: {

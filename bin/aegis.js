@@ -25,7 +25,7 @@ import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -51,6 +51,10 @@ async function loadEngine() {
       import("../dist/spec-state.js"),
       import("../dist/spec-trigger.js"),
       import("../dist/spec-agent.js"),
+      import("../dist/decision-store.js"),
+      import("../dist/memory-store.js"),
+      import("../dist/memory-agent.js"),
+      import("../dist/memory-context.js"),
     ]);
     return {
       ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay,
@@ -59,7 +63,8 @@ async function loadEngine() {
       ...projectContext, ...projectCommands, ...executeNode, ...costLedger,
       ...costSummary, ...worktreeManager,
       ...autonomy, ...autonomyConfig, ...approvalLedger, ...batchApproval,
-      ...specState, ...specTrigger, ...specAgent,
+      ...specState, ...specTrigger, ...specAgent, ...decisionStore,
+      ...memoryStore, ...memoryAgent, ...memoryContext,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -92,11 +97,15 @@ function autonomyStatePath(ctx) {
   return `${ctx.root}/autonomy.json`;
 }
 
-/** schedule <plan.yml> [--autonomy <level>] — compute deterministic execution waves (P2). */
+/** schedule <plan.yml> [--autonomy <level>] [--exec <id>] — compute waves (P2) + persist the PolicyDecision (C1). */
 async function cmdSchedule(engine, args, ctx) {
   const autonomyIdx = args.indexOf("--autonomy");
   const cliLevel = autonomyIdx >= 0 ? args[autonomyIdx + 1] : undefined;
-  const planArgs = autonomyIdx >= 0 ? [...args.slice(0, autonomyIdx), ...args.slice(autonomyIdx + 2)] : args;
+  let planArgs = autonomyIdx >= 0 ? [...args.slice(0, autonomyIdx), ...args.slice(autonomyIdx + 2)] : args;
+
+  const schedExecIdx = planArgs.indexOf("--exec");
+  const schedExecId = schedExecIdx >= 0 ? planArgs[schedExecIdx + 1] : undefined;
+  if (schedExecIdx >= 0) planArgs = [...planArgs.slice(0, schedExecIdx), ...planArgs.slice(schedExecIdx + 2)];
 
   const planPath = planArgs[0];
   if (!planPath || !existsSync(planPath)) fail(`plan file not found: ${planPath ?? "(none)"}`);
@@ -136,6 +145,29 @@ async function cmdSchedule(engine, args, ctx) {
     writeFileSync(autonomyStatePath(ctx), JSON.stringify(autonomy, null, 2), "utf8");
   }
 
+  // SECURITY (C1): persist the PolicyDecision alongside the waves so the
+  // execution path (`execute-node`) can load and ENFORCE the exact per-node
+  // capability grants and approval requirements. Keyed by the supplied --exec id
+  // (the id execute-node will run under) when given, else the decision's own id.
+  let decisionPersisted = false;
+  if (ctx) {
+    try {
+      const patternStore = new engine.PatternStore(
+        process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath,
+        ctx.sharedPatternsPath
+      );
+      const policyPath = process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath;
+      const decision = engine.evaluatePolicy(plan, patternStore, policyPath);
+      if (schedExecId) decision.executionId = schedExecId;
+      const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
+      engine.saveDecision(engine.decisionPath(decisionsDir, decision.executionId), decision);
+      decisionPersisted = true;
+    } catch {
+      // Persisting is best-effort: execute-node re-evaluates the policy when no
+      // decision file is found, so enforcement is never skipped on a write miss.
+    }
+  }
+
   out({
     goal: plan.goal,
     risk_level: plan.risk_level,
@@ -144,6 +176,7 @@ async function cmdSchedule(engine, args, ctx) {
     execution_waves: waves,
     max_parallelism: waves.reduce((m, w) => Math.max(m, w.length), 0),
     autonomy,
+    decision_persisted: decisionPersisted,
   });
 }
 
@@ -408,6 +441,10 @@ async function cmdExecuteNode(engine, args, ctx) {
   const auditLog = new engine.AuditLog(process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath);
   const policyConfig = engine.loadPolicyConfig(process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath);
   const ledger = new engine.CostLedger(ctx.costLedgerPath);
+  const patternStore = new engine.PatternStore(
+    process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath,
+    ctx.sharedPatternsPath
+  );
 
   const result = await engine.executeNode({
     plan,
@@ -417,6 +454,14 @@ async function cmdExecuteNode(engine, args, ctx) {
     outputsDir: ctx.outputsDir,
     policyConfig,
     ledger,
+    // SECURITY (C1/C3): the CLI ALWAYS enforces the PolicyDecision and the hard
+    // floor at execution time. The decision is loaded from decisionsDir (written
+    // by `schedule`/`policy-eval`) or re-evaluated; per-node capability grants
+    // are applied and unapproved approval-required / hard-floor nodes hard-fail.
+    enforcePolicy: true,
+    decisionsDir: process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir,
+    approvalsDir: process.env.AEGIS_APPROVALS_DIR ?? ctx.approvalsDir,
+    patternStore,
     ...(modelOverride ? { modelOverride } : {}),
     ...(workspace ? { workspace } : {}),
     // executor omitted → the bridge uses the real claudeCliExecutor (claude -p).
@@ -425,13 +470,71 @@ async function cmdExecuteNode(engine, args, ctx) {
   out({ ...result, ...(workspace ? { workspace } : {}) });
 }
 
-/** verify-chain — verify the HMAC chain integrity of the audit log (P4). */
-async function cmdVerifyChain(engine, _args, ctx) {
+/**
+ * verify-chain [--repair --confirm-repair] — verify the HMAC chain integrity of
+ * the audit log (P4).
+ *
+ * SECURITY (C2): `--repair` re-signs the WHOLE log with the current key, which
+ * also launders any tampering into a "valid" chain. It is therefore gated
+ * behind an explicit `--confirm-repair` acknowledgement and records a
+ * CHAIN_REPAIRED event stamped with the authorizing operator
+ * (AEGIS_OPERATOR env, else the OS user). `--repair` without `--confirm-repair`
+ * refuses and exits non-zero.
+ */
+async function cmdVerifyChain(engine, args, ctx) {
   const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
+
+  if (args.includes("--repair")) {
+    if (!args.includes("--confirm-repair")) {
+      fail(
+        "verify-chain --repair re-signs the ENTIRE audit log with the current " +
+        "key. This restores a broken chain but also erases evidence of any " +
+        "tampering, so it requires explicit confirmation. Re-run with " +
+        "`verify-chain --repair --confirm-repair` if you intend to do this."
+      );
+    }
+
+    const before = log.verify();
+    const count = log.repair();
+
+    const os = await import("os");
+    let osUser = "unknown";
+    try { osUser = os.userInfo().username || "unknown"; } catch { /* container without passwd entry */ }
+    const operator = process.env.AEGIS_OPERATOR ?? osUser;
+
+    // Stamp the destructive maintenance action into the (now re-signed) chain.
+    const execId = mostRecentExecutionId(log) ?? "chain_maintenance";
+    const entry = log.append("CHAIN_REPAIRED", execId, {
+      entries_resigned: count,
+      operator,
+      was_broken: !before.valid,
+    });
+
+    out({
+      repaired: true,
+      entries_resigned: count,
+      was_broken: !before.valid,
+      operator,
+      chain_repaired_seq: entry.seq,
+      path: logPath,
+    });
+    return;
+  }
+
   const result = log.verify();
   out(result);
   if (!result.valid) process.exit(1);
+}
+
+/** Most recent execution_id in the log, or null when empty — used to scope CHAIN_REPAIRED. */
+function mostRecentExecutionId(log) {
+  const events = log.read();
+  for (let i = events.length - 1; i >= 0; i--) {
+    const id = events[i]?.execution_id;
+    if (typeof id === "string" && id && id !== "chain_maintenance") return id;
+  }
+  return null;
 }
 
 /** replay <execution_id> — reconstruct the execution snapshot, incl. parallel waves. */
@@ -482,6 +585,12 @@ async function cmdPolicyEval(engine, args, ctx) {
 
   const execIdx = args.indexOf("--exec");
   if (execIdx >= 0 && args[execIdx + 1]) decision.executionId = args[execIdx + 1];
+
+  // SECURITY (C1): persist the decision so `execute-node` can ENFORCE the exact
+  // approved per-node capability grants + approval requirements, keyed by the
+  // execution id execute-node will run under.
+  const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
+  engine.saveDecision(engine.decisionPath(decisionsDir, decision.executionId), decision);
 
   const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
@@ -1179,12 +1288,119 @@ async function cmdPattern(engine, args, ctx) {
   }
 }
 
+/**
+ * memory <show|edit|clear|stats|update> — two-layer memory CLI (v4.8).
+ * `show`/`edit`/`clear` take `--personal` to target Personal Memory instead
+ * of this project's Memory; `update` extracts learnings from a completed
+ * execution and merges them in (deterministic merge, P2).
+ */
+async function cmdMemory(engine, args, ctx) {
+  const [sub, ...rest] = args;
+  const personal = rest.includes("--personal");
+
+  switch (sub) {
+    case "show": {
+      if (personal) {
+        out(engine.loadPersonalMemory());
+      } else {
+        out(engine.loadProjectMemory(ctx));
+      }
+      return;
+    }
+    case "edit": {
+      const { spawnSync } = await import("child_process");
+      const path = personal ? engine.personalMemoryPath() : engine.projectMemoryPath(ctx);
+      if (personal) engine.savePersonalMemory(engine.loadPersonalMemory());
+      else engine.saveProjectMemory(ctx, engine.loadProjectMemory(ctx));
+      const editor = process.env.EDITOR || "vi";
+      const result = spawnSync(editor, [path], { stdio: "inherit" });
+      if (result.error) fail(`could not launch $EDITOR (${editor}): ${result.error.message}`);
+      out({ edited: true, path, target: personal ? "personal" : "project" });
+      return;
+    }
+    case "clear": {
+      if (!rest.includes("--confirm")) {
+        fail(`refusing to clear ${personal ? "personal" : "project"} memory without --confirm`);
+      }
+      if (personal) {
+        engine.savePersonalMemory(engine.blankPersonalMemory(engine.getUserId()));
+      } else {
+        engine.saveProjectMemory(ctx, engine.blankProjectMemory(ctx.name));
+      }
+      out({ cleared: true, target: personal ? "personal" : "project" });
+      return;
+    }
+    case "stats": {
+      const project = engine.loadProjectMemory(ctx);
+      const personalMem = engine.loadPersonalMemory();
+      out({
+        project: {
+          name: project.projectName,
+          techStackCount: project.techStack.length,
+          conventionCount: project.conventions.length,
+          decisionCount: project.pastDecisions.length,
+          successPatternCount: project.successPatterns.length,
+          acceptanceCriteriaTemplateCount: project.acceptanceCriteriaTemplates.length,
+          lastUpdated: project.lastUpdated,
+        },
+        personal: {
+          userId: personalMem.userId,
+          shortcutCount: personalMem.shortcuts.length,
+          domainExpertiseCount: personalMem.domainExpertise.length,
+          lastUpdated: personalMem.lastUpdated,
+        },
+      });
+      return;
+    }
+    case "update": {
+      const executionId = rest[0];
+      if (!executionId) fail("missing execution_id — usage: aegis memory update <execution_id> [--plan <plan.yml>]");
+      const planIdx = rest.indexOf("--plan");
+      const planPath = planIdx >= 0 ? rest[planIdx + 1] : undefined;
+
+      const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
+      const log = new engine.AuditLog(logPath);
+
+      let plan;
+      if (planPath) {
+        if (!existsSync(planPath)) fail(`plan file not found: ${planPath}`);
+        plan = engine.loadPlanFromYaml(planPath);
+      } else {
+        const planCreated = log.read(executionId).find((e) => e.event === "PLAN_CREATED");
+        if (!planCreated) fail(`no PLAN_CREATED event found for execution ${executionId} — pass --plan <plan.yml>`);
+        plan = { goal: planCreated.goal, risk_level: planCreated.risk_level, nodes: [] };
+      }
+
+      const extraction = await engine.extractMemoryFromExecution(executionId, log, plan, ctx);
+      const existingProject = engine.loadProjectMemory(ctx);
+      const mergedProject = engine.mergeProjectMemory(existingProject, extraction.projectCandidates);
+      engine.saveProjectMemory(ctx, mergedProject);
+
+      const existingPersonal = engine.loadPersonalMemory();
+      const mergedPersonal = engine.mergePersonalMemory(existingPersonal, extraction.personalCandidates);
+      engine.savePersonalMemory(mergedPersonal);
+
+      out({
+        updated: true,
+        execution_id: executionId,
+        project: ctx.name,
+        tech_stack_added: extraction.projectCandidates.techStack ?? [],
+        conventions_extracted: (extraction.projectCandidates.conventions ?? []).length,
+        decisions_extracted: (extraction.projectCandidates.pastDecisions ?? []).length,
+      });
+      return;
+    }
+    default:
+      fail(`unknown memory subcommand "${sub ?? ""}"\n\nUsage: aegis memory <show|edit|clear|stats|update> [--personal]`);
+  }
+}
+
 // ─── Dispatch ────────────────────────────────────────────────────────────────
 
 const USAGE = `aegis <command> [args] [--project <name>]
 
 Commands:
-  schedule <plan.yml>             print deterministic execution waves (--autonomy <level>)
+  schedule <plan.yml>             print waves + persist PolicyDecision (--autonomy <level>) (--exec <id>)
   batch-approve <exec_id>         batch-approve paused nodes (--plan, --decision, --scope-type/--scope)
   autonomy-status <exec_id>       show the autonomy level + nodes pending approval
   audit-append <event.json>       append one HMAC-chained event to the audit log
@@ -1199,7 +1415,7 @@ Commands:
   quality-score <execution_id>    print badge and quality score (0-100)
   strategy-status <goal>          show the adapted strategy for a goal (P4)
   replay <execution_id>           reconstruct snapshot + parallel waves
-  verify-chain                    verify the audit log HMAC chain (P4)
+  verify-chain [--repair --confirm-repair]  verify the audit log HMAC chain; repair re-signs it (P4, gated)
   policy-eval <plan.yml>          run PolicyGate, print decision + per-node table (v3.0.0)
   policy-sign [policy.json]       write policy.json.sig so PolicyGate trusts the file
   dashboard [--exec <id>]         launch dashboard: canvas of all executions, or one (v4.1.0)
@@ -1215,6 +1431,11 @@ Commands:
   project current                 show the resolved project context
   project delete <name> --force   delete a project (irreversible)
   project migrate                 move a flat .aegis/ layout into projects/default/
+  memory show [--personal]        print Project (default) or Personal Memory as JSON
+  memory edit [--personal]        open Project/Personal Memory in $EDITOR
+  memory clear [--personal] --confirm   reset Project/Personal Memory to blank
+  memory stats                    usage counts + last-updated dates for both layers
+  memory update <exec_id>         extract + merge learnings from a completed execution (--plan)
 
 Every command accepts --project <name> to operate on a project other than the
 resolved default (env AEGIS_PROJECT > cwd match > aegis.json activeProject).`;
@@ -1263,6 +1484,7 @@ async function main() {
     case "spec-status": return cmdSpecStatus(engine, args, ctx);
     case "spec-confirm": return cmdSpecConfirm(engine, args, ctx);
     case "project": return cmdProject(engine, args);
+    case "memory": return cmdMemory(engine, args, ctx);
     default:
       fail(`unknown command "${command}"\n\n${USAGE}`);
   }

@@ -66,6 +66,20 @@ describe("evaluateSpecTrigger", () => {
     expect(high).toBeGreaterThan(low);
   });
 
+  it("10b. risk L4 also raises the score (numeric severity, not string compare — fix L1)", () => {
+    const low = evaluateSpecTrigger({ goal: "build a service", riskLevel: "L2" }).score;
+    const high = evaluateSpecTrigger({ goal: "build a service", riskLevel: "L4" }).score;
+    expect(high).toBeGreaterThan(low);
+  });
+
+  it("10c. risk exactly L3 raises the score same as higher levels (>= boundary, fix L1)", () => {
+    const l3 = evaluateSpecTrigger({ goal: "build a service", riskLevel: "L3" }).score;
+    const l4 = evaluateSpecTrigger({ goal: "build a service", riskLevel: "L4" }).score;
+    const l2 = evaluateSpecTrigger({ goal: "build a service", riskLevel: "L2" }).score;
+    expect(l3).toBe(l4);
+    expect(l3).toBeGreaterThan(l2);
+  });
+
   it("11. a named file path drives a strong negative", () => {
     const r = evaluateSpecTrigger({ goal: "update config/app.yaml with new keys" });
     expect(r.engage).toBe(false);

@@ -941,7 +941,7 @@ describe("buildDashboardState — v4.6 execution checkpoints", () => {
     ]);
     expect(state.checkpointList).toHaveLength(1);
     const cp = state.checkpointList[0]!;
-    expect(cp.checkpointId).toBe("ckpt_n1");
+    expect(cp.checkpointId).toBe("ckpt_n1_1");
     expect(cp.afterNodeId).toBe("n1");
     expect(cp.nodesCompleted).toBe(1);
     expect(cp.createdAt).toBe("2026-01-01T00:00:00Z");
@@ -954,8 +954,8 @@ describe("buildDashboardState — v4.6 execution checkpoints", () => {
       makeEvent({ event: "NODE_COMPLETED", seq: 2, node_id: "n2", tokens_used: 200 }),
     ]);
     expect(state.checkpointList).toHaveLength(2);
-    expect(state.checkpointList[0]).toMatchObject({ checkpointId: "ckpt_n1", nodesCompleted: 1 });
-    expect(state.checkpointList[1]).toMatchObject({ checkpointId: "ckpt_n2", nodesCompleted: 2 });
+    expect(state.checkpointList[0]).toMatchObject({ checkpointId: "ckpt_n1_1", nodesCompleted: 1 });
+    expect(state.checkpointList[1]).toMatchObject({ checkpointId: "ckpt_n2_2", nodesCompleted: 2 });
   });
 
   it("each checkpoint's qualityScore reflects only the audit log truncated to that point", () => {
@@ -1025,5 +1025,17 @@ describe("toSseMessages — v4.6 checkpoint & resume", () => {
       checkpointId: "ckpt_n1", nodesCompleted: 1,
     });
     expect((resumedMsg as { resumedNodeIds: string[] }).resumedNodeIds).toEqual(["n1"]);
+  });
+});
+
+describe("buildDashboardState — v4.9 DAG editor planVersion", () => {
+  it("threads opts.planVersion through to the snapshot when a plan is loaded", () => {
+    const state = buildDashboardState([], { planVersion: 1718000000000 });
+    expect(state.planVersion).toBe(1718000000000);
+  });
+
+  it("leaves planVersion undefined when no plan is loaded", () => {
+    const state = buildDashboardState([]);
+    expect(state.planVersion).toBeUndefined();
   });
 });

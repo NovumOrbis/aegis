@@ -177,7 +177,32 @@ Each entry covers: `seq + ts + event + execution_id + prev_hmac`.
 
 Event types: `PLAN_CREATED`, `NODE_STARTED`, `NODE_COMPLETED`, `NODE_FAILED`,
 `NODE_TIMEOUT`, `NODE_BLOCKED`, `SCHEDULE_DECISION`, `AUDIT_PASS`,
-`AUDIT_FAIL`, `EXECUTION_COMPLETED`, `ABORTED`
+`AUDIT_FAIL`, `EXECUTION_COMPLETED`, `ABORTED`, `CHAIN_REPAIRED`
+
+### Tamper-evidence threat model (read before relying on the chain)
+
+The HMAC chain only detects tampering by an attacker who **does not have the
+signing key**. The key is resolved in this order:
+
+1. `AEGIS_HMAC_SECRET` env var — **the only configuration that yields real
+   tamper-evidence.** Source it from a secret manager / CI secret, never from a
+   file beside the log.
+2. `<project>/keyfile` (auto-created, mode `0600`) — a **convenience fallback,
+   NOT a security boundary.** It sits in the same directory as
+   `audit-log.jsonl`, so any actor who can edit the log can also read this key
+   and recompute every downstream HMAC. When this fallback is used Aegis prints
+   a one-time `⚠ AEGIS SECURITY WARNING` to stderr. Set
+   `AEGIS_SUPPRESS_KEYFILE_WARNING=1` only if you have accepted this risk.
+
+The same keyfile signs `policy.json.sig` (PolicyGate F06), so that signature
+carries the same caveat.
+
+**`verify-chain --repair` is destructive.** It re-signs the entire log with the
+current key, which restores a broken chain **but also launders any tampering
+into a "valid" chain**. It is gated behind an explicit
+`verify-chain --repair --confirm-repair` and records a `CHAIN_REPAIRED` event
+stamped with the authorizing operator (`AEGIS_OPERATOR` env, else the OS user).
+For durable non-repudiation, set `AEGIS_HMAC_SECRET` and never run `--repair`.
 
 ---
 

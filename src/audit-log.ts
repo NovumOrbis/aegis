@@ -61,7 +61,9 @@ export type EventType =
   | "SPEC_CONFIRMED"          // user locked the spec (ground truth for the audit)
   | "SPEC_SKIPPED"            // refinement was not engaged (observability)
   // ── v4.6 execution-level checkpoint & resume (dashboard) ──
-  | "EXECUTION_RESUMED";      // a whole DAG execution was resumed from a checkpoint
+  | "EXECUTION_RESUMED"       // a whole DAG execution was resumed from a checkpoint
+  // ── chain maintenance ──
+  | "CHAIN_REPAIRED";        // the HMAC chain was re-signed via verify-chain --repair --confirm-repair
 
 export interface AuditEvent {
   ts: string;               // ISO-8601 UTC
@@ -113,6 +115,8 @@ export interface CostSummaryFields {
   total_cost_usd: number;
   by_model: Record<string, { tokens: number; cost: number; node_count: number }>;
   by_harness: Record<string, { tokens: number; cost: number; node_count: number }>;
+  /** Backing provider breakdown (v4.7 — design: docs/design/multi-provider.md §3). Nodes on "claude" are excluded. */
+  by_provider: Record<string, { tokens: number; cost: number; node_count: number }>;
   estimated_fraction: number;  // 0–1; expected 0.00 under forced spawn
 }
 
@@ -289,6 +293,14 @@ export interface ExecutionResumedFields {
   source: "dashboard" | "terminal";
 }
 
+export interface ChainRepairedFields {
+  entries_resigned: number;
+  /** Operator who authorized the destructive re-sign (AEGIS_OPERATOR / OS user). */
+  operator: string;
+  /** True when the chain was already broken before repair (informational). */
+  was_broken: boolean;
+}
+
 // ─── AuditLog class ───────────────────────────────────────
 
 export class AuditLog {
@@ -326,21 +338,39 @@ export class AuditLog {
 
   /** Read all entries, optionally filtered by execution_id */
   read(executionId?: string): AuditEvent[] {
-    if (!existsSync(this.path)) return [];
+    return this.readWithWarnings(executionId).events;
+  }
+
+  /**
+   * Like read(), but also returns a `warnings` list — one entry per skipped
+   * malformed line, with the 1-based line number and a content preview. This
+   * surfaces what read() and verify() otherwise diverge on silently: read()
+   * skips a bad line and moves on, while verify() treats the same line as a
+   * broken chain — callers that want to know data was lost can check here
+   * instead of only seeing the stderr log (fix L3).
+   */
+  readWithWarnings(executionId?: string): { events: AuditEvent[]; warnings: string[] } {
+    if (!existsSync(this.path)) return { events: [], warnings: [] };
     const lines = readFileSync(this.path, "utf8")
       .split("\n")
       .filter(Boolean);
     const events: AuditEvent[] = [];
+    const warnings: string[] = [];
     for (let i = 0; i < lines.length; i++) {
       try {
         events.push(JSON.parse(lines[i]!) as AuditEvent);
       } catch {
-        process.stderr.write(`[aegis] audit-log: skipping malformed line ${i + 1}\n`);
+        const line = lines[i]!;
+        const preview = line.length > 80 ? `${line.slice(0, 80)}...` : line;
+        const warning = `[aegis] audit-log: skipping malformed line ${i + 1}: ${preview}`;
+        process.stderr.write(warning + "\n");
+        warnings.push(warning);
       }
     }
-    return executionId
-      ? events.filter((e) => e.execution_id === executionId)
-      : events;
+    return {
+      events: executionId ? events.filter((e) => e.execution_id === executionId) : events,
+      warnings,
+    };
   }
 
   /** List distinct execution IDs */
@@ -349,12 +379,25 @@ export class AuditLog {
     return [...ids];
   }
 
-  /** Verify HMAC chain integrity — walks every entry and recomputes each HMAC. */
+  /**
+   * Verify HMAC chain integrity — walks every entry and recomputes each HMAC
+   * with the current secret. The inner loop is shared with loadState() so the
+   * on-load check and the explicit CLI check use the exact same logic.
+   */
   verify(): { valid: boolean; brokenAt?: number; reason?: string } {
     if (!existsSync(this.path)) return { valid: true };
     const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
     if (lines.length === 0) return { valid: true };
+    return this.verifyInternal(lines);
+  }
 
+  /**
+   * Shared chain-walk that both loadState (stderr warning) and verify (CLI
+   * output) use. Takes pre-parsed lines so we don't re-read the file.
+   */
+  private verifyInternal(
+    lines: string[]
+  ): { valid: boolean; brokenAt?: number; reason?: string } {
     let prev = "genesis";
     for (let i = 0; i < lines.length; i++) {
       let entry: AuditEvent;
@@ -371,6 +414,56 @@ export class AuditLog {
       prev = storedHmac;
     }
     return { valid: true };
+  }
+
+  /**
+   * Re-sign every entry in the log with the current key, restoring chain
+   * integrity after a keyfile rotation. The data payload of each entry is
+   * untouched; only `hmac` values are recomputed. Safe to run on a healthy
+   * chain (idempotent). Returns the number of entries re-signed.
+   *
+   * This is valid because HMACs are integrity checks (tamper-evidence), not
+   * signatures (non-repudiation). Re-signing with a new key preserves the
+   * guarantee that the data has not been modified since it was *last* signed
+   * with the current key — it deliberately trades historical non-repudiation
+   * for chain durability across keyfile rotations, which are routine (e.g.
+   * `.aegis/` cleaned, CI ephemeral volumes, keyfile regeneration on
+   * permission loss).
+   *
+   * SECURITY: because repair() launders a tampered chain into a valid one, the
+   * CLI gates it behind an explicit `--confirm-repair` flag and records a
+   * `CHAIN_REPAIRED` audit event with the authorizing operator (see
+   * bin/aegis.js cmdVerifyChain). Do not call this from automated paths.
+   */
+  repair(): number {
+    if (!existsSync(this.path)) return 0;
+    const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
+    if (lines.length === 0) return 0;
+
+    const repaired: string[] = [];
+    let prev = "genesis";
+    let count = 0;
+
+    for (const raw of lines) {
+      let entry: AuditEvent;
+      try {
+        entry = JSON.parse(raw) as AuditEvent;
+      } catch {
+        repaired.push(raw); // preserve malformed lines as-is
+        continue;
+      }
+      entry.hmac = this.computeHmac(entry, prev);
+      prev = entry.hmac;
+      repaired.push(JSON.stringify(entry));
+      count++;
+    }
+
+    writeFileSync(this.path, repaired.join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
+
+    // Re-seed state from the repaired log so the next append chains correctly.
+    this._chainBroken = false;
+    this.loadState();
+    return count;
   }
 
   // ── Private helpers ─────────────────────────────────────
@@ -404,8 +497,37 @@ export class AuditLog {
     } catch {
       return;
     }
+
+    // v4.6.1: validate the chain on load so a rotated keyfile doesn't silently
+    // produce a half-verifiable log. When the chain is broken, warn and start
+    // fresh — the old entries are preserved but the new append starts from
+    // genesis so future entries form a self-consistent chain with the current
+    // key. The caller can run `verify-chain --repair` to re-sign the whole log
+    // with the current key and restore full verifiability.
+    const chainStatus = this.verifyInternal(lines);
+    if (!chainStatus.valid) {
+      process.stderr.write(
+        `[aegis] audit-log: HMAC chain broken at seq ${chainStatus.brokenAt} ` +
+        `(${chainStatus.reason}). Keyfile may have been rotated or the log was ` +
+        `tampered with. Starting a fresh chain from seq ${(last.seq ?? 0) + 1} — ` +
+        `existing entries will remain unverifiable until you run ` +
+        `\`aegis verify-chain --repair --confirm-repair\`.\n`
+      );
+      this.seq = last.seq ?? 0;
+      this.prevHash = "genesis"; // break the chain deliberately so repairs are explicit
+      this._chainBroken = true;
+      return;
+    }
+
     this.seq = last.seq ?? 0;
     this.prevHash = typeof last.hmac === "string" && last.hmac.length > 0 ? last.hmac : "genesis";
+  }
+
+  private _chainBroken = false;
+
+  /** Whether the chain was broken on load (detected by loadState). */
+  get chainBroken(): boolean {
+    return this._chainBroken;
   }
 
   /**
@@ -435,6 +557,34 @@ export function resolveHmacSecret(dir = ".aegis", explicit?: string): string {
   return loadOrCreateKeyfile(dir);
 }
 
+/**
+ * Whether the once-per-process keyfile security warning has already been
+ * emitted. The keyfile is the LAST-RESORT key source — using it means the HMAC
+ * secret lives next to the data it protects, so the chain is not tamper-evident
+ * against an attacker with read access to the runtime dir (design: see README
+ * "Audit-log tamper-evidence threat model"). We warn once so a real operator
+ * notices without flooding stderr on every AuditLog construction.
+ */
+let keyfileWarningEmitted = false;
+
+/** Test-only: reset the once-per-process keyfile-warning latch. */
+export function __resetKeyfileWarningForTests(): void {
+  keyfileWarningEmitted = false;
+}
+
+function warnKeyfileInUse(keyPath: string): void {
+  if (keyfileWarningEmitted) return;
+  if (process.env.AEGIS_SUPPRESS_KEYFILE_WARNING === "1") return;
+  keyfileWarningEmitted = true;
+  process.stderr.write(
+    `⚠ AEGIS SECURITY WARNING: audit log key is stored in ${keyPath} (same ` +
+    `directory as the log). This provides no tamper-evidence against local ` +
+    `attackers — anyone who can edit the log can read this key and forge the ` +
+    `chain. Set the AEGIS_HMAC_SECRET env var (from a secret manager, NOT on ` +
+    `disk beside the log) for real tamper-evidence.\n`
+  );
+}
+
 /** Read `${dir}/keyfile` if present; otherwise create it with a random secret (mode 0600). */
 function loadOrCreateKeyfile(dir: string): string {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -442,11 +592,15 @@ function loadOrCreateKeyfile(dir: string): string {
   try {
     if (existsSync(keyPath)) {
       const secret = readFileSync(keyPath, "utf8").trim();
-      if (secret.length > 0) return secret;
+      if (secret.length > 0) {
+        warnKeyfileInUse(keyPath);
+        return secret;
+      }
     }
     const secret = randomBytes(32).toString("hex");
     writeFileSync(keyPath, secret, { encoding: "utf8", mode: 0o600 });
     chmodSync(keyPath, 0o600); // enforce perms even if the file pre-existed with a loose umask
+    warnKeyfileInUse(keyPath);
     return secret;
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
@@ -454,9 +608,20 @@ function loadOrCreateKeyfile(dir: string): string {
   }
 }
 
-/** Deterministic JSON: object keys sorted recursively so HMAC input is stable. */
+/** Hard cap on stableStringify recursion (fix L2 — truncate, don't throw). */
+const STABLE_STRINGIFY_MAX_DEPTH = 15;
+
+/**
+ * Deterministic JSON: object keys sorted recursively so HMAC input is stable.
+ *
+ * Payloads like SPEC_CONFIRMED embed a full RefinedSpec, which can legitimately
+ * nest deeper than a fixed-but-low depth limit. Throwing there would crash
+ * audit append for a perfectly valid event, so beyond the cap we truncate the
+ * value to a marker string instead of failing closed on depth alone (fix L2).
+ * Cycles are still bounded — they just stringify as repeated "[truncated]".
+ */
 function stableStringify(value: unknown, depth = 0): string {
-  if (depth > 10) throw new Error("Aegis: stableStringify exceeded max depth (10) — possible circular reference");
+  if (depth > STABLE_STRINGIFY_MAX_DEPTH) return JSON.stringify("[truncated]");
   if (value === undefined) return "null";
   if (value instanceof Date) return JSON.stringify(value.toISOString());
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";

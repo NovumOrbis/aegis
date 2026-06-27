@@ -21,6 +21,7 @@ import { resolveHmacSecret } from "./audit-log.js";
 import { resolveNodeModel, type ModelStrategy } from "./model-tiering.js";
 import { resolveHarnessWithFallback } from "./harness-registry.js";
 import { type AutonomyConfig, sanitizeAutonomyConfig, shouldPause } from "./autonomy.js";
+import { getProvider, detectAvailableProviders } from "./provider-registry.js";
 
 // ─── Shared types ────────────────────────────────────────────────────────────
 
@@ -80,7 +81,29 @@ export interface PolicyConfig {
    * tightening). Absent → exactly today's behavior (the layer is opt-in).
    */
   autonomy?: AutonomyConfig;
+  /**
+   * NEW (v4.7 — design: docs/design/multi-provider.md §2): per-provider
+   * config (enable + credential/endpoint override), keyed by provider id
+   * ("openai" | "deepseek" | "ollama" | "custom"). `anthropic` is implicit
+   * and always present, exactly as `claude` is always available in
+   * HARNESS_REGISTRY — it needs no entry here.
+   */
+  providers?: Record<string, ProviderConfigEntry>;
+  /**
+   * NEW (v4.7): tie-break rule across providers at the same model tier, used
+   * only when no explicit `harness`/hint/harnessPreferences resolves the node
+   * (§5 of the design doc). Never overrides an L4 node's "claude" default.
+   */
+  providerStrategy?: ProviderStrategy;
 }
+
+export interface ProviderConfigEntry {
+  enabled?: boolean;
+  baseUrl?: string;
+  apiKeyEnv?: string;
+}
+
+export type ProviderStrategy = "cost-optimized" | "quality-first" | "local-first";
 
 export const POLICY_DEFAULTS = {
   maxConcurrency: 3,
@@ -460,9 +483,78 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
     config.autonomy = sanitizeAutonomyConfig(raw.autonomy);
   }
 
+  // v4.7 multi-provider config (design §2). Unknown provider ids and
+  // malformed entries are dropped individually rather than rejecting the
+  // whole block, mirroring harnessPreferences above.
+  if ("providers" in raw) {
+    const v = raw.providers;
+    if (isPlainObject(v)) {
+      const map: Record<string, ProviderConfigEntry> = {};
+      for (const [k, pv] of Object.entries(v)) {
+        if (!getProvider(k)) {
+          warnInvalid(`providers.${k} is not a known provider id — ignoring`);
+          continue;
+        }
+        if (!isPlainObject(pv)) {
+          warnInvalid(`providers.${k} must be an object (got ${JSON.stringify(pv)})`);
+          continue;
+        }
+        const entry: ProviderConfigEntry = {};
+        if ("enabled" in pv) {
+          if (typeof pv.enabled === "boolean") entry.enabled = pv.enabled;
+          else warnInvalid(`providers.${k}.enabled must be a boolean (got ${JSON.stringify(pv.enabled)})`);
+        }
+        if ("baseUrl" in pv) {
+          if (typeof pv.baseUrl === "string" && pv.baseUrl.length > 0) entry.baseUrl = pv.baseUrl;
+          else warnInvalid(`providers.${k}.baseUrl must be a non-empty string (got ${JSON.stringify(pv.baseUrl)})`);
+        }
+        if ("apiKeyEnv" in pv) {
+          if (typeof pv.apiKeyEnv === "string" && /^[A-Z0-9_]{1,64}$/.test(pv.apiKeyEnv)) entry.apiKeyEnv = pv.apiKeyEnv;
+          else warnInvalid(`providers.${k}.apiKeyEnv must be an uppercase env var name (got ${JSON.stringify(pv.apiKeyEnv)})`);
+        }
+        map[k] = entry;
+      }
+      if (Object.keys(map).length > 0) config.providers = map;
+    } else {
+      warnInvalid(`providers must be an object (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("providerStrategy" in raw) {
+    const v = raw.providerStrategy;
+    if (v === "cost-optimized" || v === "quality-first" || v === "local-first") {
+      config.providerStrategy = v;
+    } else {
+      warnInvalid(`providerStrategy must be "cost-optimized" | "quality-first" | "local-first" (got ${JSON.stringify(v)})`);
+    }
+  }
+
   // Unknown keys are silently ignored (forward compat) — only recognized keys
   // above are ever copied from `raw` into `config`.
   return config;
+}
+
+// ─── Provider strategy (v4.7) ────────────────────────────────────────────────
+
+/**
+ * Deterministic tie-break across providers at the same tier (design §5):
+ *   "cost-optimized" → cheapest available non-anthropic provider (deepseek, then ollama)
+ *   "quality-first"  → never picks a non-anthropic provider (undefined = stays on claude)
+ *   "local-first"    → ollama when available, else falls through to cost-optimized
+ * Returns undefined (stay on the existing default) when the strategy doesn't
+ * pick anything for the given availability set.
+ */
+function selectHarnessByProviderStrategy(
+  strategy: ProviderStrategy,
+  availableProviders: string[]
+): string | undefined {
+  if (strategy === "quality-first") return undefined;
+  if (strategy === "local-first" && availableProviders.includes("ollama")) return "ollama";
+  if (strategy === "cost-optimized" || strategy === "local-first") {
+    if (availableProviders.includes("deepseek")) return "deepseek";
+    if (availableProviders.includes("ollama")) return "ollama";
+  }
+  return undefined;
 }
 
 // ─── Evaluation ──────────────────────────────────────────────────────────────
@@ -480,6 +572,21 @@ export function evaluatePolicy(
   configPath?: string
 ): PolicyDecision {
   const config = loadPolicyConfig(configPath);
+  return evaluatePolicyWithConfig(plan, config, patternStore);
+}
+
+/**
+ * Evaluate PolicyGate from an already-loaded PolicyConfig (rather than a file
+ * path). Used by the execution path (execute-node, security fix C1) to derive
+ * the governing decision when no persisted decision is available, without
+ * re-reading/re-validating the policy file. Identical logic to evaluatePolicy;
+ * only the config source differs.
+ */
+export function evaluatePolicyWithConfig(
+  plan: DAGPlan,
+  config: PolicyConfig,
+  patternStore?: PatternStore
+): PolicyDecision {
   const maxConcurrency = config.maxConcurrency ?? POLICY_DEFAULTS.maxConcurrency;
   const l4ModelFloor: ModelTier = config.l4ModelFloor ?? POLICY_DEFAULTS.l4ModelFloor;
   const failureThreshold = config.failureThreshold ?? POLICY_DEFAULTS.failureThreshold;
@@ -665,6 +772,13 @@ function evaluateNode(
       node.harness_hint ?? config.harnessPreferences?.[node.type] ?? config.harnessPreferences?.["default"];
     if (hint !== undefined) {
       harness = resolveHarnessWithFallback(hint, omnigentActive).harness;
+    }
+    // v4.7: no explicit harness and no hint resolved one — let providerStrategy
+    // break the tie deterministically (P2) across currently-available
+    // providers. Never engages for L4 (handled by the floor below) and never
+    // overrides a hint/policy-derived harness from above.
+    if (harness === undefined && config.providerStrategy && node.risk_level !== "L4") {
+      harness = selectHarnessByProviderStrategy(config.providerStrategy, detectAvailableProviders());
     }
     // Clamp a hint-derived harness to an explicit allow-list (never clamps the
     // operator's deliberate config.harness override above).

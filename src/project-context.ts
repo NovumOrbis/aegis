@@ -27,6 +27,8 @@ export interface ProjectContext {
   checkpointsDir: string;
   outputsDir: string;
   approvalsDir: string;
+  /** Per-execution persisted PolicyDecision JSON (decision-store, security C1). */
+  decisionsDir: string;
   /** Root for per-execution isolated workspaces (worktree-manager). */
   workspacesDir: string;
   policyPath: string;
@@ -111,6 +113,7 @@ export function contextForProject(name: string, aegisRoot: string = getAegisRoot
     checkpointsDir: join(root, "checkpoints"),
     outputsDir: join(root, "outputs"),
     approvalsDir: join(root, "approvals"),
+    decisionsDir: join(root, "decisions"),
     workspacesDir: join(root, "workspaces"),
     policyPath: join(root, "policy.json"),
     keyfilePath: join(root, "keyfile"),
@@ -129,6 +132,7 @@ function legacyContext(aegisRoot: string): ProjectContext {
     checkpointsDir: join(aegisRoot, "checkpoints"),
     outputsDir: join(aegisRoot, "outputs"),
     approvalsDir: join(aegisRoot, "approvals"),
+    decisionsDir: join(aegisRoot, "decisions"),
     workspacesDir: join(aegisRoot, "workspaces"),
     policyPath: join(aegisRoot, "policy.json"),
     keyfilePath: join(aegisRoot, "keyfile"),
@@ -201,9 +205,9 @@ export function saveProjectConfig(ctx: ProjectContext, config: ProjectConfig): v
 
 // ─── Directory scaffolding ────────────────────────────────────────────────────
 
-/** Creates `root`, `checkpointsDir`, `outputsDir`, and `approvalsDir` (idempotent). */
+/** Creates `root`, `checkpointsDir`, `outputsDir`, `approvalsDir`, and `decisionsDir` (idempotent). */
 export function ensureProjectDirs(ctx: ProjectContext): void {
-  for (const dir of [ctx.root, ctx.checkpointsDir, ctx.outputsDir, ctx.approvalsDir]) {
+  for (const dir of [ctx.root, ctx.checkpointsDir, ctx.outputsDir, ctx.approvalsDir, ctx.decisionsDir]) {
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 }

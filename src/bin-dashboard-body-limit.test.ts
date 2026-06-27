@@ -1,0 +1,177 @@
+/**
+ * Fix M5 (part 2): POST handlers in bin/aegis-dashboard.js must reject request
+ * bodies over 1MB with 413 instead of buffering them unbounded in memory.
+ * Exercises the real server process, mirroring bin-dashboard-checkpoints.test.ts.
+ */
+
+import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { ChildProcess, spawn } from "child_process";
+
+const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
+const TEST_EXEC_ID = "exec_body_limit_test";
+const STARTUP_TIMEOUT_MS = 8000;
+const HMAC_SECRET = "body-limit-test-secret";
+
+interface ServerHandle {
+  child: ChildProcess;
+  url: string;
+  tmpDir: string;
+}
+
+function spawnServer(execId: string): Promise<ServerHandle> {
+  return new Promise((resolve, reject) => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "aegis-body-limit-"));
+    const aegisDir = join(tmpDir, ".aegis");
+    mkdirSync(aegisDir, { recursive: true });
+    const logPath = join(aegisDir, "audit-log.jsonl");
+    writeFileSync(logPath, "");
+    writeFileSync(join(aegisDir, "keyfile"), HMAC_SECRET, { mode: 0o600 });
+
+    const child = spawn(process.execPath, [SERVER_BIN, "--exec", execId, "--no-open"], {
+      cwd: tmpDir,
+      env: {
+        ...process.env,
+        AEGIS_AUDIT_LOG: logPath,
+        AEGIS_APPROVALS_DIR: join(aegisDir, "approvals"),
+        AEGIS_HMAC_SECRET: HMAC_SECRET,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`Server startup timed out after ${STARTUP_TIMEOUT_MS}ms`));
+    }, STARTUP_TIMEOUT_MS);
+
+    let stdout = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+      for (const line of stdout.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const info = JSON.parse(line);
+          if (info.url && info.port) {
+            clearTimeout(timer);
+            resolve({ child, url: info.url, tmpDir });
+            return;
+          }
+        } catch { /* non-JSON line */ }
+      }
+    });
+    child.on("error", (err) => { clearTimeout(timer); reject(err); });
+  });
+}
+
+function spawnCanvas(): Promise<ServerHandle> {
+  return new Promise((resolve, reject) => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "aegis-body-limit-canvas-"));
+    const aegisDir = join(tmpDir, ".aegis");
+    mkdirSync(aegisDir, { recursive: true });
+    const logPath = join(aegisDir, "audit-log.jsonl");
+    writeFileSync(logPath, "");
+    writeFileSync(join(aegisDir, "keyfile"), HMAC_SECRET, { mode: 0o600 });
+
+    const child = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
+      cwd: tmpDir,
+      env: { ...process.env, AEGIS_AUDIT_LOG: logPath, AEGIS_HMAC_SECRET: HMAC_SECRET },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const timer = setTimeout(() => { child.kill(); reject(new Error("canvas startup timed out")); }, STARTUP_TIMEOUT_MS);
+    let stdout = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+      for (const line of stdout.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const info = JSON.parse(line);
+          if (info.url && info.port) {
+            clearTimeout(timer);
+            resolve({ child, url: info.url, tmpDir });
+            return;
+          }
+        } catch { /* non-JSON line */ }
+      }
+    });
+    child.on("error", (err) => { clearTimeout(timer); reject(err); });
+  });
+}
+
+async function httpRequest(
+  url: string,
+  options: { method?: string; body?: string } = {}
+): Promise<{ status: number; json: unknown }> {
+  const parsed = new URL(url);
+  return new Promise((resolve, reject) => {
+    const http = require("http") as typeof import("http");
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: Number(parsed.port),
+        path: parsed.pathname + parsed.search,
+        method: options.method ?? "GET",
+        headers: { "Content-Type": "application/json" },
+      },
+      (res) => {
+        let body = "";
+        res.on("data", (c) => { body += c; });
+        res.on("end", () => {
+          let json: unknown = null;
+          try { json = JSON.parse(body); } catch { /* non-JSON */ }
+          resolve({ status: res.statusCode ?? 0, json });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (options.body) req.write(options.body);
+    req.end();
+  });
+}
+
+describe("aegis-dashboard POST body size cap (fix M5)", () => {
+  let server: ServerHandle | null = null;
+
+  afterEach(() => {
+    if (server) {
+      try { server.child.kill("SIGTERM"); } catch { /* ignore */ }
+      try { rmSync(server.tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      server = null;
+    }
+  });
+
+  it("detail mode: POST /approve with a body over 1MB returns 413", async () => {
+    server = await spawnServer(TEST_EXEC_ID);
+    const oversized = JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go", pad: "x".repeat(1_048_577) });
+    const resp = await httpRequest(server.url + "/approve", { method: "POST", body: oversized });
+    expect(resp.status).toBe(413);
+    expect((resp.json as Record<string, unknown>).error).toBe("payload_too_large");
+  });
+
+  it("detail mode: POST /api/execution/:id/resume with a body over 1MB returns 413", async () => {
+    server = await spawnServer(TEST_EXEC_ID);
+    const oversized = JSON.stringify({ checkpoint_id: "ckpt_n1_1", pad: "x".repeat(1_048_577) });
+    const resp = await httpRequest(server.url + `/api/execution/${TEST_EXEC_ID}/resume`, {
+      method: "POST",
+      body: oversized,
+    });
+    expect(resp.status).toBe(413);
+  });
+
+  it("detail mode: a normal-sized POST /approve still works (no false positives)", async () => {
+    server = await spawnServer(TEST_EXEC_ID);
+    const resp = await httpRequest(server.url + "/approve", {
+      method: "POST",
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go" }),
+    });
+    expect(resp.status).toBe(200);
+  });
+
+  it("canvas mode: POST /approve with a body over 1MB returns 413", async () => {
+    server = await spawnCanvas();
+    const oversized = JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go", pad: "x".repeat(1_048_577) });
+    const resp = await httpRequest(server.url + "/approve", { method: "POST", body: oversized });
+    expect(resp.status).toBe(413);
+  });
+});

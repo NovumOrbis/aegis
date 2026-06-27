@@ -33,16 +33,22 @@ import {
 import { workspaceForNode } from "./worktree-manager.js";
 import { buildNodeExecutionPlan } from "./node-execution-plan.js";
 import { resolveNodeModel } from "./model-tiering.js";
-import { resolveHarnessWithFallback } from "./harness-registry.js";
+import { resolveHarnessWithFallback, getExecutorForHarness } from "./harness-registry.js";
+import { getProviderForHarness, resolveModelForProvider, type ModelTier } from "./provider-registry.js";
 import { DEFAULT_MODEL_IDS } from "./model-selection.js";
 import { computeCost } from "./pricing.js";
 import { buildNodeContext } from "./node-context.js";
 import { omnigentConfigFromEnv } from "./omnigent-executor.js";
 import { computeCostSummary } from "./cost-summary.js";
+import { evaluatePolicyWithConfig, type PolicyConfig, type PolicyDecision, type NodePolicy } from "./policy-gate.js";
+import { deriveOperations, HARD_FLOOR_OPS } from "./autonomy.js";
+import { decisionPath, loadDecision } from "./decision-store.js";
+import { isPreApproved, ledgerPath, loadLedger } from "./approval-ledger.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
-import type { PolicyConfig } from "./policy-gate.js";
 import type { AuditLog, CostSummaryFields } from "./audit-log.js";
 import type { CostLedger } from "./cost-ledger.js";
+import type { PatternStore } from "./pattern-store.js";
+import type { ProjectContext } from "./project-context.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -85,6 +91,35 @@ export interface ExecuteNodeParams {
    * supplied and the resolved harness is "claude".
    */
   executorAvailabilityCheck?: () => Promise<boolean>;
+  // ── Policy enforcement (security fix C1/C3) ──
+  /**
+   * Enforce the governing PolicyDecision before/while running this node:
+   *   · pass per-node capability grants to the bridge (tool filtering),
+   *   · hard-fail a node whose `requireHumanApproval` is set unless an approval
+   *     record exists (C1),
+   *   · hard-fail a hard-floor op (production_deploy / credential_access /
+   *     L4-destructive) unless an approval record exists, regardless of whether
+   *     an autonomy block is configured (C3).
+   * Defaults to FALSE so library/test callers keep today's behavior; the CLI
+   * (`aegis execute-node`) ALWAYS sets this true, so the production path is
+   * enforced. See bin/aegis.js cmdExecuteNode.
+   */
+  enforcePolicy?: boolean;
+  /** Pre-resolved PolicyDecision (test seam / direct injection). */
+  decision?: PolicyDecision;
+  /** Dir holding persisted PolicyDecisions (`<exec>.json`); loaded when enforcing. */
+  decisionsDir?: string;
+  /** Approvals dir holding the scoped-approval ledger consulted by the gates. */
+  approvalsDir?: string;
+  /** Optional pattern store, only used to add failure history to a re-evaluated decision. */
+  patternStore?: PatternStore;
+  /**
+   * Project context (v4.7 — design: docs/design/multi-provider.md §6/§7). When
+   * the resolved harness is provider-backed (non-claude), passed through to
+   * `getExecutorForHarness` so a `.aegis/policy.json` `providers` override
+   * (baseUrl/apiKeyEnv) is honored. Ignored for the `claude` harness.
+   */
+  projectCtx?: ProjectContext;
 }
 
 export interface ExecuteNodeResult {
@@ -92,6 +127,8 @@ export interface ExecuteNodeResult {
   status: "completed";
   model: string;            // resolved tier (opus|sonnet|haiku)
   harness: string;
+  /** Backing provider id (v4.7) for a non-claude harness, e.g. "deepseek". Undefined for claude. */
+  provider?: string;
   input_tokens: number;
   output_tokens: number;
   cost_usd: number;
@@ -129,6 +166,95 @@ const deferredJudge: AuditJudge = async () => ({
   reviewerModel: "deferred",
 });
 
+// ─── Policy enforcement (security fix C1/C3) ───────────────────────────────────
+
+/**
+ * Resolve the PolicyDecision that governs this node: an injected decision wins,
+ * then a persisted one (`<decisionsDir>/<exec>.json`), then a fresh evaluation
+ * from the loaded policy config. The fallback guarantees enforcement is never
+ * silently skipped just because no decision was persisted up front.
+ */
+function resolveEnforcementDecision(
+  params: ExecuteNodeParams,
+  plan: DAGPlan,
+  cfg: PolicyConfig
+): PolicyDecision {
+  if (params.decision) return params.decision;
+  if (params.decisionsDir) {
+    const loaded = loadDecision(decisionPath(params.decisionsDir, params.executionId));
+    if (loaded) return loaded;
+  }
+  return evaluatePolicyWithConfig(plan, cfg, params.patternStore);
+}
+
+/** Does a scoped-approval record cover this node in this execution? */
+function nodeHasApproval(approvalsDir: string | undefined, executionId: string, node: DAGNode): boolean {
+  if (!approvalsDir) return false;
+  const ledger = loadLedger(ledgerPath(approvalsDir, executionId));
+  return isPreApproved(ledger, { id: node.id, type: node.type }, executionId);
+}
+
+/**
+ * Clone a decision with every per-node `model` cleared so the bridge keeps
+ * execute-node's already-resolved model authoritative (avoids the M1 model
+ * divergence) while still applying the capability grants the bridge reads from
+ * each NodePolicy (allowFileWrite/allowShell/allowNetwork/allowGitOps).
+ */
+function decisionForBridge(decision: PolicyDecision): PolicyDecision {
+  const nodes: Record<string, NodePolicy> = {};
+  for (const [id, np] of Object.entries(decision.nodes)) {
+    nodes[id] = { ...np, model: undefined };
+  }
+  return { ...decision, nodes };
+}
+
+/**
+ * Enforce the pre-spawn gates. Throws (after writing NODE_FAILED, and WITHOUT
+ * writing NODE_STARTED) when a gate blocks, mirroring the executor-preflight
+ * pattern so the audit chain never carries a started event that can't complete.
+ */
+function enforceExecutionGates(
+  node: DAGNode,
+  decision: PolicyDecision,
+  executionId: string,
+  approvalsDir: string | undefined,
+  auditLog: AuditLog
+): void {
+  const approved = nodeHasApproval(approvalsDir, executionId, node);
+
+  // C3: hard-floor ops (production_deploy / credential_access) and L4-destructive
+  // deletes ALWAYS require an explicit approval record — independent of whether
+  // an autonomy block is configured. The floor lives on the execution path, not
+  // only in the (opt-in) autonomy layer.
+  const ops = deriveOperations(node);
+  const hardFloor = ops.filter((op) => HARD_FLOOR_OPS.includes(op));
+  const l4Destructive = node.risk_level === "L4" && ops.includes("file_delete");
+  if ((hardFloor.length > 0 || l4Destructive) && !approved) {
+    const detail = [...hardFloor, ...(l4Destructive ? ["L4_destructive"] : [])].join(", ");
+    const error = `Node ${node.id} requires explicit approval: hard-floor operations detected: ${detail}`;
+    auditLog.append("NODE_FAILED", executionId, {
+      node_id: node.id,
+      node_name: node.name,
+      error,
+      reason: "hard_floor_unapproved",
+    });
+    throw new Error(`execute-node: node ${node.id} failed: ${error}`);
+  }
+
+  // C1: a node PolicyGate marked requireHumanApproval cannot run unattended.
+  const np = decision.nodes[node.id];
+  if (np?.requireHumanApproval && !approved) {
+    const error = `Node ${node.id} requires human approval before execution.`;
+    auditLog.append("NODE_FAILED", executionId, {
+      node_id: node.id,
+      node_name: node.name,
+      error,
+      reason: "approval_required",
+    });
+    throw new Error(`execute-node: node ${node.id} failed: ${error}`);
+  }
+}
+
 // ─── Core ─────────────────────────────────────────────────────────────────────
 
 /**
@@ -142,21 +268,46 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   const node: DAGNode | undefined = plan.nodes.find(n => n.id === nodeId);
   if (!node) throw new Error(`execute-node: node "${nodeId}" not found in plan`);
 
-  // 1. Resolve the model (§D.4 precedence).
-  const res = resolveNodeModel({
-    nodeType: node.type,
-    riskLevel: node.risk_level,
-    userOverride: toTier(params.modelOverride),
-    policyOverride: cfg.modelOverrides?.[node.type],
-    planHint: node.model_hint,
-    strategy: cfg.modelStrategy ?? "intelligent",
-    l4Floor: cfg.l4ModelFloor ?? "opus",
-    allowedModels: cfg.allowedModels,
-  });
-  const modelTier = res.model;
-  const modelSource = res.source;
-  const concreteModel = DEFAULT_MODEL_IDS[modelTier as keyof typeof DEFAULT_MODEL_IDS] ?? modelTier;
+  // 0. Policy enforcement (security fix C1/C3). Gates run BEFORE any NODE_STARTED
+  //    is written. The decision (injected → persisted → re-evaluated) is also
+  //    handed to the bridge so the node spawns with ONLY its approved tools.
+  let enforcementDecision: PolicyDecision | undefined = params.decision;
+  if (params.enforcePolicy) {
+    enforcementDecision = resolveEnforcementDecision(params, plan, cfg);
+    enforceExecutionGates(node, enforcementDecision, executionId, params.approvalsDir, auditLog);
+  } else if (!enforcementDecision && params.decisionsDir) {
+    // Not enforcing gates, but a persisted decision still exists for this
+    // execution — read it (fail-soft) purely so the model resolved below
+    // matches what was actually approved (fix M1).
+    enforcementDecision = loadDecision(decisionPath(params.decisionsDir, executionId)) ?? undefined;
+  }
 
+  // 1. Resolve the model. A persisted/injected PolicyDecision's hard `model`
+  // override is the PRIMARY source (fix M1) — without this, a node approved
+  // under e.g. `modelTierByRisk` could silently re-derive and run on a
+  // different (weaker/stronger) model than what was approved and displayed.
+  // Re-derivation via resolveNodeModel (§D.4) is only a fallback for when no
+  // decision is available at all.
+  const decisionModel = enforcementDecision?.nodes[node.id]?.model;
+  let modelTier: string;
+  let modelSource: string;
+  if (decisionModel) {
+    modelTier = decisionModel;
+    modelSource = "decision";
+  } else {
+    const res = resolveNodeModel({
+      nodeType: node.type,
+      riskLevel: node.risk_level,
+      userOverride: toTier(params.modelOverride),
+      policyOverride: cfg.modelOverrides?.[node.type],
+      planHint: node.model_hint,
+      strategy: cfg.modelStrategy ?? "intelligent",
+      l4Floor: cfg.l4ModelFloor ?? "opus",
+      allowedModels: cfg.allowedModels,
+    });
+    modelTier = res.model;
+    modelSource = res.source;
+  }
   // 2. Resolve the harness (registry + allow-list, mirroring PolicyGate).
   const omnigentActive = params.omnigentActive ?? (omnigentConfigFromEnv() !== null);
   let harness: string;
@@ -174,25 +325,50 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
       harnessSource = "policy";
     }
   }
+  const provider = harness === "claude" ? undefined : getProviderForHarness(harness)?.id;
 
-  // 2.5. Preflight (robustness): when no executor stub is injected, this node
-  // will spawn the real `claude` binary (execute-node has no Omnigent executor
-  // wiring of its own — harness is metadata only until that lands). Verify
-  // `claude` is actually on PATH before doing any more work. Without this, a
-  // missing CLI surfaces as a deep, opaque ENOENT from inside execFileAsync
-  // after the bridge has already logged NODE_STARTED — this fails fast with
-  // an actionable error instead, and never logs a started event that can't
-  // complete.
-  if (!params.executor) {
+  // 1b. The concrete model id depends on which backend will run the node
+  // (v4.7): a provider-backed harness resolves the tier to THAT provider's own
+  // model id (e.g. sonnet → "deepseek-chat") via provider-registry.ts, instead
+  // of an Anthropic model id that the provider's API would never recognize.
+  const providerModelSpec = provider ? resolveModelForProvider(modelTier as ModelTier, provider) : null;
+  const concreteModel =
+    providerModelSpec?.id ?? DEFAULT_MODEL_IDS[modelTier as keyof typeof DEFAULT_MODEL_IDS] ?? modelTier;
+
+  // 2.5. Preflight (robustness): when no executor stub is injected AND the
+  // resolved harness is "claude", this node will spawn the real `claude`
+  // binary. Verify it's actually on PATH before doing any more work. Without
+  // this, a missing CLI surfaces as a deep, opaque ENOENT from inside
+  // execFileAsync after the bridge has already logged NODE_STARTED — this
+  // fails fast with an actionable error instead, and never logs a started
+  // event that can't complete. A provider-backed harness (v4.7) has no CLI
+  // binary to check — its own executor surfaces connection/auth errors at
+  // spawn time instead.
+  if (!params.executor && harness === "claude") {
     const checkAvailable = params.executorAvailabilityCheck ?? isExecutorAvailable;
     const available = await checkAvailable();
     if (!available) {
+      // Detect whether we're likely inside a Claude Code session (the `claude`
+      // binary is intentionally not on PATH inside the REPL), and give a more
+      // specific diagnostic.
+      const inClaudeCode = process.env["CLAUDE_CODE_SESSION_ID"] !== undefined ||
+        process.env["CLAUDE_CODE_PROJECT_DIR"] !== undefined ||
+        process.env["ANTHROPIC_API_KEY"] !== undefined;
+      const ccHint = inClaudeCode
+        ? "\n\nYou appear to be running inside a Claude Code session, where the " +
+          "`claude` CLI binary is not available on PATH. Instead of " +
+          "`aegis execute-node`, spawn a sub-agent directly with the Agent tool:\n" +
+          "  - Use Agent({ subagent_type: 'general-purpose', description: '...', " +
+          "prompt: contextPrompt })\n" +
+          "  - Manually write NODE_STARTED / NODE_COMPLETED via `aegis audit-append`\n" +
+          "  - See SKILL.md Step 6 for the full conductor-mode guide."
+        : "\n\nInstall Claude Code (https://docs.claude.com/claude-code) and " +
+          "confirm `claude` is on PATH, or run execute-node against an Omnigent " +
+          "backend instead (set OMNIGENT_SERVER_URL).";
       const error =
         "claude CLI not found on PATH. execute-node spawns sub-agents via the " +
-        "`claude` binary, which could not be located (checked with `which claude`). " +
-        "Install Claude Code (https://docs.claude.com/claude-code) and confirm " +
-        "`claude` is on PATH, or run execute-node against an Omnigent backend " +
-        "instead (set OMNIGENT_SERVER_URL).";
+        "`claude` binary, which could not be located (checked with `which claude`)." +
+        ccHint;
       auditLog.append("NODE_FAILED", executionId, {
         node_id: node.id,
         node_name: node.name,
@@ -214,6 +390,11 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   let executorOverride: AgentExecutor | undefined = params.executor;
   if (!executorOverride && params.executorFactory) {
     executorOverride = params.executorFactory(workspaceCwd);
+  } else if (!executorOverride && harness !== "claude") {
+    // v4.7: a provider-backed harness never goes through the claude CLI — the
+    // bridge's executor is built from the harness registry's resolved
+    // provider (baseUrl/apiKey, optionally overridden by policy.json).
+    executorOverride = await getExecutorForHarness(harness, concreteModel, params.projectCtx);
   } else if (!executorOverride && workspaceCwd) {
     executorOverride = makeClaudeCliExecutor({ cwd: workspaceCwd });
   }
@@ -226,6 +407,7 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     model: concreteModel,
     outputDir: outputsDir,
     judge: deferredJudge,
+    ...(enforcementDecision ? { decision: decisionForBridge(enforcementDecision) } : {}),
     ...(executorOverride ? { executor: executorOverride } : {}),
     ...(params.ledger ? { ledger: params.ledger } : {}),
   });
@@ -241,6 +423,7 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     harness_source: harnessSource,
     ...(node.model_rationale !== undefined ? { model_rationale: node.model_rationale } : {}),
     executor_type: harness === "claude" ? "claude" : "omnigent",
+    ...(provider !== undefined ? { provider } : {}),
   });
 
   let result: SubAgentResult;
@@ -267,7 +450,7 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   }
 
   // 5. Cost from the model that actually ran, then write NODE_COMPLETED.
-  const cost = computeCost(result.inputTokens, result.outputTokens, concreteModel);
+  const cost = computeCost(result.inputTokens, result.outputTokens, concreteModel, provider);
 
   auditLog.append("NODE_COMPLETED", executionId, {
     node_id: node.id,
@@ -283,6 +466,7 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     cost_usd: cost,
     duration_seconds: Math.round(result.durationMs / 1000),
     output_preview: result.output.slice(0, 200),
+    ...(provider !== undefined ? { provider } : {}),
   });
 
   return {
@@ -290,6 +474,7 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     status: "completed",
     model: modelTier,
     harness,
+    ...(provider !== undefined ? { provider } : {}),
     input_tokens: result.inputTokens,
     output_tokens: result.outputTokens,
     cost_usd: cost,

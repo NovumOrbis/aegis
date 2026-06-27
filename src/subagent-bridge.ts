@@ -70,6 +70,8 @@ export interface ExecutorResult {
   output: string;
   inputTokens?: number | undefined;
   outputTokens?: number | undefined;
+  /** Concrete model id that actually ran (v4.7 — non-Claude executors report it). */
+  model?: string | undefined;
 }
 
 /** Estimate token count from character length: Math.ceil(chars / 4). */
@@ -246,6 +248,21 @@ export async function isExecutorAvailable(bin = "claude"): Promise<boolean> {
 }
 
 /**
+ * Look up a node type's static tool allowlist (fix M3). An unrecognized type
+ * (e.g. a hand-edited plan file bypassing `validateDAG`) must not crash here
+ * with `undefined` — warn and fall back to an empty allowlist (P1: fail
+ * closed, never grant unscoped tools to an unrecognized node type).
+ */
+function resolveAllowlist(nodeType: NodeType): string[] {
+  const allowlist = TOOL_ALLOWLIST[nodeType];
+  if (allowlist) return allowlist;
+  process.stderr.write(
+    `[aegis] subagent-bridge: unknown node type "${String(nodeType)}" — granting no tools (fail closed)\n`
+  );
+  return [];
+}
+
+/**
  * Apply PolicyGate grants to the node's tool allowlist. When `policy` is
  * absent, the full allowlist passes through unchanged (today's behavior).
  */
@@ -375,7 +392,7 @@ export class SubAgentBridge {
 
   async execute(spec: SubAgentSpec, executionId: string): Promise<SubAgentResult> {
     const nodePolicy: NodePolicy | undefined = this.decision?.nodes[spec.nodeId];
-    const tools = filterTools(TOOL_ALLOWLIST[spec.nodeType], nodePolicy);
+    const tools = filterTools(resolveAllowlist(spec.nodeType), nodePolicy);
     const { model, source: modelSource } = resolveModel({ preferredModel: spec.model }, nodePolicy, this.model);
     const executor = this.resolveExecutor(nodePolicy);
     const startMs = Date.now();
@@ -473,7 +490,7 @@ export class SubAgentBridge {
     // Grant inheritance (§1.6): every sub-agent of this node shares the node's
     // PolicyGate-filtered tools and resolved model — no sub-agent can widen them.
     const nodePolicy: NodePolicy | undefined = this.decision?.nodes[node.id];
-    const tools = filterTools(TOOL_ALLOWLIST[node.type], nodePolicy);
+    const tools = filterTools(resolveAllowlist(node.type), nodePolicy);
     const { model } = resolveModel({ preferredModel: spec.model }, nodePolicy, this.model);
     const executor = this.resolveExecutor(nodePolicy);
 

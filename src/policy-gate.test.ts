@@ -298,6 +298,92 @@ describe("evaluatePolicy — harness selection (§15.7)", () => {
   });
 });
 
+// ─── v4.7 multi-provider config (design: docs/design/multi-provider.md §2/§5) ─
+
+describe("evaluatePolicy — providers config validation", () => {
+  it("ignores an unknown provider id in the providers block", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ providers: { notaprovider: { enabled: true } } }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    // Unknown provider entry is dropped; evaluation still succeeds with defaults.
+    expect(decision.nodes["n1"]!.harness).toBeUndefined();
+  });
+
+  it("ignores a malformed entry within an otherwise-valid providers block", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ providers: { openai: { baseUrl: 123 } } }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.maxConcurrency).toBe(POLICY_DEFAULTS.maxConcurrency);
+  });
+
+  it("ignores an unrecognized providerStrategy value", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ providerStrategy: "fastest" }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n1"]!.harness).toBeUndefined();
+  });
+});
+
+describe("evaluatePolicy — providerStrategy harness tie-break (§5)", () => {
+  const PROVIDER_ENV_KEYS = ["OPENAI_API_KEY", "DEEPSEEK_API_KEY"] as const;
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    saved = {};
+    for (const k of PROVIDER_ENV_KEYS) {
+      saved[k] = process.env[k];
+      delete process.env[k];
+    }
+  });
+
+  afterEach(() => {
+    for (const k of PROVIDER_ENV_KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+
+  const writePolicy = (cfg: unknown): string => {
+    const p = join(TMP, "policy.json");
+    writeFileSync(p, JSON.stringify(cfg), "utf8");
+    return p;
+  };
+
+  it("cost-optimized picks deepseek for a non-L4 node once its key is set", () => {
+    process.env.DEEPSEEK_API_KEY = "ds-test";
+    const decision = evaluatePolicy(plan(), undefined, writePolicy({ providerStrategy: "cost-optimized" }));
+    expect(decision.nodes["n1"]!.harness).toBe("deepseek");
+  });
+
+  it("quality-first never picks a non-anthropic provider, even with keys configured", () => {
+    process.env.DEEPSEEK_API_KEY = "ds-test";
+    process.env.OPENAI_API_KEY = "sk-test";
+    const decision = evaluatePolicy(plan(), undefined, writePolicy({ providerStrategy: "quality-first" }));
+    expect(decision.nodes["n1"]!.harness).toBeUndefined();
+  });
+
+  it("does not engage providerStrategy when no provider key is configured", () => {
+    const decision = evaluatePolicy(plan(), undefined, writePolicy({ providerStrategy: "cost-optimized" }));
+    expect(decision.nodes["n1"]!.harness).toBeUndefined();
+  });
+
+  it("never overrides the L4 node's claude floor, even under cost-optimized", () => {
+    process.env.DEEPSEEK_API_KEY = "ds-test";
+    const l4Plan = plan({
+      risk_level: "L4",
+      nodes: [{ id: "n1", name: "Deploy", description: "ship it", type: "deliver", depends_on: [], risk_level: "L4", estimated_tokens: 500 }],
+    });
+    const decision = evaluatePolicy(l4Plan, undefined, writePolicy({ providerStrategy: "cost-optimized" }));
+    expect(decision.nodes["n1"]!.harness).toBe("claude");
+  });
+
+  it("an explicit harness override still wins over providerStrategy", () => {
+    process.env.DEEPSEEK_API_KEY = "ds-test";
+    const decision = evaluatePolicy(plan(), undefined, writePolicy({ harness: "codex", providerStrategy: "cost-optimized" }));
+    expect(decision.nodes["n1"]!.harness).toBe("codex");
+  });
+});
+
 // ─── v4.4 autonomy integration (shouldPause wired into evaluateNode) ──────────
 
 describe("evaluatePolicy — autonomy integration", () => {

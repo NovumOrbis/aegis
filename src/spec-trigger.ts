@@ -12,7 +12,7 @@
  * creation task ("build a Todo API") engages it.
  */
 
-import type { DAGPlan, RiskLevel } from "./decomposer.js";
+import { RISK_SEVERITY, type DAGPlan, type RiskLevel } from "./decomposer.js";
 
 // ─── Inputs / outputs ──────────────────────────────────────────────────────
 
@@ -126,7 +126,7 @@ export function evaluateSpecTrigger(input: SpecTriggerInput): SpecTriggerResult 
   if (hasCreationVerb(lower)) { score += 25; signals.push("creation verb"); }
   if (hasMultiComponent(lower)) { score += 20; signals.push("multi-component"); }
   if (!hasAcceptanceLanguage(goal)) { score += 20; signals.push("no acceptance criteria"); }
-  if ((input.riskLevel ?? "L1") >= "L3") { score += 15; signals.push("risk ≥ L3"); }
+  if (RISK_SEVERITY[input.riskLevel ?? "L1"] >= RISK_SEVERITY.L3) { score += 15; signals.push("risk ≥ L3"); }
 
   // Strong negatives: a precise verb on a named artifact, or an already-detailed goal.
   if (PRECISE_VERBS.includes(firstWord(goal)) && namesSpecificArtifact(goal)) {

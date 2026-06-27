@@ -82,6 +82,7 @@ table.policy-table tr:last-child td{border-bottom:none}
 .badge-pill.model-opus{color:#7c3aed;background:rgba(139,92,246,.15)}
 .badge-pill.type-tag{color:var(--text2);font-weight:600}
 .badge-pill.harness-tag{color:var(--text2);font-weight:600;opacity:.85}
+.badge-pill.provider-tag{color:var(--accent);font-weight:600;background:var(--accent-dim)}
 .node-card .node-cost{font-size:11px;font-family:var(--mono);color:var(--text2);margin-bottom:5px}
 .node-card .node-rationale{font-size:10.5px;font-style:italic;color:var(--text-dim);margin-bottom:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* Model-tier bar fills for the cost tracker breakdown. */
@@ -96,6 +97,36 @@ tr.subtask-row td{color:var(--text-dim);background:var(--surface2)}
 tr.subtask-row td:first-child{padding-left:20px}
 .subtask-branch{color:var(--text-dim)}
 
+/* ── v4.9 Interactive DAG Editor ──────────────────────── */
+#dag-editor-card{max-width:none}
+#dag-editor-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+#dag-editor-toolbar .btn-sm{padding:6px 12px;border-radius:var(--radius-sm);font-size:12px;font-weight:600;background:var(--surface2);color:var(--text2);border:1px solid var(--border2)}
+#dag-editor-toolbar .btn-sm:hover:not(:disabled){background:var(--border2);color:var(--text)}
+#dag-editor-toolbar .btn-sm.active{background:var(--accent-dim);color:var(--accent);border-color:var(--accent)}
+#dag-editor-toolbar .btn-sm:disabled{opacity:.4;cursor:not-allowed}
+#dag-edit-lock-hint{font-size:11.5px;color:var(--text-dim)}
+#dag-editor-body{display:flex;gap:16px}
+#dag-svg-wrap{flex:1;overflow:auto;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)}
+#dag-svg-wrap svg{display:block}
+.dag-node-fo{overflow:visible}
+.dag-node-card{font-family:var(--font);background:var(--surface);border:2px solid var(--text-dim);border-radius:var(--radius-sm);padding:8px 10px;font-size:11.5px;cursor:default;box-shadow:var(--shadow)}
+.dag-node-card.editable{cursor:move}
+.dag-node-card.selected{box-shadow:0 0 0 2px var(--accent)}
+.dag-node-card.cycle{border-color:var(--error)!important;box-shadow:0 0 0 2px rgba(239,68,68,.4)}
+.dag-node-card .dag-node-name{font-weight:700;font-size:12.5px;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:140px}
+.dag-node-card .dag-node-badges{display:flex;gap:4px;margin-bottom:4px}
+.dag-node-card .dag-node-foot{display:flex;justify-content:space-between;color:var(--text-dim);font-family:var(--mono);font-size:10px}
+.dag-node-card .dag-node-disc{position:absolute;top:-6px;right:-6px;background:var(--warning);color:#1a1304;border-radius:50%;width:14px;height:14px;font-size:9px;display:flex;align-items:center;justify-content:center;font-weight:700}
+.dag-edge-path{fill:none;stroke:var(--border2);stroke-width:1.5px;cursor:pointer}
+.dag-edge-path:hover,.dag-edge-path.selected{stroke:var(--accent);stroke-width:2.5px}
+#dag-validation-banner{display:none;background:var(--error-dim);color:var(--error);border:1px solid rgba(239,68,68,.3);border-radius:var(--radius-sm);padding:8px 12px;font-size:12.5px;margin-bottom:10px}
+#dag-side-panel{display:none;width:280px;flex-shrink:0;background:var(--surface2);border-radius:var(--radius-sm);padding:14px;font-size:12.5px}
+#dag-side-panel h4{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--text2);margin-bottom:10px}
+#dag-side-panel label{display:block;color:var(--text-dim);font-size:11px;margin-top:8px;margin-bottom:3px}
+#dag-side-panel input,#dag-side-panel select,#dag-side-panel textarea{width:100%;background:var(--surface);border:1px solid var(--border2);border-radius:var(--radius-sm);color:var(--text);font:inherit;padding:6px 8px}
+#dag-side-panel textarea{resize:vertical;min-height:50px}
+#dag-cost-impact{margin-top:8px;font-size:11.5px;color:var(--warning)}
+#dag-side-panel .dag-side-actions{display:flex;gap:8px;margin-top:12px}
 .approval-controls{display:flex;gap:14px;align-items:center;margin-top:6px;flex-wrap:wrap}
 .btn{padding:10px 26px;border-radius:var(--radius-sm);font-size:14px;font-weight:700;transition:all .15s;letter-spacing:.02em}
 .btn:disabled{opacity:.4;cursor:not-allowed}
@@ -346,6 +377,7 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 #btn-back:hover{color:var(--text);border-color:var(--text2)}
 #btn-back.visible{display:inline-block}
 </style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
 </head>
 <body>
 <div id="app">
@@ -436,6 +468,30 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
       <div class="rationale" id="plan-rationale" style="display:none"></div>
     </div>
 
+    <!-- v4.9 Interactive DAG Editor -->
+    <div class="review-card" id="dag-editor-card">
+      <h3>Interactive DAG</h3>
+      <div id="dag-editor-toolbar">
+        <button class="btn-sm" id="dag-edit-toggle" onclick="toggleDagEditMode()">✎ Edit DAG</button>
+        <button class="btn-sm" id="dag-add-node-btn" style="display:none" onclick="dagAddNode()">+ Add node</button>
+        <button class="btn-sm" id="dag-add-edge-btn" style="display:none" onclick="dagToggleAddEdgeMode()">+ Add dependency</button>
+        <button class="btn-sm" id="dag-delete-btn" style="display:none" disabled onclick="dagDeleteSelected()">🗑 Delete selected</button>
+        <button class="btn-sm" id="dag-save-btn" style="display:none" disabled onclick="dagSaveChanges()">💾 Save changes</button>
+        <span id="dag-edit-lock-hint"></span>
+      </div>
+      <div id="dag-validation-banner"></div>
+      <div id="dag-editor-body">
+        <div id="dag-svg-wrap"><svg id="dag-svg"></svg></div>
+        <div id="dag-side-panel"></div>
+      </div>
+    </div>
+
+    <!-- v4.8 Two-Layer Memory: context injected into this plan, if any -->
+    <details class="review-card" id="memory-card" style="display:none">
+      <summary style="cursor:pointer"><h3 style="display:inline">Memory context used for this plan</h3></summary>
+      <pre id="memory-context-text" style="white-space:pre-wrap;font-size:12.5px;color:var(--text2);margin-top:10px"></pre>
+    </details>
+
     <div class="review-card">
       <h3>Per-Node Policy</h3>
       <table class="policy-table" id="policy-table">
@@ -506,6 +562,8 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
           <div><span class="estimated-badge" id="cost-est-badge"></span></div>
           <div class="cost-section-label" id="cost-model-label" style="display:none">By model</div>
           <div id="cost-by-model"></div>
+          <div class="cost-section-label" id="cost-provider-label" style="display:none">By provider</div>
+          <div id="cost-by-provider"></div>
           <div class="cost-section-label" id="cost-node-label" style="display:none">Per-node</div>
           <div id="cost-breakdown"></div>
         </div>
@@ -832,6 +890,8 @@ function formatTokens(t) {
 function renderReviewPanel() {
   if (!state) return;
   renderSpecCard();
+  renderMemoryCard();
+  renderDagEditor();
   document.getElementById('plan-goal').textContent = state.plan.goal || '—';
   document.getElementById('plan-risk').textContent = state.plan.riskLevel || '—';
   document.getElementById('plan-nodes').textContent = state.plan.nodeCount || '—';
@@ -845,6 +905,15 @@ function renderReviewPanel() {
   }
 
   renderPolicyTable();
+}
+
+/** v4.8: render the collapsible memory-context panel, if context was injected. */
+function renderMemoryCard() {
+  const card = document.getElementById('memory-card');
+  const ctx = state && state.memoryContext;
+  if (!ctx) { card.style.display = 'none'; return; }
+  card.style.display = '';
+  document.getElementById('memory-context-text').textContent = ctx;
 }
 
 /** v4.3: render the spec-refinement card (dialogue + confirmed spec). */
@@ -1056,6 +1125,7 @@ function nodeCardInner(n, nodeId) {
   const ds = displayStatus(n);
   const modelLabel = shortModel(n.model);
   const harness = n.harness ? `<span class="badge-pill harness-tag" title="harness">${esc(n.harness)}</span>` : '';
+  const provider = n.provider ? `<span class="badge-pill provider-tag" title="backing provider">${esc(n.provider)}</span>` : '';
   const tokens = nodeTokensLabel(n);
   const cost = (typeof n.costUsd === 'number' && n.costUsd > 0) ? '$' + n.costUsd.toFixed(3) : '';
   const costLine = (tokens || cost)
@@ -1068,6 +1138,7 @@ function nodeCardInner(n, nodeId) {
     <div class="node-badges">
       ${modelLabel ? `<span class="badge-pill model-${esc(modelLabel.toLowerCase())}">${esc(modelLabel)}</span>` : ''}
       ${harness}
+      ${provider}
       <span class="badge-pill type-tag">${esc(n.type)}</span>
       ${auditIndicators(n)}
     </div>
@@ -1272,6 +1343,7 @@ function renderCost() {
   document.getElementById('cost-est-badge').textContent = c.anyEstimated ? '⚠ Some tokens estimated — not billed' : '';
 
   renderCostByModel();
+  renderCostByProvider();
   renderCostBreakdown();
 }
 
@@ -1308,6 +1380,30 @@ function renderCostByModel() {
     return `<div class="cost-model-row">
       <div class="cbr-top"><span class="tier-name">${esc(tier)}</span><span>$${stats.cost.toFixed(2)} (${pct}%)</span></div>
       <div class="cost-bar-track"><div class="cost-bar-fill tier-${esc(tier)}" style="width:${pct}%"></div></div>
+    </div>`;
+  }).join('');
+}
+
+/** v4.7: by-provider cost breakdown — mirrors renderCostByModel but keyed by provider id. */
+function renderCostByProvider() {
+  if (!state) return;
+  const byProvider = state.cost.costByProvider || {};
+  const label = document.getElementById('cost-provider-label');
+  const el = document.getElementById('cost-by-provider');
+  const totalTokens = state.cost.totalTokens || 0;
+  const entries = Object.entries(byProvider);
+
+  if (entries.length === 0 || totalTokens === 0) {
+    label.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  label.style.display = '';
+  el.innerHTML = entries.map(([provider, stats]) => {
+    const pct = Math.round((stats.tokens / totalTokens) * 100);
+    return `<div class="cost-model-row">
+      <div class="cbr-top"><span class="tier-name" style="text-transform:none">${esc(provider)}</span><span>$${stats.cost.toFixed(2)} (${pct}%)</span></div>
+      <div class="cost-bar-track"><div class="cost-bar-fill" style="width:${pct}%"></div></div>
     </div>`;
   }).join('');
 }
@@ -1795,6 +1891,529 @@ function shortModel(model) {
   if (model.includes('sonnet')) return 'Sonnet';
   if (model.includes('opus')) return 'Opus';
   return model.split('-').slice(-1)[0];
+}
+
+// ── v4.9 Interactive DAG Editor (docs/design/dag-editor.md, draft) ────────────
+// Client state shape is fixed by the v4.9 build spec — field names matter.
+let dagEditorState = {
+  active: false,        // edit mode on/off
+  dirty: false,         // unsaved changes
+  planVersion: null,    // mtime for optimistic lock
+  nodes: [],            // working copy
+  edges: [],            // working copy
+  selectedNode: null,
+  selectedEdge: null,
+  validationErrors: [],
+};
+let dagAddEdgeMode = false;
+let dagAddEdgeSource = null;
+let dagValidateTimer = null;
+let dagLoadedFromState = false; // becomes true once the working copy has been seeded
+// goal/risk_level live on the file-backed DAGPlan from GET /api/plan, not on the
+// SSE state's plan summary (which only tracks goal/riskLevel/nodeCount from the
+// audit log's PLAN_CREATED event) — kept separately so saves round-trip correctly.
+let dagPlanMeta = { goal: '', risk_level: 'L2' };
+
+const DAG_COLUMN_WIDTH = 200;
+const DAG_ROW_HEIGHT = 96;
+const DAG_CARD_WIDTH = 160;
+const DAG_CARD_HEIGHT = 68;
+
+// Mirrors src/pricing.ts TIER_PRICING — a client-side preview only; the
+// authoritative cost recompute happens server-side via evaluatePolicy.
+const DAG_TIER_PRICING = {
+  opus: { in: 15.0, out: 75.0 },
+  sonnet: { in: 3.0, out: 15.0 },
+  haiku: { in: 0.8, out: 4.0 },
+};
+
+function dagEstimateCost(tokens, modelHint) {
+  const tier = DAG_TIER_PRICING[modelHint] ? modelHint : 'sonnet';
+  const p = DAG_TIER_PRICING[tier];
+  const inTok = (tokens || 0) * 0.6;
+  const outTok = (tokens || 0) * 0.4;
+  return (inTok / 1_000_000) * p.in + (outTok / 1_000_000) * p.out;
+}
+
+/** Status → color per the v4.9 spec table, reusing displayStatus's 6-state vocabulary. */
+function dagNodeColor(nodeId) {
+  const n = state && state.nodes[nodeId];
+  if (!n) return '#6b7280'; // pending
+  const ds = displayStatus(n);
+  switch (ds) {
+    case 'running': return '#3b82f6';
+    case 'auditing': return '#3b82f6';
+    case 'passed': return '#10b981';
+    case 'failed': return '#ef4444';
+    case 'paused': return '#f59e0b';
+    default: return '#6b7280';
+  }
+}
+
+/**
+ * Seed the editor's working copy from GET /api/plan (the authoritative,
+ * file-backed DAGPlan — already snake_case, unlike the SSE state's
+ * camelCase plan summary) unless edits are in flight.
+ */
+async function dagSeedFromPlan() {
+  if (dagEditorState.dirty) return; // never clobber unsaved local edits
+  try {
+    const r = await fetch('/api/plan');
+    if (!r.ok) return;
+    const body = await r.json();
+    dagEditorState.planVersion = body.version;
+    dagPlanMeta = { goal: body.plan.goal || '', risk_level: body.plan.risk_level || 'L2' };
+    dagEditorState.nodes = (body.plan.nodes || []).map(n => ({
+      id: n.id,
+      name: n.name,
+      description: n.description,
+      type: n.type,
+      depends_on: (n.depends_on || []).slice(),
+      risk_level: n.risk_level,
+      estimated_tokens: n.estimated_tokens,
+      model_hint: n.model_hint || '',
+    }));
+    dagEditorState.edges = [];
+    for (const n of dagEditorState.nodes) {
+      for (const dep of n.depends_on) dagEditorState.edges.push({ source: dep, target: n.id });
+    }
+    dagLoadedFromState = true;
+  } catch { /* leave the working copy as-is; the next render retries */ }
+  dagRenderSvg();
+}
+
+function renderDagEditor() {
+  if (!state) return;
+  if (!dagLoadedFromState && !dagEditorState.dirty) {
+    dagSeedFromPlan();
+  }
+
+  const lockHint = document.getElementById('dag-edit-lock-hint');
+  const toggleBtn = document.getElementById('dag-edit-toggle');
+  const canEdit = state.phase === 'review';
+  toggleBtn.disabled = !canEdit;
+  toggleBtn.title = canEdit ? '' : 'Cannot edit — execution in progress';
+  lockHint.textContent = canEdit ? '' : 'Cannot edit — execution in progress';
+  if (!canEdit && dagEditorState.active) dagSetEditMode(false);
+
+  dagRenderSvg();
+}
+
+function toggleDagEditMode() {
+  if (state.phase !== 'review') return;
+  dagSetEditMode(!dagEditorState.active);
+}
+
+function dagSetEditMode(active) {
+  dagEditorState.active = active;
+  document.getElementById('dag-edit-toggle').classList.toggle('active', active);
+  document.getElementById('dag-edit-toggle').textContent = active ? '✓ Editing' : '✎ Edit DAG';
+  document.getElementById('dag-add-node-btn').style.display = active ? '' : 'none';
+  document.getElementById('dag-add-edge-btn').style.display = active ? '' : 'none';
+  document.getElementById('dag-delete-btn').style.display = active ? '' : 'none';
+  document.getElementById('dag-save-btn').style.display = active ? '' : 'none';
+  if (!active) {
+    dagAddEdgeMode = false;
+    dagEditorState.selectedNode = null;
+    dagEditorState.selectedEdge = null;
+    document.getElementById('dag-side-panel').style.display = 'none';
+  }
+  dagRenderSvg();
+}
+
+/** Topological layering (Kahn waves) matching the scheduler — drives column (x) layout. */
+function dagComputeWaves(nodes) {
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const indeg = new Map(nodes.map(n => [n.id, 0]));
+  for (const n of nodes) {
+    for (const dep of n.depends_on) {
+      if (byId.has(dep)) indeg.set(n.id, (indeg.get(n.id) || 0) + 1);
+    }
+  }
+  const wave = new Map();
+  let frontier = nodes.filter(n => (indeg.get(n.id) || 0) === 0).map(n => n.id);
+  let level = 0;
+  const remaining = new Map(indeg);
+  const seen = new Set();
+  while (frontier.length) {
+    for (const id of frontier) { wave.set(id, level); seen.add(id); }
+    const next = [];
+    for (const n of nodes) {
+      if (seen.has(n.id)) continue;
+      const stillWaiting = n.depends_on.some(dep => byId.has(dep) && !seen.has(dep));
+      if (!stillWaiting) next.push(n.id);
+    }
+    frontier = next;
+    level++;
+    if (level > nodes.length + 1) break; // cycle guard
+  }
+  // Anything left unassigned (cycle participants) gets the final column.
+  for (const n of nodes) if (!wave.has(n.id)) wave.set(n.id, level);
+  return wave;
+}
+
+/** 3-color DFS cycle detection — returns the set of node ids on some cycle. */
+function dagCycleNodes(nodes) {
+  const adj = new Map(nodes.map(n => [n.id, n.depends_on]));
+  const color = new Map(nodes.map(n => [n.id, 0]));
+  const onCycle = new Set();
+  function dfs(id, pathSet) {
+    color.set(id, 1);
+    pathSet.add(id);
+    for (const dep of adj.get(id) || []) {
+      if (!adj.has(dep)) continue;
+      if (color.get(dep) === 1) { onCycle.add(dep); onCycle.add(id); }
+      else if (color.get(dep) === 0 && dfs(dep, pathSet)) { onCycle.add(id); }
+    }
+    pathSet.delete(id);
+    color.set(id, 2);
+    return onCycle.has(id);
+  }
+  for (const n of nodes) if (color.get(n.id) === 0) dfs(n.id, new Set());
+  return onCycle;
+}
+
+/** Weakly-connected components (undirected) — nodes outside the largest one are "disconnected". */
+function dagDisconnectedNodes(nodes) {
+  if (nodes.length <= 1) return new Set();
+  const adj = new Map(nodes.map(n => [n.id, new Set()]));
+  for (const n of nodes) {
+    for (const dep of n.depends_on) {
+      if (adj.has(dep)) { adj.get(dep).add(n.id); adj.get(n.id).add(dep); }
+    }
+  }
+  const visited = new Set();
+  const components = [];
+  for (const n of nodes) {
+    if (visited.has(n.id)) continue;
+    const comp = [];
+    const stack = [n.id];
+    while (stack.length) {
+      const id = stack.pop();
+      if (visited.has(id)) continue;
+      visited.add(id);
+      comp.push(id);
+      for (const next of adj.get(id) || []) if (!visited.has(next)) stack.push(next);
+    }
+    components.push(comp);
+  }
+  if (components.length <= 1) return new Set();
+  components.sort((a, b) => b.length - a.length);
+  const disconnected = new Set();
+  for (let i = 1; i < components.length; i++) for (const id of components[i]) disconnected.add(id);
+  return disconnected;
+}
+
+function dagRenderSvg() {
+  if (typeof d3 === 'undefined') return;
+  const nodes = dagEditorState.nodes;
+  const waves = dagComputeWaves(nodes);
+  const cycleNodes = dagCycleNodes(nodes);
+  const disconnected = dagDisconnectedNodes(nodes);
+
+  // Stable order within a column: keep node id sort so edits don't reshuffle a column.
+  const byWaveCol = new Map();
+  for (const n of nodes) {
+    const w = waves.get(n.id) || 0;
+    if (!byWaveCol.has(w)) byWaveCol.set(w, []);
+    byWaveCol.get(w).push(n.id);
+  }
+  for (const col of byWaveCol.values()) col.sort();
+
+  const pos = new Map();
+  for (const [w, ids] of byWaveCol.entries()) {
+    ids.forEach((id, i) => pos.set(id, { x: w * DAG_COLUMN_WIDTH + 30, y: i * DAG_ROW_HEIGHT + 30 }));
+  }
+
+  const maxWave = Math.max(0, ...Array.from(waves.values()));
+  const maxRows = Math.max(1, ...Array.from(byWaveCol.values()).map(a => a.length));
+  const width = (maxWave + 1) * DAG_COLUMN_WIDTH + DAG_CARD_WIDTH + 40;
+  const height = maxRows * DAG_ROW_HEIGHT + DAG_CARD_HEIGHT + 40;
+
+  const svg = d3.select('#dag-svg').attr('width', width).attr('height', height);
+  svg.selectAll('*').remove();
+
+  // Arrowhead marker.
+  svg.append('defs').append('marker')
+    .attr('id', 'dag-arrow').attr('viewBox', '0 0 10 10')
+    .attr('refX', 9).attr('refY', 5).attr('markerWidth', 7).attr('markerHeight', 7)
+    .attr('orient', 'auto-start-reverse')
+    .append('path').attr('d', 'M 0 0 L 10 5 L 0 10 z').attr('fill', 'var(--border2)');
+
+  // Edges.
+  const edgeLayer = svg.append('g').attr('class', 'dag-edges');
+  edgeLayer.selectAll('path').data(dagEditorState.edges).join('path')
+    .attr('class', 'dag-edge-path')
+    .attr('marker-end', 'url(#dag-arrow)')
+    .attr('d', d => {
+      const s = pos.get(d.source); const t = pos.get(d.target);
+      if (!s || !t) return '';
+      const x1 = s.x + DAG_CARD_WIDTH, y1 = s.y + DAG_CARD_HEIGHT / 2;
+      const x2 = t.x, y2 = t.y + DAG_CARD_HEIGHT / 2;
+      const mx = (x1 + x2) / 2;
+      return `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`;
+    })
+    .classed('selected', d => dagEditorState.selectedEdge === d)
+    .on('click', (event, d) => { event.stopPropagation(); dagSelectEdge(d); });
+
+  // Node cards (foreignObject mini-cards).
+  const nodeLayer = svg.append('g').attr('class', 'dag-nodes');
+  const nodeSel = nodeLayer.selectAll('foreignObject').data(nodes, d => d.id).join('foreignObject')
+    .attr('class', 'dag-node-fo')
+    .attr('width', DAG_CARD_WIDTH).attr('height', DAG_CARD_HEIGHT)
+    .attr('x', d => (pos.get(d.id) || { x: 0 }).x)
+    .attr('y', d => (pos.get(d.id) || { y: 0 }).y);
+
+  nodeSel.html(d => {
+    const color = dagNodeColor(d.id);
+    const cls = ['dag-node-card'];
+    if (dagEditorState.active) cls.push('editable');
+    if (dagEditorState.selectedNode === d.id) cls.push('selected');
+    if (cycleNodes.has(d.id)) cls.push('cycle');
+    const cost = dagEstimateCost(d.estimated_tokens, d.model_hint || 'sonnet');
+    const discBadge = disconnected.has(d.id) ? '<span class="dag-node-disc" title="Disconnected from the rest of the DAG">!</span>' : '';
+    return `<div xmlns="http://www.w3.org/1999/xhtml" class="${cls.join(' ')}" style="position:relative;border-color:${esc(color)}">
+      ${discBadge}
+      <div class="dag-node-name">${esc(d.name || d.id)}</div>
+      <div class="dag-node-badges">${modelBadge(d.model_hint || '')}</div>
+      <div class="dag-node-foot"><span>~$${cost.toFixed(2)}</span><span>${esc(d.risk_level || '')}</span></div>
+    </div>`;
+  });
+
+  nodeSel.on('click', (event, d) => { event.stopPropagation(); dagOnNodeClick(d); });
+
+  if (dagEditorState.active) {
+    nodeSel.call(d3.drag()
+      .on('drag', (event, d) => {
+        const p = pos.get(d.id);
+        if (!p) return;
+        p.x += event.dx; p.y += event.dy;
+        d3.select(event.sourceEvent.target.closest('foreignObject'))
+          .attr('x', p.x).attr('y', p.y);
+        nodeLayer.selectAll('foreignObject').filter(n => n.id === d.id).attr('x', p.x).attr('y', p.y);
+        edgeLayer.selectAll('path').attr('d', dd => {
+          const s = pos.get(dd.source); const t = pos.get(dd.target);
+          if (!s || !t) return '';
+          const x1 = s.x + DAG_CARD_WIDTH, y1 = s.y + DAG_CARD_HEIGHT / 2;
+          const x2 = t.x, y2 = t.y + DAG_CARD_HEIGHT / 2;
+          const mx = (x1 + x2) / 2;
+          return `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`;
+        });
+      }));
+  }
+
+  svg.on('click', () => {
+    if (dagAddEdgeMode) return;
+    dagEditorState.selectedNode = null;
+    dagEditorState.selectedEdge = null;
+    document.getElementById('dag-side-panel').style.display = 'none';
+    document.getElementById('dag-delete-btn').disabled = true;
+  });
+
+  dagRenderValidationBanner(cycleNodes, disconnected);
+}
+
+function dagOnNodeClick(d) {
+  if (dagAddEdgeMode) {
+    if (!dagAddEdgeSource) {
+      dagAddEdgeSource = d.id;
+    } else if (dagAddEdgeSource !== d.id) {
+      const exists = dagEditorState.edges.some(e => e.source === dagAddEdgeSource && e.target === d.id);
+      if (!exists) {
+        dagEditorState.edges.push({ source: dagAddEdgeSource, target: d.id });
+        const target = dagEditorState.nodes.find(n => n.id === d.id);
+        if (target) target.depends_on.push(dagAddEdgeSource);
+        dagMarkDirty();
+      }
+      dagAddEdgeSource = null;
+      dagToggleAddEdgeMode();
+      dagRenderSvg();
+    }
+    return;
+  }
+  if (!dagEditorState.active) return;
+  dagEditorState.selectedNode = d.id;
+  dagEditorState.selectedEdge = null;
+  document.getElementById('dag-delete-btn').disabled = false;
+  dagRenderSidePanel(d);
+  dagRenderSvg();
+}
+
+function dagSelectEdge(d) {
+  if (!dagEditorState.active) return;
+  dagEditorState.selectedEdge = d;
+  dagEditorState.selectedNode = null;
+  document.getElementById('dag-delete-btn').disabled = false;
+  document.getElementById('dag-side-panel').style.display = 'none';
+  dagRenderSvg();
+}
+
+function dagToggleAddEdgeMode() {
+  dagAddEdgeMode = !dagAddEdgeMode;
+  dagAddEdgeSource = null;
+  document.getElementById('dag-add-edge-btn').classList.toggle('active', dagAddEdgeMode);
+}
+
+function dagRenderSidePanel(d) {
+  const panel = document.getElementById('dag-side-panel');
+  panel.style.display = 'block';
+  const types = ['research', 'implement', 'test', 'review', 'deliver'];
+  const risks = ['L1', 'L2', 'L3', 'L4'];
+  const models = ['', 'opus', 'sonnet', 'haiku', 'auto'];
+  panel.innerHTML = `
+    <h4>Edit node</h4>
+    <label>Name</label><input id="dag-f-name" value="${esc(d.name || '')}">
+    <label>Description</label><textarea id="dag-f-desc">${esc(d.description || '')}</textarea>
+    <label>Type</label><select id="dag-f-type">${types.map(t => `<option value="${t}" ${t === d.type ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    <label>Risk</label><select id="dag-f-risk">${risks.map(r => `<option value="${r}" ${r === d.risk_level ? 'selected' : ''}>${r}</option>`).join('')}</select>
+    <label>Model hint</label><select id="dag-f-model">${models.map(m => `<option value="${m}" ${m === (d.model_hint || '') ? 'selected' : ''}>${m || '—'}</option>`).join('')}</select>
+    <label>Est. tokens</label><input id="dag-f-tokens" type="number" min="0" value="${d.estimated_tokens || 0}">
+    <div id="dag-cost-impact"></div>
+    <div class="dag-side-actions"><button class="btn-sm" onclick="dagApplyNodeEdits('${esc(d.id)}')">Apply</button></div>
+  `;
+  const onChange = () => dagApplyNodeEdits(d.id, true);
+  ['dag-f-name', 'dag-f-desc', 'dag-f-type', 'dag-f-risk', 'dag-f-model', 'dag-f-tokens'].forEach(id => {
+    const el = document.getElementById(id);
+    el.addEventListener('input', onChange);
+  });
+  document.getElementById('dag-f-model').addEventListener('input', () => dagShowCostImpact(d));
+}
+
+function dagShowCostImpact(d) {
+  const newModel = document.getElementById('dag-f-model').value || 'sonnet';
+  const oldCost = dagEstimateCost(d.estimated_tokens, d.model_hint || 'sonnet');
+  const newCost = dagEstimateCost(d.estimated_tokens, newModel);
+  const delta = newCost - oldCost;
+  const el = document.getElementById('dag-cost-impact');
+  if (Math.abs(delta) < 0.001) { el.textContent = ''; return; }
+  const sign = delta > 0 ? '+' : '';
+  el.textContent = `~${sign}$${delta.toFixed(2)} vs current`;
+}
+
+function dagApplyNodeEdits(nodeId, preview) {
+  const n = dagEditorState.nodes.find(x => x.id === nodeId);
+  if (!n) return;
+  n.name = document.getElementById('dag-f-name').value;
+  n.description = document.getElementById('dag-f-desc').value;
+  n.type = document.getElementById('dag-f-type').value;
+  n.risk_level = document.getElementById('dag-f-risk').value;
+  n.model_hint = document.getElementById('dag-f-model').value;
+  n.estimated_tokens = parseInt(document.getElementById('dag-f-tokens').value, 10) || 0;
+  dagMarkDirty();
+  dagRenderSvg();
+  if (!preview) dagRenderSidePanel(n);
+}
+
+function dagAddNode() {
+  let i = 1;
+  while (dagEditorState.nodes.some(n => n.id === `n${i}`)) i++;
+  const id = `n${i}`;
+  const node = { id, name: 'New node', description: '', type: 'implement', depends_on: [], risk_level: 'L2', estimated_tokens: 500, model_hint: '' };
+  dagEditorState.nodes.push(node);
+  dagMarkDirty();
+  dagEditorState.selectedNode = id;
+  document.getElementById('dag-delete-btn').disabled = false;
+  dagRenderSvg();
+  dagRenderSidePanel(node);
+}
+
+function dagDeleteSelected() {
+  if (dagEditorState.selectedNode) {
+    const id = dagEditorState.selectedNode;
+    dagEditorState.nodes = dagEditorState.nodes.filter(n => n.id !== id);
+    for (const n of dagEditorState.nodes) n.depends_on = n.depends_on.filter(dep => dep !== id);
+    dagEditorState.edges = dagEditorState.edges.filter(e => e.source !== id && e.target !== id);
+    dagEditorState.selectedNode = null;
+    document.getElementById('dag-side-panel').style.display = 'none';
+  } else if (dagEditorState.selectedEdge) {
+    const e = dagEditorState.selectedEdge;
+    dagEditorState.edges = dagEditorState.edges.filter(x => x !== e);
+    const target = dagEditorState.nodes.find(n => n.id === e.target);
+    if (target) target.depends_on = target.depends_on.filter(dep => dep !== e.source);
+    dagEditorState.selectedEdge = null;
+  }
+  document.getElementById('dag-delete-btn').disabled = true;
+  dagMarkDirty();
+  dagRenderSvg();
+}
+
+function dagMarkDirty() {
+  dagEditorState.dirty = true;
+  document.getElementById('dag-save-btn').disabled = false;
+  if (dagValidateTimer) clearTimeout(dagValidateTimer);
+  dagValidateTimer = setTimeout(dagValidateRemote, 500);
+}
+
+function dagAssemblePlan() {
+  return {
+    goal: dagPlanMeta.goal,
+    risk_level: dagPlanMeta.risk_level,
+    nodes: dagEditorState.nodes.map(n => ({
+      id: n.id, name: n.name, description: n.description, type: n.type,
+      depends_on: n.depends_on, risk_level: n.risk_level, estimated_tokens: n.estimated_tokens,
+      ...(n.model_hint ? { model_hint: n.model_hint } : {}),
+    })),
+  };
+}
+
+async function dagValidateRemote() {
+  try {
+    const r = await fetch('/api/plan/validate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan: dagAssemblePlan() }),
+    });
+    const body = await r.json();
+    dagEditorState.validationErrors = body.errors || [];
+    dagRenderValidationBanner(dagCycleNodes(dagEditorState.nodes), dagDisconnectedNodes(dagEditorState.nodes));
+  } catch { /* leave previous validation state on network failure */ }
+}
+
+function dagRenderValidationBanner(cycleNodes, disconnected) {
+  const banner = document.getElementById('dag-validation-banner');
+  const msgs = dagEditorState.validationErrors.slice();
+  if (cycleNodes.size > 0 && !msgs.some(m => /cycle/i.test(m))) msgs.unshift('DAG contains a cycle (highlighted in red)');
+  if (disconnected.size > 0) msgs.push(`${disconnected.size} node(s) disconnected from the main graph`);
+  if (msgs.length === 0) { banner.style.display = 'none'; return; }
+  banner.style.display = 'block';
+  banner.innerHTML = msgs.map(m => esc(m)).join('<br>');
+}
+
+async function dagSaveChanges() {
+  const plan = dagAssemblePlan();
+  const saveBtn = document.getElementById('dag-save-btn');
+  saveBtn.disabled = true;
+  try {
+    const r = await fetch('/api/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan, version: dagEditorState.planVersion }),
+    });
+    const body = await r.json();
+    if (r.status === 409) {
+      dagRenderValidationBanner(new Set(), new Set());
+      const banner = document.getElementById('dag-validation-banner');
+      banner.style.display = 'block';
+      banner.textContent = body.error === 'plan changed'
+        ? 'Plan changed elsewhere — reload before saving again.'
+        : 'Cannot save — execution in progress.';
+      return;
+    }
+    if (r.status === 400) {
+      dagEditorState.validationErrors = body.details || [body.error];
+      dagRenderValidationBanner(dagCycleNodes(dagEditorState.nodes), dagDisconnectedNodes(dagEditorState.nodes));
+      return;
+    }
+    if (body.success) {
+      dagEditorState.dirty = false;
+      dagLoadedFromState = false; // re-seed from the freshly saved plan
+      await dagSeedFromPlan();
+      saveBtn.disabled = true;
+      renderReviewPanel();
+    }
+  } catch {
+    saveBtn.disabled = false;
+  }
 }
 
 // ── Boot ──────────────────────────────────────────────────────────────────────

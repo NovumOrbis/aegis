@@ -5,6 +5,7 @@ import {
   savePlanToYaml,
   loadPlanFromYaml,
   decomposeTask,
+  RISK_SEVERITY,
   type DAGPlan,
 } from "./decomposer.js";
 
@@ -591,5 +592,19 @@ describe("loadPlanFromYaml — quoted scalar values", () => {
     const loaded = loadPlanFromYaml(TMP);
     expect(loaded.nodes[0]!.model_hint).toBe("sonnet");
     expect(loaded.nodes[0]!.harness_hint).toBe("claude");
+  });
+});
+
+// ─── RISK_SEVERITY (fix L1) ──────────────────────────────────────────────────
+
+describe("RISK_SEVERITY", () => {
+  it("orders L1 < L2 < L3 < L4 numerically", () => {
+    expect(RISK_SEVERITY.L1).toBeLessThan(RISK_SEVERITY.L2);
+    expect(RISK_SEVERITY.L2).toBeLessThan(RISK_SEVERITY.L3);
+    expect(RISK_SEVERITY.L3).toBeLessThan(RISK_SEVERITY.L4);
+  });
+
+  it("has exactly the four risk levels mapped", () => {
+    expect(Object.keys(RISK_SEVERITY).sort()).toEqual(["L1", "L2", "L3", "L4"]);
   });
 });

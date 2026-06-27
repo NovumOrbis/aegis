@@ -16,6 +16,14 @@ export type NodeType = "research" | "implement" | "review" | "test" | "deliver";
 export type RiskLevel = "L1" | "L2" | "L3" | "L4";
 
 /**
+ * Numeric severity for each risk level, so callers compare risk by magnitude
+ * instead of lexical string comparison (fix L1 — `"L1" >= "L3"` only happens
+ * to work because the levels are single digits; it breaks the moment a level
+ * like "L10" exists).
+ */
+export const RISK_SEVERITY: Record<RiskLevel, number> = { L1: 1, L2: 2, L3: 3, L4: 4 };
+
+/**
  * Optional intra-node execution annotation (v3.2). A user or the decomposer LLM
  * may set just `strategy` (and optionally rounds / split / mergeStrategy); the
  * rule-based `buildNodeExecutionPlan` fills the rest deterministically (P2). It
@@ -62,6 +70,19 @@ export interface DAGPlan {
 export interface ValidationResult {
   valid: boolean;
   errors: string[];
+}
+
+/**
+ * Thrown by `loadPlanFromYaml` (fix M3) when a parsed node is structurally
+ * broken in a way that would otherwise crash deep downstream (e.g. an unknown
+ * `type` yielding `undefined` from `TOOL_ALLOWLIST[type]` in the sub-agent
+ * bridge) instead of failing loudly at the parse boundary.
+ */
+export class ParseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ParseError";
+  }
 }
 
 export interface DecomposerOptions {
@@ -279,25 +300,33 @@ export function savePlanToYaml(plan: DAGPlan, path: string): void {
 export function loadPlanFromYaml(path: string): DAGPlan {
   if (!existsSync(path)) throw new Error(`Plan file not found: ${path}`);
   const content = readFileSync(path, "utf8");
-  // JSON is a subset of YAML, and callers routinely hand us a `.yml` file that
-  // actually holds JSON. Try the strict, lossless JSON path first; fall back to
-  // the line parser for genuine YAML.
-  const trimmed = content.trim();
-  if (trimmed.startsWith("{")) {
-    try {
-      const obj = JSON.parse(trimmed) as Partial<DAGPlan>;
-      if (obj && typeof obj === "object" && Array.isArray(obj.nodes)) {
-        return {
-          goal: obj.goal ?? "",
-          risk_level: (obj.risk_level ?? "L2") as RiskLevel,
-          nodes: obj.nodes.map((n) => finishNode(n as Partial<DAGNode>)),
-        };
+  try {
+    // JSON is a subset of YAML, and callers routinely hand us a `.yml` file
+    // that actually holds JSON. Try the strict, lossless JSON path first;
+    // fall back to the line parser for genuine YAML.
+    const trimmed = content.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const obj = JSON.parse(trimmed) as Partial<DAGPlan>;
+        if (obj && typeof obj === "object" && Array.isArray(obj.nodes)) {
+          return {
+            goal: obj.goal ?? "",
+            risk_level: (obj.risk_level ?? "L2") as RiskLevel,
+            nodes: obj.nodes.map((n) => finishNode(n as Partial<DAGNode>)),
+          };
+        }
+      } catch (err) {
+        if (err instanceof ParseError) throw err;
+        // Not valid JSON after all — fall through to the YAML line parser.
       }
-    } catch {
-      // Not valid JSON after all — fall through to the YAML line parser.
     }
+    return parseYaml(content);
+  } catch (err) {
+    if (err instanceof ParseError) {
+      throw new ParseError(`Failed to parse plan file ${path}: ${err.message}`);
+    }
+    throw err;
   }
-  return parseYaml(content);
 }
 
 function parseYaml(content: string): DAGPlan {
@@ -403,14 +432,40 @@ function parseYaml(content: string): DAGPlan {
   return { goal, risk_level: planRisk, nodes };
 }
 
+/**
+ * Strict structural validation for a freshly-parsed node (fix M3). A
+ * downstream unknown `type` would otherwise yield `undefined` from
+ * `TOOL_ALLOWLIST[type]` deep inside the sub-agent bridge — fail loudly here,
+ * at the parse boundary, with an actionable message instead.
+ */
 function finishNode(p: Partial<DAGNode>): DAGNode {
+  const id = p.id ?? "(unknown id)";
+  if (!p.id) throw new ParseError(`node missing required field "id"`);
+  if (!p.name) throw new ParseError(`node "${id}" missing required field "name"`);
+  if (!p.description) throw new ParseError(`node "${id}" missing required field "description"`);
+  if (!p.type) {
+    throw new ParseError(`node "${id}" missing required field "type"`);
+  }
+  if (!VALID_NODE_TYPES.has(p.type)) {
+    throw new ParseError(
+      `node "${id}" has unknown type "${String(p.type)}" (expected one of: ${Array.from(VALID_NODE_TYPES).join(", ")})`
+    );
+  }
+  if (!p.risk_level) {
+    throw new ParseError(`node "${id}" missing required field "risk_level"`);
+  }
+  if (!VALID_RISK_LEVELS.has(p.risk_level)) {
+    throw new ParseError(
+      `node "${id}" has unknown risk_level "${String(p.risk_level)}" (expected one of: ${Array.from(VALID_RISK_LEVELS).join(", ")})`
+    );
+  }
   return {
-    id: p.id ?? "",
-    name: p.name ?? "",
-    description: p.description ?? "",
-    type: p.type ?? "research",
+    id: p.id,
+    name: p.name,
+    description: p.description,
+    type: p.type,
     depends_on: p.depends_on ?? [],
-    risk_level: p.risk_level ?? "L1",
+    risk_level: p.risk_level,
     estimated_tokens: p.estimated_tokens ?? 1000,
     // Preserve an optional v3.2 execution annotation when present (omit the key
     // entirely otherwise — exactOptionalPropertyTypes).

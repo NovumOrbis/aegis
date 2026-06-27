@@ -70,6 +70,7 @@ export interface DashboardNodeState {
   paused: boolean;           // a human paused this node from the dashboard (NODE_PAUSED)
   // ── v4.2 §D.6 model decision + measured cost ──
   harness?: string;          // resolved harness (from NODE_STARTED)
+  provider?: string;         // backing provider (v4.7, from NODE_STARTED — undefined for "claude")
   modelRationale?: string;   // Plan Agent's reasoning (from NODE_STARTED)
   inputTokens?: number;      // measured input tokens (from NODE_COMPLETED)
   outputTokens?: number;     // measured output tokens (from NODE_COMPLETED)
@@ -88,6 +89,8 @@ export interface CostState {
   // ── v4.2 §C/§D.6 measured breakdown (from COST_SUMMARY, else computed from nodes) ──
   costByModel?: Record<string, CostBreakdownEntry>;
   costByHarness?: Record<string, CostBreakdownEntry>;
+  // ── v4.7 multi-provider breakdown (design: docs/design/multi-provider.md §3) ──
+  costByProvider?: Record<string, CostBreakdownEntry>;
   estimatedFraction?: number;
 }
 
@@ -201,6 +204,9 @@ export interface DashboardState {
   // ── v4.3 spec refinement (design §8) ──
   /** Refinement-panel state, present only when the execution engaged refinement. */
   spec?: SpecRefinementState;
+  // ── v4.8 two-layer memory (design §4) ──
+  /** Memory context string injected into the Plan/Spec Agent prompts for this execution, if any. */
+  memoryContext?: string;
   // ── v4.5 real-time tracking (design §10) ──
   /** The node currently executing (latest-started RUNNING node), or null. */
   currentNode: string | null;
@@ -219,6 +225,9 @@ export interface DashboardState {
   resumedFromCheckpoint: { checkpointId: string; nodesCompleted: number } | null;
   lastSeq: number;
   updatedAt: string;
+  // ── v4.9 interactive DAG editor (design §3) ──
+  /** The plan file's mtime, passed through from the caller; the editor's optimistic-lock token. Undefined when no plan is loaded. */
+  planVersion?: number;
 }
 
 export type SseMessage =
@@ -371,10 +380,12 @@ function computeCostUsd(
 function computeCostBreakdown(nodes: Record<string, DashboardNodeState>): {
   costByModel: Record<string, CostBreakdownEntry>;
   costByHarness: Record<string, CostBreakdownEntry>;
+  costByProvider: Record<string, CostBreakdownEntry>;
   estimatedFraction: number;
 } {
   const costByModel: Record<string, CostBreakdownEntry> = {};
   const costByHarness: Record<string, CostBreakdownEntry> = {};
+  const costByProvider: Record<string, CostBreakdownEntry> = {};
   let completedCount = 0;
   let estimatedCount = 0;
 
@@ -396,10 +407,19 @@ function computeCostBreakdown(nodes: Record<string, DashboardNodeState>): {
     h.cost += node.costUsd ?? 0;
     h.nodeCount += 1;
     costByHarness[harnessKey] = h;
+
+    // v4.7: only provider-backed harnesses carry a provider id (claude never does).
+    if (node.provider) {
+      const p = costByProvider[node.provider] ?? { tokens: 0, cost: 0, nodeCount: 0 };
+      p.tokens += node.tokensUsed;
+      p.cost += node.costUsd ?? 0;
+      p.nodeCount += 1;
+      costByProvider[node.provider] = p;
+    }
   }
 
   const estimatedFraction = completedCount > 0 ? estimatedCount / completedCount : 0;
-  return { costByModel, costByHarness, estimatedFraction };
+  return { costByModel, costByHarness, costByProvider, estimatedFraction };
 }
 
 /**
@@ -488,12 +508,14 @@ function readBreakdownMap(raw: unknown): Record<string, CostBreakdownEntry> {
 function readCostSummary(e: Ev): {
   costByModel: Record<string, CostBreakdownEntry>;
   costByHarness: Record<string, CostBreakdownEntry>;
+  costByProvider: Record<string, CostBreakdownEntry>;
   estimatedFraction: number;
   totalCostUsd: number;
 } {
   return {
     costByModel: readBreakdownMap(e["by_model"]),
     costByHarness: readBreakdownMap(e["by_harness"]),
+    costByProvider: readBreakdownMap(e["by_provider"]),
     estimatedFraction: numOrUndef(e, "estimated_fraction") ?? 0,
     totalCostUsd: numOrUndef(e, "total_cost_usd") ?? 0,
   };
@@ -555,6 +577,7 @@ export function buildDashboardState(
     badge?: QualityBadgeState;
     executionId?: string;
     selectedCheckpoint?: string;
+    planVersion?: number;
   } = {}
 ): DashboardState {
   // ── Seed initial state ──
@@ -619,6 +642,7 @@ export function buildDashboardState(
   let costSummary: {
     costByModel: Record<string, CostBreakdownEntry>;
     costByHarness: Record<string, CostBreakdownEntry>;
+    costByProvider: Record<string, CostBreakdownEntry>;
     estimatedFraction: number;
     totalCostUsd: number;
   } | null = null;
@@ -699,6 +723,9 @@ export function buildDashboardState(
         const harness = str(e, "harness");
         if (harness) node.harness = harness;
 
+        const provider = str(e, "provider");
+        if (provider) node.provider = provider;
+
         const rationale = str(e, "model_rationale");
         if (rationale) node.modelRationale = rationale;
 
@@ -755,7 +782,11 @@ export function buildDashboardState(
 
         completedNodeCount += 1;
         checkpointList.push({
-          checkpointId: `ckpt_${nodeId}`,
+          // Include the event's seq so a retried node (failed then completed
+          // again, or any other reason the same node completes twice) gets a
+          // distinct checkpoint id instead of colliding with the earlier one
+          // (fix M4).
+          checkpointId: `ckpt_${nodeId}_${e.seq}`,
           createdAt: e.ts,
           afterNodeId: nodeId,
           nodesCompleted: completedNodeCount,
@@ -1034,6 +1065,7 @@ export function buildDashboardState(
     // COST_SUMMARY is the authoritative final rollup (written by finalize-cost).
     cost.costByModel = costSummary.costByModel;
     cost.costByHarness = costSummary.costByHarness;
+    cost.costByProvider = costSummary.costByProvider;
     cost.estimatedFraction = costSummary.estimatedFraction;
     if (costSummary.estimatedFraction > 0) cost.anyEstimated = true;
     cost.estimatedCostUsd = costSummary.totalCostUsd || computeCostUsd(nodes, cost.totalTokens);
@@ -1042,6 +1074,7 @@ export function buildDashboardState(
     const breakdown = computeCostBreakdown(nodes);
     cost.costByModel = breakdown.costByModel;
     cost.costByHarness = breakdown.costByHarness;
+    cost.costByProvider = breakdown.costByProvider;
     cost.estimatedFraction = breakdown.estimatedFraction;
     cost.estimatedCostUsd = computeCostUsd(nodes, cost.totalTokens);
   }
@@ -1096,6 +1129,7 @@ export function buildDashboardState(
     resumedFromCheckpoint,
     lastSeq,
     updatedAt,
+    ...(opts.planVersion !== undefined ? { planVersion: opts.planVersion } : {}),
   };
 }
 
@@ -1140,6 +1174,7 @@ export function toSseMessages(
         if (!prevNode || prevNode.modelTier !== nextNode.modelTier) patch.modelTier = nextNode.modelTier;
         if (!prevNode || prevNode.modelSource !== nextNode.modelSource) patch.modelSource = nextNode.modelSource;
         if (nextNode.harness !== undefined && (!prevNode || prevNode.harness !== nextNode.harness)) patch.harness = nextNode.harness;
+        if (nextNode.provider !== undefined && (!prevNode || prevNode.provider !== nextNode.provider)) patch.provider = nextNode.provider;
         if (nextNode.modelRationale !== undefined && (!prevNode || prevNode.modelRationale !== nextNode.modelRationale)) patch.modelRationale = nextNode.modelRationale;
         if (!prevNode || prevNode.currentLayer !== nextNode.currentLayer) patch.currentLayer = nextNode.currentLayer;
         if (!prevNode || prevNode.tokensUsed !== nextNode.tokensUsed) patch.tokensUsed = nextNode.tokensUsed;

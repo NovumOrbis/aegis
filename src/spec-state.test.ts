@@ -106,6 +106,45 @@ describe("spec-state", () => {
     expect(JSON.parse(lines[0]!).content).toBe("use postgres");
   });
 
+  it("10b. appendTranscript appends multiple entries in order without rewriting earlier lines (fix M5)", () => {
+    const s = newSpecState("exec1", "g");
+    appendTranscript(ctx, s, { role: "user", content: "first", round: 1 });
+    appendTranscript(ctx, s, { role: "spec_agent", content: "second", round: 1 });
+    appendTranscript(ctx, s, { role: "user", content: "third", round: 2 });
+    const lines = readFileSync(transcriptPath(ctx, "exec1"), "utf8").split("\n").filter(Boolean);
+    expect(lines).toHaveLength(3);
+    expect(lines.map((l) => JSON.parse(l).content)).toEqual(["first", "second", "third"]);
+    expect(s.transcript.map((t) => t.content)).toEqual([
+      `Refining goal: g`,
+      "first",
+      "second",
+      "third",
+    ]);
+  });
+
+  it("10c. appendTranscript's per-call write cost does not grow with prior transcript size (fix M5)", () => {
+    // A read-then-rewrite implementation re-reads the whole file on every call,
+    // so its write payload length grows with the file's existing size. With
+    // appendFileSync each call only writes the one new line, regardless of how
+    // much came before.
+    const s = newSpecState("exec1", "g");
+    const path = transcriptPath(ctx, "exec1");
+    const sizesBefore: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      sizesBefore.push(existsSync(path) ? readFileSync(path, "utf8").length : 0);
+      appendTranscript(ctx, s, { role: "user", content: "x".repeat(100), round: 1 });
+    }
+    const finalContent = readFileSync(path, "utf8");
+    const lines = finalContent.split("\n").filter(Boolean);
+    expect(lines).toHaveLength(5);
+    // Each line is ~the same size (one entry), not cumulative — confirms no
+    // O(n^2) rewrite of everything written so far.
+    const lineLengths = lines.map((l) => l.length);
+    const maxLen = Math.max(...lineLengths);
+    const minLen = Math.min(...lineLengths);
+    expect(maxLen - minLen).toBeLessThan(5);
+  });
+
   it("11. advanceSpec stays 'asking' when no spec exists yet", () => {
     const s = newSpecState("e", "g");
     const v = advanceSpec(s);

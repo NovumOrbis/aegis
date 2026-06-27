@@ -19,7 +19,7 @@
  */
 
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import type { ProjectContext } from "./project-context.js";
 
@@ -199,11 +199,9 @@ export function appendTranscript(ctx: ProjectContext, state: SpecState, entry: T
   const path = transcriptPath(ctx, state.executionId);
   ensureDir(path);
   const line = JSON.stringify(entry) + "\n";
-  if (existsSync(path)) {
-    writeFileSync(path, readFileSync(path, "utf8") + line, { encoding: "utf8", mode: 0o600 });
-  } else {
-    writeFileSync(path, line, { encoding: "utf8", mode: 0o600 });
-  }
+  // appendFileSync avoids the O(n^2) read-whole-file-then-rewrite pattern as
+  // the transcript grows across many refinement rounds (fix M5).
+  appendFileSync(path, line, { encoding: "utf8", mode: 0o600 });
 }
 
 // ─── Convergence verdict (deterministic — design §4.3) ─────────────────────

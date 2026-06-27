@@ -3,7 +3,7 @@
  * The executor is always a stub — no real `claude` process is spawned.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -112,12 +112,12 @@ describe("executeNode — token capture & cost", () => {
     expect(r.tokens_estimated).toBe(false);
   });
 
-  it("computes cost from the resolved model (haiku: 12k in + 8k out = $0.052)", async () => {
+  it("computes cost from the resolved model (haiku: 12k in + 8k out = $0.0416)", async () => {
     const r = await executeNode({
       plan: plan([node({ model_hint: "haiku", risk_level: "L1" })], "L1"), nodeId: "n2", executionId: EXEC,
       auditLog, outputsDir, executor: stubExecutor([], 12000, 8000), omnigentActive: false,
     });
-    expect(r.cost_usd).toBeCloseTo(0.052, 6);
+    expect(r.cost_usd).toBeCloseTo(0.0416, 6);
   });
 });
 
@@ -147,7 +147,7 @@ describe("executeNode — audit events", () => {
     expect(done["input_tokens"]).toBe(12000);
     expect(done["output_tokens"]).toBe(8000);
     expect(done["tokens_estimated"]).toBe(false);
-    expect(done["cost_usd"]).toBeCloseTo(0.052, 6);
+    expect(done["cost_usd"]).toBeCloseTo(0.0416, 6);
     expect(done["model"]).toBe("claude-haiku-4-5-20251001");
   });
 
@@ -371,5 +371,81 @@ describe("finalizeCost", () => {
     expect(Object.keys(summary.by_model).sort()).toEqual([
       "claude-haiku-4-5-20251001", "claude-opus-4-8",
     ]);
+  });
+});
+
+// ─── v4.7 multi-provider harness (design: docs/design/multi-provider.md §6/§7) ─
+
+function sseFetchStub(content: string): typeof fetch {
+  const body = `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\ndata: [DONE]\n\n`;
+  return vi.fn(async () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(body));
+          controller.close();
+        },
+      }),
+      { status: 200 }
+    )
+  ) as unknown as typeof fetch;
+}
+
+describe("executeNode — multi-provider harness (v4.7)", () => {
+  const savedKey = process.env.DEEPSEEK_API_KEY;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let fetchSpy: any;
+
+  beforeEach(() => {
+    process.env.DEEPSEEK_API_KEY = "ds-test";
+  });
+  afterEach(() => {
+    if (savedKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = savedKey;
+    fetchSpy?.mockRestore();
+  });
+
+  it("builds a real openai-compat executor (no stub) for a provider-backed harness and reports its provider", async () => {
+    fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(sseFetchStub("hello from deepseek"));
+    const r = await executeNode({
+      plan: plan([node({ harness_hint: "deepseek", model_hint: "sonnet" })]), nodeId: "n2", executionId: EXEC,
+      auditLog, outputsDir, omnigentActive: false,
+    });
+    expect(r.harness).toBe("deepseek");
+    expect(r.provider).toBe("deepseek");
+    expect(r.model_id).toBe("deepseek-chat"); // tier resolved to deepseek's own model id, not an anthropic one
+    const started = events().find(e => e.event === "NODE_STARTED");
+    expect(started?.["provider"]).toBe("deepseek");
+    expect(fetchSpy).toHaveBeenCalled();
+  });
+
+  it("never runs the claude-CLI preflight for a provider-backed harness", async () => {
+    fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(sseFetchStub("ok"));
+    const r = await executeNode({
+      plan: plan([node({ harness_hint: "deepseek" })]), nodeId: "n2", executionId: EXEC,
+      auditLog, outputsDir, omnigentActive: false,
+      executorAvailabilityCheck: async () => false, // would fail the claude CLI path if consulted
+    });
+    expect(r.harness).toBe("deepseek");
+  });
+
+  it("omits the provider field for the claude harness", async () => {
+    const r = await executeNode({
+      plan: plan([node({ model_hint: "haiku", risk_level: "L1" })], "L1"), nodeId: "n2", executionId: EXEC,
+      auditLog, outputsDir, executor: stubExecutor([]), omnigentActive: false,
+    });
+    expect(r.provider).toBeUndefined();
+    const started = events().find(e => e.event === "NODE_STARTED");
+    expect(started?.["provider"]).toBeUndefined();
+  });
+
+  it("a directly-injected executor stub still wins over the provider-backed default for a non-claude harness", async () => {
+    const calls: Call[] = [];
+    const r = await executeNode({
+      plan: plan([node({ harness_hint: "deepseek" })]), nodeId: "n2", executionId: EXEC,
+      auditLog, outputsDir, executor: stubExecutor(calls), omnigentActive: false,
+    });
+    expect(r.harness).toBe("deepseek");
+    expect(calls).toHaveLength(1); // the stub ran, not a real HTTP fetch
   });
 });

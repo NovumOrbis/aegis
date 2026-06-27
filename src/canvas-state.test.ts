@@ -325,4 +325,67 @@ describe("buildCanvasState", () => {
     // Falls back to the token heuristic so the card still shows a non-zero cost.
     expect(summary.estimatedCost).toBeGreaterThan(0);
   });
+
+  // ── M2: failed status (no more "running forever" on a crashed run) ──────────
+  it("25. status is 'failed' when a node failed and nothing is still in flight", () => {
+    const events = [
+      planCreated("e1", "2026-06-20T09:00:00Z"),
+      ev("e1", "NODE_STARTED", "2026-06-20T09:01:00Z", { node_id: "n1" }),
+      ev("e1", "NODE_FAILED", "2026-06-20T09:02:00Z", { node_id: "n1", error: "boom" }),
+    ];
+    const summary = buildCanvasState(events, "p").executions[0]!;
+    expect(summary.status).toBe("failed");
+  });
+
+  it("26. status stays 'running' when a node is still in flight despite an earlier failure", () => {
+    const events = [
+      planCreated("e1", "2026-06-20T09:00:00Z"),
+      ev("e1", "NODE_STARTED", "2026-06-20T09:01:00Z", { node_id: "n1" }),
+      ev("e1", "NODE_FAILED", "2026-06-20T09:02:00Z", { node_id: "n1", error: "boom" }),
+      ev("e1", "NODE_STARTED", "2026-06-20T09:03:00Z", { node_id: "n2" }), // still running
+    ];
+    const summary = buildCanvasState(events, "p").executions[0]!;
+    expect(summary.status).toBe("running");
+  });
+
+  it("27. a node that failed then succeeded on retry is NOT failed", () => {
+    const events = [
+      planCreated("e1", "2026-06-20T09:00:00Z"),
+      ev("e1", "NODE_STARTED", "2026-06-20T09:01:00Z", { node_id: "n1" }),
+      ev("e1", "NODE_FAILED", "2026-06-20T09:02:00Z", { node_id: "n1", error: "boom" }),
+      ev("e1", "NODE_STARTED", "2026-06-20T09:03:00Z", { node_id: "n1" }),
+      nodeCompletedFor("e1", "n1", "2026-06-20T09:04:00Z"),
+    ];
+    const summary = buildCanvasState(events, "p").executions[0]!;
+    expect(summary.status).toBe("running"); // not failed; no terminal failure remains
+  });
+
+  it("28. EXECUTION_COMPLETED wins over a stray failure (status completed)", () => {
+    const events = [
+      planCreated("e1", "2026-06-20T09:00:00Z"),
+      ev("e1", "NODE_STARTED", "2026-06-20T09:01:00Z", { node_id: "n1" }),
+      ev("e1", "NODE_FAILED", "2026-06-20T09:02:00Z", { node_id: "n1", error: "boom" }),
+      executionCompleted("e1", "2026-06-20T09:10:00Z"),
+    ];
+    const summary = buildCanvasState(events, "p").executions[0]!;
+    expect(summary.status).toBe("completed");
+  });
+
+  it("29. a failed execution is not reported as activeExecutionId", () => {
+    const events = [
+      planCreated("e1", "2026-06-20T09:00:00Z"),
+      ev("e1", "NODE_STARTED", "2026-06-20T09:01:00Z", { node_id: "n1" }),
+      ev("e1", "NODE_FAILED", "2026-06-20T09:02:00Z", { node_id: "n1", error: "boom" }),
+    ];
+    const state = buildCanvasState(events, "p");
+    expect(state.executions[0]!.status).toBe("failed");
+    expect(state.activeExecutionId).toBeUndefined();
+  });
 });
+
+/** NODE_COMPLETED for a specific node id (the shared helper hardcodes n1's name). */
+function nodeCompletedFor(execId: string, nodeId: string, ts: string): AuditEvent {
+  return ev(execId, "NODE_COMPLETED", ts, {
+    node_id: nodeId, node_name: "Step", tokens_used: 1000, duration_seconds: 5, output_preview: "...",
+  });
+}

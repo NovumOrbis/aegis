@@ -64,7 +64,7 @@ function spawnServer(
     const port = BASE_PORT + portOffset++;
     const child = spawn(
       process.execPath,
-      ["--experimental-vm-modules", SERVER_BIN, "--exec", execId],
+      ["--experimental-vm-modules", SERVER_BIN, "--exec", execId, "--no-open"],
       {
         cwd: tmpDir,
         env: {
@@ -399,5 +399,51 @@ describe("aegis-dashboard server", () => {
     expect(resp.status).toBe(400);
     const json = resp.json as Record<string, unknown>;
     expect(json.error).toBe("invalid_json");
+  });
+
+  // ── 17. CSRF/DNS-rebinding guard (security fix H1) ───────────────────────
+  it("POST /approve returns 403 on a cross-origin Origin header", async () => {
+    server = await spawnServer(TEST_EXEC_ID, []);
+    const resp = await httpRequest(server.url + "/approve", {
+      method: "POST",
+      headers: { Origin: "http://evil.example.com" },
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go" }),
+    });
+    expect(resp.status).toBe(403);
+    const json = resp.json as Record<string, unknown>;
+    expect(json.error).toBe("forbidden_cross_origin");
+    expect(json.reason).toBe("cross-origin request");
+  });
+
+  it("POST /approve returns 403 on a non-loopback Host header", async () => {
+    server = await spawnServer(TEST_EXEC_ID, []);
+    const resp = await httpRequest(server.url + "/approve", {
+      method: "POST",
+      headers: { Host: "attacker.example.com" },
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go" }),
+    });
+    expect(resp.status).toBe(403);
+    expect((resp.json as Record<string, unknown>).reason).toBe("invalid Host header");
+  });
+
+  it("POST /approve succeeds with a same-origin loopback Origin header", async () => {
+    server = await spawnServer(TEST_EXEC_ID, []);
+    const resp = await httpRequest(server.url + "/approve", {
+      method: "POST",
+      headers: { Origin: `http://localhost:${server.port}` },
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go" }),
+    });
+    expect(resp.status).toBe(200);
+    expect((resp.json as Record<string, unknown>).accepted).toBe(true);
+  });
+
+  it("POST /approve still works for a CLI caller that sends no Origin", async () => {
+    server = await spawnServer(TEST_EXEC_ID, []);
+    const resp = await httpRequest(server.url + "/approve", {
+      method: "POST",
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go" }),
+    });
+    expect(resp.status).toBe(200);
+    expect((resp.json as Record<string, unknown>).accepted).toBe(true);
   });
 });

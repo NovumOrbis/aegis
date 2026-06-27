@@ -384,6 +384,50 @@ On stall (> 10 min): ask user to retry / skip / abort.
 > **Do not** spawn nodes via the Task tool or do their work inline. Every node
 > goes through `execute-node` so its model assignment and token cost are real.
 
+### Running inside Claude Code sessions
+
+`execute-node` spawns the standalone `claude` binary (`claude -p`), which is
+**not available on PATH** inside a Claude Code REPL session. When orchestrating
+from inside Claude Code, you have two options:
+
+**Option A (preferred for CI/headless):** Open a terminal outside Claude Code
+and run `aegis execute-node` commands directly. The `claude` binary is on PATH
+in a normal terminal if Claude Code is installed.
+
+**Option B (inside Claude Code):** Use the Agent tool directly for each node
+and manually write audit events. This preserves the HMAC chain (P4) and gives
+you full control over model assignment:
+
+```typescript
+// 1. Write NODE_STARTED
+node bin/aegis.js audit-append '{"event":"NODE_STARTED","execution_id":"<id>",
+  "fields":{"node_id":"n1","node_name":"...","node_type":"research","model":"sonnet"}}'
+
+// 2. Spawn sub-agent with the node's context prompt
+//    Use the Agent tool with the context prompt built from dependency outputs
+
+// 3. Write NODE_COMPLETED with measured tokens
+node bin/aegis.js audit-append '{"event":"NODE_COMPLETED","execution_id":"<id>",
+  "fields":{"node_id":"n1","node_name":"...","status":"completed",
+  "tokens_used":12345,"input_tokens":6000,"output_tokens":6345,
+  "tokens_estimated":false,"model":"claude-sonnet-4-6","cost_usd":0.037}}'
+
+// 4. Save output to outputs/<node_id>.txt for downstream dependency context
+```
+
+The key differences from `execute-node`:
+- Model assignment is **manual** — you choose the model per node instead of
+  `resolveNodeModel` doing it. Follow the same precedence.
+- Token tracking is **self-reported** — use the usage data from the Agent tool
+  result. This is still measured, not estimated.
+- Audit events are **hand-written** — use `audit-append` for NODE_STARTED,
+  NODE_COMPLETED, AUDIT_PASS, etc. Same HMAC chain, same format.
+- The three-layer audit pipeline (Step 7) still runs normally — just trigger
+  it after each wave by running static checks and spawning a review agent.
+
+When `execute-node` detects it's running inside Claude Code, it prints a
+specific error message with this guidance.
+
 ---
 
 ## Step 7 — Three-layer audit pipeline
@@ -506,6 +550,13 @@ node bin/aegis.js audit-append '{"event":"EXECUTION_COMPLETED","execution_id":"<
 ```
 
 Print: `📋 Full audit log: .aegis/audit-log.jsonl`
+
+**Update memory (if quality ≥ Gold)** — run:
+```bash
+node bin/aegis.js memory update <execution_id> --project <name>
+```
+This extracts learnings from the execution and merges into project + personal
+memory for future executions.
 
 ---
 

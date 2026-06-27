@@ -58,6 +58,71 @@ const URL_FILE_PATH = ".aegis/dashboard.url";
 // (where there is no "project" at all) is unaffected.
 const PROJECT_NAME = process.env.AEGIS_PROJECT_NAME ?? "default";
 
+// ─── CSRF / DNS-rebinding guard (security fix H1) ─────────────────────────────
+//
+// The server binds to 127.0.0.1, but a localhost bind alone does NOT stop a web
+// page the user is visiting from POSTing to it (DNS rebinding makes the page's
+// own origin resolve to 127.0.0.1; the browser then sends the request with the
+// attacker's Host/Origin). Because the dashboard's POST endpoints are the human
+// APPROVAL surface (approve/abort a plan, resume an execution, pause a node), an
+// unguarded POST lets a malicious site approve work on the user's behalf.
+//
+// Defense: every state-changing POST must carry a loopback Host header, and any
+// Origin present must itself be loopback. Same-origin dashboard fetches and
+// CLI/curl callers (no Origin) pass; cross-site browser POSTs are rejected 403.
+const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
+
+/** Returns a rejection reason string when a request is cross-origin, else null. */
+function crossOriginRejection(req) {
+  const host = req.headers["host"] ?? "";
+  if (!LOOPBACK_HOST_RE.test(host)) return "invalid Host header";
+  const origin = req.headers["origin"];
+  if (origin && origin !== "null" && !LOOPBACK_ORIGIN_RE.test(origin)) return "cross-origin request";
+  return null;
+}
+
+/**
+ * Guard a state-changing request. When the request is cross-origin, writes a 403
+ * JSON body and returns true (caller must stop). Otherwise returns false.
+ */
+function denyIfCrossOrigin(req, res) {
+  const reason = crossOriginRejection(req);
+  if (reason) {
+    res.writeHead(403, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "forbidden_cross_origin", reason }));
+    return true;
+  }
+  return false;
+}
+
+/** Body size cap for POST handlers (fix M5) — rejects oversized requests with 413. */
+const MAX_BODY = 1_048_576;
+
+/**
+ * Accumulate a request body up to MAX_BODY bytes, then invoke `onBody` with the
+ * collected string. Writes 413 and stops if the cap is exceeded, instead of
+ * buffering an unbounded amount of attacker-controlled data in memory.
+ */
+function readBodyCapped(req, res, onBody) {
+  let body = "";
+  let tooLarge = false;
+  req.on("data", (chunk) => {
+    if (tooLarge) return;
+    body += chunk;
+    if (body.length > MAX_BODY) {
+      tooLarge = true;
+      res.writeHead(413, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "payload_too_large", maxBytes: MAX_BODY }));
+      req.destroy();
+    }
+  });
+  req.on("end", () => {
+    if (tooLarge) return;
+    onBody(body);
+  });
+}
+
 // ─── CLI argument parsing ─────────────────────────────────────────────────────
 const rawArgs = process.argv.slice(2);
 const noOpen = rawArgs.includes("--no-open");
@@ -77,14 +142,16 @@ if (!canvasMode && !executionId) {
 // ─── Engine loader ────────────────────────────────────────────────────────────
 async function loadEngine() {
   try {
-    const [dashState, auditLogMod, qualityMod, decomposerMod, canvasMod] = await Promise.all([
+    const [dashState, auditLogMod, qualityMod, decomposerMod, canvasMod, policyMod, patternMod] = await Promise.all([
       import("../dist/dashboard-state.js"),
       import("../dist/audit-log.js"),
       import("../dist/quality-scorer.js"),
       import("../dist/decomposer.js"),
       import("../dist/canvas-state.js"),
+      import("../dist/policy-gate.js"),
+      import("../dist/pattern-store.js"),
     ]);
-    return { ...dashState, ...auditLogMod, ...qualityMod, ...decomposerMod, ...canvasMod };
+    return { ...dashState, ...auditLogMod, ...qualityMod, ...decomposerMod, ...canvasMod, ...policyMod, ...patternMod };
   } catch (err) {
     process.stderr.write(
       `aegis-dashboard: engine not built — run \`npm run build\` first.\n${err?.message ?? err}\n`
@@ -331,7 +398,19 @@ function serveHtml(res) {
 
 // ─── DETAIL mode (v3.1, unchanged behaviour) ─────────────────────────────────
 async function runDetailMode(engine) {
-  const { buildDashboardState, toSseMessages, AuditLog, scoreExecution, loadPlanFromYaml } = engine;
+  const {
+    buildDashboardState,
+    toSseMessages,
+    AuditLog,
+    scoreExecution,
+    loadPlanFromYaml,
+    validateDAG,
+    savePlanToYaml,
+    evaluatePolicy,
+    PatternStore,
+  } = engine;
+  const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
+  const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
 
   // ── State ──
   /** @type {import('../dist/dashboard-state.js').DashboardState} */
@@ -348,6 +427,8 @@ async function runDetailMode(engine) {
   let waves = null;
   /** @type {import('../dist/dashboard-state.js').QualityBadgeState|null} */
   let badge = null;
+  /** @type {number|null} The plan file's mtime — the DAG editor's optimistic-lock token */
+  let planVersion = null;
 
   // Try to load the plan upfront (may not exist yet)
   function tryLoadPlan() {
@@ -369,6 +450,7 @@ async function runDetailMode(engine) {
             estimatedTokens: n.estimated_tokens,
           })),
         };
+        planVersion = fs.statSync(PLAN_PATH).mtimeMs;
       } catch (err) {
         process.stderr.write(`[aegis-dashboard] Could not load plan: ${err?.message ?? err}\n`);
       }
@@ -462,6 +544,7 @@ async function runDetailMode(engine) {
       waves: waves ?? undefined,
       badge: badge ?? undefined,
       executionId,
+      planVersion: planVersion ?? undefined,
     });
   }
 
@@ -624,9 +707,8 @@ async function runDetailMode(engine) {
     }
 
     if (method === "POST" && sub === "resume") {
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", () => {
+      if (denyIfCrossOrigin(req, res)) return;
+      readBodyCapped(req, res, (body) => {
         let parsed;
         try {
           parsed = JSON.parse(body || "{}");
@@ -653,6 +735,17 @@ async function runDetailMode(engine) {
           return;
         }
 
+        // Idempotency (fix M4): a double-click (or a retried request) must not
+        // append a second EXECUTION_RESUMED for the same checkpoint.
+        const alreadyResumed = fresh
+          .read(executionId)
+          .some((e) => e.event === "EXECUTION_RESUMED" && e["checkpoint_id"] === cp.checkpointId);
+        if (alreadyResumed) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "already_resumed", checkpointId: cp.checkpointId }));
+          return;
+        }
+
         const appended = fresh.append("EXECUTION_RESUMED", executionId, {
           checkpoint_id: cp.checkpointId,
           nodes_completed: cp.nodesCompleted,
@@ -667,6 +760,115 @@ async function runDetailMode(engine) {
           nodesCompleted: cp.nodesCompleted,
           seq: appended.seq,
         }));
+      });
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not_found" }));
+  }
+
+  // ── v4.9: GET /api/plan, POST /api/plan, POST /api/plan/validate ──
+  // The interactive DAG editor's server-side surface. The mtime of the plan
+  // file doubles as an optimistic-concurrency version token (no separate
+  // version store needed) and `phase !== 'review'` is the authoritative lock
+  // (P1) — a hand-crafted request can't bypass it even if a stale client UI
+  // still shows the edit form.
+  function handlePlanApi(req, res, method, sub) {
+    if (method === "GET" && !sub) {
+      if (!fs.existsSync(PLAN_PATH)) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "plan_not_found" }));
+        return;
+      }
+      let dagPlan;
+      try {
+        dagPlan = loadPlanFromYaml(PLAN_PATH);
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "plan_load_failed", message: err?.message ?? String(err) }));
+        return;
+      }
+      const version = fs.statSync(PLAN_PATH).mtimeMs;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ plan: dagPlan, version }));
+      return;
+    }
+
+    if (method === "POST" && sub === "validate") {
+      if (denyIfCrossOrigin(req, res)) return;
+      readBodyCapped(req, res, (body) => {
+        let parsed;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_json" }));
+          return;
+        }
+        const result = validateDAG(parsed.plan);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ valid: result.valid, errors: result.errors }));
+      });
+      return;
+    }
+
+    if (method === "POST" && !sub) {
+      if (denyIfCrossOrigin(req, res)) return;
+      readBodyCapped(req, res, (body) => {
+        let parsed;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_json" }));
+          return;
+        }
+
+        if (state.phase !== "review") {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "execution in progress" }));
+          return;
+        }
+
+        const liveVersion = fs.existsSync(PLAN_PATH) ? fs.statSync(PLAN_PATH).mtimeMs : null;
+        if (liveVersion !== parsed.version) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "plan changed" }));
+          return;
+        }
+
+        const result = validateDAG(parsed.plan);
+        if (!result.valid) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_plan", details: result.errors }));
+          return;
+        }
+
+        let policyDecision;
+        try {
+          const patternStore = new PatternStore(PATTERN_STORE_PATH);
+          policyDecision = evaluatePolicy(parsed.plan, patternStore, POLICY_CONFIG_PATH);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "policy_eval_failed", message: err?.message ?? String(err) }));
+          return;
+        }
+
+        try {
+          savePlanToYaml(parsed.plan, PLAN_PATH);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "save_failed", message: err?.message ?? String(err) }));
+          return;
+        }
+
+        tryLoadPlan();
+        policy = policyDecision;
+        rebuildState();
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ success: true, policyDecision }));
       });
       return;
     }
@@ -772,6 +974,13 @@ async function runDetailMode(engine) {
       return;
     }
 
+    // ── v4.9: GET /api/plan, POST /api/plan, POST /api/plan/validate ──
+    const planApiMatch = pathname.match(/^\/api\/plan(?:\/(validate))?$/);
+    if (planApiMatch) {
+      handlePlanApi(req, res, method, planApiMatch[1]);
+      return;
+    }
+
     // ── GET /healthz → health check ──
     if (method === "GET" && pathname === "/healthz") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -781,9 +990,8 @@ async function runDetailMode(engine) {
 
     // ── POST /approve → write approval ──
     if (method === "POST" && pathname === "/approve") {
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", () => {
+      if (denyIfCrossOrigin(req, res)) return;
+      readBodyCapped(req, res, (body) => {
         let parsed;
         try {
           parsed = JSON.parse(body);
@@ -876,6 +1084,7 @@ async function runDetailMode(engine) {
       pathname.startsWith("/api/node/") &&
       (pathname.endsWith("/pause") || pathname.endsWith("/resume"))
     ) {
+      if (denyIfCrossOrigin(req, res)) return;
       const isPause = pathname.endsWith("/pause");
       const suffix = isPause ? "/pause" : "/resume";
       const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -suffix.length));
@@ -1185,9 +1394,8 @@ async function runCanvasMode(engine) {
     }
 
     if (method === "POST" && sub === "resume") {
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", () => {
+      if (denyIfCrossOrigin(req, res)) return;
+      readBodyCapped(req, res, (body) => {
         let parsed;
         try {
           parsed = JSON.parse(body || "{}");
@@ -1211,6 +1419,17 @@ async function runCanvasMode(engine) {
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "audit_log_unavailable", message: err?.message ?? String(err) }));
+          return;
+        }
+
+        // Idempotency (fix M4): a double-click (or a retried request) must not
+        // append a second EXECUTION_RESUMED for the same checkpoint.
+        const alreadyResumed = fresh
+          .read(execId)
+          .some((e) => e.event === "EXECUTION_RESUMED" && e["checkpoint_id"] === cp.checkpointId);
+        if (alreadyResumed) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "already_resumed", checkpointId: cp.checkpointId }));
           return;
         }
 
@@ -1347,9 +1566,8 @@ async function runCanvasMode(engine) {
 
     // ── POST /approve → write approval for a given executionId ──
     if (method === "POST" && pathname === "/approve") {
-      let body = "";
-      req.on("data", (chunk) => { body += chunk; });
-      req.on("end", () => {
+      if (denyIfCrossOrigin(req, res)) return;
+      readBodyCapped(req, res, (body) => {
         let parsed;
         try {
           parsed = JSON.parse(body);
@@ -1441,6 +1659,7 @@ async function runCanvasMode(engine) {
       pathname.startsWith("/api/node/") &&
       (pathname.endsWith("/pause") || pathname.endsWith("/resume"))
     ) {
+      if (denyIfCrossOrigin(req, res)) return;
       const isPause = pathname.endsWith("/pause");
       const suffix = isPause ? "/pause" : "/resume";
       const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -suffix.length));
