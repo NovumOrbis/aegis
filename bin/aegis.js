@@ -25,7 +25,7 @@ import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -55,6 +55,9 @@ async function loadEngine() {
       import("../dist/memory-store.js"),
       import("../dist/memory-agent.js"),
       import("../dist/memory-context.js"),
+      import("../dist/orchestration-runtime.js"),
+      import("../dist/run-store.js"),
+      import("../dist/plan-graph.js"),
     ]);
     return {
       ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay,
@@ -65,6 +68,7 @@ async function loadEngine() {
       ...autonomy, ...autonomyConfig, ...approvalLedger, ...batchApproval,
       ...specState, ...specTrigger, ...specAgent, ...decisionStore,
       ...memoryStore, ...memoryAgent, ...memoryContext,
+      ...orchestrationRuntime, ...runStore, ...planGraph,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -78,6 +82,17 @@ function fail(message, code = 1) {
 
 function out(obj) {
   process.stdout.write(JSON.stringify(obj, null, 2) + "\n");
+}
+
+/** Render rows as a box-drawing ASCII table (header + separator + rows). */
+function renderTable(headers, rows) {
+  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((r) => String(r[i]).length)));
+  const border = (l, m, r) => l + widths.map((w) => "─".repeat(w + 2)).join(m) + r;
+  const rowLine = (cells) => "│ " + cells.map((c, i) => String(c).padEnd(widths[i])).join(" │ ") + " │";
+  const lines = [border("┌", "┬", "┐"), rowLine(headers), border("├", "┼", "┤")];
+  for (const r of rows) lines.push(rowLine(r));
+  lines.push(border("└", "┴", "┘"));
+  return lines.join("\n");
 }
 
 function readJsonArg(arg) {
@@ -405,12 +420,13 @@ async function cmdCostSummary(engine, args, ctx) {
 
 /**
  * execute-node <node_id> --plan <plan.yml> [--model M] [--exec ID] — forced-spawn
- * one node (v4.2 §B). Resolves the node's model (resolveNodeModel precedence) and
- * harness (registry), reads dependency outputs for cold-start context, spawns a
- * real sub-agent via `claude -p --output-format json`, captures measured tokens,
- * computes cost, and writes NODE_STARTED / NODE_COMPLETED. Prints a JSON result
- * the conductor skill reads. The real claudeCliExecutor is wired here (the bridge
- * default); tests inject a stub instead.
+ * one node (v4.2 §B; v5.0 adds Claude API fallback). Resolves the node's model
+ * (resolveNodeModel precedence) and harness (registry), reads dependency outputs
+ * for cold-start context, spawns a sub-agent via:
+ *   1. Claude CLI (claude -p --output-format json) if available
+ *   2. Claude API (HTTP POST to /v1/messages) if CLI unavailable but ANTHROPIC_API_KEY set
+ * Captures measured tokens, computes cost, writes NODE_STARTED / NODE_COMPLETED.
+ * Prints a JSON result the conductor skill reads. Tests inject a stub executor.
  */
 async function cmdExecuteNode(engine, args, ctx) {
   const nodeId = args[0];
@@ -1146,6 +1162,105 @@ async function cmdSpecConfirm(engine, args, ctx) {
 }
 
 /**
+ * decompose [--goal <text>] [--from-spec <exec_id>] [--plan <path>]
+ *
+ * Decompose a goal (given directly, or a confirmed spec's refinedGoal) into a
+ * DAG plan via the LLM decomposer, save it to <plan> (default
+ * .aegis/current-plan.yml — matching the existing flat-layout convention used
+ * by schedule/execute-node), and print a human-readable summary table.
+ */
+async function cmdDecompose(engine, args, ctx) {
+  const fromSpecId = flagValue(args, "--from-spec");
+  const goalArg = flagValue(args, "--goal");
+
+  let goal;
+  if (fromSpecId) {
+    const state = engine.loadSpecState(ctx, fromSpecId);
+    if (!state) fail(`no spec found for execution ${fromSpecId}`);
+    if (!state.spec || !state.spec.confirmed) {
+      fail(`spec for ${fromSpecId} is not confirmed yet — run \`aegis spec-confirm ${fromSpecId}\` first`);
+    }
+    goal = state.spec.refinedGoal;
+  } else if (goalArg) {
+    goal = goalArg;
+  } else {
+    fail("missing goal — usage: aegis decompose --goal <text> | --from-spec <exec_id> [--plan <path>]");
+  }
+
+  const planPath = flagValue(args, "--plan") ?? ".aegis/current-plan.yml";
+
+  let plan;
+  try {
+    plan = await engine.decomposeTask(goal);
+  } catch (err) {
+    fail(`decompose failed: ${err?.message ?? err}`);
+  }
+
+  engine.savePlanToYaml(plan, planPath);
+
+  process.stdout.write(`Decomposed into ${plan.nodes.length} nodes:\n`);
+  process.stdout.write(
+    renderTable(
+      ["ID", "Name", "Type", "Risk", "Depends"],
+      plan.nodes.map((n) => [n.id, n.name, n.type, n.risk_level, n.depends_on.length ? n.depends_on.join(",") : "-"])
+    ) + "\n"
+  );
+  process.stdout.write(`\nSaved plan to ${planPath}\n`);
+  process.stdout.write(`Next: aegis policy-eval --project ${ctx.name}\n`);
+}
+
+// ─── Orchestration runtime (v0.4.1) ────────────────────────────────────────
+
+/**
+ * run --goal <text> [--autonomy <level>] [--strategy <s>] [--skip-spec] [--spec-max-rounds N]
+ * run <run_id>             advance an existing run to its next gate or terminal state
+ * run <run_id> --cancel    abort an in-progress run
+ * run <run_id> --status    print the run's current state without advancing it
+ *
+ * Thin CLI driver over `OrchestrationRuntime` (design §8.1) — the process
+ * boundary the design calls for: the dashboard achieves isolation by
+ * spawning this command as a child rather than importing
+ * orchestration-runtime.ts directly.
+ */
+async function cmdRun(engine, args, ctx) {
+  const runIdArg = args.find((a) => !a.startsWith("--"));
+
+  if (args.includes("--cancel")) {
+    if (!runIdArg) fail("missing run_id — usage: aegis run <run_id> --cancel");
+    await engine.cancelRun(ctx, runIdArg);
+    return out(engine.getRunState(ctx, runIdArg));
+  }
+
+  if (args.includes("--status")) {
+    if (!runIdArg) fail("missing run_id — usage: aegis run <run_id> --status");
+    return out(engine.getRunState(ctx, runIdArg));
+  }
+
+  const goal = flagValue(args, "--goal");
+  let runId = runIdArg;
+
+  if (goal) {
+    const config = {
+      autonomy: flagValue(args, "--autonomy") ?? "guarded",
+      strategy: flagValue(args, "--strategy") ?? "intelligent",
+    };
+    if (args.includes("--skip-spec")) config.skipSpec = true;
+    const maxRoundsArg = flagValue(args, "--spec-max-rounds");
+    if (maxRoundsArg !== undefined) config.specMaxRounds = Number(maxRoundsArg);
+
+    const run = engine.createRun(ctx, null, config, goal);
+    runId = run.id;
+  } else if (!runId) {
+    fail(
+      "missing goal or run_id — usage: aegis run --goal <text> [--autonomy <level>] [--strategy <s>] [--skip-spec] | aegis run <run_id> [--cancel|--status]"
+    );
+  }
+
+  await engine.startRun(ctx, runId, {});
+  out(engine.getRunState(ctx, runId));
+}
+
+/**
  * project <init|list|switch|current|delete|migrate> — project lifecycle (v4.0).
  * Operates on the aegis root directly (not the resolved `ctx`) since these
  * commands manage projects, rather than running inside one.
@@ -1409,6 +1524,7 @@ Commands:
   cost-summary <execution_id>     human-readable per-model/harness cost breakdown (--json)
   finalize-cost <execution_id>    roll up NODE_COMPLETED into a COST_SUMMARY event (v4.2 §C)
   execute-node <node_id>          forced-spawn one node (--plan, --model, --exec, --workspace); JSON result
+                                   (CLI executor preferred; falls back to direct Claude API via ANTHROPIC_API_KEY)
   workspace create <exec_id>      create an isolated worktree/dir (--target, --in-place)
   workspace list <exec_id>        show the workspace path for an execution
   workspace clean <exec_id>       remove the workspace (--force)
@@ -1425,6 +1541,9 @@ Commands:
   spec-advance <exec_id>          recompute convergence verdict + next phase (v4.3)
   spec-status <exec_id>           print the current spec, phase, open questions + transcript
   spec-confirm <exec_id>          lock the spec, write SPEC_CONFIRMED, gate decomposition
+  decompose                       decompose a goal into a DAG plan (--goal <text> | --from-spec <exec_id>) (--plan <path>)
+  run --goal <text>               create + drive a run end-to-end (spec gate → decompose → execute) (v0.4.1)
+  run <run_id>                    advance an existing run to its next gate or terminal state (--cancel, --status)
   project init <name>             create a new project (--description, --working-dir)
   project list                    list all initialized projects
   project switch <name>           set the active project
@@ -1483,6 +1602,8 @@ async function main() {
     case "spec-advance": return cmdSpecAdvance(engine, args, ctx);
     case "spec-status": return cmdSpecStatus(engine, args, ctx);
     case "spec-confirm": return cmdSpecConfirm(engine, args, ctx);
+    case "decompose": return cmdDecompose(engine, args, ctx);
+    case "run": return cmdRun(engine, args, ctx);
     case "project": return cmdProject(engine, args);
     case "memory": return cmdMemory(engine, args, ctx);
     default:

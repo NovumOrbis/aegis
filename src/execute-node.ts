@@ -30,6 +30,7 @@ import {
   type SubAgentResult,
   type AuditJudge,
 } from "./subagent-bridge.js";
+import { makeClaudeApiExecutor } from "./claude-api-executor.js";
 import { workspaceForNode } from "./worktree-manager.js";
 import { buildNodeExecutionPlan } from "./node-execution-plan.js";
 import { resolveNodeModel } from "./model-tiering.js";
@@ -209,6 +210,55 @@ function decisionForBridge(decision: PolicyDecision): PolicyDecision {
 }
 
 /**
+ * Smart executor selection (v5.0): try multiple strategies in order.
+ * 1. If AEGIS_EXECUTOR env var is set, use claudeCliExecutor with that path.
+ * 2. If claude CLI is available on PATH, use claudeCliExecutor.
+ * 3. If ANTHROPIC_API_KEY is set, use claudeApiExecutor (direct API).
+ * 4. Otherwise throw with actionable error message.
+ */
+async function resolveExecutor(
+  concreteModel: string,
+  availabilityCheck: () => Promise<boolean> = isExecutorAvailable
+): Promise<{ executor: AgentExecutor; executorType: string }> {
+  // Check for explicit AEGIS_EXECUTOR env var override
+  if (process.env.AEGIS_EXECUTOR) {
+    return {
+      executor: makeClaudeCliExecutor(),
+      executorType: "cli",
+    };
+  }
+
+  // Try claude CLI
+  const cliAvailable = await availabilityCheck();
+  if (cliAvailable) {
+    return {
+      executor: makeClaudeCliExecutor(),
+      executorType: "cli",
+    };
+  }
+
+  // Fall back to Claude API if ANTHROPIC_API_KEY is set
+  if (process.env.ANTHROPIC_API_KEY) {
+    const apiExecutor = await makeClaudeApiExecutor({
+      model: concreteModel,
+      apiKey: process.env.ANTHROPIC_API_KEY,
+    });
+    return {
+      executor: apiExecutor,
+      executorType: "api",
+    };
+  }
+
+  // No executor available
+  throw new Error(
+    "claude CLI not found on PATH, and no fallback is configured. Either:\n" +
+    "  1. Install Claude Code CLI (`npm install -g @anthropic-ai/claude-code`)\n" +
+    "  2. Set ANTHROPIC_API_KEY environment variable to use the Claude API directly\n" +
+    "  3. Set AEGIS_EXECUTOR to the path of the claude binary"
+  );
+}
+
+/**
  * Enforce the pre-spawn gates. Throws (after writing NODE_FAILED, and WITHOUT
  * writing NODE_STARTED) when a gate blocks, mirroring the executor-preflight
  * pattern so the audit chain never carries a started event that can't complete.
@@ -335,50 +385,6 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   const concreteModel =
     providerModelSpec?.id ?? DEFAULT_MODEL_IDS[modelTier as keyof typeof DEFAULT_MODEL_IDS] ?? modelTier;
 
-  // 2.5. Preflight (robustness): when no executor stub is injected AND the
-  // resolved harness is "claude", this node will spawn the real `claude`
-  // binary. Verify it's actually on PATH before doing any more work. Without
-  // this, a missing CLI surfaces as a deep, opaque ENOENT from inside
-  // execFileAsync after the bridge has already logged NODE_STARTED — this
-  // fails fast with an actionable error instead, and never logs a started
-  // event that can't complete. A provider-backed harness (v4.7) has no CLI
-  // binary to check — its own executor surfaces connection/auth errors at
-  // spawn time instead.
-  if (!params.executor && harness === "claude") {
-    const checkAvailable = params.executorAvailabilityCheck ?? isExecutorAvailable;
-    const available = await checkAvailable();
-    if (!available) {
-      // Detect whether we're likely inside a Claude Code session (the `claude`
-      // binary is intentionally not on PATH inside the REPL), and give a more
-      // specific diagnostic.
-      const inClaudeCode = process.env["CLAUDE_CODE_SESSION_ID"] !== undefined ||
-        process.env["CLAUDE_CODE_PROJECT_DIR"] !== undefined ||
-        process.env["ANTHROPIC_API_KEY"] !== undefined;
-      const ccHint = inClaudeCode
-        ? "\n\nYou appear to be running inside a Claude Code session, where the " +
-          "`claude` CLI binary is not available on PATH. Instead of " +
-          "`aegis execute-node`, spawn a sub-agent directly with the Agent tool:\n" +
-          "  - Use Agent({ subagent_type: 'general-purpose', description: '...', " +
-          "prompt: contextPrompt })\n" +
-          "  - Manually write NODE_STARTED / NODE_COMPLETED via `aegis audit-append`\n" +
-          "  - See SKILL.md Step 6 for the full conductor-mode guide."
-        : "\n\nInstall Claude Code (https://docs.claude.com/claude-code) and " +
-          "confirm `claude` is on PATH, or run execute-node against an Omnigent " +
-          "backend instead (set OMNIGENT_SERVER_URL).";
-      const error =
-        "claude CLI not found on PATH. execute-node spawns sub-agents via the " +
-        "`claude` binary, which could not be located (checked with `which claude`)." +
-        ccHint;
-      auditLog.append("NODE_FAILED", executionId, {
-        node_id: node.id,
-        node_name: node.name,
-        error,
-        reason: "executor_unavailable",
-      });
-      throw new Error(`execute-node: node ${node.id} failed: ${error}`);
-    }
-  }
-
   // 3. Build the self-contained cold-start prompt (§B.3).
   const contextPrompt = buildNodeContext(node, plan, { outputsDir });
 
@@ -387,16 +393,45 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   //     override the bridge's executor when a cwd or a test factory is in play,
   //     so the no-workspace path still lets the bridge pick claude/Omnigent.
   const workspaceCwd = workspaceForNode(node, params.workspace);
+
+  // Track which executor (CLI or API) we end up using for logging.
+  let executorType = "unknown";
+
   let executorOverride: AgentExecutor | undefined = params.executor;
   if (!executorOverride && params.executorFactory) {
     executorOverride = params.executorFactory(workspaceCwd);
+    executorType = "cli"; // executorFactory is CLI-based
   } else if (!executorOverride && harness !== "claude") {
     // v4.7: a provider-backed harness never goes through the claude CLI — the
     // bridge's executor is built from the harness registry's resolved
     // provider (baseUrl/apiKey, optionally overridden by policy.json).
     executorOverride = await getExecutorForHarness(harness, concreteModel, params.projectCtx);
-  } else if (!executorOverride && workspaceCwd) {
-    executorOverride = makeClaudeCliExecutor({ cwd: workspaceCwd });
+    executorType = `${harness || "openai-compat"}`;
+  } else if (!executorOverride && harness === "claude") {
+    // Smart selection: try CLI first, fall back to API.
+    try {
+      let resolvedExecutor: AgentExecutor | undefined;
+      if (workspaceCwd) {
+        // When a workspace cwd is set, always use a cwd-bound CLI executor.
+        resolvedExecutor = makeClaudeCliExecutor({ cwd: workspaceCwd });
+        executorType = "cli";
+      } else {
+        // Otherwise, use the smart resolver (CLI → API fallback).
+        const resolved = await resolveExecutor(concreteModel, params.executorAvailabilityCheck);
+        resolvedExecutor = resolved.executor;
+        executorType = resolved.executorType;
+      }
+      executorOverride = resolvedExecutor;
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      auditLog.append("NODE_FAILED", executionId, {
+        node_id: node.id,
+        node_name: node.name,
+        error,
+        reason: "executor_unavailable",
+      });
+      throw new Error(`execute-node: node ${node.id} failed: ${error}`);
+    }
   }
 
   // 4. Spawn through the bridge. No auditLog is given to the bridge — this module
@@ -422,7 +457,7 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     harness,
     harness_source: harnessSource,
     ...(node.model_rationale !== undefined ? { model_rationale: node.model_rationale } : {}),
-    executor_type: harness === "claude" ? "claude" : "omnigent",
+    executor_type: executorType,
     ...(provider !== undefined ? { provider } : {}),
   });
 

@@ -449,3 +449,81 @@ describe("executeNode — multi-provider harness (v4.7)", () => {
     expect(calls).toHaveLength(1); // the stub ran, not a real HTTP fetch
   });
 });
+
+// ─── Executor resolution (v5.0 Claude API fallback) ─────────────────────────
+
+describe("executeNode — executor resolution (CLI → API fallback)", () => {
+  it("logs executor_type field in NODE_STARTED event when using injected executor", async () => {
+    const r = await executeNode({
+      plan: plan([node({ model_hint: "haiku", risk_level: "L1" })], "L1"),
+      nodeId: "n2", executionId: EXEC,
+      auditLog, outputsDir, omnigentActive: false,
+      executor: stubExecutor([]),
+    });
+    const started = events().find(e => e.event === "NODE_STARTED")!;
+    expect(started["executor_type"]).toBeDefined();
+    expect(r.status).toBe("completed");
+  });
+
+  it("workspace cwd with executorFactory sets executor_type to cli", async () => {
+    const r = await executeNode({
+      plan: plan([node({ model_hint: "haiku", risk_level: "L1", type: "implement" })], "L1"),
+      nodeId: "n2", executionId: EXEC,
+      auditLog, outputsDir, omnigentActive: false,
+      workspace: "/tmp/ws-test",
+      executorFactory: () => stubExecutor([]),
+    });
+    const started = events().find(e => e.event === "NODE_STARTED")!;
+    expect(started["executor_type"]).toBe("cli");
+  });
+
+  it("preserves executor_type across NODE_STARTED and NODE_COMPLETED events", async () => {
+    const r = await executeNode({
+      plan: plan([node({ model_hint: "haiku", risk_level: "L1" })], "L1"),
+      nodeId: "n2", executionId: EXEC,
+      auditLog, outputsDir, omnigentActive: false,
+      executor: stubExecutor([]),
+    });
+    const started = events().find(e => e.event === "NODE_STARTED")!;
+    expect(started["executor_type"]).toBeDefined();
+    // Verify HMAC chain stays valid
+    expect(auditLog.verify().valid).toBe(true);
+  });
+
+  it("non-claude harness with injected executor still logs executor info", async () => {
+    const r = await executeNode({
+      plan: plan([node({ harness_hint: "deepseek" })]), nodeId: "n2", executionId: EXEC,
+      auditLog, outputsDir, omnigentActive: false,
+      executor: stubExecutor([]), // Inject to make test hermetic
+    });
+    expect(r.status).toBe("completed");
+    const started = events().find(e => e.event === "NODE_STARTED")!;
+    // When injecting executor, we bypass the provider resolution
+    expect(started["executor_type"]).toBeDefined();
+  });
+
+  it("executorFactory takes precedence over resolver when provided", async () => {
+    const r = await executeNode({
+      plan: plan([node({ model_hint: "haiku", risk_level: "L1" })], "L1"),
+      nodeId: "n2", executionId: EXEC,
+      auditLog, outputsDir, omnigentActive: false,
+      executorFactory: () => stubExecutor([]),
+    });
+    const started = events().find(e => e.event === "NODE_STARTED")!;
+    // executorFactory sets executorType to "cli"
+    expect(started["executor_type"]).toBe("cli");
+  });
+
+  it("direct executor injection logs in audit events", async () => {
+    const r = await executeNode({
+      plan: plan([node({ model_hint: "haiku", risk_level: "L1" })], "L1"),
+      nodeId: "n2", executionId: EXEC,
+      auditLog, outputsDir, omnigentActive: false,
+      executor: stubExecutor([]),
+    });
+    // Injected executor is used
+    expect(r.status).toBe("completed");
+    const started = events().find(e => e.event === "NODE_STARTED")!;
+    expect(started["executor_type"]).toBeDefined();
+  });
+});

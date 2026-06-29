@@ -228,6 +228,37 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+const PRIVATE_OR_LINK_LOCAL_HOST_RE =
+  /^(127\.|10\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.0\.0\.0|\[::1\]|\[fe80:|\[fc|\[fd)/i;
+
+/**
+ * Fix M-1: providers.<id>.baseUrl is attacker-editable (policy.json) and feeds
+ * straight into the OpenAI-compat executor's `fetch`, carrying a Bearer token
+ * read from apiKeyEnv (src/harness-registry.ts). Require https (TLS, so the
+ * token can't be sniffed in transit) except for explicit localhost/loopback
+ * (legitimate local gateways like Ollama), and reject private/link-local IP
+ * literals outright — those would let policy.json redirect API calls (and the
+ * attached secret) to an internal network host even under https.
+ */
+function isSafeProviderBaseUrl(raw: string): boolean {
+  if (raw.length === 0) return false;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  const host = url.hostname.toLowerCase();
+  const isLoopbackName = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  if (url.protocol === "https:") {
+    return !PRIVATE_OR_LINK_LOCAL_HOST_RE.test(host) || isLoopbackName;
+  }
+  if (url.protocol === "http:") {
+    return isLoopbackName;
+  }
+  return false;
+}
+
 /** Path of the detached signature file for a policy config (F06). */
 export function policySignaturePath(configPath: string): string {
   return `${configPath}.sig`;
@@ -505,12 +536,25 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
           else warnInvalid(`providers.${k}.enabled must be a boolean (got ${JSON.stringify(pv.enabled)})`);
         }
         if ("baseUrl" in pv) {
-          if (typeof pv.baseUrl === "string" && pv.baseUrl.length > 0) entry.baseUrl = pv.baseUrl;
-          else warnInvalid(`providers.${k}.baseUrl must be a non-empty string (got ${JSON.stringify(pv.baseUrl)})`);
+          if (typeof pv.baseUrl === "string" && isSafeProviderBaseUrl(pv.baseUrl)) entry.baseUrl = pv.baseUrl;
+          else warnInvalid(`providers.${k}.baseUrl must be https://, or http:// to localhost/loopback only — no private/link-local hosts (got ${JSON.stringify(pv.baseUrl)})`);
         }
         if ("apiKeyEnv" in pv) {
-          if (typeof pv.apiKeyEnv === "string" && /^[A-Z0-9_]{1,64}$/.test(pv.apiKeyEnv)) entry.apiKeyEnv = pv.apiKeyEnv;
-          else warnInvalid(`providers.${k}.apiKeyEnv must be an uppercase env var name (got ${JSON.stringify(pv.apiKeyEnv)})`);
+          // Fix M-1: policy.json is attacker-editable (see module comment above).
+          // A known provider's auth env var is fixed by the registry — letting
+          // policy.json redirect it to an arbitrary env var, combined with an
+          // attacker-controlled baseUrl, would exfiltrate whatever secret lives
+          // in that var to an attacker-chosen host. Only "custom" (no built-in
+          // authEnvVar) may set this field; known providers may only restate
+          // their own registry value.
+          const registryAuthEnvVar = getProvider(k)?.authEnvVar;
+          if (typeof pv.apiKeyEnv !== "string" || !/^[A-Z0-9_]{1,64}$/.test(pv.apiKeyEnv)) {
+            warnInvalid(`providers.${k}.apiKeyEnv must be an uppercase env var name (got ${JSON.stringify(pv.apiKeyEnv)})`);
+          } else if (registryAuthEnvVar !== undefined && pv.apiKeyEnv !== registryAuthEnvVar) {
+            warnInvalid(`providers.${k}.apiKeyEnv may not override this provider's fixed auth env var (${registryAuthEnvVar}) — ignoring`);
+          } else {
+            entry.apiKeyEnv = pv.apiKeyEnv;
+          }
         }
         map[k] = entry;
       }

@@ -87,6 +87,7 @@ function extractDecisionsFromText(
         rationale: redactSensitive(text),
         madeAt: new Date().toISOString(),
         executionId,
+        confidence: 0.5, // fix H-2: same starting confidence as a fresh Convention — sits exactly at the injection floor.
       });
     }
   }
@@ -95,10 +96,23 @@ function extractDecisionsFromText(
 
 // ─── Privacy redaction (deterministic, design §7) ────────────────────────────
 
+// Fix M-2: the original list only matched a narrow OpenAI-style "sk-" key
+// (no hyphen support, so it missed "sk-ant-..." too) plus a few generic
+// patterns. Extracted execution output routinely contains other common
+// secret formats — cover them explicitly rather than relying on the
+// catch-all generic key/secret/token assignment pattern alone.
 const REDACTION_PATTERNS: { pattern: RegExp; replacement: string }[] = [
-  { pattern: /sk-[a-zA-Z0-9]{8,}/g, replacement: "[REDACTED_KEY]" },
+  { pattern: /sk-(ant-)?[a-zA-Z0-9_-]{8,}/g, replacement: "[REDACTED_KEY]" },
+  { pattern: /AKIA[0-9A-Z]{16}/g, replacement: "[REDACTED_AWS_KEY]" },
+  { pattern: /gh[pousr]_[A-Za-z0-9]{36,}/g, replacement: "[REDACTED_GITHUB_TOKEN]" },
+  { pattern: /github_pat_[A-Za-z0-9_]{20,}/g, replacement: "[REDACTED_GITHUB_TOKEN]" },
+  { pattern: /AIza[0-9A-Za-z\-_]{35}/g, replacement: "[REDACTED_GOOGLE_KEY]" },
+  { pattern: /xox[baprs]-[A-Za-z0-9-]+/g, replacement: "[REDACTED_SLACK_TOKEN]" },
+  { pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, replacement: "[REDACTED_PRIVATE_KEY]" },
+  { pattern: /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, replacement: "[REDACTED_JWT]" },
   { pattern: /Bearer\s+[a-zA-Z0-9._-]+/gi, replacement: "Bearer [REDACTED_TOKEN]" },
   { pattern: /(password|passwd|pwd)\s*[:=]\s*\S+/gi, replacement: "$1: [REDACTED_PASSWORD]" },
+  { pattern: /((?:api[_-]?key|secret|access[_-]?token|client[_-]?secret)\s*[:=]\s*)\S+/gi, replacement: "$1[REDACTED_SECRET]" },
   { pattern: /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, replacement: "[REDACTED_EMAIL]" },
   { pattern: /\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b/g, replacement: "[REDACTED_PHONE]" },
 ];
@@ -299,12 +313,21 @@ export function mergeProjectMemory(existing: ProjectMemory, candidates: Partial<
   };
 }
 
+const AUTONOMY_OCCURRENCE_THRESHOLD = 3;
+
 /**
  * Personal Memory merge: explicit candidate fields (communicationStyle,
- * autonomyPreference, modelPreferences, domainExpertise, shortcuts) overwrite
- * immediately — a Memory Agent candidate is only ever produced from a signal
- * already strong enough to surface (e.g. an explicit model hint), so there's
- * no separate observation-count gate to apply here at merge time.
+ * modelPreferences, domainExpertise, shortcuts) overwrite immediately — a
+ * Memory Agent candidate is only ever produced from a signal already strong
+ * enough to surface (e.g. an explicit model hint), so there's no separate
+ * observation-count gate to apply for those.
+ *
+ * `autonomyPreference` is the exception (fix M-4): it controls how much an
+ * execution can do without human approval, so a single extraction (which may
+ * be derived from attacker-influenced execution text) must not be able to
+ * escalate it on one observation. A candidate value has to repeat across
+ * `AUTONOMY_OCCURRENCE_THRESHOLD` separate merge calls before it's adopted;
+ * `pendingAutonomyPreference` tracks the in-progress count between calls.
  */
 export function mergePersonalMemory(existing: PersonalMemory, candidates: Partial<PersonalMemory>): PersonalMemory {
   const modelPreferences = { ...existing.modelPreferences, ...(candidates.modelPreferences ?? {}) };
@@ -316,13 +339,32 @@ export function mergePersonalMemory(existing: PersonalMemory, candidates: Partia
     if (!shortcuts.some((e) => e.trigger === s.trigger)) shortcuts.push(s);
   }
 
-  return {
+  let autonomyPreference = existing.autonomyPreference;
+  let pendingAutonomyPreference: PersonalMemory["pendingAutonomyPreference"] | undefined = existing.pendingAutonomyPreference;
+  const candidateAutonomy = candidates.autonomyPreference;
+  if (candidateAutonomy !== undefined && candidateAutonomy !== existing.autonomyPreference) {
+    const count = pendingAutonomyPreference?.value === candidateAutonomy ? pendingAutonomyPreference.count + 1 : 1;
+    if (count >= AUTONOMY_OCCURRENCE_THRESHOLD) {
+      autonomyPreference = candidateAutonomy;
+      pendingAutonomyPreference = undefined;
+    } else {
+      pendingAutonomyPreference = { value: candidateAutonomy, count };
+    }
+  } else if (candidateAutonomy !== undefined) {
+    // Candidate matches what's already stored — nothing pending to track.
+    pendingAutonomyPreference = undefined;
+  }
+
+  const merged: PersonalMemory = {
     ...existing,
     communicationStyle: candidates.communicationStyle ?? existing.communicationStyle,
-    autonomyPreference: candidates.autonomyPreference ?? existing.autonomyPreference,
+    autonomyPreference,
     modelPreferences,
     domainExpertise,
     shortcuts,
     lastUpdated: new Date().toISOString(),
   };
+  if (pendingAutonomyPreference) merged.pendingAutonomyPreference = pendingAutonomyPreference;
+  else delete merged.pendingAutonomyPreference;
+  return merged;
 }

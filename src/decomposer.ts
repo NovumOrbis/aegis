@@ -89,6 +89,12 @@ export interface DecomposerOptions {
   model?: string;
   apiKey?: string;
   savePath?: string;
+  /**
+   * Override the Anthropic API base URL (default `https://api.anthropic.com`,
+   * or `AEGIS_ANTHROPIC_BASE_URL` if set). Primarily for tests that stand in a
+   * loopback HTTP server instead of hitting the real API.
+   */
+  baseUrl?: string;
   /** Inject a custom fetcher for testing */
   fetcher?: typeof fetch;
 }
@@ -258,7 +264,11 @@ export function savePlanToYaml(plan: DAGPlan, path: string): void {
   const dir = dirname(path);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
 
-  const q = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  // JSON string literals are valid YAML double-quoted scalars and correctly
+  // escape newlines/tabs/control chars/unicode (fix H-1) — the old hand-rolled
+  // escaper only handled `\` and `"`, so e.g. an embedded newline split the
+  // value across lines and corrupted the file on reload.
+  const q = (s: string) => JSON.stringify(s);
   const lines: string[] = [
     `goal: ${q(plan.goal)}`,
     `risk_level: ${plan.risk_level}`,
@@ -347,7 +357,14 @@ function parseYaml(content: string): DAGPlan {
   const unquote = (s: string): string => {
     const t = s.trim();
     if (t.length >= 2 && t[0] === '"' && t[t.length - 1] === '"') {
-      return t.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+      // Values are now written via JSON.stringify (fix H-1) — JSON.parse is
+      // the exact, correct inverse (handles \n, \t, control chars, \uXXXX),
+      // unlike the old narrow \" / \\ unescaping.
+      try {
+        return JSON.parse(t) as string;
+      } catch {
+        return t.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+      }
     }
     if (t.length >= 2 && t[0] === "'" && t[t.length - 1] === "'") {
       return t.slice(1, -1).replace(/''/g, "'");
@@ -489,8 +506,9 @@ export async function decomposeTask(
 
   const model = options.model ?? "claude-sonnet-4-6";
   const doFetch = options.fetcher ?? fetch;
+  const baseUrl = options.baseUrl ?? process.env["AEGIS_ANTHROPIC_BASE_URL"] ?? "https://api.anthropic.com";
 
-  const response = await doFetch("https://api.anthropic.com/v1/messages", {
+  const response = await doFetch(`${baseUrl}/v1/messages`, {
     method: "POST",
     headers: {
       "x-api-key": apiKey,

@@ -386,15 +386,26 @@ On stall (> 10 min): ask user to retry / skip / abort.
 
 ### Running inside Claude Code sessions
 
-`execute-node` spawns the standalone `claude` binary (`claude -p`), which is
-**not available on PATH** inside a Claude Code REPL session. When orchestrating
-from inside Claude Code, you have two options:
+`execute-node` uses an intelligent executor strategy (v5.0):
 
-**Option A (preferred for CI/headless):** Open a terminal outside Claude Code
-and run `aegis execute-node` commands directly. The `claude` binary is on PATH
+1. **Claude CLI** (`claude -p`) — preferred if available
+2. **Claude API** — fallback if CLI unavailable but `ANTHROPIC_API_KEY` is set
+3. Error if neither is available
+
+The CLI is **not available on PATH** inside a Claude Code REPL session, so you
+likely need the API fallback. To enable it, ensure `ANTHROPIC_API_KEY` is set
+in your environment. When orchestrating from inside Claude Code, you have these options:
+
+**Option A (preferred for CI/headless, v5.0):** Set `ANTHROPIC_API_KEY` and use
+`execute-node` normally. The executor will fall back from CLI → API automatically.
+No code changes needed; the audit trail logs which executor ran (`executor_type`
+field in `NODE_STARTED`).
+
+**Option B (inside Claude Code without API key):** Open a terminal outside Claude
+Code and run `aegis execute-node` commands directly. The `claude` binary is on PATH
 in a normal terminal if Claude Code is installed.
 
-**Option B (inside Claude Code):** Use the Agent tool directly for each node
+**Option C (manual execution):** Use the Agent tool directly for each node
 and manually write audit events. This preserves the HMAC chain (P4) and gives
 you full control over model assignment:
 

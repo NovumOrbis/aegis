@@ -10,9 +10,10 @@
  */
 
 import { execSync } from "child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { homedir, hostname } from "os";
 import { dirname, join } from "path";
+import { randomUUID } from "crypto";
 import type { ProjectContext } from "./project-context.js";
 import { MEMORY_SCHEMA_VERSION, type PersonalMemory, type ProjectMemory } from "./memory-types.js";
 
@@ -78,10 +79,25 @@ function readJson<T>(path: string): T | undefined {
   }
 }
 
+/**
+ * Fix M-3: write to a sibling temp file then rename over the target.
+ * `rename` is atomic on the same filesystem, so a reader (or a concurrent
+ * load→merge→save cycle) never observes a partially-written file — the old
+ * direct `writeFileSync` could leave a truncated/corrupt JSON file behind if
+ * the process was killed mid-write, which `readJson`'s catch-and-blank-reset
+ * would then silently treat as "no memory yet," losing prior data.
+ */
 function writeJson(path: string, value: unknown): void {
   const dir = dirname(path);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600 });
+  const tmpPath = join(dir, `.${randomUUID()}.tmp`);
+  writeFileSync(tmpPath, JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600 });
+  try {
+    renameSync(tmpPath, path);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch { /* best effort cleanup */ }
+    throw err;
+  }
 }
 
 export function loadProjectMemory(ctx: ProjectContext): ProjectMemory {

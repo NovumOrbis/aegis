@@ -1,0 +1,289 @@
+/**
+ * Aegis Orchestration Runtime — ExecutionStateStore (v0.4.1, design:
+ * docs/design/orchestration-runtime.md §5)
+ *
+ * Plain exported functions over `ProjectContext.runsDir` / `graphsDir`,
+ * mirroring decision-store.ts's "JSON blob per id under a directory"
+ * pattern. A `RunRecord` is materialized state (R3): the store persists it
+ * as a fast-read cache, but the audit log is the source of truth. `rebuildRun`
+ * recomputes a run's derived fields purely from the log + graph, ignoring
+ * (and overwriting) whatever was cached.
+ */
+
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "fs";
+import { randomUUID } from "crypto";
+import { join } from "path";
+import { AuditLog, type AuditEvent } from "./audit-log.js";
+import { scoreExecution } from "./quality-scorer.js";
+import type { CostSummaryFields } from "./audit-log.js";
+import type { PlanGraph } from "./plan-graph.js";
+import type { ProjectContext } from "./project-context.js";
+
+// ─── Types ──────────────────────────────────────────────────────────────────
+
+export type RunStatus =
+  // ── v0.4.1: implemented, transitions driven by the runtime ──
+  | "draft"
+  | "spec_refining"
+  | "spec_confirmed"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  // ── reserved: defined now, no transitions implemented in v0.4.1 ──
+  | "waiting_for_approval"
+  | "waiting_for_human_edit"
+  | "paused_on_failure"
+  | "branching"
+  | "rerunning_node";
+
+/** The execution-wide knobs for a run — distinct from per-node NodeConfig. */
+export interface RunConfig {
+  autonomy: "full" | "guarded" | "manual";
+  strategy: "intelligent" | "cost-optimized" | "quality-first" | "fixed";
+  providerStrategy?: "cost-optimized" | "quality-first" | "local-first";
+  skipSpec?: boolean;
+  specMaxRounds?: number;
+}
+
+/**
+ * The first-class handle for one orchestration run (R1). MATERIALIZED STATE
+ * (R3): every field is derivable from the audit log plus the PlanGraph; the
+ * store persists it as a cache, a rebuild from the log is always
+ * authoritative (§5.3).
+ */
+export interface RunRecord {
+  id: string;
+  /** → PlanGraph.id. Absent until decompose runs (run starts with no graph). */
+  graphId?: string;
+  project: string;
+  /** Original user goal (verbatim). */
+  goal: string;
+  status: RunStatus;
+  config: RunConfig;
+  /** The confirmed RefinedSpec's execution id, if spec refinement ran. */
+  specId?: string;
+  /** The audit-log execution_id this run's events are tagged with. */
+  executionId?: string;
+  createdAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  /** Final rollup, mirrored from the COST_SUMMARY event once finalize-cost runs. */
+  cost?: CostSummaryFields;
+  /** Final quality score (0-100) + badge, mirrored from the audit log. */
+  quality?: { score: number; badge: "Platinum" | "Gold" | "Silver" | "Bronze" };
+  processInfo?: {
+    pid?: number;
+    executorType: "in_process" | "spawned";
+  };
+}
+
+// ─── Paths ──────────────────────────────────────────────────────────────────
+
+function runPath(runsDir: string, runId: string): string {
+  return join(runsDir, `${runId}.json`);
+}
+
+function graphPath(graphsDir: string, graphId: string): string {
+  return join(graphsDir, `${graphId}.json`);
+}
+
+function ensureDir(dir: string): void {
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
+
+function writeJson(path: string, value: unknown): void {
+  writeFileSync(path, JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600 });
+}
+
+// ─── Runs ───────────────────────────────────────────────────────────────────
+
+/** Creates and persists a new RunRecord in "draft" status. */
+export function createRun(
+  ctx: ProjectContext,
+  graph: PlanGraph | null,
+  config: RunConfig,
+  goal: string
+): RunRecord {
+  const run: RunRecord = {
+    id: `run_${randomUUID()}`,
+    project: ctx.name,
+    goal,
+    status: "draft",
+    config,
+    createdAt: new Date().toISOString(),
+  };
+  if (graph !== null) {
+    run.graphId = graph.id;
+    saveGraph(ctx, graph);
+  }
+  ensureDir(ctx.runsDir);
+  writeJson(runPath(ctx.runsDir, run.id), run);
+  return run;
+}
+
+/** Loads a RunRecord from the cache; null if absent or malformed. */
+export function getRun(ctx: ProjectContext, runId: string): RunRecord | null {
+  const path = runPath(ctx.runsDir, runId);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (parsed && typeof parsed === "object" && typeof (parsed as RunRecord).id === "string") {
+      return parsed as RunRecord;
+    }
+  } catch {
+    // fall through to null
+  }
+  return null;
+}
+
+/** Lists every cached RunRecord for this project, most-recently-created first. */
+export function listRuns(ctx: ProjectContext): RunRecord[] {
+  if (!existsSync(ctx.runsDir)) return [];
+  const runs: RunRecord[] = [];
+  for (const entry of readdirSync(ctx.runsDir)) {
+    if (!entry.endsWith(".json")) continue;
+    const run = getRun(ctx, entry.slice(0, -".json".length));
+    if (run !== null) runs.push(run);
+  }
+  return runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+/** Updates only `status` on an existing RunRecord. No-op if the run is absent. */
+export function updateRunStatus(ctx: ProjectContext, runId: string, status: RunStatus): void {
+  patchRun(ctx, runId, { status });
+}
+
+/** Merges `patch` onto the cached RunRecord and persists it. No-op if absent. */
+export function patchRun(ctx: ProjectContext, runId: string, patch: Partial<RunRecord>): void {
+  const run = getRun(ctx, runId);
+  if (run === null) return;
+  const updated: RunRecord = { ...run, ...patch };
+  ensureDir(ctx.runsDir);
+  writeJson(runPath(ctx.runsDir, runId), updated);
+}
+
+// ─── Graphs ─────────────────────────────────────────────────────────────────
+
+/** Loads a PlanGraph from the cache; null if absent or malformed. */
+export function getGraph(ctx: ProjectContext, graphId: string): PlanGraph | null {
+  const path = graphPath(ctx.graphsDir, graphId);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (parsed && typeof parsed === "object" && typeof (parsed as PlanGraph).id === "string") {
+      return parsed as PlanGraph;
+    }
+  } catch {
+    // fall through to null
+  }
+  return null;
+}
+
+/** Persists a PlanGraph, bumping `metadata.version` when overwriting an existing one. */
+export function saveGraph(ctx: ProjectContext, graph: PlanGraph): void {
+  const existing = getGraph(ctx, graph.id);
+  const toSave: PlanGraph = existing
+    ? { ...graph, metadata: { ...graph.metadata, version: existing.metadata.version + 1 } }
+    : graph;
+  ensureDir(ctx.graphsDir);
+  writeJson(graphPath(ctx.graphsDir, graph.id), toSave);
+}
+
+// ─── Rebuild (R3) ───────────────────────────────────────────────────────────
+
+interface NodeEventOrder {
+  lastStarted: number;
+  lastCompleted: number;
+  lastFailed: number;
+}
+
+/**
+ * Derives RunStatus purely from a run's audit events, mirroring the
+ * hasAborted/hasCompleted/anyInFlight/anyTerminallyFailed pattern in
+ * canvas-state.ts. `fallback` is returned when the events carry no signal
+ * (e.g. a run that exists but hasn't started yet).
+ */
+function deriveStatus(events: AuditEvent[], fallback: RunStatus): RunStatus {
+  if (events.some(e => e.event === "ABORTED")) return "cancelled";
+  if (events.some(e => e.event === "EXECUTION_COMPLETED")) return "completed";
+
+  const byNode = new Map<string, NodeEventOrder>();
+  let order = 0;
+  for (const e of events) {
+    if (e.event !== "NODE_STARTED" && e.event !== "NODE_COMPLETED" && e.event !== "NODE_FAILED") continue;
+    order += 1;
+    const nodeId = typeof e["node_id"] === "string" ? e["node_id"] : "";
+    const rec = byNode.get(nodeId) ?? { lastStarted: -1, lastCompleted: -1, lastFailed: -1 };
+    if (e.event === "NODE_STARTED") rec.lastStarted = order;
+    else if (e.event === "NODE_COMPLETED") rec.lastCompleted = order;
+    else rec.lastFailed = order;
+    byNode.set(nodeId, rec);
+  }
+  let anyInFlight = false;
+  let anyTerminallyFailed = false;
+  for (const rec of byNode.values()) {
+    if (rec.lastStarted > rec.lastCompleted && rec.lastStarted > rec.lastFailed) anyInFlight = true;
+    if (rec.lastFailed > rec.lastCompleted) anyTerminallyFailed = true;
+  }
+  if (anyTerminallyFailed && !anyInFlight) return "failed";
+  if (events.some(e => e.event === "NODE_STARTED")) return "running";
+  if (events.some(e => e.event === "SPEC_CONFIRMED" || e.event === "SPEC_SKIPPED")) return "spec_confirmed";
+  if (events.some(e => e.event === "SPEC_STARTED" || e.event === "SPEC_QUESTION" || e.event === "SPEC_REFINED")) {
+    return "spec_refining";
+  }
+  return fallback;
+}
+
+function extractCost(event: AuditEvent): CostSummaryFields {
+  return {
+    execution_id: event.execution_id,
+    total_input_tokens: event["total_input_tokens"] as number,
+    total_output_tokens: event["total_output_tokens"] as number,
+    total_cost_usd: event["total_cost_usd"] as number,
+    by_model: event["by_model"] as CostSummaryFields["by_model"],
+    by_harness: event["by_harness"] as CostSummaryFields["by_harness"],
+    by_provider: event["by_provider"] as CostSummaryFields["by_provider"],
+    estimated_fraction: event["estimated_fraction"] as number,
+  };
+}
+
+/**
+ * Rebuilds a RunRecord's materialized fields purely from the audit log,
+ * ignoring the cached runs/<id>.json. The authoritative path (R3); the
+ * cache is only an optimization over this. Identity fields that have no
+ * audit-log representation (id, project, goal, config, graphId, createdAt)
+ * are carried over from the existing cache entry, so a run must already
+ * have been created via `createRun` before it can be rebuilt.
+ */
+export function rebuildRun(ctx: ProjectContext, runId: string): RunRecord | null {
+  const cached = getRun(ctx, runId);
+  if (cached === null) return null;
+  if (cached.executionId === undefined) return cached;
+
+  const log = new AuditLog(ctx.auditLogPath);
+  const events = log.read(cached.executionId);
+
+  const rebuilt: RunRecord = { ...cached, status: deriveStatus(events, cached.status) };
+
+  const firstSignal = events.find(e =>
+    e.event === "SPEC_STARTED" || e.event === "NODE_STARTED"
+  );
+  if (firstSignal !== undefined) rebuilt.startedAt = firstSignal.ts;
+
+  const terminal = events.find(e => e.event === "EXECUTION_COMPLETED" || e.event === "ABORTED");
+  if (terminal !== undefined) rebuilt.completedAt = terminal.ts;
+
+  const costEvents = events.filter(e => e.event === "COST_SUMMARY");
+  const lastCost = costEvents[costEvents.length - 1];
+  if (lastCost !== undefined) rebuilt.cost = extractCost(lastCost);
+
+  if (rebuilt.status === "completed") {
+    const score = scoreExecution(cached.executionId, log);
+    rebuilt.quality = { score: score.score, badge: score.badge };
+  }
+
+  ensureDir(ctx.runsDir);
+  writeJson(runPath(ctx.runsDir, runId), rebuilt);
+  return rebuilt;
+}

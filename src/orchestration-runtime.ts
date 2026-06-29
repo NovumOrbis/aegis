@@ -1,0 +1,505 @@
+/**
+ * Aegis Orchestration Runtime (v0.4.1, design: docs/design/orchestration-runtime.md §8)
+ *
+ * The library object that drives a RunRecord end-to-end: spec gate → decompose
+ * → PolicyGate → wave-scheduled execution → cost finalize. It is constructed
+ * and `await`ed in-process by `aegis run <run_id>` (the actual process
+ * boundary); the Dashboard achieves isolation by spawning that CLI command as
+ * a child, never importing this module directly (§8.1).
+ *
+ * The Scheduler used here is constructed STATE-ONLY (no `auditLog`/
+ * `executionId` passed in `SchedulerOptions`), so its own `markStarted` /
+ * `markCompleted` / `markFailed` audit-log writes are no-ops (they're gated by
+ * `this.auditLog?.append(...)` in scheduler.ts) — `executeNode` is the sole
+ * writer of every NODE_STARTED / NODE_COMPLETED / NODE_FAILED event. Within a
+ * wave, all ready nodes are marked RUNNING in the scheduler before the wave is
+ * awaited, the wave runs via `Promise.allSettled`, and each node is marked
+ * completed/failed individually from its own outcome — never the
+ * mark-started-then-immediately-mark-completed pattern `aegis schedule` uses
+ * for its own dry-run preview.
+ *
+ * The audit log is the source of truth (R3): every status transition this
+ * module makes is computed by `rebuildRun` from an audit event that was
+ * already written, never invented out of thin air — the one deliberate
+ * exception is `cancelRun`, which patches `status: "cancelled"` directly right
+ * after appending ABORTED so cancellation is reflected immediately even while
+ * a wave is still in flight (the in-flight wave's own between-wave check picks
+ * up the same ABORTED event and stops dispatching further waves).
+ */
+
+import { AuditLog, newExecutionId, type AuditEvent } from "./audit-log.js";
+import { CostLedger } from "./cost-ledger.js";
+import {
+  decisionPath,
+  loadDecision,
+  saveDecision,
+} from "./decision-store.js";
+import { dagFromPlanGraph, planGraphFromDAG, blankNodeExecutionState, type HumanGate, type NodeExecutionState, type PlanGraph } from "./plan-graph.js";
+import { decomposeTask, type DAGPlan, type DecomposerOptions } from "./decomposer.js";
+import { evaluatePolicy } from "./policy-gate.js";
+import { executeNode, finalizeCost } from "./execute-node.js";
+import type { AgentExecutor } from "./subagent-bridge.js";
+import type { ProjectContext } from "./project-context.js";
+import { Scheduler } from "./scheduler.js";
+import {
+  getGraph,
+  getRun,
+  patchRun,
+  rebuildRun,
+  saveGraph,
+  type RunRecord,
+  type RunStatus,
+} from "./run-store.js";
+import {
+  advanceSpec,
+  appendTranscript,
+  confirmSpec,
+  DEFAULT_MAX_ROUNDS,
+  loadSpecState,
+  newSpecState,
+  saveSpecState,
+} from "./spec-state.js";
+import { evaluateSpecTrigger } from "./spec-trigger.js";
+import { refineSpec, type SpecAgentOptions } from "./spec-agent.js";
+
+// ─── Types ──────────────────────────────────────────────────────────────────
+
+/** §7.1 — the resolution payload for any paused gate. v0.4.1 only drives `gateId: "spec"`. */
+export interface GateResolution {
+  gateId: string;
+  runId: string;
+  decision: "proceed" | "abort" | "retry" | "edit" | "select";
+  data?: unknown;
+}
+
+export interface RunState {
+  run: RunRecord;
+  graph: PlanGraph | null;
+  nodes: Record<string, NodeExecutionState>;
+  /** Always [] in v0.4.1 — no node-level HumanGate kind has a live driver yet (§7.3). */
+  pendingGates: HumanGate[];
+}
+
+export interface OrchestrationRuntimeOptions {
+  /** Test seam, forwarded to `decomposeTask` (fetcher/baseUrl/apiKey/model). */
+  decompose?: DecomposerOptions;
+  /** Test seam, forwarded to `refineSpec` as `SpecAgentOptions.runner`. */
+  specRunner?: SpecAgentOptions["runner"];
+  /** Test seam, forwarded to every `executeNode` call as `ExecuteNodeParams.executor`. */
+  executor?: AgentExecutor;
+  /** `false` in CI / no-TTY (mirrors `AEGIS_NO_INTERACTION` in bin/aegis.js). Default true. */
+  interactive?: boolean;
+  /** Override `.aegis/policy.json` resolution (test seam). */
+  policyConfigPath?: string;
+}
+
+export interface OrchestrationRuntime {
+  startRun(runId: string): Promise<void>;
+  cancelRun(runId: string): Promise<void>;
+  getRunState(runId: string): RunState;
+  resolveGate(resolution: GateResolution): Promise<void>;
+}
+
+// ─── Helpers ────────────────────────────────────────────────────────────────
+
+const TERMINAL_STATUSES: ReadonlySet<RunStatus> = new Set(["completed", "failed", "cancelled"]);
+
+function isTerminal(status: RunStatus): boolean {
+  return TERMINAL_STATUSES.has(status);
+}
+
+function requireRun(ctx: ProjectContext, runId: string): RunRecord {
+  const run = getRun(ctx, runId);
+  if (run === null) throw new Error(`no such run: ${runId}`);
+  return run;
+}
+
+function specGateData(data: unknown): { answers?: string[]; confirm?: boolean } {
+  if (data && typeof data === "object") return data as { answers?: string[]; confirm?: boolean };
+  return {};
+}
+
+// ─── Spec stage (draft → spec_refining|spec_confirmed) ────────────────────
+
+async function engageSpecOrSkip(
+  ctx: ProjectContext,
+  run: RunRecord,
+  log: AuditLog,
+  options: OrchestrationRuntimeOptions
+): Promise<RunRecord> {
+  const executionId = run.executionId as string;
+
+  if (run.config.skipSpec) {
+    log.append("SPEC_SKIPPED", executionId, { goal: run.goal, reason: "RunConfig.skipSpec" });
+    patchRun(ctx, run.id, { status: "spec_confirmed" });
+    return requireRun(ctx, run.id);
+  }
+
+  const verdict = evaluateSpecTrigger({
+    goal: run.goal,
+    ...(options.interactive !== undefined ? { interactive: options.interactive } : {}),
+  });
+  if (!verdict.engage) {
+    log.append("SPEC_SKIPPED", executionId, { goal: run.goal, reason: verdict.reason });
+    patchRun(ctx, run.id, { status: "spec_confirmed" });
+    return requireRun(ctx, run.id);
+  }
+
+  const maxRounds = run.config.specMaxRounds ?? DEFAULT_MAX_ROUNDS;
+  const state = newSpecState(executionId, run.goal, maxRounds);
+  saveSpecState(ctx, state);
+  log.append("SPEC_STARTED", executionId, {
+    goal: run.goal,
+    trigger_score: verdict.score,
+    trigger_reason: verdict.reason,
+    max_rounds: state.maxRounds,
+  });
+  patchRun(ctx, run.id, { status: "spec_refining", specId: executionId });
+  return requireRun(ctx, run.id);
+}
+
+// ─── Decompose + PolicyGate (spec_confirmed → running) ─────────────────────
+
+async function decomposeAndPolicy(
+  ctx: ProjectContext,
+  run: RunRecord,
+  log: AuditLog,
+  options: OrchestrationRuntimeOptions
+): Promise<RunRecord> {
+  const executionId = run.executionId as string;
+
+  let dag: DAGPlan;
+  try {
+    dag = await decomposeTask(run.goal, options.decompose ?? {});
+  } catch (err) {
+    log.append("ABORTED", executionId, { reason: `decompose failed: ${err instanceof Error ? err.message : String(err)}` });
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
+
+  const graph = planGraphFromDAG(dag, {
+    project: ctx.name,
+    ...(run.specId !== undefined ? { specId: run.specId } : {}),
+  });
+  saveGraph(ctx, graph);
+  log.append("PLAN_CREATED", executionId, {
+    goal: run.goal,
+    risk_level: graph.riskLevel,
+    node_count: graph.nodes.length,
+    nodes: graph.nodes.map(n => n.id),
+    approved_by: "auto",
+  });
+
+  const decision = evaluatePolicy(dag, undefined, options.policyConfigPath);
+  decision.executionId = executionId;
+  saveDecision(decisionPath(ctx.decisionsDir, executionId), decision);
+  log.append("POLICY_DECISION", executionId, {
+    risk_level: decision.riskLevel,
+    auto_execute: decision.autoExecute,
+    max_concurrency: decision.maxConcurrency,
+    require_execution_approval: decision.requireExecutionApproval,
+    rationale: decision.rationale,
+    nodes: decision.nodes,
+  });
+
+  patchRun(ctx, run.id, { graphId: graph.id, status: "running", startedAt: new Date().toISOString() });
+  return requireRun(ctx, run.id);
+}
+
+// ─── Wave-scheduled execution (running → completed|failed|cancelled) ──────
+
+async function runWaves(
+  ctx: ProjectContext,
+  run: RunRecord,
+  log: AuditLog,
+  options: OrchestrationRuntimeOptions
+): Promise<void> {
+  const executionId = run.executionId as string;
+  const graph = run.graphId !== undefined ? getGraph(ctx, run.graphId) : null;
+  if (graph === null) {
+    log.append("ABORTED", executionId, { reason: "running with no resolvable PlanGraph" });
+    rebuildRun(ctx, run.id);
+    return;
+  }
+
+  const dag = dagFromPlanGraph(graph);
+  const decision = loadDecision(decisionPath(ctx.decisionsDir, executionId));
+  const schedNodes = dag.nodes.map(n => ({ id: n.id, depends_on: n.depends_on }));
+  const sched = new Scheduler(schedNodes, decision !== null ? { maxConcurrency: decision.maxConcurrency } : {});
+  const ledger = new CostLedger(ctx.costLedgerPath);
+  const startedAtMs = Date.now();
+
+  while (!sched.isComplete()) {
+    if (log.read(executionId).some(e => e.event === "ABORTED")) {
+      rebuildRun(ctx, run.id);
+      return;
+    }
+
+    const ready = sched.getReadyNodes();
+    if (ready.length === 0) break;
+
+    // Mark every ready node RUNNING in the (state-only) scheduler BEFORE the
+    // wave is awaited, so getReadyNodes() during the wave never re-offers a
+    // node that's already dispatched.
+    for (const id of ready) sched.markStarted(id);
+
+    const outcomes = await Promise.allSettled(
+      ready.map(id =>
+        executeNode({
+          plan: dag,
+          nodeId: id,
+          executionId,
+          auditLog: log,
+          outputsDir: ctx.outputsDir,
+          ledger,
+          enforcePolicy: true,
+          decisionsDir: ctx.decisionsDir,
+          approvalsDir: ctx.approvalsDir,
+          projectCtx: ctx,
+          ...(options.executor !== undefined ? { executor: options.executor } : {}),
+        })
+      )
+    );
+
+    let waveFailed = false;
+    for (let i = 0; i < ready.length; i++) {
+      const id = ready[i] as string;
+      const outcome = outcomes[i] as PromiseSettledResult<unknown>;
+      if (outcome.status === "fulfilled") {
+        sched.markCompleted(id);
+      } else {
+        sched.markFailed(id, outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason));
+        waveFailed = true;
+      }
+    }
+
+    if (waveFailed) {
+      rebuildRun(ctx, run.id);
+      return;
+    }
+  }
+
+  finalizeCost(executionId, log);
+  const status = sched.getStatus();
+  log.append("EXECUTION_COMPLETED", executionId, {
+    total_tokens: 0,
+    duration_seconds: (Date.now() - startedAtMs) / 1000,
+    nodes_completed: status.completed.length,
+    nodes_failed: status.failed.length,
+  });
+  rebuildRun(ctx, run.id);
+}
+
+// ─── Public API ─────────────────────────────────────────────────────────────
+
+/**
+ * Drives `runId` forward from its current status as far as it can go without
+ * a human: draft → (spec_refining, PAUSE) | spec_confirmed → running →
+ * completed|failed. Resuming an already-`running` run is safe — it re-derives
+ * scheduler state from the graph + audit log rather than assuming nothing
+ * has executed yet. No-op on a terminal run.
+ */
+export async function startRun(
+  ctx: ProjectContext,
+  runId: string,
+  options: OrchestrationRuntimeOptions = {}
+): Promise<void> {
+  let run = requireRun(ctx, runId);
+  if (isTerminal(run.status)) return;
+
+  const log = new AuditLog(ctx.auditLogPath);
+
+  if (run.executionId === undefined) {
+    patchRun(ctx, runId, { executionId: newExecutionId() });
+    run = requireRun(ctx, runId);
+  }
+
+  if (run.status === "draft") {
+    run = await engageSpecOrSkip(ctx, run, log, options);
+  }
+
+  // spec_refining is a live gate (§7.3) — only resolveGate() can move it
+  // forward; startRun() pauses here until that happens.
+  if (run.status === "spec_refining") return;
+
+  if (run.status === "spec_confirmed") {
+    run = await decomposeAndPolicy(ctx, run, log, options);
+  }
+
+  if (run.status !== "running") return;
+
+  await runWaves(ctx, run, log, options);
+}
+
+/**
+ * Requests cancellation. Appends ABORTED (the authoritative signal — §5.3: a
+ * RunRecord may never record anything not also reflected by an audit event)
+ * and then optimistically patches `status: "cancelled"` so the cache reflects
+ * it immediately; an in-flight `startRun` wave loop independently observes
+ * the same ABORTED event between waves and stops dispatching further ones.
+ */
+export async function cancelRun(ctx: ProjectContext, runId: string): Promise<void> {
+  const run = requireRun(ctx, runId);
+  if (isTerminal(run.status)) return;
+
+  const log = new AuditLog(ctx.auditLogPath);
+  let executionId = run.executionId;
+  if (executionId === undefined) {
+    executionId = newExecutionId();
+    patchRun(ctx, runId, { executionId });
+  }
+  log.append("ABORTED", executionId, { reason: "human cancel" });
+  patchRun(ctx, runId, { status: "cancelled" });
+}
+
+/**
+ * Simplified per-node state reducer over the audit log (deliberately not
+ * `dashboard-state.ts`'s larger machinery — this just needs pending/running/
+ * completed/failed for the New Run UI, not replay/quality/checkpoint data).
+ */
+export function getRunState(ctx: ProjectContext, runId: string): RunState {
+  const cached = requireRun(ctx, runId);
+  const run = rebuildRun(ctx, runId) ?? cached;
+  const graph = run.graphId !== undefined ? getGraph(ctx, run.graphId) : null;
+
+  const nodes: Record<string, NodeExecutionState> = {};
+  if (graph !== null) {
+    for (const n of graph.nodes) nodes[n.id] = blankNodeExecutionState();
+    if (run.executionId !== undefined) {
+      const log = new AuditLog(ctx.auditLogPath);
+      const events: AuditEvent[] = log.read(run.executionId);
+      for (const e of events) {
+        const nodeId = typeof e["node_id"] === "string" ? e["node_id"] : undefined;
+        if (nodeId === undefined || !(nodeId in nodes)) continue;
+        if (e.event === "NODE_STARTED") {
+          nodes[nodeId] = { ...blankNodeExecutionState(), status: "running", startedAt: e.ts };
+        } else if (e.event === "NODE_COMPLETED") {
+          nodes[nodeId] = {
+            ...(nodes[nodeId] as NodeExecutionState),
+            status: "completed",
+            completedAt: e.ts,
+            tokensUsed: typeof e["tokens_used"] === "number" ? e["tokens_used"] : 0,
+            costUsd: typeof e["cost_usd"] === "number" ? e["cost_usd"] : null,
+            modelId: typeof e["model"] === "string" ? e["model"] : null,
+          };
+        } else if (e.event === "NODE_FAILED") {
+          nodes[nodeId] = {
+            ...(nodes[nodeId] as NodeExecutionState),
+            status: "failed",
+            completedAt: e.ts,
+            error: typeof e["error"] === "string" ? e["error"] : null,
+          };
+        }
+      }
+    }
+  }
+
+  return { run, graph, nodes, pendingGates: [] };
+}
+
+/**
+ * Resolves a paused gate. v0.4.1 drives exactly one gate kind: `gateId:
+ * "spec"`, the live spec_refining dialogue (§7.3). `decision: "abort"` always
+ * cancels the run outright, regardless of which gate is open. Resolving the
+ * spec gate only advances spec state / RunStatus — it does NOT itself call
+ * `startRun()` to continue into decompose; the caller (CLI / dashboard) drives
+ * that the same way it resumes any other run.
+ */
+export async function resolveGate(
+  ctx: ProjectContext,
+  resolution: GateResolution,
+  options: OrchestrationRuntimeOptions = {}
+): Promise<void> {
+  if (resolution.decision === "abort") {
+    await cancelRun(ctx, resolution.runId);
+    return;
+  }
+  if (resolution.gateId !== "spec") {
+    throw new Error(`unsupported gate id: ${resolution.gateId}`);
+  }
+
+  const run = requireRun(ctx, resolution.runId);
+  if (run.status !== "spec_refining") {
+    throw new Error(`run ${run.id} has no live spec gate (status: ${run.status})`);
+  }
+  if (run.specId === undefined) {
+    throw new Error(`run ${run.id} is spec_refining but has no specId`);
+  }
+
+  const state = loadSpecState(ctx, run.specId);
+  if (state === null) {
+    throw new Error(`no spec state found for ${run.specId}`);
+  }
+
+  const log = new AuditLog(ctx.auditLogPath);
+  const data = specGateData(resolution.data);
+
+  if (data.confirm === true) {
+    if (!state.spec) throw new Error(`spec for ${run.specId} has no refined content to confirm yet`);
+    const confirmed = confirmSpec(state);
+    saveSpecState(ctx, state);
+    log.append("SPEC_CONFIRMED", run.specId, {
+      spec: confirmed as unknown as Record<string, unknown>,
+      rounds: confirmed.refinementRounds,
+      spec_hash: confirmed.specHash as string,
+    });
+    patchRun(ctx, run.id, { status: "spec_confirmed" });
+    return;
+  }
+
+  for (const answer of data.answers ?? []) {
+    appendTranscript(ctx, state, { role: "user", content: answer });
+  }
+
+  const result = await refineSpec(
+    run.goal,
+    state.transcript,
+    state,
+    options.specRunner !== undefined ? { runner: options.specRunner } : {}
+  );
+
+  if (result.phase === "converged" && result.updatedSpec !== undefined) {
+    state.spec = result.updatedSpec;
+    const verdict = advanceSpec(state);
+    state.phase = verdict.phase;
+    saveSpecState(ctx, state);
+    appendTranscript(ctx, state, {
+      role: "spec_agent",
+      content: JSON.stringify({ phase: "converged", spec: result.updatedSpec }),
+    });
+    log.append("SPEC_REFINED", run.specId, {
+      round: result.updatedSpec.refinementRounds,
+      spec_summary: result.updatedSpec.refinedGoal,
+      open_questions: result.updatedSpec.openQuestions.length,
+    });
+  } else {
+    appendTranscript(ctx, state, {
+      role: "spec_agent",
+      content: JSON.stringify({ phase: "asking", questions: result.questions }),
+    });
+    saveSpecState(ctx, state);
+    log.append("SPEC_QUESTION", run.specId, {
+      round: (state.spec?.refinementRounds ?? 0) + 1,
+      questions: result.questions,
+    });
+  }
+}
+
+/**
+ * Binds the plain `startRun`/`cancelRun`/`getRunState`/`resolveGate`
+ * functions above to one `ctx` + `options`, producing the constructed
+ * `OrchestrationRuntime` object the design doc (§8.1) describes — what `aegis
+ * run <run_id>` builds and awaits `startRun` on in-process.
+ */
+export function createOrchestrationRuntime(
+  ctx: ProjectContext,
+  options: OrchestrationRuntimeOptions = {}
+): OrchestrationRuntime {
+  return {
+    startRun: (runId: string) => startRun(ctx, runId, options),
+    cancelRun: (runId: string) => cancelRun(ctx, runId),
+    getRunState: (runId: string) => getRunState(ctx, runId),
+    resolveGate: (resolution: GateResolution) => resolveGate(ctx, resolution, options),
+  };
+}
+

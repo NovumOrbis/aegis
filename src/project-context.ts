@@ -33,6 +33,10 @@ export interface ProjectContext {
   workspacesDir: string;
   policyPath: string;
   keyfilePath: string;
+  /** Per-run materialized RunRecord JSON (run-store, orchestration runtime). */
+  runsDir: string;
+  /** Per-graph PlanGraph JSON (run-store, orchestration runtime). */
+  graphsDir: string;
 }
 
 export interface AegisGlobalConfig {
@@ -117,6 +121,8 @@ export function contextForProject(name: string, aegisRoot: string = getAegisRoot
     workspacesDir: join(root, "workspaces"),
     policyPath: join(root, "policy.json"),
     keyfilePath: join(root, "keyfile"),
+    runsDir: join(root, "runs"),
+    graphsDir: join(root, "graphs"),
   };
 }
 
@@ -136,6 +142,8 @@ function legacyContext(aegisRoot: string): ProjectContext {
     workspacesDir: join(aegisRoot, "workspaces"),
     policyPath: join(aegisRoot, "policy.json"),
     keyfilePath: join(aegisRoot, "keyfile"),
+    runsDir: join(aegisRoot, "runs"),
+    graphsDir: join(aegisRoot, "graphs"),
   };
 }
 
@@ -207,7 +215,15 @@ export function saveProjectConfig(ctx: ProjectContext, config: ProjectConfig): v
 
 /** Creates `root`, `checkpointsDir`, `outputsDir`, `approvalsDir`, and `decisionsDir` (idempotent). */
 export function ensureProjectDirs(ctx: ProjectContext): void {
-  for (const dir of [ctx.root, ctx.checkpointsDir, ctx.outputsDir, ctx.approvalsDir, ctx.decisionsDir]) {
+  for (const dir of [
+    ctx.root,
+    ctx.checkpointsDir,
+    ctx.outputsDir,
+    ctx.approvalsDir,
+    ctx.decisionsDir,
+    ctx.runsDir,
+    ctx.graphsDir,
+  ]) {
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 }

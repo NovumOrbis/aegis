@@ -35,7 +35,7 @@ import http from "http";
 import fs from "fs";
 import { fileURLToPath } from "url";
 import path from "path";
-import { exec } from "child_process";
+import { exec, spawn } from "child_process";
 
 // ─── ESM __dirname equivalent ────────────────────────────────────────────────
 const __filename = fileURLToPath(import.meta.url);
@@ -142,7 +142,20 @@ if (!canvasMode && !executionId) {
 // ─── Engine loader ────────────────────────────────────────────────────────────
 async function loadEngine() {
   try {
-    const [dashState, auditLogMod, qualityMod, decomposerMod, canvasMod, policyMod, patternMod] = await Promise.all([
+    const [
+      dashState,
+      auditLogMod,
+      qualityMod,
+      decomposerMod,
+      canvasMod,
+      policyMod,
+      patternMod,
+      orchestrationMod,
+      runStoreMod,
+      planGraphMod,
+      projectContextMod,
+      specStateMod,
+    ] = await Promise.all([
       import("../dist/dashboard-state.js"),
       import("../dist/audit-log.js"),
       import("../dist/quality-scorer.js"),
@@ -150,8 +163,26 @@ async function loadEngine() {
       import("../dist/canvas-state.js"),
       import("../dist/policy-gate.js"),
       import("../dist/pattern-store.js"),
+      import("../dist/orchestration-runtime.js"),
+      import("../dist/run-store.js"),
+      import("../dist/plan-graph.js"),
+      import("../dist/project-context.js"),
+      import("../dist/spec-state.js"),
     ]);
-    return { ...dashState, ...auditLogMod, ...qualityMod, ...decomposerMod, ...canvasMod, ...policyMod, ...patternMod };
+    return {
+      ...dashState,
+      ...auditLogMod,
+      ...qualityMod,
+      ...decomposerMod,
+      ...canvasMod,
+      ...policyMod,
+      ...patternMod,
+      ...orchestrationMod,
+      ...runStoreMod,
+      ...planGraphMod,
+      ...projectContextMod,
+      ...specStateMod,
+    };
   } catch (err) {
     process.stderr.write(
       `aegis-dashboard: engine not built — run \`npm run build\` first.\n${err?.message ?? err}\n`
@@ -396,6 +427,406 @@ function serveHtml(res) {
   }
 }
 
+// ─── Run API (Phase 4, v0.4.1) ───────────────────────────────────────────────
+// Shared by both detail and canvas mode (`createRunApi(engine)` is called once
+// per mode, from each mode's own closure). Unlike the checkpoint/plan APIs
+// above, the run-lifecycle API has no per-mode state dependency — every
+// handler resolves its own ProjectContext per request — so one implementation
+// serves both route-dispatch chains instead of duplicating it per mode.
+//
+// Node-execution itself stays out-of-process (§8.1): `POST /api/run` and a
+// converged `POST /api/run/:id/spec-confirm` each spawn exactly one
+// `node bin/aegis.js run <run_id> --project <project>` child via `spawn`,
+// never importing `startRun` directly. The lightweight gate functions
+// (`cancelRun`, `getRunState`, `resolveGate`) are bounded, single-audit-write
+// operations and are called in-process, mirroring how the v4.3 CLI already
+// drives them synchronously.
+const BIN_PATH = path.join(__dirname, "aegis.js");
+
+function createRunApi(engine) {
+  const {
+    createRun,
+    getRun,
+    listRuns,
+    patchRun,
+    resolveProject,
+    cancelRun,
+    getRunState,
+    resolveGate,
+    loadSpecState,
+    AuditLog,
+  } = engine;
+
+  /** @type {Map<string, import('child_process').ChildProcess>} runId → spawned `aegis run` child. */
+  const spawnedProcesses = new Map();
+
+  function ctxForProject(projectName) {
+    return projectName ? resolveProject({ project: projectName }) : resolveProject({});
+  }
+
+  function ctxForRequest(parsedUrl) {
+    return ctxForProject(parsedUrl.searchParams.get("project") ?? undefined);
+  }
+
+  function spawnRunner(ctx, runId) {
+    const child = spawn(process.execPath, [BIN_PATH, "run", runId, "--project", ctx.name], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.on("data", (chunk) => process.stderr.write(`[run ${runId}] ${chunk}`));
+    child.stderr.on("data", (chunk) => process.stderr.write(`[run ${runId}] ${chunk}`));
+    spawnedProcesses.set(runId, child);
+    child.on("exit", () => spawnedProcesses.delete(runId));
+    patchRun(ctx, runId, { processInfo: { pid: child.pid, executorType: "spawned" } });
+    return child;
+  }
+
+  function parseRunConfig(parsed) {
+    const cfg = parsed.config && typeof parsed.config === "object" ? parsed.config : {};
+    const config = {
+      autonomy: parsed.autonomy ?? cfg.autonomy ?? "guarded",
+      strategy: parsed.strategy ?? cfg.strategy ?? "intelligent",
+    };
+    const skipSpec = parsed.skipSpec ?? cfg.skipSpec;
+    if (skipSpec !== undefined) config.skipSpec = !!skipSpec;
+    const providerStrategy = parsed.providerStrategy ?? cfg.providerStrategy;
+    if (providerStrategy !== undefined) config.providerStrategy = providerStrategy;
+    const specMaxRounds = parsed.specMaxRounds ?? cfg.specMaxRounds;
+    if (specMaxRounds !== undefined) config.specMaxRounds = Number(specMaxRounds);
+    return config;
+  }
+
+  function specSnapshot(ctx, run) {
+    const state = run.specId ? loadSpecState(ctx, run.specId) : null;
+    const phase = state?.phase ?? "asking";
+    let questions = state?.spec?.openQuestions ?? [];
+    let round = state?.spec?.refinementRounds ?? 0;
+    if (phase === "asking" && run.specId) {
+      const log = new AuditLog(ctx.auditLogPath);
+      const events = log.read(run.specId);
+      const lastQuestion = [...events].reverse().find((e) => e.event === "SPEC_QUESTION");
+      if (lastQuestion) {
+        questions = lastQuestion.questions ?? [];
+        round = lastQuestion.round ?? round;
+      }
+    }
+    return {
+      phase,
+      round,
+      questions,
+      openQuestions: questions.length,
+    };
+  }
+
+  function handleCreateRun(req, res) {
+    if (denyIfCrossOrigin(req, res)) return;
+    readBodyCapped(req, res, (body) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(body || "{}");
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_json" }));
+        return;
+      }
+      if (typeof parsed.goal !== "string" || !parsed.goal.trim()) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "missing_goal" }));
+        return;
+      }
+
+      const ctx = ctxForProject(typeof parsed.project === "string" ? parsed.project : undefined);
+      const config = parseRunConfig(parsed);
+      const run = createRun(ctx, null, config, parsed.goal);
+      spawnRunner(ctx, run.id);
+
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        run_id: run.id,
+        status: run.status,
+        project: ctx.name,
+        stream: `/api/run/${run.id}/stream`,
+      }));
+    });
+  }
+
+  function handleListRuns(req, res, parsedUrl) {
+    const ctx = ctxForRequest(parsedUrl);
+    const runs = listRuns(ctx).map((r) => ({
+      id: r.id,
+      status: r.status,
+      goal: r.goal,
+      createdAt: r.createdAt,
+      cost: r.cost ?? null,
+    }));
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ runs }));
+  }
+
+  function handleGetRun(req, res, runId, parsedUrl) {
+    const ctx = ctxForRequest(parsedUrl);
+    const run = getRun(ctx, runId);
+    if (!run) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "run_not_found", run_id: runId }));
+      return;
+    }
+    const runState = getRunState(ctx, runId);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      run: runState.run,
+      graph: runState.graph,
+      nodes: runState.nodes,
+      pendingGates: runState.pendingGates,
+    }));
+  }
+
+  function handleCancelRun(req, res, runId, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    readBodyCapped(req, res, async () => {
+      const ctx = ctxForRequest(parsedUrl);
+      const run = getRun(ctx, runId);
+      if (!run) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "run_not_found", run_id: runId }));
+        return;
+      }
+      try {
+        await cancelRun(ctx, runId);
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "cancel_failed", message: err?.message ?? String(err) }));
+        return;
+      }
+      const proc = spawnedProcesses.get(runId);
+      if (proc) {
+        try { proc.kill("SIGTERM"); } catch { /* already exited */ }
+        spawnedProcesses.delete(runId);
+      }
+      const updated = getRun(ctx, runId);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ run_id: runId, status: updated?.status ?? "cancelled" }));
+    });
+  }
+
+  function handleSpecReply(req, res, runId, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    readBodyCapped(req, res, async (body) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(body || "{}");
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_json" }));
+        return;
+      }
+      const ctx = ctxForRequest(parsedUrl);
+      const run = getRun(ctx, runId);
+      if (!run) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "run_not_found", run_id: runId }));
+        return;
+      }
+      if (run.status !== "spec_refining") {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not_spec_refining", status: run.status }));
+        return;
+      }
+
+      const answers = Array.isArray(parsed.answers) ? parsed.answers.filter((a) => typeof a === "string") : [];
+      try {
+        await resolveGate(ctx, { gateId: "spec", runId, decision: "proceed", data: { answers } });
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "spec_reply_failed", message: err?.message ?? String(err) }));
+        return;
+      }
+
+      const updated = getRun(ctx, runId);
+      const snapshot = specSnapshot(ctx, updated);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        run_id: runId,
+        status: updated.status,
+        phase: snapshot.phase,
+        round: snapshot.round,
+        openQuestions: snapshot.openQuestions,
+        questions: snapshot.questions,
+      }));
+    });
+  }
+
+  function handleSpecConfirm(req, res, runId, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    readBodyCapped(req, res, async () => {
+      const ctx = ctxForRequest(parsedUrl);
+      const run = getRun(ctx, runId);
+      if (!run) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "run_not_found", run_id: runId }));
+        return;
+      }
+      if (run.status !== "spec_refining") {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not_spec_refining", status: run.status }));
+        return;
+      }
+      const specState = run.specId ? loadSpecState(ctx, run.specId) : null;
+      // Never auto-confirm on convergence (S5) — this endpoint is the only path
+      // that may call resolveGate with `confirm:true`, and only once converged.
+      if (!specState || specState.phase !== "refining") {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "spec_not_converged", phase: specState?.phase ?? "asking" }));
+        return;
+      }
+
+      try {
+        await resolveGate(ctx, { gateId: "spec", runId, decision: "proceed", data: { confirm: true } });
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "spec_confirm_failed", message: err?.message ?? String(err) }));
+        return;
+      }
+
+      // resolveGate only advances status → spec_confirmed; it never itself
+      // continues into decompose, so a fresh child picks the run back up.
+      spawnRunner(ctx, runId);
+
+      const updated = getRun(ctx, runId);
+      const confirmedSpec = updated.specId ? loadSpecState(ctx, updated.specId) : null;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        run_id: runId,
+        status: updated.status,
+        specHash: confirmedSpec?.specHash ?? null,
+      }));
+    });
+  }
+
+  function handleRunStream(req, res, runId, parsedUrl) {
+    const ctx = ctxForRequest(parsedUrl);
+    const run = getRun(ctx, runId);
+    if (!run) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "run_not_found", run_id: runId }));
+      return;
+    }
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders?.();
+
+    let lastStatus = null;
+    let lastSpecKey = null;
+    let lastNodesJson = null;
+    let stopped = false;
+
+    function poll() {
+      if (stopped) return;
+      let state;
+      try {
+        state = getRunState(ctx, runId);
+      } catch {
+        return;
+      }
+
+      if (state.run.status !== lastStatus) {
+        lastStatus = state.run.status;
+        res.write(formatSseMessage({ type: "run_status", runId, status: lastStatus }, undefined));
+      }
+
+      if (lastStatus === "spec_refining") {
+        const snapshot = specSnapshot(ctx, state.run);
+        const specKey = JSON.stringify(snapshot);
+        if (specKey !== lastSpecKey) {
+          lastSpecKey = specKey;
+          res.write(formatSseMessage({ type: "spec", runId, ...snapshot }, undefined));
+        }
+      }
+
+      const nodesJson = JSON.stringify(state.nodes);
+      if (nodesJson !== lastNodesJson) {
+        lastNodesJson = nodesJson;
+        for (const [nodeId, node] of Object.entries(state.nodes)) {
+          res.write(formatSseMessage({ type: "patch", nodeId, node, cost: state.run.cost ?? null }, undefined));
+        }
+      }
+
+      if (lastStatus === "completed" || lastStatus === "failed" || lastStatus === "cancelled") {
+        res.write(formatSseMessage({ type: "shutdown", reason: lastStatus }, undefined));
+        stopped = true;
+        if (interval !== undefined) clearInterval(interval);
+        try { res.end(); } catch { /* already closed */ }
+      }
+    }
+
+    let interval;
+    poll();
+    if (!stopped) {
+      interval = setInterval(poll, 200);
+    }
+    req.on("close", () => {
+      stopped = true;
+      if (interval !== undefined) clearInterval(interval);
+    });
+  }
+
+  return {
+    handleCreateRun,
+    handleListRuns,
+    handleGetRun,
+    handleCancelRun,
+    handleSpecReply,
+    handleSpecConfirm,
+    handleRunStream,
+  };
+}
+
+/**
+ * Dispatches every `/api/run...` route to the shared `runApi` handlers.
+ * Returns true if the request was handled (caller must stop), else false so
+ * the caller's own route chain continues to its 404 fallthrough.
+ */
+function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
+  if (pathname === "/api/run" && method === "POST") {
+    runApi.handleCreateRun(req, res);
+    return true;
+  }
+  if (pathname === "/api/runs" && method === "GET") {
+    runApi.handleListRuns(req, res, parsedUrl);
+    return true;
+  }
+  const runIdMatch = pathname.match(/^\/api\/run\/([^/]+)(?:\/(cancel|spec-reply|spec-confirm|stream))?$/);
+  if (runIdMatch) {
+    const runId = decodeURIComponent(runIdMatch[1]);
+    const sub = runIdMatch[2];
+    if (!sub && method === "GET") {
+      runApi.handleGetRun(req, res, runId, parsedUrl);
+      return true;
+    }
+    if (sub === "cancel" && method === "POST") {
+      runApi.handleCancelRun(req, res, runId, parsedUrl);
+      return true;
+    }
+    if (sub === "spec-reply" && method === "POST") {
+      runApi.handleSpecReply(req, res, runId, parsedUrl);
+      return true;
+    }
+    if (sub === "spec-confirm" && method === "POST") {
+      runApi.handleSpecConfirm(req, res, runId, parsedUrl);
+      return true;
+    }
+    if (sub === "stream" && method === "GET") {
+      runApi.handleRunStream(req, res, runId, parsedUrl);
+      return true;
+    }
+  }
+  return false;
+}
+
 // ─── DETAIL mode (v3.1, unchanged behaviour) ─────────────────────────────────
 async function runDetailMode(engine) {
   const {
@@ -411,6 +842,7 @@ async function runDetailMode(engine) {
   } = engine;
   const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
   const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
+  const runApi = createRunApi(engine);
 
   // ── State ──
   /** @type {import('../dist/dashboard-state.js').DashboardState} */
@@ -981,6 +1413,9 @@ async function runDetailMode(engine) {
       return;
     }
 
+    // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
+    if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
+
     // ── GET /healthz → health check ──
     if (method === "GET" && pathname === "/healthz") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -1167,7 +1602,20 @@ async function runDetailMode(engine) {
 
 // ─── CANVAS mode (v4.1) ───────────────────────────────────────────────────────
 async function runCanvasMode(engine) {
-  const { buildDashboardState, toSseMessages, buildCanvasState, AuditLog } = engine;
+  const {
+    buildDashboardState,
+    toSseMessages,
+    buildCanvasState,
+    AuditLog,
+    loadPlanFromYaml,
+    validateDAG,
+    savePlanToYaml,
+    evaluatePolicy,
+    PatternStore,
+  } = engine;
+  const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
+  const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
+  const runApi = createRunApi(engine);
 
   /** @type {Map<string, object[]>} execution_id → that execution's events, in arrival order. */
   const executionsMap = new Map();
@@ -1488,6 +1936,133 @@ async function runCanvasMode(engine) {
       return;
     }
 
+    // ── GET /api/plan → returns { plan, version } or 404 ──
+    if (method === "GET" && pathname === "/api/plan") {
+      if (!fs.existsSync(PLAN_PATH)) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "plan_not_found" }));
+        return;
+      }
+      try {
+        const plan = loadPlanFromYaml(PLAN_PATH);
+        const stat = fs.statSync(PLAN_PATH);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ plan, version: stat.mtimeMs }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "plan_parse_failed", message: err?.message ?? String(err) }));
+      }
+      return;
+    }
+
+    // ── POST /api/plan/validate → returns { valid, errors } ──
+    if (method === "POST" && pathname === "/api/plan/validate") {
+      if (denyIfCrossOrigin(req, res)) return;
+      readBodyCapped(req, res, (body) => {
+        let parsed;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_json" }));
+          return;
+        }
+
+        const { plan } = parsed;
+        if (!plan || typeof plan !== "object") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "missing_plan" }));
+          return;
+        }
+
+        const result = validateDAG(plan);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ valid: result.valid, errors: result.errors || [] }));
+      });
+      return;
+    }
+
+    // ── POST /api/plan → save plan and return policyDecision ──
+    if (method === "POST" && pathname === "/api/plan") {
+      if (denyIfCrossOrigin(req, res)) return;
+      readBodyCapped(req, res, (body) => {
+        let parsed;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_json" }));
+          return;
+        }
+
+        const { plan, version } = parsed;
+        if (!plan || typeof plan !== "object") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "missing_plan" }));
+          return;
+        }
+
+        // Validate the plan
+        const validation = validateDAG(plan);
+        if (!validation.valid) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_plan", details: validation.errors || [] }));
+          return;
+        }
+
+        // Check version mismatch (optimistic locking)
+        if (fs.existsSync(PLAN_PATH)) {
+          const stat = fs.statSync(PLAN_PATH);
+          if (stat.mtimeMs !== version) {
+            res.writeHead(409, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "plan changed" }));
+            return;
+          }
+        }
+
+        // Check if any tracked execution is still running — PLAN_PATH is
+        // shared across every execution on this canvas, so any one of them
+        // mid-flight locks edits. detailState's phase can't be used here: it
+        // only reaches "executing" once an approval record says "go", which
+        // canvas mode never loads per-execution, so it would never trip.
+        // buildCanvas()'s per-execution status is derived purely from node
+        // started/completed/failed events instead, so it catches in-flight
+        // runs even before any approval is recorded.
+        for (const summary of buildCanvas().executions) {
+          if (summary.status === "running") {
+            res.writeHead(409, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "execution in progress" }));
+            return;
+          }
+        }
+
+        // Save the plan
+        try {
+          fs.mkdirSync(path.dirname(PLAN_PATH), { recursive: true });
+          savePlanToYaml(plan, PLAN_PATH);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "save_failed", message: err?.message ?? String(err) }));
+          return;
+        }
+
+        // Evaluate policy for the saved plan
+        let policyDecision;
+        try {
+          const patternStore = new PatternStore(PATTERN_STORE_PATH);
+          policyDecision = evaluatePolicy(plan, patternStore, POLICY_CONFIG_PATH);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "policy_evaluation_failed", message: err?.message ?? String(err) }));
+          return;
+        }
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ success: true, policyDecision }));
+      });
+      return;
+    }
+
     // ── v4.6: GET /api/execution/:id/checkpoints, POST /api/execution/:id/resume ──
     const execApiMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(checkpoints|resume)$/);
     if (execApiMatch) {
@@ -1556,6 +2131,9 @@ async function runCanvasMode(engine) {
       }
       return;
     }
+
+    // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
+    if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
 
     // ── GET /healthz → health check ──
     if (method === "GET" && pathname === "/healthz") {

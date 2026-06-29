@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
-import { evaluatePolicy, POLICY_DEFAULTS, riskCap } from "./policy-gate.js";
+import { evaluatePolicy, loadPolicyConfig, POLICY_DEFAULTS, riskCap } from "./policy-gate.js";
 import { PatternStore } from "./pattern-store.js";
 import type { DAGPlan } from "./decomposer.js";
 
@@ -321,6 +321,66 @@ describe("evaluatePolicy — providers config validation", () => {
     writeFileSync(policyPath, JSON.stringify({ providerStrategy: "fastest" }), "utf8");
     const decision = evaluatePolicy(plan(), undefined, policyPath);
     expect(decision.nodes["n1"]!.harness).toBeUndefined();
+  });
+});
+
+// ─── M-1: baseUrl/apiKeyEnv SSRF + credential-redirect hardening ─────────────
+
+describe("evaluatePolicy — providers config SSRF/exfiltration hardening (fix M-1)", () => {
+  it("accepts a normal https baseUrl override", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ providers: { openai: { baseUrl: "https://my-proxy.example.com" } } }), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config.providers?.openai?.baseUrl).toBe("https://my-proxy.example.com");
+  });
+
+  it("accepts http:// only for localhost/loopback (e.g. a local ollama-style gateway)", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ providers: { custom: { baseUrl: "http://localhost:8080" } } }), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config.providers?.custom?.baseUrl).toBe("http://localhost:8080");
+  });
+
+  it("drops a baseUrl override pointing at a private IP (SSRF) even under https", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ providers: { openai: { baseUrl: "https://10.0.0.5" } } }), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config.providers?.openai?.baseUrl).toBeUndefined();
+  });
+
+  it("drops a plain http:// baseUrl override to a non-loopback host", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ providers: { openai: { baseUrl: "http://attacker.example.com" } } }), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config.providers?.openai?.baseUrl).toBeUndefined();
+  });
+
+  it("drops an unparseable baseUrl override", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ providers: { openai: { baseUrl: "not a url" } } }), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config.providers?.openai?.baseUrl).toBeUndefined();
+  });
+
+  it("rejects an apiKeyEnv override that redirects a known provider's fixed auth env var", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ providers: { openai: { apiKeyEnv: "DEEPSEEK_API_KEY" } } }), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config.providers?.openai?.apiKeyEnv).toBeUndefined();
+  });
+
+  it("accepts an apiKeyEnv override that merely restates a known provider's own auth env var", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ providers: { openai: { apiKeyEnv: "OPENAI_API_KEY" } } }), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config.providers?.openai?.apiKeyEnv).toBe("OPENAI_API_KEY");
+  });
+
+  it("accepts a free-choice apiKeyEnv for the custom provider (no fixed registry auth env var)", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ providers: { custom: { apiKeyEnv: "MY_GATEWAY_KEY" } } }), "utf8");
+    const config = loadPolicyConfig(policyPath);
+    expect(config.providers?.custom?.apiKeyEnv).toBe("MY_GATEWAY_KEY");
   });
 });
 

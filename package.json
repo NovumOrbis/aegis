@@ -1,9 +1,14 @@
 {
   "name": "aegis",
-  "version": "1.0.0",
-  "description": "Multi-agent quality assurance and orchestration layer for Claude Code and Paseo",
+  "version": "0.4.0",
+  "description": "Spec-driven multi-agent orchestration for Claude Code",
   "private": true,
   "type": "module",
+  "keywords": ["orchestration","multi-agent","spec-refinement","claude","autonomous","cost-aware","llm"],
+  "repository": { "type": "git", "url": "https://github.com/NovumOrbis/aegis" },
+  "homepage": "https://github.com/NovumOrbis/aegis",
+  "bugs": { "url": "https://github.com/NovumOrbis/aegis/issues" },
+  "license": "MIT",
   "bin": {
     "aegis": "bin/aegis.js"
   },

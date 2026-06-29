@@ -109,6 +109,53 @@ describe("redactSensitive", () => {
     expect(redactSensitive("call 555-123-4567")).not.toContain("555-123-4567");
   });
 
+  // Fix M-2: secret formats beyond the original narrow "sk-"/Bearer/password set.
+  it("redacts an Anthropic sk-ant- key", () => {
+    expect(redactSensitive("key is sk-ant-api03-abcDEF123456")).not.toContain("sk-ant-api03-abcDEF123456");
+  });
+
+  it("redacts an AWS access key id", () => {
+    expect(redactSensitive("AKIAIOSFODNN7EXAMPLE")).not.toContain("AKIAIOSFODNN7EXAMPLE");
+  });
+
+  it("redacts a GitHub personal access token (ghp_ prefix)", () => {
+    expect(redactSensitive("token: ghp_1234567890abcdef1234567890abcdef1234")).not.toContain(
+      "ghp_1234567890abcdef1234567890abcdef1234"
+    );
+  });
+
+  it("redacts a GitHub fine-grained PAT (github_pat_ prefix)", () => {
+    expect(redactSensitive("github_pat_11ABCDEFG0abcdefghijklmnop1234567890")).not.toContain(
+      "github_pat_11ABCDEFG0abcdefghijklmnop1234567890"
+    );
+  });
+
+  it("redacts a Google API key", () => {
+    expect(redactSensitive("AIzaSyD-1234567890abcdefghijklmnopqrstuv")).not.toContain(
+      "AIzaSyD-1234567890abcdefghijklmnopqrstuv"
+    );
+  });
+
+  it("redacts a Slack token", () => {
+    expect(redactSensitive("xoxb-123456789012-1234567890123-abcdefghijklmnopqrstuvwx")).not.toContain(
+      "xoxb-123456789012-1234567890123-abcdefghijklmnopqrstuvwx"
+    );
+  });
+
+  it("redacts a PEM private key block", () => {
+    const pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAK...\n-----END RSA PRIVATE KEY-----";
+    expect(redactSensitive(pem)).not.toContain("MIIBOgIBAAJBAK");
+  });
+
+  it("redacts a JWT", () => {
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    expect(redactSensitive(jwt)).not.toContain(jwt);
+  });
+
+  it("redacts a generic api_key= assignment", () => {
+    expect(redactSensitive("api_key=abcdef1234567890")).not.toContain("abcdef1234567890");
+  });
+
   it("leaves ordinary text untouched", () => {
     expect(redactSensitive("we use the factory pattern for Express apps")).toBe(
       "we use the factory pattern for Express apps"
@@ -315,7 +362,7 @@ describe("mergeProjectMemory", () => {
 
   it("appends decisions without dedup", () => {
     const existing = blankProjectMemory("widget");
-    const decision = { id: "d1", description: "JWT over sessions", rationale: "stateless", madeAt: "2026-01-01T00:00:00.000Z", executionId: "exec1" };
+    const decision = { id: "d1", description: "JWT over sessions", rationale: "stateless", madeAt: "2026-01-01T00:00:00.000Z", executionId: "exec1", confidence: 0.5 };
     const merged = mergeProjectMemory(existing, { pastDecisions: [decision] });
     expect(merged.pastDecisions).toHaveLength(1);
     const merged2 = mergeProjectMemory(merged, { pastDecisions: [decision] });
@@ -377,5 +424,55 @@ describe("mergePersonalMemory", () => {
     existing.domainExpertise = ["TypeScript"];
     const merged = mergePersonalMemory(existing, { domainExpertise: ["TypeScript", "distributed systems"] });
     expect(merged.domainExpertise.sort()).toEqual(["TypeScript", "distributed systems"].sort());
+  });
+
+  // ─── autonomyPreference occurrence gate (fix M-4) ──────────────────────────
+
+  it("does not adopt a new autonomyPreference on the first candidate observation", () => {
+    const existing = blankPersonalMemory("user@example.com"); // default "guarded"
+    const merged = mergePersonalMemory(existing, { autonomyPreference: "full" });
+    expect(merged.autonomyPreference).toBe("guarded");
+    expect(merged.pendingAutonomyPreference).toEqual({ value: "full", count: 1 });
+  });
+
+  it("does not adopt a new autonomyPreference on the second observation either", () => {
+    const existing = blankPersonalMemory("user@example.com");
+    const m1 = mergePersonalMemory(existing, { autonomyPreference: "full" });
+    const m2 = mergePersonalMemory(m1, { autonomyPreference: "full" });
+    expect(m2.autonomyPreference).toBe("guarded");
+    expect(m2.pendingAutonomyPreference).toEqual({ value: "full", count: 2 });
+  });
+
+  it("adopts a new autonomyPreference once the same candidate repeats 3 times", () => {
+    const existing = blankPersonalMemory("user@example.com");
+    const m1 = mergePersonalMemory(existing, { autonomyPreference: "full" });
+    const m2 = mergePersonalMemory(m1, { autonomyPreference: "full" });
+    const m3 = mergePersonalMemory(m2, { autonomyPreference: "full" });
+    expect(m3.autonomyPreference).toBe("full");
+    expect(m3.pendingAutonomyPreference).toBeUndefined();
+  });
+
+  it("resets the pending count when a different candidate value interrupts the streak", () => {
+    const existing = blankPersonalMemory("user@example.com");
+    const m1 = mergePersonalMemory(existing, { autonomyPreference: "full" });
+    const m2 = mergePersonalMemory(m1, { autonomyPreference: "manual" });
+    expect(m2.autonomyPreference).toBe("guarded");
+    expect(m2.pendingAutonomyPreference).toEqual({ value: "manual", count: 1 });
+  });
+
+  it("clears any pending candidate once a matching value is already stored", () => {
+    const existing = blankPersonalMemory("user@example.com");
+    const m1 = mergePersonalMemory(existing, { autonomyPreference: "full" });
+    const m2 = mergePersonalMemory(m1, { autonomyPreference: "guarded" }); // matches existing default
+    expect(m2.autonomyPreference).toBe("guarded");
+    expect(m2.pendingAutonomyPreference).toBeUndefined();
+  });
+
+  it("leaves autonomyPreference and pending state untouched when no candidate is given", () => {
+    const existing = blankPersonalMemory("user@example.com");
+    const m1 = mergePersonalMemory(existing, { autonomyPreference: "full" });
+    const m2 = mergePersonalMemory(m1, {});
+    expect(m2.autonomyPreference).toBe("guarded");
+    expect(m2.pendingAutonomyPreference).toEqual({ value: "full", count: 1 });
   });
 });

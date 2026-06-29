@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { execSync } from "child_process";
 import { homedir } from "os";
 import { join } from "path";
@@ -101,6 +101,28 @@ describe("loadProjectMemory", () => {
     expect(existsSync(join(ctx.root, "memory"))).toBe(false);
     saveProjectMemory(ctx, blankProjectMemory("widget"));
     expect(existsSync(join(ctx.root, "memory"))).toBe(true);
+  });
+
+  // Fix M-3: saveProjectMemory writes via a temp file + atomic rename.
+  it("leaves no leftover temp file after a save, and the saved file is intact", () => {
+    const ctx = contextForProject("widget", ROOT);
+    saveProjectMemory(ctx, blankProjectMemory("widget"));
+    const dir = join(ctx.root, "memory");
+    const entries = readdirSync(dir);
+    expect(entries.every((f: string) => !f.endsWith(".tmp"))).toBe(true);
+    expect(() => JSON.parse(readFileSync(projectMemoryPath(ctx), "utf8"))).not.toThrow();
+  });
+
+  it("a second save overwrites the first cleanly (no stale temp files accumulate)", () => {
+    const ctx = contextForProject("widget", ROOT);
+    saveProjectMemory(ctx, blankProjectMemory("widget"));
+    const memory2 = blankProjectMemory("widget");
+    memory2.techStack = ["Rust"];
+    saveProjectMemory(ctx, memory2);
+    expect(loadProjectMemory(ctx).techStack).toEqual(["Rust"]);
+    const dir = join(ctx.root, "memory");
+    const entries = readdirSync(dir);
+    expect(entries).toEqual(["project-memory.json"]);
   });
 });
 

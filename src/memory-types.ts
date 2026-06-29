@@ -23,6 +23,8 @@ export interface Decision {
   rationale: string;
   madeAt: string;
   executionId: string;
+  /** 0-1 (fix H-2) — same injection-floor treatment as Convention.confidence; a fresh keyword-matched extraction starts at the floor. */
+  confidence: number;
 }
 
 export interface SuccessPattern {
@@ -62,6 +64,15 @@ export interface PersonalMemory {
   modelPreferences: Record<string, string>;
   domainExpertise: string[];
   shortcuts: Shortcut[];
+  /**
+   * Fix M-4: autonomyPreference is security-relevant (it gates how much an
+   * execution can do without human approval — src/autonomy.ts), so unlike
+   * modelPreferences/communicationStyle it is NOT overwritten on a single
+   * candidate. A candidate value must repeat across this many distinct merge
+   * calls before mergePersonalMemory adopts it; this tracks that in-progress
+   * count. Cleared once adopted, or once a different candidate value arrives.
+   */
+  pendingAutonomyPreference?: { value: PersonalMemory["autonomyPreference"]; count: number };
   lastUpdated: string;
   version: number;
 }

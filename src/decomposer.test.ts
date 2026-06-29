@@ -424,6 +424,56 @@ describe("savePlanToYaml / loadPlanFromYaml — executionPlan round-trip", () =>
   });
 });
 
+// ─── YAML scalar escaping round-trip (fix H-1) ────────────────────────────────
+
+describe("savePlanToYaml / loadPlanFromYaml — scalar escaping round-trip", () => {
+  const TMP = ".aegis/test-scalar-escaping.yml";
+  afterEachCleanup(TMP);
+
+  function planWithDescription(description: string): DAGPlan {
+    return {
+      goal: "escaping test",
+      risk_level: "L2",
+      nodes: [
+        { id: "n1", name: "A", description, type: "implement", depends_on: [], risk_level: "L1", estimated_tokens: 1000 },
+      ],
+    };
+  }
+
+  it("a description containing a newline round-trips exactly", () => {
+    const description = "line one\nline two";
+    savePlanToYaml(planWithDescription(description), TMP);
+    const loaded = loadPlanFromYaml(TMP);
+    expect(loaded.nodes[0]!.description).toBe(description);
+  });
+
+  it("a description containing a tab round-trips exactly", () => {
+    const description = "col1\tcol2\tcol3";
+    savePlanToYaml(planWithDescription(description), TMP);
+    const loaded = loadPlanFromYaml(TMP);
+    expect(loaded.nodes[0]!.description).toBe(description);
+  });
+
+  it("a description containing quotes and backslashes round-trips exactly", () => {
+    const description = 'use "quoted" paths like C:\\Users\\dev\\file.txt';
+    savePlanToYaml(planWithDescription(description), TMP);
+    const loaded = loadPlanFromYaml(TMP);
+    expect(loaded.nodes[0]!.description).toBe(description);
+  });
+
+  it("a description with newline, tab, quote, and backslash together round-trips exactly", () => {
+    const description = 'mixed:\n\t"quoted"\\path\nend';
+    savePlanToYaml(planWithDescription(description), TMP);
+    const loaded = loadPlanFromYaml(TMP);
+    expect(loaded.nodes[0]!.description).toBe(description);
+  });
+
+  it("does not throw ParseError on reload when the description previously contained a newline", () => {
+    savePlanToYaml(planWithDescription("first line\nsecond line"), TMP);
+    expect(() => loadPlanFromYaml(TMP)).not.toThrow();
+  });
+});
+
 function afterEachCleanup(path: string): void {
   afterEach(() => { if (existsSync(path)) rmSync(path); });
 }

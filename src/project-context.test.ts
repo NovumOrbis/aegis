@@ -74,6 +74,8 @@ describe("contextForProject", () => {
       workspacesDir: join(root, "workspaces"),
       policyPath: join(root, "policy.json"),
       keyfilePath: join(root, "keyfile"),
+      runsDir: join(root, "runs"),
+      graphsDir: join(root, "graphs"),
     });
   });
 
@@ -96,6 +98,8 @@ describe("ensureProjectDirs", () => {
     expect(existsSync(ctx.checkpointsDir)).toBe(true);
     expect(existsSync(ctx.outputsDir)).toBe(true);
     expect(existsSync(ctx.approvalsDir)).toBe(true);
+    expect(existsSync(ctx.runsDir)).toBe(true);
+    expect(existsSync(ctx.graphsDir)).toBe(true);
   });
 
   it("is idempotent — calling twice does not throw", () => {

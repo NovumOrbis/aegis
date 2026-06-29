@@ -376,6 +376,27 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 #btn-back{display:none;background:transparent;color:var(--text2);border:1px solid var(--border2);padding:5px 12px;border-radius:var(--radius-sm);font-size:12px;flex-shrink:0}
 #btn-back:hover{color:var(--text);border-color:var(--text2)}
 #btn-back.visible{display:inline-block}
+
+/* ── New Run modal (v0.4.1 — live run via /api/run) ─────── */
+#new-run-overlay .modal{max-width:640px}
+.nr-form-row{display:flex;flex-direction:column;gap:4px;margin-bottom:12px}
+.nr-form-row label{font-size:12px;color:var(--text2)}
+.nr-form-row input,.nr-form-row select,.nr-form-row textarea{width:100%;background:var(--surface2);border:1px solid var(--border2);border-radius:var(--radius-sm);color:var(--text);font:inherit;font-size:13px;padding:8px 10px;resize:vertical}
+.nr-form-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+.nr-error{color:var(--error);font-size:12.5px;margin-top:-4px;margin-bottom:10px;display:none}
+.nr-error.visible{display:block}
+#spec-panel{margin-top:16px;padding-top:16px;border-top:1px solid var(--border)}
+#spec-panel .spec-q-item{margin-bottom:10px}
+#spec-panel .spec-q-text{font-size:13px;margin-bottom:4px}
+#spec-panel .spec-q-item textarea{min-height:44px}
+.status-pill.draft{background:var(--surface2);color:var(--text2)}
+.status-pill.spec_refining{background:var(--paused-dim);color:var(--paused)}
+.status-pill.spec_confirmed{background:var(--accent-dim);color:var(--accent)}
+.status-pill.cancelled{background:var(--surface2);color:var(--text-dim)}
+#run-state-panel{margin-top:16px;padding-top:16px;border-top:1px solid var(--border)}
+.nr-status-row{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.nr-progress-text{font-family:var(--mono);font-size:12px;color:var(--text2)}
+.nr-completion{margin-top:10px;font-size:13px;color:var(--text2);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
 </head>
@@ -394,6 +415,7 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
       <div class="agg-stat"><span class="agg-label">Patterns</span><span class="agg-value" id="agg-patterns">0</span></div>
     </div>
     <button class="btn-new-exec" onclick="openNewExecModal()">+ New Execution</button>
+    <button class="btn-new-exec" onclick="openNewRunModal()">+ New Run</button>
   </div>
   <div id="canvas-body">
     <div class="exec-grid" id="exec-grid"></div>
@@ -414,6 +436,76 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
       <button class="btn-secondary" onclick="closeNewExecModal()">Close</button>
       <button class="btn-copy" onclick="copyNewExecCommand()">Copy command</button>
     </div>
+  </div>
+</div>
+
+<!-- ── New Run modal (v0.4.1 — drives /api/run end-to-end) ─ -->
+<div class="modal-overlay" id="new-run-overlay">
+  <div class="modal">
+    <h3>New Run</h3>
+
+    <div id="nr-form">
+      <div class="nr-form-row">
+        <label for="nr-goal">Goal</label>
+        <textarea id="nr-goal" placeholder="Describe the task…"></textarea>
+      </div>
+      <div class="nr-form-grid">
+        <div class="nr-form-row">
+          <label for="nr-project">Project</label>
+          <input type="text" id="nr-project" placeholder="default">
+        </div>
+        <div class="nr-form-row">
+          <label for="nr-autonomy">Autonomy</label>
+          <select id="nr-autonomy">
+            <option value="guarded" selected>guarded</option>
+            <option value="full">full</option>
+            <option value="manual">manual</option>
+          </select>
+        </div>
+        <div class="nr-form-row">
+          <label for="nr-strategy">Strategy</label>
+          <select id="nr-strategy">
+            <option value="intelligent" selected>intelligent</option>
+            <option value="cost-optimized">cost-optimized</option>
+            <option value="quality-first">quality-first</option>
+            <option value="fixed">fixed</option>
+          </select>
+        </div>
+      </div>
+      <div class="nr-error" id="nr-error"></div>
+      <div class="modal-actions">
+        <button class="btn-secondary" onclick="closeNewRunModal()">Close</button>
+        <button class="btn-copy" id="nr-start-btn" onclick="startNewRun()">Start run</button>
+      </div>
+    </div>
+
+    <!-- Spec Refinement preflight (only while status === 'spec_refining') -->
+    <div id="spec-panel" style="display:none">
+      <h3 style="font-size:13px">Spec Refinement <span class="spec-phase-badge" id="nr-spec-phase"></span></h3>
+      <div class="plan-meta" style="margin:8px 0">
+        <span>Refined goal: <strong id="nr-spec-refined">—</strong></span>
+      </div>
+      <div id="nr-spec-questions"></div>
+      <div class="modal-actions">
+        <button class="btn-secondary" id="nr-spec-reply-btn" onclick="sendSpecReply()">Send replies</button>
+        <button class="btn-copy" id="spec-confirm-btn" style="display:none" onclick="sendSpecConfirm()">Confirm spec</button>
+      </div>
+    </div>
+
+    <!-- Run state (status / progress / cancel / completion) -->
+    <div id="run-state-panel" style="display:none">
+      <div class="nr-status-row">
+        <span class="status-pill" id="run-status-badge">draft</span>
+        <span class="nr-progress-text" id="nr-progress">0/0 nodes</span>
+        <button class="btn-secondary" id="run-cancel-btn" onclick="cancelNewRun()">Cancel</button>
+      </div>
+      <div class="nr-completion" id="nr-completion" style="display:none">
+        <span class="badge-chip" id="nr-quality-badge"></span>
+        <span id="nr-cost"></span>
+        <a href="#" id="nr-dashboard-link">Open in dashboard →</a>
+      </div>
+    </div>
+
   </div>
 </div>
 
@@ -1842,6 +1934,258 @@ async function copyNewExecCommand() {
   } catch {
     // Clipboard API may be unavailable (e.g. insecure context) — fall back silently.
   }
+}
+
+// ── New Run modal (v0.4.1 — drives /api/run end-to-end via SSE) ──────────────
+let newRunState = {
+  runId: null,
+  project: null,
+  status: null,
+  es: null,            // EventSource for /api/run/:id/stream
+  nodes: {},            // nodeId -> NodeExecutionState
+  spec: { phase: null, round: 0, openQuestions: 0, questions: [] },
+  cost: null,
+  quality: null,
+  specKickedOff: false,
+};
+
+function nrApiUrl(path) {
+  const qs = newRunState.project ? `?project=${encodeURIComponent(newRunState.project)}` : '';
+  return path + qs;
+}
+
+function openNewRunModal() {
+  document.getElementById('new-run-overlay').classList.add('visible');
+  resetNewRunForm();
+}
+
+function closeNewRunModal() {
+  document.getElementById('new-run-overlay').classList.remove('visible');
+  disconnectNewRunStream();
+}
+
+function resetNewRunForm() {
+  disconnectNewRunStream();
+  newRunState = { runId: null, project: null, status: null, es: null, nodes: {}, spec: { phase: null, round: 0, openQuestions: 0, questions: [] }, cost: null, quality: null, specKickedOff: false };
+  document.getElementById('nr-form').style.display = '';
+  document.getElementById('spec-panel').style.display = 'none';
+  document.getElementById('run-state-panel').style.display = 'none';
+  document.getElementById('nr-error').classList.remove('visible');
+  document.getElementById('nr-goal').value = '';
+  const knownProject = document.getElementById('canvas-project-name').textContent;
+  document.getElementById('nr-project').value = (knownProject && knownProject !== '—') ? knownProject : '';
+  document.getElementById('nr-start-btn').disabled = false;
+}
+
+function nrShowError(msg) {
+  const el = document.getElementById('nr-error');
+  el.textContent = msg;
+  el.classList.add('visible');
+}
+
+async function startNewRun() {
+  const goal = document.getElementById('nr-goal').value.trim();
+  if (!goal) { nrShowError('Goal is required.'); return; }
+  document.getElementById('nr-error').classList.remove('visible');
+  document.getElementById('nr-start-btn').disabled = true;
+
+  const project = document.getElementById('nr-project').value.trim() || undefined;
+  const body = {
+    goal,
+    project,
+    autonomy: document.getElementById('nr-autonomy').value,
+    strategy: document.getElementById('nr-strategy').value,
+  };
+
+  try {
+    const resp = await fetch('/api/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const json = await resp.json();
+    if (!resp.ok) {
+      nrShowError(json.error || `Failed to start run (${resp.status})`);
+      document.getElementById('nr-start-btn').disabled = false;
+      return;
+    }
+    newRunState.runId = json.run_id;
+    newRunState.project = json.project || project || null;
+    newRunState.status = json.status;
+    document.getElementById('nr-form').style.display = 'none';
+    document.getElementById('run-state-panel').style.display = '';
+    renderRunStatePanel();
+    connectNewRunStream();
+  } catch (err) {
+    nrShowError('Network error: ' + (err && err.message ? err.message : String(err)));
+    document.getElementById('nr-start-btn').disabled = false;
+  }
+}
+
+function connectNewRunStream() {
+  disconnectNewRunStream();
+  if (!newRunState.runId) return;
+  const es = new EventSource(nrApiUrl(`/api/run/${encodeURIComponent(newRunState.runId)}/stream`));
+  es.onmessage = (e) => {
+    try { handleNewRunMessage(JSON.parse(e.data)); } catch { /* ignore malformed frame */ }
+  };
+  es.onerror = () => { /* EventSource auto-retries; the server closes the stream itself at shutdown */ };
+  newRunState.es = es;
+}
+
+function disconnectNewRunStream() {
+  if (newRunState.es) { newRunState.es.close(); newRunState.es = null; }
+}
+
+function handleNewRunMessage(msg) {
+  switch (msg.type) {
+    case 'run_status':
+      newRunState.status = msg.status;
+      renderRunStatePanel();
+      break;
+    case 'spec':
+      newRunState.spec = { phase: msg.phase, round: msg.round, openQuestions: msg.openQuestions, questions: msg.questions || [] };
+      renderSpecPanel();
+      // Kick off the first round only — the model hasn't asked anything yet,
+      // so there's nothing to confirm or auto-approve here, just a request
+      // for its opening question(s). Guarded so it fires at most once.
+      if (!newRunState.specKickedOff && msg.round === 0 && (msg.questions || []).length === 0) {
+        newRunState.specKickedOff = true;
+        sendSpecReply([]);
+      }
+      break;
+    case 'patch':
+      newRunState.nodes[msg.nodeId] = msg.node;
+      if (msg.cost) newRunState.cost = msg.cost;
+      renderRunStatePanel();
+      break;
+    case 'shutdown':
+      disconnectNewRunStream();
+      refreshNewRunSummary();
+      break;
+  }
+}
+
+async function refreshNewRunSummary() {
+  if (!newRunState.runId) return;
+  try {
+    const resp = await fetch(nrApiUrl(`/api/run/${encodeURIComponent(newRunState.runId)}`));
+    if (!resp.ok) return;
+    const json = await resp.json();
+    newRunState.status = json.run.status;
+    newRunState.cost = json.run.cost || newRunState.cost;
+    newRunState.quality = json.run.quality || null;
+    newRunState.executionId = json.run.executionId || null;
+    renderRunStatePanel();
+  } catch { /* keep last-known state on transient network errors */ }
+}
+
+function renderSpecPanel() {
+  const panel = document.getElementById('spec-panel');
+  if (newRunState.status !== 'spec_refining') { panel.style.display = 'none'; return; }
+  panel.style.display = '';
+
+  const s = newRunState.spec;
+  const phaseEl = document.getElementById('nr-spec-phase');
+  phaseEl.textContent = s.phase || 'asking';
+  phaseEl.className = 'spec-phase-badge ' + (s.phase || 'asking');
+  document.getElementById('nr-spec-refined').textContent = s.refinedGoal || '—';
+
+  const qWrap = document.getElementById('nr-spec-questions');
+  const questions = s.questions || [];
+  qWrap.innerHTML = questions.map((q, i) =>
+    `<div class="spec-q-item"><div class="spec-q-text">${esc(q)}</div><textarea data-q-idx="${i}" placeholder="Your answer…"></textarea></div>`
+  ).join('');
+
+  const openQuestions = s.openQuestions || 0;
+  document.getElementById('nr-spec-reply-btn').style.display = openQuestions > 0 ? '' : 'none';
+  // Never auto-trigger confirmation on convergence — only the explicit click below calls spec-confirm.
+  document.getElementById('spec-confirm-btn').style.display = openQuestions === 0 ? '' : 'none';
+}
+
+async function sendSpecReply(answersOverride) {
+  if (!newRunState.runId) return;
+  const answers = answersOverride !== undefined
+    ? answersOverride
+    : Array.from(document.querySelectorAll('#nr-spec-questions textarea')).map((t) => t.value);
+  try {
+    const resp = await fetch(nrApiUrl(`/api/run/${encodeURIComponent(newRunState.runId)}/spec-reply`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answers }),
+    });
+    const json = await resp.json();
+    if (resp.ok) {
+      newRunState.status = json.status;
+      newRunState.spec = { phase: json.phase, round: json.round, openQuestions: json.openQuestions, questions: json.questions || [] };
+      renderSpecPanel();
+      renderRunStatePanel();
+    }
+  } catch { /* SSE stream will reflect the eventual state once reconnected */ }
+}
+
+async function sendSpecConfirm() {
+  if (!newRunState.runId) return;
+  try {
+    const resp = await fetch(nrApiUrl(`/api/run/${encodeURIComponent(newRunState.runId)}/spec-confirm`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const json = await resp.json();
+    if (resp.ok) {
+      newRunState.status = json.status;
+      renderRunStatePanel();
+      renderSpecPanel();
+    }
+  } catch { /* SSE stream will reflect the eventual state once reconnected */ }
+}
+
+async function cancelNewRun() {
+  if (!newRunState.runId) return;
+  try {
+    const resp = await fetch(nrApiUrl(`/api/run/${encodeURIComponent(newRunState.runId)}/cancel`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const json = await resp.json();
+    if (resp.ok) newRunState.status = json.status;
+    renderRunStatePanel();
+  } catch { /* leave status as-is; SSE will catch up if the cancel did land */ }
+}
+
+function renderRunStatePanel() {
+  const badge = document.getElementById('run-status-badge');
+  badge.textContent = newRunState.status || 'draft';
+  badge.className = 'status-pill ' + (newRunState.status || 'draft');
+
+  const total = Object.keys(newRunState.nodes).length;
+  const done = Object.values(newRunState.nodes).filter((n) => n && (n.status === 'completed' || n.status === 'failed')).length;
+  document.getElementById('nr-progress').textContent = `${done}/${total} nodes`;
+
+  const terminal = newRunState.status === 'completed' || newRunState.status === 'failed' || newRunState.status === 'cancelled';
+  document.getElementById('run-cancel-btn').style.display = terminal ? 'none' : '';
+
+  const completion = document.getElementById('nr-completion');
+  if (terminal) {
+    completion.style.display = '';
+    const q = newRunState.quality;
+    document.getElementById('nr-quality-badge').textContent = q ? `${BADGE_ICON[q.badge] || ''} ${esc(q.badge)} (${q.score})` : '';
+    const cost = newRunState.cost && typeof newRunState.cost.total_cost_usd === 'number' ? newRunState.cost.total_cost_usd : 0;
+    document.getElementById('nr-cost').textContent = '$' + cost.toFixed(4);
+    const link = document.getElementById('nr-dashboard-link');
+    if (newRunState.executionId) {
+      link.href = `#/exec/${encodeURIComponent(newRunState.executionId)}`;
+      link.style.display = '';
+    } else {
+      link.style.display = 'none';
+    }
+  } else {
+    completion.style.display = 'none';
+  }
+
+  renderSpecPanel();
 }
 
 // ── Routing (hash-based: '#/' ⇄ '#/exec/<id>') ────────────────────────────────
