@@ -194,6 +194,70 @@ describe("scoreExecution — formula components", () => {
   });
 });
 
+// ─── BUG 5: failed/incomplete runs must not score Platinum ────────────────────
+
+describe("scoreExecution — BUG 5: failed/incomplete runs", () => {
+  it("a run with 0 nodes completed and 1 NODE_FAILED does not score Platinum (no audit evidence at all)", () => {
+    const events = [
+      ev(1, "PLAN_CREATED", { goal: "g", risk_level: "L1", node_count: 6, nodes: ["n1", "n2", "n3", "n4", "n5", "n6"] }),
+      ev(2, "NODE_STARTED", { node_id: "n1" }),
+      ev(3, "NODE_FAILED", { node_id: "n1", error: "synthetic failure" }),
+    ];
+    const result = scoreExecution("exec_q", makeMockLog(events));
+    expect(result.badge).not.toBe("Platinum");
+    expect(result.score).toBeLessThan(BADGE_THRESHOLDS.Silver);
+    expect(result.auditPassRate).toBe(0);
+  });
+
+  it("an execution with no audit events and no node activity defaults to a pessimistic (not perfect) pass rate", () => {
+    const events = [ev(1, "PLAN_CREATED", { goal: "g", risk_level: "L1", node_count: 1, nodes: ["n1"] })];
+    const result = scoreExecution("exec_q", makeMockLog(events));
+    expect(result.auditPassRate).toBe(0);
+    expect(result.badge).not.toBe("Platinum");
+  });
+
+  it("a normally-completed run with all audits passing still scores Platinum (no regression)", () => {
+    const events = [
+      ev(1, "PLAN_CREATED", { goal: "g", risk_level: "L1", node_count: 2, nodes: ["n1", "n2"] }),
+      ev(2, "NODE_COMPLETED", { node_id: "n1" }),
+      ev(3, "NODE_COMPLETED", { node_id: "n2" }),
+      ...passes("n1", "n2"),
+      ev(20, "EXECUTION_COMPLETED"),
+    ];
+    const result = scoreExecution("exec_q", makeMockLog(events));
+    expect(result.badge).toBe("Platinum");
+    expect(result.score).toBeGreaterThanOrEqual(BADGE_THRESHOLDS.Platinum);
+  });
+
+  it("a partial failure (some nodes pass audit, one node terminally fails) is capped below Silver", () => {
+    const events = [
+      ev(1, "PLAN_CREATED", { goal: "g", risk_level: "L1", node_count: 3, nodes: ["n1", "n2", "n3"] }),
+      ev(2, "NODE_COMPLETED", { node_id: "n1" }),
+      ev(3, "NODE_COMPLETED", { node_id: "n2" }),
+      ...passes("n1", "n2"),
+      ev(13, "NODE_FAILED", { node_id: "n3", error: "synthetic failure" }),
+    ];
+    const result = scoreExecution("exec_q", makeMockLog(events));
+    // Audit pass rate alone would read 1.0 (both audited nodes passed), but
+    // the unresolved node failure must still cap the badge below Silver.
+    expect(result.auditPassRate).toBe(1);
+    expect(result.score).toBeLessThan(BADGE_THRESHOLDS.Silver);
+    expect(result.badge).toBe("Bronze");
+  });
+
+  it("a node that failed and was later retried-and-completed is not penalized (no unresolved failure)", () => {
+    const events = [
+      ev(1, "PLAN_CREATED", { goal: "g", risk_level: "L1", node_count: 1, nodes: ["n1"] }),
+      ev(2, "NODE_FAILED", { node_id: "n1", error: "transient" }),
+      ev(3, "NODE_COMPLETED", { node_id: "n1" }),
+      ...passes("n1"),
+      ev(20, "EXECUTION_COMPLETED"),
+    ];
+    const result = scoreExecution("exec_q", makeMockLog(events));
+    expect(result.badge).toBe("Platinum");
+  });
+});
+
 // ─── BADGE_THRESHOLDS constant ────────────────────────────────────────────────
 
 describe("BADGE_THRESHOLDS", () => {

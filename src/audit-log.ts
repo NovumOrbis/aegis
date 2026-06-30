@@ -62,6 +62,8 @@ export type EventType =
   | "SPEC_SKIPPED"            // refinement was not engaged (observability)
   // ── v4.6 execution-level checkpoint & resume (dashboard) ──
   | "EXECUTION_RESUMED"       // a whole DAG execution was resumed from a checkpoint
+  // ── v0.4.1 orchestration runtime ──
+  | "EXECUTION_STARTED"       // emitted after POLICY_DECISION; maps to "running" in deriveStatus (H3-4)
   // ── chain maintenance ──
   | "CHAIN_REPAIRED";        // the HMAC chain was re-signed via verify-chain --repair --confirm-repair
 

@@ -26,7 +26,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { ChildProcess, spawn } from "child_process";
+import { ChildProcess, execFileSync, spawn } from "child_process";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const FETCH_STUB = join(__dirname, "bin-dashboard-run-api.fetch-stub.cjs");
@@ -38,6 +38,15 @@ interface ServerHandle {
   url: string;
   port: number;
   tmpDir: string;
+}
+
+function processLinesForParent(parentPid: number | undefined): string[] {
+  if (parentPid === undefined) return [];
+  const out = execFileSync("ps", ["-axo", "ppid,pid,command"], { encoding: "utf8" });
+  return out
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith(`${parentPid} `));
 }
 
 function spawnDashboard(mode: "canvas" | "detail", extraEnv: Record<string, string> = {}): Promise<ServerHandle> {
@@ -222,9 +231,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     expect(typeof json.run_id).toBe("string");
     expect(json.status).toBe("draft");
 
-    const ps = require("child_process") as typeof import("child_process");
-    const out = ps.execSync(`ps --ppid ${server.child.pid} -o pid,cmd --no-headers`).toString();
-    const aegisRunLines = out.split("\n").filter((l) => l.includes("aegis.js") && l.includes("run"));
+    const aegisRunLines = processLinesForParent(server.child.pid).filter((l) => l.includes("aegis.js") && l.includes("run"));
     expect(aegisRunLines).toHaveLength(1);
   });
 
@@ -410,6 +417,12 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     });
     expect(reply.status).toBe(200);
     expect((reply.json as Record<string, unknown>).openQuestions).toBe(0);
+    expect((reply.json as Record<string, unknown>).refinedGoal).toBe("Build a todo API with CRUD endpoints.");
+
+    const specMessages = await sseCollect(server.url, `/api/run/${runId}/stream?project=${PROJECT}`, "spec");
+    const spec = specMessages.find((m) => m.type === "spec");
+    expect(spec).toBeDefined();
+    expect(spec?.refinedGoal).toBe("Build a todo API with CRUD endpoints.");
 
     const confirm = await httpRequest(server.url + `/api/run/${runId}/spec-confirm?project=${PROJECT}`, {
       method: "POST",

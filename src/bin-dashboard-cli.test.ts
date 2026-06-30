@@ -14,7 +14,7 @@
 
 import { describe, it, expect, afterEach } from "vitest";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "fs";
-import { execSync } from "child_process";
+import { execFileSync } from "child_process";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, spawn } from "child_process";
@@ -31,9 +31,11 @@ interface CliHandle {
 
 function killTree(pid: number) {
   try {
-    const out = execSync(`ps -o pid= --ppid ${pid}`).toString().trim();
+    const out = execFileSync("ps", ["-axo", "ppid,pid"], { encoding: "utf8" });
     for (const line of out.split("\n")) {
-      const cpid = Number(line.trim());
+      const [ppid, childPid] = line.trim().split(/\s+/).map(Number);
+      if (ppid !== pid) continue;
+      const cpid = childPid;
       if (cpid) { try { process.kill(cpid, "SIGKILL"); } catch { /* already gone */ } }
     }
   } catch { /* ps may find nothing, or not be available */ }

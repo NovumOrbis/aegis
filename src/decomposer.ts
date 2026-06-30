@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname } from "path";
 import type { NodeExecutionPlan, SubTaskSpec, SubAgentRole } from "./node-execution-plan.js";
 import { getHarnessProfile } from "./harness-registry.js";
+import { resolveAnthropicKey, resolveAnthropicBaseUrl } from "./env-config.js";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -501,12 +502,12 @@ export async function decomposeTask(
   goal: string,
   options: DecomposerOptions = {}
 ): Promise<DAGPlan> {
-  const apiKey = options.apiKey ?? process.env["ANTHROPIC_API_KEY"];
+  const apiKey = options.apiKey ?? resolveAnthropicKey();
   if (!apiKey) throw new Error("ANTHROPIC_API_KEY not set");
 
   const model = options.model ?? "claude-sonnet-4-6";
   const doFetch = options.fetcher ?? fetch;
-  const baseUrl = options.baseUrl ?? process.env["AEGIS_ANTHROPIC_BASE_URL"] ?? "https://api.anthropic.com";
+  const baseUrl = options.baseUrl ?? resolveAnthropicBaseUrl();
 
   const response = await doFetch(`${baseUrl}/v1/messages`, {
     method: "POST",

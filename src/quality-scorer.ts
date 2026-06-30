@@ -60,6 +60,9 @@ export function scoreExecution(executionId: string, log: AuditLog): QualityScore
   let humanInterventions = 0;
   let estimatedTokens = 0;
   let actualTokens = 0;
+  // Last known outcome per node_id, tracked in log order — a node whose most
+  // recent event is NODE_FAILED (no later NODE_COMPLETED) never finished.
+  const nodeLastOutcome = new Map<string, "completed" | "failed">();
 
   for (const event of events) {
     if (event.event === "AUDIT_PASS") {
@@ -74,6 +77,11 @@ export function scoreExecution(executionId: string, log: AuditLog): QualityScore
     } else if (event.event === "NODE_COMPLETED") {
       const tokens = (event as typeof event & { tokens_used?: number }).tokens_used ?? 0;
       actualTokens += tokens;
+      const nodeId = (event as typeof event & { node_id?: string }).node_id;
+      if (nodeId) nodeLastOutcome.set(nodeId, "completed");
+    } else if (event.event === "NODE_FAILED") {
+      const nodeId = (event as typeof event & { node_id?: string }).node_id;
+      if (nodeId) nodeLastOutcome.set(nodeId, "failed");
     } else if (event.event === "PLAN_CREATED") {
       const est = (event as typeof event & { estimated_tokens?: number }).estimated_tokens;
       if (est !== undefined) estimatedTokens += est;
@@ -81,7 +89,10 @@ export function scoreExecution(executionId: string, log: AuditLog): QualityScore
   }
 
   const totalAuditEvents = auditPass + auditFail;
-  const auditPassRate = totalAuditEvents > 0 ? auditPass / totalAuditEvents : 1;
+  // No audit evidence at all is not the same as a perfect pass rate (P1:
+  // trust nothing, verify everything) — an unaudited node hasn't earned a
+  // perfect score, so default pessimistic rather than optimistic.
+  const auditPassRate = totalAuditEvents > 0 ? auditPass / totalAuditEvents : 0;
   const costVariance = estimatedTokens > 0
     ? Math.abs(actualTokens - estimatedTokens) / estimatedTokens
     : 0;
@@ -92,7 +103,16 @@ export function scoreExecution(executionId: string, log: AuditLog): QualityScore
     remediationCount * 5 -
     humanInterventions * 10 -
     costVariance * 20;
-  const score = Math.round(Math.max(0, Math.min(100, raw)));
+  let score = Math.round(Math.max(0, Math.min(100, raw)));
+
+  // A node that failed and was never subsequently completed means the
+  // execution did not actually succeed end-to-end, regardless of how well
+  // the nodes that *did* run were audited — never let that read as
+  // Platinum/Gold/Silver.
+  const hasUnresolvedNodeFailure = [...nodeLastOutcome.values()].some((o) => o === "failed");
+  if (hasUnresolvedNodeFailure) {
+    score = Math.min(score, BADGE_THRESHOLDS.Silver - 1);
+  }
 
   return {
     executionId,

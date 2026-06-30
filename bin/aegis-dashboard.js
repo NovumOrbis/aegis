@@ -73,6 +73,16 @@ const PROJECT_NAME = process.env.AEGIS_PROJECT_NAME ?? "default";
 const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
 
+/**
+ * H3-1: validate run ids from URL path segments. Only the canonical format
+ * produced by createRun is accepted; path-traversal payloads (..%2f etc.) are
+ * rejected before any filesystem lookup.
+ */
+const VALID_RUN_ID_RE = /^run_[A-Za-z0-9_-]+$/;
+function isValidRunId(id) {
+  return typeof id === "string" && VALID_RUN_ID_RE.test(id);
+}
+
 /** Returns a rejection reason string when a request is cross-origin, else null. */
 function crossOriginRejection(req) {
   const host = req.headers["host"] ?? "";
@@ -468,30 +478,66 @@ function createRunApi(engine) {
     return ctxForProject(parsedUrl.searchParams.get("project") ?? undefined);
   }
 
-  function spawnRunner(ctx, runId) {
-    const child = spawn(process.execPath, [BIN_PATH, "run", runId, "--project", ctx.name], {
+  /**
+   * `projectName` is the *raw* incoming project value (possibly `undefined`),
+   * not `ctx.name` — passing the resolved name would always force the
+   * spawned child onto the explicit `projects/<name>/` layout even when the
+   * original request relied on implicit (legacy-flat) resolution, making the
+   * child look in a different `runsDir` than the one the run was created in.
+   */
+  function spawnRunner(ctx, runId, projectName) {
+    const args = [BIN_PATH, "run", runId];
+    if (projectName) args.push("--project", projectName);
+    const child = spawn(process.execPath, args, {
       stdio: ["ignore", "pipe", "pipe"],
     });
     child.stdout.on("data", (chunk) => process.stderr.write(`[run ${runId}] ${chunk}`));
     child.stderr.on("data", (chunk) => process.stderr.write(`[run ${runId}] ${chunk}`));
     spawnedProcesses.set(runId, child);
-    child.on("exit", () => spawnedProcesses.delete(runId));
+    // H3-5: if the child exits uncleanly while the run is still non-terminal,
+    // append ABORTED so deriveStatus resolves to "failed" instead of "running".
+    child.on("exit", (code, signal) => {
+      spawnedProcesses.delete(runId);
+      if (code !== 0 || signal) {
+        const run = getRun(ctx, runId);
+        const terminal = run && (run.status === "completed" || run.status === "failed" || run.status === "cancelled");
+        if (run && !terminal && run.executionId) {
+          const log = new AuditLog(ctx.auditLogPath);
+          log.append("ABORTED", run.executionId, {
+            reason: `runner exited unexpectedly: code=${code ?? "null"} signal=${signal ?? "null"}`,
+          });
+          patchRun(ctx, runId, { status: "failed" });
+        }
+      }
+    });
     patchRun(ctx, runId, { processInfo: { pid: child.pid, executorType: "spawned" } });
     return child;
   }
 
+  const VALID_AUTONOMY = new Set(["full", "guarded", "manual"]);
+  const VALID_STRATEGY = new Set(["intelligent", "cost-optimized", "quality-first", "fixed"]);
+  const VALID_PROVIDER_STRATEGY = new Set(["cost-optimized", "quality-first", "local-first"]);
+
   function parseRunConfig(parsed) {
+    // H3-7: validate / clamp all config fields so NaN/invalid values can't reach the runtime.
     const cfg = parsed.config && typeof parsed.config === "object" ? parsed.config : {};
+    const rawAutonomy = parsed.autonomy ?? cfg.autonomy;
+    const rawStrategy = parsed.strategy ?? cfg.strategy;
     const config = {
-      autonomy: parsed.autonomy ?? cfg.autonomy ?? "guarded",
-      strategy: parsed.strategy ?? cfg.strategy ?? "intelligent",
+      autonomy: VALID_AUTONOMY.has(rawAutonomy) ? rawAutonomy : "guarded",
+      strategy: VALID_STRATEGY.has(rawStrategy) ? rawStrategy : "intelligent",
     };
     const skipSpec = parsed.skipSpec ?? cfg.skipSpec;
     if (skipSpec !== undefined) config.skipSpec = !!skipSpec;
-    const providerStrategy = parsed.providerStrategy ?? cfg.providerStrategy;
-    if (providerStrategy !== undefined) config.providerStrategy = providerStrategy;
-    const specMaxRounds = parsed.specMaxRounds ?? cfg.specMaxRounds;
-    if (specMaxRounds !== undefined) config.specMaxRounds = Number(specMaxRounds);
+    const rawProviderStrategy = parsed.providerStrategy ?? cfg.providerStrategy;
+    if (rawProviderStrategy !== undefined && VALID_PROVIDER_STRATEGY.has(rawProviderStrategy)) {
+      config.providerStrategy = rawProviderStrategy;
+    }
+    const rawMaxRounds = parsed.specMaxRounds ?? cfg.specMaxRounds;
+    if (rawMaxRounds !== undefined) {
+      const n = Number(rawMaxRounds);
+      config.specMaxRounds = Number.isFinite(n) && n >= 1 && n <= 10 ? Math.round(n) : 5;
+    }
     return config;
   }
 
@@ -500,6 +546,7 @@ function createRunApi(engine) {
     const phase = state?.phase ?? "asking";
     let questions = state?.spec?.openQuestions ?? [];
     let round = state?.spec?.refinementRounds ?? 0;
+    const refinedGoal = state?.spec?.refinedGoal ?? "";
     if (phase === "asking" && run.specId) {
       const log = new AuditLog(ctx.auditLogPath);
       const events = log.read(run.specId);
@@ -514,6 +561,7 @@ function createRunApi(engine) {
       round,
       questions,
       openQuestions: questions.length,
+      refinedGoal,
     };
   }
 
@@ -534,10 +582,11 @@ function createRunApi(engine) {
         return;
       }
 
-      const ctx = ctxForProject(typeof parsed.project === "string" ? parsed.project : undefined);
+      const rawProject = typeof parsed.project === "string" ? parsed.project : undefined;
+      const ctx = ctxForProject(rawProject);
       const config = parseRunConfig(parsed);
       const run = createRun(ctx, null, config, parsed.goal);
-      spawnRunner(ctx, run.id);
+      spawnRunner(ctx, run.id, rawProject);
 
       res.writeHead(201, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
@@ -550,6 +599,8 @@ function createRunApi(engine) {
   }
 
   function handleListRuns(req, res, parsedUrl) {
+    // H3-2: GET endpoints can read sensitive run data; guard against DNS-rebinding too.
+    if (denyIfCrossOrigin(req, res)) return;
     const ctx = ctxForRequest(parsedUrl);
     const runs = listRuns(ctx).map((r) => ({
       id: r.id,
@@ -563,9 +614,25 @@ function createRunApi(engine) {
   }
 
   function handleGetRun(req, res, runId, parsedUrl) {
+    // H3-2: guard GET endpoints against DNS-rebinding cross-origin reads.
+    if (denyIfCrossOrigin(req, res)) return;
     const ctx = ctxForRequest(parsedUrl);
     const run = getRun(ctx, runId);
     if (!run) {
+      // A bare 404 here is ambiguous when no `?project=` was given: it can't
+      // tell the caller whether the run truly doesn't exist, or exists under
+      // a different (explicitly-named) project than whatever this request's
+      // implicit default resolved to. Only surface the hint when the param
+      // was actually omitted — a request that did pass `?project=` and still
+      // missed is a plain not-found.
+      if (parsedUrl.searchParams.get("project") === null) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          error: "missing_project_param",
+          message: "Provide ?project=<name> — the run may exist under a different project.",
+        }));
+        return;
+      }
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "run_not_found", run_id: runId }));
       return;
@@ -601,6 +668,10 @@ function createRunApi(engine) {
       if (proc) {
         try { proc.kill("SIGTERM"); } catch { /* already exited */ }
         spawnedProcesses.delete(runId);
+      } else if (run.processInfo?.pid) {
+        // H3-6: fall back to pid from RunRecord when the Map doesn't have this
+        // child (e.g. after a dashboard restart — orphaned children survive restarts).
+        try { process.kill(run.processInfo.pid, "SIGTERM"); } catch { /* already gone */ }
       }
       const updated = getRun(ctx, runId);
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -651,6 +722,7 @@ function createRunApi(engine) {
         round: snapshot.round,
         openQuestions: snapshot.openQuestions,
         questions: snapshot.questions,
+        refinedGoal: snapshot.refinedGoal,
       }));
     });
   }
@@ -689,7 +761,7 @@ function createRunApi(engine) {
 
       // resolveGate only advances status → spec_confirmed; it never itself
       // continues into decompose, so a fresh child picks the run back up.
-      spawnRunner(ctx, runId);
+      spawnRunner(ctx, runId, parsedUrl.searchParams.get("project") ?? undefined);
 
       const updated = getRun(ctx, runId);
       const confirmedSpec = updated.specId ? loadSpecState(ctx, updated.specId) : null;
@@ -703,6 +775,8 @@ function createRunApi(engine) {
   }
 
   function handleRunStream(req, res, runId, parsedUrl) {
+    // H3-2: SSE streams carry live run data; guard against DNS-rebinding.
+    if (denyIfCrossOrigin(req, res)) return;
     const ctx = ctxForRequest(parsedUrl);
     const run = getRun(ctx, runId);
     if (!run) {
@@ -735,7 +809,12 @@ function createRunApi(engine) {
 
       if (state.run.status !== lastStatus) {
         lastStatus = state.run.status;
-        res.write(formatSseMessage({ type: "run_status", runId, status: lastStatus }, undefined));
+        res.write(formatSseMessage({
+          type: "run_status",
+          runId,
+          status: lastStatus,
+          failureReason: state.run.failureReason ?? null,
+        }, undefined));
       }
 
       if (lastStatus === "spec_refining") {
@@ -801,7 +880,14 @@ function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
   }
   const runIdMatch = pathname.match(/^\/api\/run\/([^/]+)(?:\/(cancel|spec-reply|spec-confirm|stream))?$/);
   if (runIdMatch) {
-    const runId = decodeURIComponent(runIdMatch[1]);
+    // H3-1: validate runId before any filesystem lookup.
+    const rawRunId = decodeURIComponent(runIdMatch[1]);
+    if (!isValidRunId(rawRunId)) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_run_id" }));
+      return true;
+    }
+    const runId = rawRunId;
     const sub = runIdMatch[2];
     if (!sub && method === "GET") {
       runApi.handleGetRun(req, res, runId, parsedUrl);

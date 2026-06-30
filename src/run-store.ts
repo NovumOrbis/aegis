@@ -10,7 +10,7 @@
  * (and overwriting) whatever was cached.
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { randomUUID } from "crypto";
 import { join } from "path";
 import { AuditLog, type AuditEvent } from "./audit-log.js";
@@ -68,6 +68,8 @@ export interface RunRecord {
   createdAt: string;
   startedAt?: string;
   completedAt?: string;
+  /** Terminal failure reason derived from audit events, when status === "failed". */
+  failureReason?: string;
   /** Final rollup, mirrored from the COST_SUMMARY event once finalize-cost runs. */
   cost?: CostSummaryFields;
   /** Final quality score (0-100) + badge, mirrored from the audit log. */
@@ -78,9 +80,22 @@ export interface RunRecord {
   };
 }
 
+// ─── Validation ─────────────────────────────────────────────────────────────
+
+const RUN_ID_RE = /^run_[A-Za-z0-9_-]+$/;
+
+/**
+ * Returns true when `id` is a safe runId (H3-1: prevents path traversal).
+ * Only the canonical format produced by `createRun` is valid.
+ */
+export function isValidRunId(id: unknown): id is string {
+  return typeof id === "string" && RUN_ID_RE.test(id);
+}
+
 // ─── Paths ──────────────────────────────────────────────────────────────────
 
 function runPath(runsDir: string, runId: string): string {
+  if (!isValidRunId(runId)) throw new Error(`invalid runId: ${runId}`);
   return join(runsDir, `${runId}.json`);
 }
 
@@ -92,8 +107,21 @@ function ensureDir(dir: string): void {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
-function writeJson(path: string, value: unknown): void {
-  writeFileSync(path, JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600 });
+/**
+ * Atomic write via temp-file + rename (H3-3). Two concurrent processes writing
+ * the same run file can't produce a half-written read because `renameSync` is
+ * atomic on POSIX (same-filesystem rename). The tmp suffix includes `pid` so
+ * concurrent writes from different processes don't clobber each other's tmp.
+ */
+function writeJsonAtomic(filePath: string, value: unknown): void {
+  const tmp = `${filePath}.tmp.${process.pid}`;
+  try {
+    writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600 });
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+    throw err;
+  }
 }
 
 // ─── Runs ───────────────────────────────────────────────────────────────────
@@ -118,7 +146,7 @@ export function createRun(
     saveGraph(ctx, graph);
   }
   ensureDir(ctx.runsDir);
-  writeJson(runPath(ctx.runsDir, run.id), run);
+  writeJsonAtomic(runPath(ctx.runsDir, run.id), run);
   return run;
 }
 
@@ -160,7 +188,7 @@ export function patchRun(ctx: ProjectContext, runId: string, patch: Partial<RunR
   if (run === null) return;
   const updated: RunRecord = { ...run, ...patch };
   ensureDir(ctx.runsDir);
-  writeJson(runPath(ctx.runsDir, runId), updated);
+  writeJsonAtomic(runPath(ctx.runsDir, runId), updated);
 }
 
 // ─── Graphs ─────────────────────────────────────────────────────────────────
@@ -187,7 +215,7 @@ export function saveGraph(ctx: ProjectContext, graph: PlanGraph): void {
     ? { ...graph, metadata: { ...graph.metadata, version: existing.metadata.version + 1 } }
     : graph;
   ensureDir(ctx.graphsDir);
-  writeJson(graphPath(ctx.graphsDir, graph.id), toSave);
+  writeJsonAtomic(graphPath(ctx.graphsDir, graph.id), toSave);
 }
 
 // ─── Rebuild (R3) ───────────────────────────────────────────────────────────
@@ -204,8 +232,30 @@ interface NodeEventOrder {
  * canvas-state.ts. `fallback` is returned when the events carry no signal
  * (e.g. a run that exists but hasn't started yet).
  */
+function isHumanCancellation(e: AuditEvent): boolean {
+  if (e.event !== "ABORTED") return false;
+  if (e["cancelled"] === true || e["user_cancelled"] === true || e["human_cancelled"] === true) return true;
+  const reason = typeof e["reason"] === "string" ? e["reason"].toLowerCase() : "";
+  return (
+    reason.includes("human cancel") ||
+    reason.includes("user cancel") ||
+    reason.includes("cancelled by user") ||
+    reason.includes("canceled by user") ||
+    reason.includes("human cancellation") ||
+    reason.includes("explicit cancellation")
+  );
+}
+
+function lastEvent(events: AuditEvent[], eventName: AuditEvent["event"]): AuditEvent | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i]?.event === eventName) return events[i];
+  }
+  return undefined;
+}
+
 function deriveStatus(events: AuditEvent[], fallback: RunStatus): RunStatus {
-  if (events.some(e => e.event === "ABORTED")) return "cancelled";
+  const aborted = lastEvent(events, "ABORTED");
+  if (aborted !== undefined) return isHumanCancellation(aborted) ? "cancelled" : "failed";
   if (events.some(e => e.event === "EXECUTION_COMPLETED")) return "completed";
 
   const byNode = new Map<string, NodeEventOrder>();
@@ -228,11 +278,28 @@ function deriveStatus(events: AuditEvent[], fallback: RunStatus): RunStatus {
   }
   if (anyTerminallyFailed && !anyInFlight) return "failed";
   if (events.some(e => e.event === "NODE_STARTED")) return "running";
+  // H3-4: EXECUTION_STARTED is emitted right after POLICY_DECISION and before the
+  // first NODE_STARTED, giving deriveStatus a log-derivable "running" signal during
+  // the first-wave model-resolve+spawn latency.
+  if (events.some(e => e.event === "EXECUTION_STARTED")) return "running";
   if (events.some(e => e.event === "SPEC_CONFIRMED" || e.event === "SPEC_SKIPPED")) return "spec_confirmed";
   if (events.some(e => e.event === "SPEC_STARTED" || e.event === "SPEC_QUESTION" || e.event === "SPEC_REFINED")) {
     return "spec_refining";
   }
   return fallback;
+}
+
+function deriveFailureReason(events: AuditEvent[], status: RunStatus): string | undefined {
+  if (status !== "failed") return undefined;
+  const aborted = lastEvent(events, "ABORTED");
+  if (aborted !== undefined && !isHumanCancellation(aborted)) {
+    return typeof aborted["reason"] === "string" && aborted["reason"] ? aborted["reason"] : "Runtime aborted unexpectedly.";
+  }
+  const failedNode = lastEvent(events, "NODE_FAILED");
+  if (failedNode !== undefined) {
+    return typeof failedNode["error"] === "string" && failedNode["error"] ? failedNode["error"] : "Node failed.";
+  }
+  return undefined;
 }
 
 function extractCost(event: AuditEvent): CostSummaryFields {
@@ -246,6 +313,45 @@ function extractCost(event: AuditEvent): CostSummaryFields {
     by_provider: event["by_provider"] as CostSummaryFields["by_provider"],
     estimated_fraction: event["estimated_fraction"] as number,
   };
+}
+
+/**
+ * Read-only rebuild: derives RunRecord from the audit log WITHOUT writing the
+ * result to disk (H3-2). Used by SSE pollers and GET handlers so that reading
+ * run state never causes disk writes. Callers that need to persist the result
+ * (post-wave completion, explicit status refresh) should call `rebuildRun`.
+ */
+export function rebuildRunReadOnly(ctx: ProjectContext, runId: string): RunRecord | null {
+  const cached = getRun(ctx, runId);
+  if (cached === null) return null;
+  if (cached.executionId === undefined) return cached;
+
+  const log = new AuditLog(ctx.auditLogPath);
+  const events = log.read(cached.executionId);
+
+  const rebuilt: RunRecord = { ...cached, status: deriveStatus(events, cached.status) };
+
+  const firstSignal = events.find(e =>
+    e.event === "SPEC_STARTED" || e.event === "NODE_STARTED"
+  );
+  if (firstSignal !== undefined) rebuilt.startedAt = firstSignal.ts;
+
+  const terminal = events.find(e => e.event === "EXECUTION_COMPLETED" || e.event === "ABORTED");
+  if (terminal !== undefined) rebuilt.completedAt = terminal.ts;
+
+  const costEvents = events.filter(e => e.event === "COST_SUMMARY");
+  const lastCost = costEvents[costEvents.length - 1];
+  if (lastCost !== undefined) rebuilt.cost = extractCost(lastCost);
+
+  if (rebuilt.status === "completed") {
+    const score = scoreExecution(cached.executionId, log);
+    rebuilt.quality = { score: score.score, badge: score.badge };
+  }
+  const failureReason = deriveFailureReason(events, rebuilt.status);
+  if (failureReason !== undefined) rebuilt.failureReason = failureReason;
+  else delete rebuilt.failureReason;
+
+  return rebuilt;
 }
 
 /**
@@ -282,8 +388,11 @@ export function rebuildRun(ctx: ProjectContext, runId: string): RunRecord | null
     const score = scoreExecution(cached.executionId, log);
     rebuilt.quality = { score: score.score, badge: score.badge };
   }
+  const failureReason = deriveFailureReason(events, rebuilt.status);
+  if (failureReason !== undefined) rebuilt.failureReason = failureReason;
+  else delete rebuilt.failureReason;
 
   ensureDir(ctx.runsDir);
-  writeJson(runPath(ctx.runsDir, runId), rebuilt);
+  writeJsonAtomic(runPath(ctx.runsDir, runId), rebuilt);
   return rebuilt;
 }

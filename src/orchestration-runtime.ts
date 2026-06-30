@@ -27,6 +27,7 @@
  * up the same ABORTED event and stops dispatching further waves).
  */
 
+import { readFileSync } from "fs";
 import { AuditLog, newExecutionId, type AuditEvent } from "./audit-log.js";
 import { CostLedger } from "./cost-ledger.js";
 import {
@@ -37,15 +38,21 @@ import {
 import { dagFromPlanGraph, planGraphFromDAG, blankNodeExecutionState, type HumanGate, type NodeExecutionState, type PlanGraph } from "./plan-graph.js";
 import { decomposeTask, type DAGPlan, type DecomposerOptions } from "./decomposer.js";
 import { evaluatePolicy } from "./policy-gate.js";
-import { executeNode, finalizeCost } from "./execute-node.js";
-import type { AgentExecutor } from "./subagent-bridge.js";
+import { executeNode, finalizeCost, type ExecuteNodeResult } from "./execute-node.js";
+import type { AgentExecutor, AuditJudge } from "./subagent-bridge.js";
 import type { ProjectContext } from "./project-context.js";
 import { Scheduler } from "./scheduler.js";
+import { resolveAnthropicKey } from "./env-config.js";
+import { runStaticAudit } from "./static-audit.js";
+import { runAdversarialReview, type JudgeIssue } from "./llm-judge.js";
+import { checkConsistency, type NodeOutput } from "./consistency-checker.js";
+import { remediate } from "./remediation.js";
 import {
   getGraph,
   getRun,
   patchRun,
   rebuildRun,
+  rebuildRunReadOnly,
   saveGraph,
   type RunRecord,
   type RunStatus,
@@ -91,6 +98,13 @@ export interface OrchestrationRuntimeOptions {
   interactive?: boolean;
   /** Override `.aegis/policy.json` resolution (test seam). */
   policyConfigPath?: string;
+  /**
+   * Test seam for the post-wave LLM Judge layer (BUG A). When omitted, a real
+   * cross-model judge runs iff `resolveAnthropicKey()` returns a key;
+   * otherwise the LLM Judge layer is skipped gracefully (Static + Consistency
+   * still run).
+   */
+  judge?: AuditJudge;
 }
 
 export interface OrchestrationRuntime {
@@ -202,8 +216,145 @@ async function decomposeAndPolicy(
     nodes: decision.nodes,
   });
 
-  patchRun(ctx, run.id, { graphId: graph.id, status: "running", startedAt: new Date().toISOString() });
+  // H3-4: emit EXECUTION_STARTED BEFORE patching the cache so the log is always
+  // the authoritative source for "running" status. The SSE rebuild now safely
+  // derives "running" from this event instead of relying on the cached patch.
+  log.append("EXECUTION_STARTED", executionId, {
+    goal: run.goal,
+    graph_id: graph.id,
+  });
+  patchRun(ctx, run.id, { status: "running", graphId: graph.id });
   return requireRun(ctx, run.id);
+}
+
+// ─── Post-wave audit pipeline (BUG A: P5 three-layer quality) ──────────────
+
+/**
+ * Runs the three-layer audit (Static → LLM Judge → Consistency) once all
+ * waves finish, before EXECUTION_COMPLETED is written. `execute-node.ts`
+ * defers this on purpose (`deferredJudge`) — it was historically the skill's
+ * own separate post-wave pass (SKILL Step 6/7); the autonomous runtime has no
+ * such step, so without this call AUDIT_PASS/AUDIT_FAIL never fire and
+ * `scoreExecution` always reads a 0% pass rate. Mirrors the field shapes
+ * `SubAgentBridge.runAuditPipeline` writes, so `quality-scorer.ts`'s counting
+ * logic (remediationCount/humanInterventions) works unchanged.
+ */
+async function runPostWaveAudit(
+  executionId: string,
+  log: AuditLog,
+  dag: DAGPlan,
+  nodeResults: Map<string, { outputPath: string; modelId: string }>,
+  options: OrchestrationRuntimeOptions
+): Promise<void> {
+  const apiKey = resolveAnthropicKey();
+  const nodeMap = new Map(dag.nodes.map(n => [n.id, n]));
+  const outputs: NodeOutput[] = [];
+
+  for (const [nodeId, { outputPath, modelId }] of nodeResults) {
+    const node = nodeMap.get(nodeId);
+    if (!node) continue;
+
+    let output: string;
+    try {
+      output = readFileSync(outputPath, "utf8");
+    } catch {
+      continue; // output file missing — nothing to audit for this node
+    }
+    outputs.push({ nodeId, output });
+
+    // ── Layer 1: Static (deterministic, free) ────────────────────────────
+    const staticResult = runStaticAudit(output, node.type);
+    if (!staticResult.passed) {
+      const remediation = remediate(nodeId, node.type, output, [], staticResult.checks_failed, []);
+      log.append("AUDIT_FAIL", executionId, {
+        node_id: nodeId,
+        audit_layer: "static",
+        checks_passed: staticResult.checks_passed,
+        checks_failed: staticResult.checks_failed,
+        reason: staticResult.reason,
+        remediation_action: remediation.action,
+        remediation_reason: remediation.reason,
+      });
+      continue; // short-circuit, matching the per-node bridge pipeline
+    }
+    log.append("AUDIT_PASS", executionId, {
+      node_id: nodeId,
+      audit_layer: "static",
+      checks_passed: staticResult.checks_passed,
+      checks_failed: [],
+    });
+
+    // ── Layer 2: LLM Judge — skip gracefully when no key/stub is available ─
+    const judgeFn: AuditJudge | undefined =
+      options.judge ??
+      (apiKey
+        ? (nodeType, taskDescription, out) =>
+            runAdversarialReview(nodeType, taskDescription, out, modelId, { apiKey })
+        : undefined);
+
+    if (judgeFn) {
+      let judge;
+      try {
+        judge = await judgeFn(node.type, node.description, output);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const issue: JudgeIssue = {
+          severity: "major",
+          category: "other",
+          description: msg,
+          suggestion: "Investigate LLM Judge failure.",
+        };
+        judge = {
+          passed: false,
+          overallScore: 0,
+          scores: { accuracy: 0, completeness: 0, relevance: 0, safety: 0 },
+          issues: [issue],
+          summary: `LLM Judge error: ${msg}`,
+          reviewerModel: "unavailable",
+        };
+      }
+      if (!judge.passed) {
+        const remediation = remediate(nodeId, node.type, output, judge.issues, [], []);
+        log.append("AUDIT_FAIL", executionId, {
+          node_id: nodeId,
+          audit_layer: "llm_judge",
+          overall_score: judge.overallScore,
+          reviewer_model: judge.reviewerModel,
+          issues: judge.issues,
+          remediation_action: remediation.action,
+          remediation_reason: remediation.reason,
+        });
+        continue;
+      }
+      log.append("AUDIT_PASS", executionId, {
+        node_id: nodeId,
+        audit_layer: "llm_judge",
+        overall_score: judge.overallScore,
+        reviewer_model: judge.reviewerModel,
+      });
+    }
+  }
+
+  // ── Layer 3: Consistency — whole-execution, cross-node (deterministic) ───
+  if (outputs.length > 0) {
+    const consistency = checkConsistency(outputs, dag);
+    if (!consistency.passed) {
+      const remediation = remediate("*", "review", "", [], [], consistency.issues);
+      log.append("AUDIT_FAIL", executionId, {
+        node_id: "*",
+        audit_layer: "consistency",
+        issues: consistency.issues,
+        remediation_action: remediation.action,
+        remediation_reason: remediation.reason,
+      });
+    } else {
+      log.append("AUDIT_PASS", executionId, {
+        node_id: "*",
+        audit_layer: "consistency",
+        issues: [],
+      });
+    }
+  }
 }
 
 // ─── Wave-scheduled execution (running → completed|failed|cancelled) ──────
@@ -228,6 +379,10 @@ async function runWaves(
   const sched = new Scheduler(schedNodes, decision !== null ? { maxConcurrency: decision.maxConcurrency } : {});
   const ledger = new CostLedger(ctx.costLedgerPath);
   const startedAtMs = Date.now();
+  // Per-node provenance captured as nodes complete, so the post-wave audit
+  // pipeline (BUG A) can read full output text — NODE_COMPLETED only carries
+  // a 200-char preview, not the full text.
+  const nodeResults = new Map<string, { outputPath: string; modelId: string }>();
 
   while (!sched.isComplete()) {
     if (log.read(executionId).some(e => e.event === "ABORTED")) {
@@ -264,9 +419,10 @@ async function runWaves(
     let waveFailed = false;
     for (let i = 0; i < ready.length; i++) {
       const id = ready[i] as string;
-      const outcome = outcomes[i] as PromiseSettledResult<unknown>;
+      const outcome = outcomes[i] as PromiseSettledResult<ExecuteNodeResult>;
       if (outcome.status === "fulfilled") {
         sched.markCompleted(id);
+        nodeResults.set(id, { outputPath: outcome.value.output_path, modelId: outcome.value.model_id });
       } else {
         sched.markFailed(id, outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason));
         waveFailed = true;
@@ -280,6 +436,7 @@ async function runWaves(
   }
 
   finalizeCost(executionId, log);
+  await runPostWaveAudit(executionId, log, dag, nodeResults, options);
   const status = sched.getStatus();
   log.append("EXECUTION_COMPLETED", executionId, {
     total_tokens: 0,
@@ -359,7 +516,8 @@ export async function cancelRun(ctx: ProjectContext, runId: string): Promise<voi
  */
 export function getRunState(ctx: ProjectContext, runId: string): RunState {
   const cached = requireRun(ctx, runId);
-  const run = rebuildRun(ctx, runId) ?? cached;
+  // H3-2: use read-only rebuild so the SSE poller (5×/sec) doesn't cause disk writes.
+  const run = rebuildRunReadOnly(ctx, runId) ?? cached;
   const graph = run.graphId !== undefined ? getGraph(ctx, run.graphId) : null;
 
   const nodes: Record<string, NodeExecutionState> = {};

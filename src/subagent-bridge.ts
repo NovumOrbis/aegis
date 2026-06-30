@@ -10,7 +10,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
-import { execFile } from "child_process";
+import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import { AuditLog } from "./audit-log.js";
 import { runStaticAudit, type StaticAuditResult } from "./static-audit.js";
@@ -278,6 +278,80 @@ function filterTools(allowlist: string[], policy: NodePolicy | undefined): strin
 
 // ─── Default executor (real `claude -p`) ─────────────────────────────────────
 
+const CLAUDE_CLI_TIMEOUT_MS = 5 * 60 * 1000;
+const CLAUDE_CLI_MAX_BUFFER_BYTES = 1024 * 1024; // mirrors child_process's execFile default
+
+/**
+ * Runs `claude -p ...` via `spawn` (not `execFile`/`execFileAsync`): `execFile`
+ * leaves the child's stdin open as a pipe even when nothing is ever written to
+ * it, and `claude -p` blocks reading stdin before it gives up and proceeds —
+ * `execFile`'s `stdio` option is silently ignored, so passing
+ * `stdio: ["ignore", ...]` to it does NOT close stdin (verified empirically:
+ * `child.stdin` is still a live Socket). `spawn` honors `stdio` faithfully —
+ * `stdio: ["ignore", "pipe", "pipe"]` gives the child `stdin === null`, so
+ * `claude -p` sees EOF immediately instead of hanging ~3s per node.
+ */
+function runClaudeCli(
+  args: string[],
+  opts: { cwd?: string }
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn("claude", args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let overflowed = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      rejectPromise(new Error(`claude CLI timed out after ${CLAUDE_CLI_TIMEOUT_MS}ms`));
+    }, CLAUDE_CLI_TIMEOUT_MS);
+
+    const checkOverflow = (): void => {
+      if (overflowed || settled) return;
+      if (stdout.length + stderr.length <= CLAUDE_CLI_MAX_BUFFER_BYTES) return;
+      overflowed = true;
+      settled = true;
+      clearTimeout(timer);
+      child.kill();
+      rejectPromise(new Error("claude CLI output exceeded maxBuffer"));
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+      checkOverflow();
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+      checkOverflow();
+    });
+
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectPromise(err);
+    });
+
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        rejectPromise(new Error(`claude CLI exited with code ${code}: ${stderr.trim() || stdout.trim()}`));
+        return;
+      }
+      resolvePromise({ stdout, stderr });
+    });
+  });
+}
+
 /**
  * Build a `claude -p` executor, optionally bound to a working directory. The
  * `cwd` seam is what lets execute-node run a file-writing node inside an
@@ -288,12 +362,12 @@ function filterTools(allowlist: string[], policy: NodePolicy | undefined): strin
 export function makeClaudeCliExecutor(opts: { cwd?: string } = {}): AgentExecutor {
   return async (prompt, allowedTools, model): Promise<ExecutorResult> => {
     const toolArgs = allowedTools.flatMap(t => ["--allowedTools", t]);
-    const { stdout } = await execFileAsync("claude", [
+    const { stdout } = await runClaudeCli([
       "-p", prompt,
       "--model", model,
       ...toolArgs,
       "--output-format", "json",
-    ], { timeout: 5 * 60 * 1000, ...(opts.cwd ? { cwd: opts.cwd } : {}) });
+    ], { ...(opts.cwd ? { cwd: opts.cwd } : {}) });
     try {
       const data = JSON.parse(stdout.trim()) as {
         result?: string;

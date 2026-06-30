@@ -103,6 +103,30 @@ describe("refineSpec", () => {
     const r = await refineSpec("g", [], newSpecState("exec1", "g"), { runner });
     expect(r.updatedSpec!.criteriaComplexity).toEqual({ "perf path": "deep" });
   });
+
+  it("10. BUG C: parses plain JSON output with no markdown fence", async () => {
+    const runner = async () =>
+      JSON.stringify({ phase: "asking", questions: ["plain JSON question?"] });
+    const r = await refineSpec("g", [], newSpecState("exec1", "g"), { runner });
+    expect(r.phase).toBe("asking");
+    expect(r.questions).toEqual(["plain JSON question?"]);
+  });
+
+  it("11. BUG C: parses JSON wrapped in a ```json ... ``` markdown fence", async () => {
+    const runner = async () =>
+      "```json\n" + JSON.stringify({ phase: "asking", questions: ["fenced with json tag?"] }) + "\n```";
+    const r = await refineSpec("g", [], newSpecState("exec1", "g"), { runner });
+    expect(r.phase).toBe("asking");
+    expect(r.questions).toEqual(["fenced with json tag?"]);
+  });
+
+  it("12. BUG C: parses JSON wrapped in a plain ``` ... ``` fence with no language tag", async () => {
+    const runner = async () =>
+      "```\n" + JSON.stringify({ phase: "converged", spec: { refinedGoal: "fenced spec" } }) + "\n```";
+    const r = await refineSpec("g", [], newSpecState("exec1", "g"), { runner });
+    expect(r.phase).toBe("converged");
+    expect(r.updatedSpec!.refinedGoal).toBe("fenced spec");
+  });
 });
 
 describe("autoAssumedSpec", () => {

@@ -197,7 +197,21 @@ describe("rebuildRun", () => {
     log.append("NODE_STARTED", "exec_abort", { node_id: "n1" });
     log.append("ABORTED", "exec_abort", { reason: "human cancel" });
 
-    expect(rebuildRun(c, run.id)?.status).toBe("cancelled");
+    const rebuilt = rebuildRun(c, run.id);
+    expect(rebuilt?.status).toBe("cancelled");
+    expect(rebuilt?.failureReason).toBeUndefined();
+  });
+
+  it("derives 'failed' and preserves reason from a non-human ABORTED event", () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig(), "goal");
+    patchRun(c, run.id, { executionId: "exec_abort_failed", status: "running" });
+    const log = new AuditLog(c.auditLogPath);
+    log.append("ABORTED", "exec_abort_failed", { reason: "decompose failed: ANTHROPIC_API_KEY not set" });
+
+    const rebuilt = rebuildRun(c, run.id);
+    expect(rebuilt?.status).toBe("failed");
+    expect(rebuilt?.failureReason).toBe("decompose failed: ANTHROPIC_API_KEY not set");
   });
 
   it("derives 'failed' from a terminally-failed node with nothing in flight", () => {

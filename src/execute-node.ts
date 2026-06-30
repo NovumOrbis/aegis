@@ -37,6 +37,7 @@ import { resolveNodeModel } from "./model-tiering.js";
 import { resolveHarnessWithFallback, getExecutorForHarness } from "./harness-registry.js";
 import { getProviderForHarness, resolveModelForProvider, type ModelTier } from "./provider-registry.js";
 import { DEFAULT_MODEL_IDS } from "./model-selection.js";
+import { resolveAnthropicKey, resolveAnthropicBaseUrl } from "./env-config.js";
 import { computeCost } from "./pricing.js";
 import { buildNodeContext } from "./node-context.js";
 import { omnigentConfigFromEnv } from "./omnigent-executor.js";
@@ -237,11 +238,13 @@ async function resolveExecutor(
     };
   }
 
-  // Fall back to Claude API if ANTHROPIC_API_KEY is set
-  if (process.env.ANTHROPIC_API_KEY) {
+  // Fall back to Claude API if ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) is set
+  const anthropicKey = resolveAnthropicKey();
+  if (anthropicKey) {
     const apiExecutor = await makeClaudeApiExecutor({
       model: concreteModel,
-      apiKey: process.env.ANTHROPIC_API_KEY,
+      apiKey: anthropicKey,
+      baseUrl: resolveAnthropicBaseUrl(),
     });
     return {
       executor: apiExecutor,

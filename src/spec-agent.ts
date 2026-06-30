@@ -15,6 +15,7 @@
  */
 
 import { emptySpec, type RefinedSpec, type SpecState, type TranscriptEntry } from "./spec-state.js";
+import { resolveAnthropicKey, resolveAnthropicBaseUrl } from "./env-config.js";
 
 // ─── System prompt (design §4.1 / task) ────────────────────────────────────
 
@@ -47,6 +48,7 @@ export interface SpecAgentOptions {
   maxRounds?: number;       // default from specState; falls back to 5
   model?: string;           // default opus
   apiKey?: string;
+  baseUrl?: string;
   fetcher?: typeof fetch;
   /**
    * Test seam: bypass the API and return the raw model JSON string for a round.
@@ -69,6 +71,19 @@ interface RawAgentOutput {
   phase?: string;
   questions?: unknown;
   spec?: Partial<RefinedSpec>;
+}
+
+/**
+ * Models sometimes wrap their JSON response in a markdown code fence (```json
+ * ... ``` or plain ``` ... ```) despite being told to respond with ONLY JSON.
+ * Strip it before parsing so a fence doesn't crash spec refinement.
+ */
+function stripMarkdownFences(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^```(?:json)?\n?/, "")
+    .replace(/\n?```$/, "")
+    .trim();
 }
 
 function asStringArray(v: unknown): string[] {
@@ -110,10 +125,11 @@ function coerceSpec(
 // ─── Default network runner (mirrors decomposer.ts) ─────────────────────────
 
 async function defaultRunner(input: SpecAgentRunInput, options: SpecAgentOptions): Promise<string> {
-  const apiKey = options.apiKey ?? process.env["ANTHROPIC_API_KEY"];
+  const apiKey = options.apiKey ?? resolveAnthropicKey();
   if (!apiKey) throw new Error("ANTHROPIC_API_KEY not set");
   const doFetch = options.fetcher ?? fetch;
   const model = options.model ?? DEFAULT_MODEL;
+  const baseUrl = options.baseUrl ?? resolveAnthropicBaseUrl();
 
   const history = input.transcript
     .map((t) => `${t.role === "user" ? "USER" : "SPEC_AGENT"}: ${t.content}`)
@@ -123,7 +139,7 @@ async function defaultRunner(input: SpecAgentRunInput, options: SpecAgentOptions
     `Conversation so far:\n${history || "(none yet)"}\n\n` +
     `Respond with ONLY the JSON object described in your instructions.`;
 
-  const response = await doFetch("https://api.anthropic.com/v1/messages", {
+  const response = await doFetch(`${baseUrl}/v1/messages`, {
     method: "POST",
     headers: {
       "x-api-key": apiKey,
@@ -171,7 +187,7 @@ export async function refineSpec(
 
   let raw: RawAgentOutput;
   try {
-    raw = JSON.parse(rawText) as RawAgentOutput;
+    raw = JSON.parse(stripMarkdownFences(rawText)) as RawAgentOutput;
   } catch {
     throw new Error(`Spec Agent returned non-JSON output: ${rawText.slice(0, 200)}`);
   }

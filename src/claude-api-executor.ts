@@ -13,6 +13,7 @@
  */
 
 import type { AgentExecutor, ExecutorResult } from "./subagent-bridge.js";
+import { resolveAnthropicKey, resolveAnthropicBaseUrl } from "./env-config.js";
 
 export interface ClaudeApiExecutorOptions {
   model: string;
@@ -24,7 +25,6 @@ export interface ClaudeApiExecutorOptions {
   fetchImpl?: typeof fetch;
 }
 
-const DEFAULT_BASE_URL = "https://api.anthropic.com";
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;  // 5 minutes
 const DEFAULT_MAX_RETRIES = 3;
 const ANTHROPIC_API_VERSION = "2023-06-01";
@@ -53,12 +53,12 @@ function backoffDelayMs(attempt: number, retryAfterHeader: string | null): numbe
 export async function makeClaudeApiExecutor(
   opts: ClaudeApiExecutorOptions
 ): Promise<AgentExecutor> {
-  const apiKey = opts.apiKey ?? process.env.ANTHROPIC_API_KEY;
+  const apiKey = opts.apiKey ?? resolveAnthropicKey();
   if (!apiKey) {
     throw new Error("claude-api executor: ANTHROPIC_API_KEY not set and no apiKey provided");
   }
 
-  const baseUrl = opts.baseUrl ?? DEFAULT_BASE_URL;
+  const baseUrl = opts.baseUrl ?? resolveAnthropicBaseUrl();
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxRetries = opts.maxRetries ?? DEFAULT_MAX_RETRIES;
   const doFetch = opts.fetchImpl ?? fetch;

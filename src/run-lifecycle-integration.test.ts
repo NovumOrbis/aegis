@@ -435,7 +435,7 @@ describe("aegis run CLI — cross-process consistency", () => {
 
   function runCli(args: string[], extraEnv: Record<string, string> = {}): { code: number; stdout: string } {
     try {
-      const stdout = execFileSync("node", [BIN, ...args], { env: { ...env, ...extraEnv }, encoding: "utf8" });
+      const stdout = execFileSync(process.execPath, [BIN, ...args], { env: { ...env, ...extraEnv }, encoding: "utf8" });
       return { code: 0, stdout };
     } catch (err) {
       const e = err as { status?: number; stdout?: Buffer | string };

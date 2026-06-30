@@ -414,8 +414,8 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
       <div class="agg-stat"><span class="agg-label">Avg quality</span><span class="agg-value" id="agg-quality">0</span></div>
       <div class="agg-stat"><span class="agg-label">Patterns</span><span class="agg-value" id="agg-patterns">0</span></div>
     </div>
-    <button class="btn-new-exec" onclick="openNewExecModal()">+ New Execution</button>
-    <button class="btn-new-exec" onclick="openNewRunModal()">+ New Run</button>
+    <button class="btn-new-exec" onclick="openNewExecModal()" title="Copy a /aegis:orchestrate command to paste into an external agent session (legacy flow)">+ Legacy Command</button>
+    <button class="btn-new-exec" onclick="openNewRunModal()" title="Start a live orchestrated run end-to-end — includes Spec Refinement, DAG decomposition, and real-time monitoring">+ New Run</button>
   </div>
   <div id="canvas-body">
     <div class="exec-grid" id="exec-grid"></div>
@@ -425,10 +425,9 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 <!-- ── New Execution modal ──────────────────────────────── -->
 <div class="modal-overlay" id="new-exec-overlay">
   <div class="modal">
-    <h3>New Execution</h3>
+    <h3>Legacy Command</h3>
     <p style="color:var(--text2);font-size:13px;margin-bottom:10px">
-      Aegis can't start a run from the dashboard — paste this into a Claude Code
-      session at the project root to kick one off.
+      Legacy command flow - copy an /aegis:orchestrate command for an external agent session.
     </p>
     <textarea id="new-exec-goal" placeholder="Describe the task…" oninput="renderNewExecCommand()"></textarea>
     <div class="modal-command" id="new-exec-command">/aegis:orchestrate …</div>
@@ -443,6 +442,7 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 <div class="modal-overlay" id="new-run-overlay">
   <div class="modal">
     <h3>New Run</h3>
+    <div class="nr-error" id="nr-error"></div>
 
     <div id="nr-form">
       <div class="nr-form-row">
@@ -472,7 +472,6 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
           </select>
         </div>
       </div>
-      <div class="nr-error" id="nr-error"></div>
       <div class="modal-actions">
         <button class="btn-secondary" onclick="closeNewRunModal()">Close</button>
         <button class="btn-copy" id="nr-start-btn" onclick="startNewRun()">Start run</button>
@@ -482,13 +481,22 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
     <!-- Spec Refinement preflight (only while status === 'spec_refining') -->
     <div id="spec-panel" style="display:none">
       <h3 style="font-size:13px">Spec Refinement <span class="spec-phase-badge" id="nr-spec-phase"></span></h3>
-      <div class="plan-meta" style="margin:8px 0">
-        <span>Refined goal: <strong id="nr-spec-refined">—</strong></span>
+      <!-- Shown only in asking phase -->
+      <div id="nr-spec-asking">
+        <div id="nr-spec-questions"></div>
+        <div class="modal-actions">
+          <button class="btn-secondary" id="nr-spec-reply-btn" onclick="sendSpecReply()">Submit Answers</button>
+        </div>
       </div>
-      <div id="nr-spec-questions"></div>
-      <div class="modal-actions">
-        <button class="btn-secondary" id="nr-spec-reply-btn" onclick="sendSpecReply()">Send replies</button>
-        <button class="btn-copy" id="spec-confirm-btn" style="display:none" onclick="sendSpecConfirm()">Confirm spec</button>
+      <!-- Shown only when converged (openQuestions===0) and refinedGoal is set -->
+      <div id="nr-spec-converged" style="display:none">
+        <div class="plan-meta" style="margin:8px 0">
+          <span>Refined goal: <strong id="nr-spec-refined">—</strong></span>
+        </div>
+        <div class="plan-meta" id="nr-spec-converged-message" style="margin:8px 0;display:none"></div>
+        <div class="modal-actions">
+          <button class="btn-copy" id="spec-confirm-btn" onclick="sendSpecConfirm()">Confirm Spec &amp; Continue</button>
+        </div>
       </div>
     </div>
 
@@ -496,13 +504,15 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
     <div id="run-state-panel" style="display:none">
       <div class="nr-status-row">
         <span class="status-pill" id="run-status-badge">draft</span>
-        <span class="nr-progress-text" id="nr-progress">0/0 nodes</span>
+        <span class="nr-progress-text" id="nr-progress"></span>
         <button class="btn-secondary" id="run-cancel-btn" onclick="cancelNewRun()">Cancel</button>
+        <button class="btn-secondary" id="run-close-btn" style="display:none" onclick="closeNewRunModal()">Close</button>
       </div>
       <div class="nr-completion" id="nr-completion" style="display:none">
         <span class="badge-chip" id="nr-quality-badge"></span>
         <span id="nr-cost"></span>
-        <a href="#" id="nr-dashboard-link">Open in dashboard →</a>
+        <span id="nr-failure-reason"></span>
+        <a href="#" id="nr-dashboard-link">View Run Details →</a>
       </div>
     </div>
 
@@ -1898,7 +1908,7 @@ function execCardHtml(card) {
 function renderExecGrid() {
   const grid = document.getElementById('exec-grid');
   if (canvasExecutions.length === 0) {
-    grid.innerHTML = '<div class="canvas-empty">No executions yet. Click "+ New Execution" to get started.</div>';
+    grid.innerHTML = '<div class="canvas-empty">No executions yet. Use "+ New Run" for a live dashboard run, or "+ Legacy Command" to copy a command for an external session.</div>';
     return;
   }
   grid.innerHTML = canvasExecutions.map(execCardHtml).join('');
@@ -1943,9 +1953,10 @@ let newRunState = {
   status: null,
   es: null,            // EventSource for /api/run/:id/stream
   nodes: {},            // nodeId -> NodeExecutionState
-  spec: { phase: null, round: 0, openQuestions: 0, questions: [] },
+  spec: { phase: null, round: 0, openQuestions: 0, questions: [], refinedGoal: '' },
   cost: null,
   quality: null,
+  failureReason: null,
   specKickedOff: false,
 };
 
@@ -1966,7 +1977,7 @@ function closeNewRunModal() {
 
 function resetNewRunForm() {
   disconnectNewRunStream();
-  newRunState = { runId: null, project: null, status: null, es: null, nodes: {}, spec: { phase: null, round: 0, openQuestions: 0, questions: [] }, cost: null, quality: null, specKickedOff: false };
+  newRunState = { runId: null, project: null, status: null, es: null, nodes: {}, spec: { phase: null, round: 0, openQuestions: 0, questions: [], refinedGoal: '' }, cost: null, quality: null, failureReason: null, specKickedOff: false };
   document.getElementById('nr-form').style.display = '';
   document.getElementById('spec-panel').style.display = 'none';
   document.getElementById('run-state-panel').style.display = 'none';
@@ -1983,10 +1994,33 @@ function nrShowError(msg) {
   el.classList.add('visible');
 }
 
+function nrClearError() {
+  const el = document.getElementById('nr-error');
+  el.textContent = '';
+  el.classList.remove('visible');
+}
+
+function nrApiErrorMessage(json, fallback) {
+  if (json && typeof json.message === 'string' && json.message) return json.message;
+  if (json && typeof json.error === 'string' && json.error) return json.error;
+  return fallback;
+}
+
+function applyNewRunSpecSnapshot(snapshot) {
+  const prev = newRunState.spec || {};
+  newRunState.spec = {
+    phase: snapshot.phase,
+    round: snapshot.round,
+    openQuestions: snapshot.openQuestions,
+    questions: snapshot.questions || [],
+    refinedGoal: snapshot.refinedGoal !== undefined ? (snapshot.refinedGoal || '') : (prev.refinedGoal || ''),
+  };
+}
+
 async function startNewRun() {
   const goal = document.getElementById('nr-goal').value.trim();
   if (!goal) { nrShowError('Goal is required.'); return; }
-  document.getElementById('nr-error').classList.remove('visible');
+  nrClearError();
   document.getElementById('nr-start-btn').disabled = true;
 
   const project = document.getElementById('nr-project').value.trim() || undefined;
@@ -2041,10 +2075,11 @@ function handleNewRunMessage(msg) {
   switch (msg.type) {
     case 'run_status':
       newRunState.status = msg.status;
+      newRunState.failureReason = msg.failureReason || null;
       renderRunStatePanel();
       break;
     case 'spec':
-      newRunState.spec = { phase: msg.phase, round: msg.round, openQuestions: msg.openQuestions, questions: msg.questions || [] };
+      applyNewRunSpecSnapshot(msg);
       renderSpecPanel();
       // Kick off the first round only — the model hasn't asked anything yet,
       // so there's nothing to confirm or auto-approve here, just a request
@@ -2076,6 +2111,7 @@ async function refreshNewRunSummary() {
     newRunState.cost = json.run.cost || newRunState.cost;
     newRunState.quality = json.run.quality || null;
     newRunState.executionId = json.run.executionId || null;
+    newRunState.failureReason = json.run.failureReason || null;
     renderRunStatePanel();
   } catch { /* keep last-known state on transient network errors */ }
 }
@@ -2087,20 +2123,58 @@ function renderSpecPanel() {
 
   const s = newRunState.spec;
   const phaseEl = document.getElementById('nr-spec-phase');
-  phaseEl.textContent = s.phase || 'asking';
-  phaseEl.className = 'spec-phase-badge ' + (s.phase || 'asking');
-  document.getElementById('nr-spec-refined').textContent = s.refinedGoal || '—';
+  const openQuestions = typeof s.openQuestions === 'number' ? s.openQuestions : (s.questions || []).length;
+  // Treat "refining" as converged from the UX perspective; "asking" is the initial state.
+  const isConverged = (openQuestions === 0 && s.phase !== 'asking') || s.phase === 'refining' || s.phase === 'converged';
 
-  const qWrap = document.getElementById('nr-spec-questions');
-  const questions = s.questions || [];
-  qWrap.innerHTML = questions.map((q, i) =>
-    `<div class="spec-q-item"><div class="spec-q-text">${esc(q)}</div><textarea data-q-idx="${i}" placeholder="Your answer…"></textarea></div>`
-  ).join('');
+  phaseEl.textContent = isConverged ? 'converged' : 'asking';
+  phaseEl.className = 'spec-phase-badge ' + (isConverged ? 'refining' : 'asking');
 
-  const openQuestions = s.openQuestions || 0;
-  document.getElementById('nr-spec-reply-btn').style.display = openQuestions > 0 ? '' : 'none';
-  // Never auto-trigger confirmation on convergence — only the explicit click below calls spec-confirm.
-  document.getElementById('spec-confirm-btn').style.display = openQuestions === 0 ? '' : 'none';
+  // Asking phase: show questions + answer inputs; hide refined goal + confirm.
+  const askingPanel = document.getElementById('nr-spec-asking');
+  const convergedPanel = document.getElementById('nr-spec-converged');
+  askingPanel.style.display = isConverged ? 'none' : '';
+  convergedPanel.style.display = isConverged ? '' : 'none';
+
+  if (!isConverged) {
+    const qWrap = document.getElementById('nr-spec-questions');
+    const questions = s.questions || [];
+    const replyBtn = document.getElementById('nr-spec-reply-btn');
+    if (questions.length === 0) {
+      qWrap.innerHTML = '<div class="plan-meta">Waiting for Spec Agent questions...</div>';
+      replyBtn.style.display = 'none';
+      replyBtn.disabled = true;
+    } else {
+      qWrap.innerHTML = questions.map((q, i) =>
+        `<div class="spec-q-item"><div class="spec-q-text">${esc(q)}</div><textarea data-q-idx="${i}" placeholder="Your answer..." oninput="updateSpecReplyButton()"></textarea></div>`
+      ).join('');
+      replyBtn.style.display = '';
+      updateSpecReplyButton();
+    }
+  } else {
+    // Converged phase: show refined goal; disable confirm if goal is missing.
+    const refinedGoal = s.refinedGoal || '';
+    document.getElementById('nr-spec-refined').textContent = refinedGoal || '—';
+    const confirmBtn = document.getElementById('spec-confirm-btn');
+    const msg = document.getElementById('nr-spec-converged-message');
+    const canConfirm = openQuestions === 0 && !!refinedGoal;
+    confirmBtn.disabled = !canConfirm;
+    if (!canConfirm) {
+      msg.textContent = 'Waiting for the refined goal before confirmation can continue.';
+      msg.style.display = '';
+      confirmBtn.title = 'Waiting for refined goal...';
+    } else {
+      msg.textContent = '';
+      msg.style.display = 'none';
+      confirmBtn.removeAttribute('title');
+    }
+  }
+}
+
+function updateSpecReplyButton() {
+  const btn = document.getElementById('nr-spec-reply-btn');
+  const answers = Array.from(document.querySelectorAll('#nr-spec-questions textarea')).map((t) => t.value.trim());
+  btn.disabled = answers.length === 0 || answers.every((a) => !a);
 }
 
 async function sendSpecReply(answersOverride) {
@@ -2108,6 +2182,13 @@ async function sendSpecReply(answersOverride) {
   const answers = answersOverride !== undefined
     ? answersOverride
     : Array.from(document.querySelectorAll('#nr-spec-questions textarea')).map((t) => t.value);
+  if (answersOverride === undefined && answers.every((a) => !String(a).trim())) {
+    updateSpecReplyButton();
+    return;
+  }
+  const replyBtn = document.getElementById('nr-spec-reply-btn');
+  if (answersOverride === undefined) replyBtn.disabled = true;
+  nrClearError();
   try {
     const resp = await fetch(nrApiUrl(`/api/run/${encodeURIComponent(newRunState.runId)}/spec-reply`), {
       method: 'POST',
@@ -2117,15 +2198,24 @@ async function sendSpecReply(answersOverride) {
     const json = await resp.json();
     if (resp.ok) {
       newRunState.status = json.status;
-      newRunState.spec = { phase: json.phase, round: json.round, openQuestions: json.openQuestions, questions: json.questions || [] };
+      applyNewRunSpecSnapshot(json);
       renderSpecPanel();
       renderRunStatePanel();
+    } else {
+      nrShowError(nrApiErrorMessage(json, `Spec answers failed (${resp.status})`));
+      renderSpecPanel();
     }
-  } catch { /* SSE stream will reflect the eventual state once reconnected */ }
+  } catch (err) {
+    nrShowError('Network error submitting spec answers: ' + (err && err.message ? err.message : String(err)));
+    renderSpecPanel();
+  }
 }
 
 async function sendSpecConfirm() {
   if (!newRunState.runId) return;
+  nrClearError();
+  const confirmBtn = document.getElementById('spec-confirm-btn');
+  confirmBtn.disabled = true;
   try {
     const resp = await fetch(nrApiUrl(`/api/run/${encodeURIComponent(newRunState.runId)}/spec-confirm`), {
       method: 'POST',
@@ -2137,12 +2227,19 @@ async function sendSpecConfirm() {
       newRunState.status = json.status;
       renderRunStatePanel();
       renderSpecPanel();
+    } else {
+      nrShowError(nrApiErrorMessage(json, `Spec confirmation failed (${resp.status})`));
+      renderSpecPanel();
     }
-  } catch { /* SSE stream will reflect the eventual state once reconnected */ }
+  } catch (err) {
+    nrShowError('Network error confirming spec: ' + (err && err.message ? err.message : String(err)));
+    renderSpecPanel();
+  }
 }
 
 async function cancelNewRun() {
   if (!newRunState.runId) return;
+  nrClearError();
   try {
     const resp = await fetch(nrApiUrl(`/api/run/${encodeURIComponent(newRunState.runId)}/cancel`), {
       method: 'POST',
@@ -2150,9 +2247,16 @@ async function cancelNewRun() {
       body: '{}',
     });
     const json = await resp.json();
-    if (resp.ok) newRunState.status = json.status;
+    if (resp.ok) {
+      newRunState.status = json.status;
+    } else {
+      nrShowError(nrApiErrorMessage(json, `Cancel failed (${resp.status})`));
+    }
     renderRunStatePanel();
-  } catch { /* leave status as-is; SSE will catch up if the cancel did land */ }
+  } catch (err) {
+    nrShowError('Network error cancelling run: ' + (err && err.message ? err.message : String(err)));
+    renderRunStatePanel();
+  }
 }
 
 function renderRunStatePanel() {
@@ -2162,18 +2266,30 @@ function renderRunStatePanel() {
 
   const total = Object.keys(newRunState.nodes).length;
   const done = Object.values(newRunState.nodes).filter((n) => n && (n.status === 'completed' || n.status === 'failed')).length;
-  document.getElementById('nr-progress').textContent = `${done}/${total} nodes`;
+  const progressEl = document.getElementById('nr-progress');
+  // Only show node progress when there is actually a graph (H3: don't show "0/0 nodes" on cancelled-before-decompose)
+  progressEl.textContent = total > 0 ? `${done}/${total} nodes` : '';
 
   const terminal = newRunState.status === 'completed' || newRunState.status === 'failed' || newRunState.status === 'cancelled';
+  const cancelled = newRunState.status === 'cancelled';
   document.getElementById('run-cancel-btn').style.display = terminal ? 'none' : '';
+  document.getElementById('run-close-btn').style.display = terminal ? '' : 'none';
 
   const completion = document.getElementById('nr-completion');
-  if (terminal) {
+  if (terminal && !cancelled) {
     completion.style.display = '';
-    const q = newRunState.quality;
-    document.getElementById('nr-quality-badge').textContent = q ? `${BADGE_ICON[q.badge] || ''} ${esc(q.badge)} (${q.score})` : '';
-    const cost = newRunState.cost && typeof newRunState.cost.total_cost_usd === 'number' ? newRunState.cost.total_cost_usd : 0;
-    document.getElementById('nr-cost').textContent = '$' + cost.toFixed(4);
+    const failureEl = document.getElementById('nr-failure-reason');
+    if (newRunState.status === 'failed') {
+      document.getElementById('nr-quality-badge').textContent = '';
+      document.getElementById('nr-cost').textContent = '';
+      failureEl.textContent = newRunState.failureReason || 'Run failed.';
+    } else {
+      failureEl.textContent = '';
+      const q = newRunState.quality;
+      document.getElementById('nr-quality-badge').textContent = q ? `${BADGE_ICON[q.badge] || ''} ${esc(q.badge)} (${q.score})` : '';
+      const cost = newRunState.cost && typeof newRunState.cost.total_cost_usd === 'number' ? newRunState.cost.total_cost_usd : 0;
+      document.getElementById('nr-cost').textContent = '$' + cost.toFixed(4);
+    }
     const link = document.getElementById('nr-dashboard-link');
     if (newRunState.executionId) {
       link.href = `#/exec/${encodeURIComponent(newRunState.executionId)}`;
@@ -2185,7 +2301,12 @@ function renderRunStatePanel() {
     completion.style.display = 'none';
   }
 
-  renderSpecPanel();
+  // Hide spec controls in terminal states
+  if (terminal) {
+    document.getElementById('spec-panel').style.display = 'none';
+  } else {
+    renderSpecPanel();
+  }
 }
 
 // ── Routing (hash-based: '#/' ⇄ '#/exec/<id>') ────────────────────────────────

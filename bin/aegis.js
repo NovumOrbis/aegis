@@ -1222,17 +1222,22 @@ async function cmdDecompose(engine, args, ctx) {
  * spawning this command as a child rather than importing
  * orchestration-runtime.ts directly.
  */
+const VALID_RUN_ID_RE = /^run_[A-Za-z0-9_-]+$/;
+
 async function cmdRun(engine, args, ctx) {
   const runIdArg = args.find((a) => !a.startsWith("--"));
 
   if (args.includes("--cancel")) {
     if (!runIdArg) fail("missing run_id — usage: aegis run <run_id> --cancel");
+    // H3-1: validate runId format before any filesystem use.
+    if (!VALID_RUN_ID_RE.test(runIdArg)) fail(`invalid run_id: ${runIdArg}`);
     await engine.cancelRun(ctx, runIdArg);
     return out(engine.getRunState(ctx, runIdArg));
   }
 
   if (args.includes("--status")) {
     if (!runIdArg) fail("missing run_id — usage: aegis run <run_id> --status");
+    if (!VALID_RUN_ID_RE.test(runIdArg)) fail(`invalid run_id: ${runIdArg}`);
     return out(engine.getRunState(ctx, runIdArg));
   }
 
@@ -1256,6 +1261,8 @@ async function cmdRun(engine, args, ctx) {
     );
   }
 
+  // H3-1: validate runId from CLI arg before startRun uses it as a path.
+  if (runId && !VALID_RUN_ID_RE.test(runId)) fail(`invalid run_id: ${runId}`);
   await engine.startRun(ctx, runId, {});
   out(engine.getRunState(ctx, runId));
 }

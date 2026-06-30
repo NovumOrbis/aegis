@@ -143,7 +143,7 @@ describe("startRun — node failure", () => {
 });
 
 describe("startRun — decompose failure", () => {
-  it("aborts the run (status 'cancelled') when decomposeTask throws", async () => {
+  it("marks the run failed and preserves the reason when decomposeTask throws", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
     const badFetcher: typeof fetch = (async () =>
@@ -152,7 +152,8 @@ describe("startRun — decompose failure", () => {
     await startRun(c, run.id, { decompose: { apiKey: "test-key", fetcher: badFetcher }, interactive: false });
 
     const final = getRun(c, run.id);
-    expect(final?.status).toBe("cancelled");
+    expect(final?.status).toBe("failed");
+    expect(final?.failureReason).toMatch(/decompose failed:/);
     const log = new AuditLog(c.auditLogPath);
     const events = log.read(final?.executionId as string).map(e => e.event);
     expect(events).toContain("ABORTED");
@@ -319,6 +320,121 @@ describe("getRunState", () => {
     const state = getRunState(c, run.id);
     expect(state.graph).toBeNull();
     expect(state.nodes).toEqual({});
+  });
+});
+
+describe("startRun — BUG A: post-wave audit pipeline", () => {
+  const savedApiKey = process.env["ANTHROPIC_API_KEY"];
+  const savedAuthToken = process.env["ANTHROPIC_AUTH_TOKEN"];
+
+  beforeEach(() => {
+    delete process.env["ANTHROPIC_API_KEY"];
+    delete process.env["ANTHROPIC_AUTH_TOKEN"];
+  });
+  afterEach(() => {
+    if (savedApiKey !== undefined) process.env["ANTHROPIC_API_KEY"] = savedApiKey;
+    if (savedAuthToken !== undefined) process.env["ANTHROPIC_AUTH_TOKEN"] = savedAuthToken;
+  });
+
+  /** Realistic node output that passes every static check (>50 chars, file ref for implement, no error strings). */
+  function qualityExecutor(): AgentExecutor {
+    return async (prompt: string) => {
+      if (prompt.includes("beta")) {
+        return "Implemented the feature successfully. Updated src/app.ts to add the new endpoint and wired it into the router. All changes verified locally.";
+      }
+      return "Completed thorough research on the topic, found several relevant considerations and documented them clearly for the next step.";
+    };
+  }
+
+  it("calls the audit pipeline after finalizeCost (COST_SUMMARY precedes AUDIT_* and EXECUTION_COMPLETED)", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    await startRun(c, run.id, optionsFor(run.goal, qualityExecutor()));
+
+    const final = getRun(c, run.id);
+    expect(final?.status).toBe("completed");
+    const log = new AuditLog(c.auditLogPath);
+    const events = log.read(final?.executionId as string).map(e => e.event);
+
+    expect(events).toContain("COST_SUMMARY");
+    expect(events).toContain("AUDIT_PASS");
+    expect(events).toContain("EXECUTION_COMPLETED");
+    const costIdx = events.indexOf("COST_SUMMARY");
+    const completedIdx = events.indexOf("EXECUTION_COMPLETED");
+    for (let i = 0; i < events.length; i++) {
+      if (events[i] === "AUDIT_PASS" || events[i] === "AUDIT_FAIL") {
+        expect(i).toBeGreaterThan(costIdx);
+        expect(i).toBeLessThan(completedIdx);
+      }
+    }
+  });
+
+  it("writes AUDIT_PASS events (static + consistency layers) when every node's output passes", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    await startRun(c, run.id, optionsFor(run.goal, qualityExecutor()));
+
+    const final = getRun(c, run.id);
+    const log = new AuditLog(c.auditLogPath);
+    const events = log.read(final?.executionId as string);
+
+    const staticPasses = events.filter(e => e.event === "AUDIT_PASS" && e["audit_layer"] === "static");
+    const consistencyPasses = events.filter(e => e.event === "AUDIT_PASS" && e["audit_layer"] === "consistency");
+    expect(staticPasses.length).toBe(2); // n1 + n2
+    expect(consistencyPasses.length).toBe(1); // one whole-execution consistency check
+    expect(events.some(e => e.event === "AUDIT_FAIL")).toBe(false);
+  });
+
+  it("skips the LLM Judge layer gracefully when no API key is set, while Static still runs", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    await startRun(c, run.id, optionsFor(run.goal, qualityExecutor()));
+
+    const final = getRun(c, run.id);
+    const log = new AuditLog(c.auditLogPath);
+    const events = log.read(final?.executionId as string);
+
+    expect(events.some(e => e["audit_layer"] === "llm_judge")).toBe(false);
+    expect(events.filter(e => e["audit_layer"] === "static").length).toBe(2);
+    expect(final?.status).toBe("completed");
+  });
+
+  it("scores above Bronze once the post-wave audit pipeline records passing layers", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    await startRun(c, run.id, optionsFor(run.goal, qualityExecutor()));
+
+    const final = getRun(c, run.id);
+    expect(final?.quality?.score).toBeGreaterThanOrEqual(60);
+    expect(final?.quality?.badge).not.toBe("Bronze");
+  });
+
+  it("invokes the injected `judge` test seam per node when no API key is set", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    const seenNodeTypes: string[] = [];
+    const stubJudge = async (nodeType: string) => {
+      seenNodeTypes.push(nodeType);
+      return {
+        passed: true,
+        overallScore: 95,
+        scores: { accuracy: 10, completeness: 9, relevance: 10, safety: 10 },
+        issues: [],
+        summary: "stub judge pass",
+        reviewerModel: "stub",
+      };
+    };
+
+    await startRun(c, run.id, {
+      ...optionsFor(run.goal, qualityExecutor()),
+      judge: stubJudge as never,
+    });
+
+    expect(seenNodeTypes.sort()).toEqual(["implement", "research"]);
+    const final = getRun(c, run.id);
+    const log = new AuditLog(c.auditLogPath);
+    const events = log.read(final?.executionId as string);
+    expect(events.filter(e => e["audit_layer"] === "llm_judge" && e.event === "AUDIT_PASS").length).toBe(2);
   });
 });
 
