@@ -172,6 +172,19 @@ async function engageSpecOrSkip(
   return requireRun(ctx, run.id);
 }
 
+// ─── Failure-reason sanitizer ────────────────────────────────────────────────
+
+/**
+ * Truncates a provider/decompose error message before it lands in ABORTED.reason
+ * → failureReason → SSE → the failure modal. Raw provider response bodies can
+ * contain sensitive diagnostic text that an operator might inadvertently share
+ * in a screenshot; cap at 200 characters and append a marker when cut.
+ */
+export function sanitizeFailureMessage(raw: string, maxLen = 200): string {
+  if (raw.length <= maxLen) return raw;
+  return raw.slice(0, maxLen) + "...[truncated]";
+}
+
 // ─── Decompose + PolicyGate (spec_confirmed → running) ─────────────────────
 
 async function decomposeAndPolicy(
@@ -186,7 +199,8 @@ async function decomposeAndPolicy(
   try {
     dag = await decomposeTask(run.goal, options.decompose ?? {});
   } catch (err) {
-    log.append("ABORTED", executionId, { reason: `decompose failed: ${err instanceof Error ? err.message : String(err)}` });
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    log.append("ABORTED", executionId, { reason: `decompose failed: ${sanitizeFailureMessage(rawMsg)}` });
     rebuildRun(ctx, run.id);
     return requireRun(ctx, run.id);
   }

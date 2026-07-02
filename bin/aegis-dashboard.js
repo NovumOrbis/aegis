@@ -165,6 +165,7 @@ async function loadEngine() {
       planGraphMod,
       projectContextMod,
       specStateMod,
+      providerSettingsMod,
     ] = await Promise.all([
       import("../dist/dashboard-state.js"),
       import("../dist/audit-log.js"),
@@ -178,6 +179,7 @@ async function loadEngine() {
       import("../dist/plan-graph.js"),
       import("../dist/project-context.js"),
       import("../dist/spec-state.js"),
+      import("../dist/dashboard-provider-settings.js"),
     ]);
     return {
       ...dashState,
@@ -192,6 +194,7 @@ async function loadEngine() {
       ...planGraphMod,
       ...projectContextMod,
       ...specStateMod,
+      ...providerSettingsMod,
     };
   } catch (err) {
     process.stderr.write(
@@ -419,6 +422,15 @@ function formatSseMessage(msg, id) {
   return frame;
 }
 
+function invalidProjectResponse(res, reason) {
+  res.writeHead(400, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ error: "invalid_project", message: reason }));
+}
+
+function projectQueryValue(parsedUrl) {
+  return parsedUrl.searchParams.has("project") ? parsedUrl.searchParams.get("project") : undefined;
+}
+
 /** Serve bin/dashboard.html, the single SPA hosting both canvas and detail views. */
 function serveHtml(res) {
   const htmlPath = path.join(__dirname, "dashboard.html");
@@ -460,6 +472,10 @@ function createRunApi(engine) {
     listRuns,
     patchRun,
     resolveProject,
+    loadGlobalConfig,
+    getAegisRoot,
+    isLegacyLayout,
+    validateProjectName,
     cancelRun,
     getRunState,
     resolveGate,
@@ -470,12 +486,63 @@ function createRunApi(engine) {
   /** @type {Map<string, import('child_process').ChildProcess>} runId → spawned `aegis run` child. */
   const spawnedProcesses = new Map();
 
-  function ctxForProject(projectName) {
-    return projectName ? resolveProject({ project: projectName }) : resolveProject({});
+  function resolveProjectRequest(projectName, res) {
+    if (projectName !== undefined) {
+      const validation = validateProjectName(projectName);
+      if (!validation.valid) {
+        invalidProjectResponse(res, validation.reason);
+        return null;
+      }
+    }
+    const legacyDefault = projectName === "default" && isLegacyLayout(getAegisRoot());
+    return {
+      ctx: projectName === undefined || legacyDefault ? resolveProject({}) : resolveProject({ project: projectName }),
+      spawnProject: legacyDefault ? undefined : projectName,
+      legacyDefault,
+    };
   }
 
-  function ctxForRequest(parsedUrl) {
-    return ctxForProject(parsedUrl.searchParams.get("project") ?? undefined);
+  function ctxForRequest(parsedUrl, res) {
+    return resolveProjectRequest(projectQueryValue(parsedUrl), res);
+  }
+
+  function runBelongsToContext(run, ctx) {
+    return !run || !run.project || run.project === ctx.name;
+  }
+
+  function notFoundRun(res, runId, project) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "run_not_found", run_id: runId, project }));
+  }
+
+  function handleListProjects(req, res) {
+    if (denyIfCrossOrigin(req, res)) return;
+    const aegisRoot = getAegisRoot();
+    const config = loadGlobalConfig(aegisRoot);
+    const active = resolveProject({});
+    const names = new Set(Object.keys(config.projects ?? {}));
+    names.add(active.name);
+    if (isLegacyLayout(aegisRoot)) names.add("default");
+
+    const projects = Array.from(names).sort().map((name) => {
+      const legacy = name === "default" && isLegacyLayout(aegisRoot);
+      const ctx = legacy ? resolveProject({}) : resolveProject({ project: name });
+      let runCount = 0;
+      try { runCount = listRuns(ctx).length; } catch { runCount = 0; }
+      return {
+        name,
+        active: name === active.name,
+        legacy,
+        projectParam: legacy ? null : name,
+        storage: legacy ? "legacy-flat" : "project",
+        root: ctx.root,
+        workingDirectory: (config.projects ?? {})[name]?.workingDirectory ?? null,
+        runCount,
+      };
+    });
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ activeProject: active.name, projects }));
   }
 
   /**
@@ -582,18 +649,25 @@ function createRunApi(engine) {
         return;
       }
 
-      const rawProject = typeof parsed.project === "string" ? parsed.project : undefined;
-      const ctx = ctxForProject(rawProject);
+      const hasProject = Object.prototype.hasOwnProperty.call(parsed, "project");
+      if (hasProject && parsed.project !== undefined && typeof parsed.project !== "string") {
+        invalidProjectResponse(res, "project name must be a string");
+        return;
+      }
+      const rawProject = hasProject ? parsed.project : undefined;
+      const resolved = resolveProjectRequest(rawProject, res);
+      if (!resolved) return;
+      const { ctx, spawnProject } = resolved;
       const config = parseRunConfig(parsed);
       const run = createRun(ctx, null, config, parsed.goal);
-      spawnRunner(ctx, run.id, rawProject);
+      spawnRunner(ctx, run.id, spawnProject);
 
       res.writeHead(201, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
         run_id: run.id,
         status: run.status,
         project: ctx.name,
-        stream: `/api/run/${run.id}/stream`,
+        stream: `/api/run/${run.id}/stream${spawnProject ? `?project=${encodeURIComponent(spawnProject)}` : ""}`,
       }));
     });
   }
@@ -601,24 +675,29 @@ function createRunApi(engine) {
   function handleListRuns(req, res, parsedUrl) {
     // H3-2: GET endpoints can read sensitive run data; guard against DNS-rebinding too.
     if (denyIfCrossOrigin(req, res)) return;
-    const ctx = ctxForRequest(parsedUrl);
+    const resolved = ctxForRequest(parsedUrl, res);
+    if (!resolved) return;
+    const { ctx } = resolved;
     const runs = listRuns(ctx).map((r) => ({
       id: r.id,
+      project: r.project ?? ctx.name,
       status: r.status,
       goal: r.goal,
       createdAt: r.createdAt,
       cost: r.cost ?? null,
     }));
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ runs }));
+    res.end(JSON.stringify({ project: ctx.name, runs }));
   }
 
   function handleGetRun(req, res, runId, parsedUrl) {
     // H3-2: guard GET endpoints against DNS-rebinding cross-origin reads.
     if (denyIfCrossOrigin(req, res)) return;
-    const ctx = ctxForRequest(parsedUrl);
+    const resolved = ctxForRequest(parsedUrl, res);
+    if (!resolved) return;
+    const { ctx } = resolved;
     const run = getRun(ctx, runId);
-    if (!run) {
+    if (!run || !runBelongsToContext(run, ctx)) {
       // A bare 404 here is ambiguous when no `?project=` was given: it can't
       // tell the caller whether the run truly doesn't exist, or exists under
       // a different (explicitly-named) project than whatever this request's
@@ -633,14 +712,14 @@ function createRunApi(engine) {
         }));
         return;
       }
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "run_not_found", run_id: runId }));
+      notFoundRun(res, runId, ctx.name);
       return;
     }
     const runState = getRunState(ctx, runId);
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       run: runState.run,
+      project: ctx.name,
       graph: runState.graph,
       nodes: runState.nodes,
       pendingGates: runState.pendingGates,
@@ -650,11 +729,12 @@ function createRunApi(engine) {
   function handleCancelRun(req, res, runId, parsedUrl) {
     if (denyIfCrossOrigin(req, res)) return;
     readBodyCapped(req, res, async () => {
-      const ctx = ctxForRequest(parsedUrl);
+      const resolved = ctxForRequest(parsedUrl, res);
+      if (!resolved) return;
+      const { ctx } = resolved;
       const run = getRun(ctx, runId);
-      if (!run) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "run_not_found", run_id: runId }));
+      if (!run || !runBelongsToContext(run, ctx)) {
+        notFoundRun(res, runId, ctx.name);
         return;
       }
       try {
@@ -675,7 +755,7 @@ function createRunApi(engine) {
       }
       const updated = getRun(ctx, runId);
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ run_id: runId, status: updated?.status ?? "cancelled" }));
+      res.end(JSON.stringify({ run_id: runId, project: ctx.name, status: updated?.status ?? "cancelled" }));
     });
   }
 
@@ -690,11 +770,12 @@ function createRunApi(engine) {
         res.end(JSON.stringify({ error: "invalid_json" }));
         return;
       }
-      const ctx = ctxForRequest(parsedUrl);
+      const resolved = ctxForRequest(parsedUrl, res);
+      if (!resolved) return;
+      const { ctx } = resolved;
       const run = getRun(ctx, runId);
-      if (!run) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "run_not_found", run_id: runId }));
+      if (!run || !runBelongsToContext(run, ctx)) {
+        notFoundRun(res, runId, ctx.name);
         return;
       }
       if (run.status !== "spec_refining") {
@@ -717,6 +798,7 @@ function createRunApi(engine) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
         run_id: runId,
+        project: ctx.name,
         status: updated.status,
         phase: snapshot.phase,
         round: snapshot.round,
@@ -730,11 +812,12 @@ function createRunApi(engine) {
   function handleSpecConfirm(req, res, runId, parsedUrl) {
     if (denyIfCrossOrigin(req, res)) return;
     readBodyCapped(req, res, async () => {
-      const ctx = ctxForRequest(parsedUrl);
+      const resolved = ctxForRequest(parsedUrl, res);
+      if (!resolved) return;
+      const { ctx, spawnProject } = resolved;
       const run = getRun(ctx, runId);
-      if (!run) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "run_not_found", run_id: runId }));
+      if (!run || !runBelongsToContext(run, ctx)) {
+        notFoundRun(res, runId, ctx.name);
         return;
       }
       if (run.status !== "spec_refining") {
@@ -761,13 +844,14 @@ function createRunApi(engine) {
 
       // resolveGate only advances status → spec_confirmed; it never itself
       // continues into decompose, so a fresh child picks the run back up.
-      spawnRunner(ctx, runId, parsedUrl.searchParams.get("project") ?? undefined);
+      spawnRunner(ctx, runId, spawnProject);
 
       const updated = getRun(ctx, runId);
       const confirmedSpec = updated.specId ? loadSpecState(ctx, updated.specId) : null;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
         run_id: runId,
+        project: ctx.name,
         status: updated.status,
         specHash: confirmedSpec?.specHash ?? null,
       }));
@@ -777,11 +861,12 @@ function createRunApi(engine) {
   function handleRunStream(req, res, runId, parsedUrl) {
     // H3-2: SSE streams carry live run data; guard against DNS-rebinding.
     if (denyIfCrossOrigin(req, res)) return;
-    const ctx = ctxForRequest(parsedUrl);
+    const resolved = ctxForRequest(parsedUrl, res);
+    if (!resolved) return;
+    const { ctx } = resolved;
     const run = getRun(ctx, runId);
-    if (!run) {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "run_not_found", run_id: runId }));
+    if (!run || !runBelongsToContext(run, ctx)) {
+      notFoundRun(res, runId, ctx.name);
       return;
     }
 
@@ -811,6 +896,7 @@ function createRunApi(engine) {
         lastStatus = state.run.status;
         res.write(formatSseMessage({
           type: "run_status",
+          project: ctx.name,
           runId,
           status: lastStatus,
           failureReason: state.run.failureReason ?? null,
@@ -822,7 +908,7 @@ function createRunApi(engine) {
         const specKey = JSON.stringify(snapshot);
         if (specKey !== lastSpecKey) {
           lastSpecKey = specKey;
-          res.write(formatSseMessage({ type: "spec", runId, ...snapshot }, undefined));
+          res.write(formatSseMessage({ type: "spec", project: ctx.name, runId, ...snapshot }, undefined));
         }
       }
 
@@ -830,12 +916,12 @@ function createRunApi(engine) {
       if (nodesJson !== lastNodesJson) {
         lastNodesJson = nodesJson;
         for (const [nodeId, node] of Object.entries(state.nodes)) {
-          res.write(formatSseMessage({ type: "patch", nodeId, node, cost: state.run.cost ?? null }, undefined));
+          res.write(formatSseMessage({ type: "patch", project: ctx.name, runId, nodeId, node, cost: state.run.cost ?? null }, undefined));
         }
       }
 
       if (lastStatus === "completed" || lastStatus === "failed" || lastStatus === "cancelled") {
-        res.write(formatSseMessage({ type: "shutdown", reason: lastStatus }, undefined));
+        res.write(formatSseMessage({ type: "shutdown", project: ctx.name, runId, reason: lastStatus }, undefined));
         stopped = true;
         if (interval !== undefined) clearInterval(interval);
         try { res.end(); } catch { /* already closed */ }
@@ -854,6 +940,7 @@ function createRunApi(engine) {
   }
 
   return {
+    handleListProjects,
     handleCreateRun,
     handleListRuns,
     handleGetRun,
@@ -870,6 +957,10 @@ function createRunApi(engine) {
  * the caller's own route chain continues to its 404 fallthrough.
  */
 function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
+  if (pathname === "/api/projects" && method === "GET") {
+    runApi.handleListProjects(req, res);
+    return true;
+  }
   if (pathname === "/api/run" && method === "POST") {
     runApi.handleCreateRun(req, res);
     return true;
@@ -913,6 +1004,214 @@ function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
   return false;
 }
 
+// ─── Provider Settings API (Dashboard Productization PR 2) ───────────────────
+function createProviderSettingsApi(engine) {
+  const {
+    resolveProject,
+    validateProjectName,
+    isLegacyLayout,
+    getAegisRoot,
+    DASHBOARD_PROVIDER_IDS,
+    globalDashboardSettingsPath,
+    projectDashboardSettingsPath,
+    readDashboardSettings,
+    writeDashboardSettings,
+    emptyDashboardSettings,
+    findSecretLikeField,
+    isSafeProviderBaseUrl,
+    sanitizeProviderPreference,
+    updateProviderPreference,
+    buildProviderSettingsStatus,
+    probeProvider,
+  } = engine;
+
+  const providerIds = new Set(DASHBOARD_PROVIDER_IDS);
+
+  function invalidProvider(res, providerId) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "provider_not_found", providerId }));
+  }
+
+  function resolveSettingsProject(parsedUrl, res) {
+    const projectName = projectQueryValue(parsedUrl);
+    if (projectName !== undefined) {
+      const validation = validateProjectName(projectName);
+      if (!validation.valid) {
+        invalidProjectResponse(res, validation.reason);
+        return null;
+      }
+    }
+    const aegisRoot = getAegisRoot();
+    const legacyDefault = projectName === "default" && isLegacyLayout(aegisRoot);
+    const ctx = projectName === undefined || legacyDefault ? resolveProject({}) : resolveProject({ project: projectName });
+    const isLegacyFlatDefault =
+      ctx.name === "default" &&
+      isLegacyLayout(aegisRoot) &&
+      path.resolve(ctx.root) === path.resolve(aegisRoot);
+    return {
+      ctx,
+      globalPath: globalDashboardSettingsPath(aegisRoot),
+      projectPath: isLegacyFlatDefault ? null : projectDashboardSettingsPath(ctx.root),
+      legacyDefault: isLegacyFlatDefault,
+    };
+  }
+
+  function loadStatus(selection) {
+    const globalSettings = readDashboardSettings(selection.globalPath);
+    const projectSettings = selection.projectPath ? readDashboardSettings(selection.projectPath) : emptyDashboardSettings();
+    return buildProviderSettingsStatus({
+      projectName: selection.ctx.name,
+      globalSettings,
+      projectSettings,
+      globalPath: selection.globalPath,
+      projectPath: selection.projectPath,
+      env: process.env,
+    });
+  }
+
+  function handleListProviders(req, res, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    const selection = resolveSettingsProject(parsedUrl, res);
+    if (!selection) return;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(loadStatus(selection), null, 2));
+  }
+
+  function parseJsonBody(body, res) {
+    try {
+      return JSON.parse(body || "{}");
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_json" }));
+      return null;
+    }
+  }
+
+  function rejectSecretsIfPresent(parsed, res) {
+    const secretPath = findSecretLikeField(parsed);
+    if (!secretPath) return false;
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      error: "secret_field_rejected",
+      message: `Secret-like settings field is not allowed (${secretPath}). Values are redacted and were not persisted.`,
+    }));
+    return true;
+  }
+
+  function handlePutProvider(req, res, providerId, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    if (!providerIds.has(providerId)) {
+      invalidProvider(res, providerId);
+      return;
+    }
+    readBodyCapped(req, res, (body) => {
+      const parsed = parseJsonBody(body, res);
+      if (!parsed) return;
+      if (rejectSecretsIfPresent(parsed, res)) return;
+      const { scope, ...rawPreference } = parsed;
+      const targetScope = parsedUrl.searchParams.get("scope") ?? scope ?? "project";
+      if (targetScope !== "global" && targetScope !== "project") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_scope", allowed: ["global", "project"] }));
+        return;
+      }
+      const sanitized = sanitizeProviderPreference(providerId, rawPreference);
+      if (!sanitized.ok) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: sanitized.code ?? "invalid_provider_settings", message: sanitized.error }));
+        return;
+      }
+      const selection = resolveSettingsProject(parsedUrl, res);
+      if (!selection) return;
+      const targetPath = targetScope === "global" || !selection.projectPath ? selection.globalPath : selection.projectPath;
+      const current = readDashboardSettings(targetPath);
+      const updated = updateProviderPreference(current, providerId, sanitized.preference);
+      try {
+        writeDashboardSettings(targetPath, updated);
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "settings_write_failed", message: err?.message ?? String(err) }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        ok: true,
+        project: selection.ctx.name,
+        providerId,
+        scope: targetScope === "global" || !selection.projectPath ? "global" : "project",
+        legacyDefault: selection.legacyDefault,
+        status: loadStatus(selection).providers.find((p) => p.id === providerId) ?? null,
+      }, null, 2));
+    });
+  }
+
+  function handleProbeProvider(req, res, providerId, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    if (!providerIds.has(providerId)) {
+      invalidProvider(res, providerId);
+      return;
+    }
+    readBodyCapped(req, res, async (body) => {
+      const parsed = parseJsonBody(body, res);
+      if (!parsed) return;
+      if (rejectSecretsIfPresent(parsed, res)) return;
+      const selection = resolveSettingsProject(parsedUrl, res);
+      if (!selection) return;
+      const status = loadStatus(selection);
+      const row = status.providers.find((p) => p.id === providerId);
+      const baseUrl = typeof parsed.baseUrl === "string" ? parsed.baseUrl : row?.baseUrl;
+      if (!baseUrl) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "missing_base_url" }));
+        return;
+      }
+      if (!isSafeProviderBaseUrl(baseUrl)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          error: "invalid_base_url",
+          message: "baseUrl must be a clean origin URL with no username, password, path, query string, or fragment",
+        }));
+        return;
+      }
+      const result = await probeProvider({ providerId, baseUrl, timeoutMs: 700 });
+      if (providerId !== "ollama") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+      } else if (!result.ok && /loopback/.test(result.message)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+      } else {
+        res.writeHead(200, { "Content-Type": "application/json" });
+      }
+      res.end(JSON.stringify(result));
+    });
+  }
+
+  return {
+    handleListProviders,
+    handlePutProvider,
+    handleProbeProvider,
+  };
+}
+
+function dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, parsedUrl) {
+  if (pathname === "/api/settings/providers" && method === "GET") {
+    settingsApi.handleListProviders(req, res, parsedUrl);
+    return true;
+  }
+  const match = pathname.match(/^\/api\/settings\/providers\/([^/]+)(?:\/(probe))?$/);
+  if (!match) return false;
+  const providerId = decodeURIComponent(match[1]);
+  const sub = match[2];
+  if (!sub && method === "PUT") {
+    settingsApi.handlePutProvider(req, res, providerId, parsedUrl);
+    return true;
+  }
+  if (sub === "probe" && method === "POST") {
+    settingsApi.handleProbeProvider(req, res, providerId, parsedUrl);
+    return true;
+  }
+  return false;
+}
+
 // ─── DETAIL mode (v3.1, unchanged behaviour) ─────────────────────────────────
 async function runDetailMode(engine) {
   const {
@@ -929,6 +1228,7 @@ async function runDetailMode(engine) {
   const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
   const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
   const runApi = createRunApi(engine);
+  const settingsApi = createProviderSettingsApi(engine);
 
   // ── State ──
   /** @type {import('../dist/dashboard-state.js').DashboardState} */
@@ -1499,6 +1799,9 @@ async function runDetailMode(engine) {
       return;
     }
 
+    // ── Dashboard Productization PR 2: provider settings endpoints ──
+    if (dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, parsedUrl)) return;
+
     // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
     if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
 
@@ -1698,10 +2001,15 @@ async function runCanvasMode(engine) {
     savePlanToYaml,
     evaluatePolicy,
     PatternStore,
+    resolveProject,
+    validateProjectName,
+    isLegacyLayout,
+    getAegisRoot,
   } = engine;
   const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
   const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
   const runApi = createRunApi(engine);
+  const settingsApi = createProviderSettingsApi(engine);
 
   /** @type {Map<string, object[]>} execution_id → that execution's events, in arrival order. */
   const executionsMap = new Map();
@@ -1776,7 +2084,7 @@ async function runCanvasMode(engine) {
 
   function broadcastCanvas(msg) {
     if (canvasClients.size === 0) return;
-    const frame = formatSseMessage(msg, undefined);
+    const frame = formatSseMessage({ project: PROJECT_NAME, ...msg }, undefined);
     for (const client of canvasClients) {
       try {
         client.write(frame);
@@ -1790,7 +2098,7 @@ async function runCanvasMode(engine) {
     const set = detailClients.get(execId);
     if (!set || set.size === 0) return;
     for (const msg of messages) {
-      const frame = formatSseMessage(msg, seq);
+      const frame = formatSseMessage({ project: PROJECT_NAME, ...msg }, seq);
       for (const client of set) {
         try {
           client.write(frame);
@@ -1813,6 +2121,36 @@ async function runCanvasMode(engine) {
       clearTimeout(browserIdleTimer);
       browserIdleTimer = null;
     }
+  }
+
+  function samePath(a, b) {
+    return path.resolve(a) === path.resolve(b);
+  }
+
+  function resolveCanvasProject(parsedUrl, res) {
+    const projectName = projectQueryValue(parsedUrl);
+    if (projectName !== undefined) {
+      const validation = validateProjectName(projectName);
+      if (!validation.valid) {
+        if (res) invalidProjectResponse(res, validation.reason);
+        return null;
+      }
+    }
+    if (projectName === undefined) {
+      return { name: PROJECT_NAME, auditLogPath: AUDIT_LOG_PATH, active: true };
+    }
+    const legacyDefault = projectName === "default" && isLegacyLayout(getAegisRoot());
+    const ctx = legacyDefault ? resolveProject({}) : resolveProject({ project: projectName });
+    return {
+      name: ctx.name,
+      auditLogPath: ctx.auditLogPath,
+      active: samePath(ctx.auditLogPath, AUDIT_LOG_PATH),
+    };
+  }
+
+  function executionEventsForProject(selection, execId) {
+    if (selection.active) return executionsMap.get(execId) ?? [];
+    return new AuditLog(selection.auditLogPath).read(execId);
   }
 
   function shutdown(reason) {
@@ -2017,8 +2355,15 @@ async function runCanvasMode(engine) {
 
     // ── GET /api/canvas → CanvasState JSON ──
     if (method === "GET" && pathname === "/api/canvas") {
+      const selection = resolveCanvasProject(parsedUrl, res);
+      if (!selection) return;
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(buildCanvas(), null, 2));
+      if (selection.active) {
+        res.end(JSON.stringify(buildCanvas(), null, 2));
+      } else {
+        const events = new AuditLog(selection.auditLogPath).read();
+        res.end(JSON.stringify(buildCanvasState(events, selection.name), null, 2));
+      }
       return;
     }
 
@@ -2159,21 +2504,33 @@ async function runCanvasMode(engine) {
     // ── GET /api/execution/:id → DashboardState JSON for one execution ──
     if (method === "GET" && pathname.startsWith("/api/execution/")) {
       const id = decodeURIComponent(pathname.slice("/api/execution/".length));
-      const group = executionsMap.get(id);
-      if (!group) {
+      const selection = resolveCanvasProject(parsedUrl, res);
+      if (!selection) return;
+      const group = executionEventsForProject(selection, id);
+      if (group.length === 0) {
         res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "execution_not_found", executionId: id }));
+        res.end(JSON.stringify({ error: "execution_not_found", executionId: id, project: selection.name }));
         return;
       }
       const ds = buildDashboardState(group, { executionId: id });
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(ds, null, 2));
+      res.end(JSON.stringify({ project: selection.name, ...ds }, null, 2));
       return;
     }
 
     // ── GET /events[?exec=<id>] → canvas or detail SSE channel ──
     if (method === "GET" && pathname === "/events") {
       const execParam = parsedUrl.searchParams.get("exec");
+      const selection = resolveCanvasProject(parsedUrl, res);
+      if (!selection) return;
+      if (execParam) {
+        const group = executionEventsForProject(selection, execParam);
+        if (group.length === 0) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "execution_not_found", executionId: execParam, project: selection.name }));
+          return;
+        }
+      }
 
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
@@ -2185,29 +2542,37 @@ async function runCanvasMode(engine) {
 
       if (execParam) {
         // Detail channel, scoped to one execution.
-        const group = executionsMap.get(execParam) ?? [];
-        const ds = detailState.get(execParam) ?? buildDashboardState(group, { executionId: execParam });
-        res.write(formatSseMessage({ type: "snapshot", state: ds }, undefined));
+        const group = executionEventsForProject(selection, execParam);
+        const ds = selection.active
+          ? detailState.get(execParam) ?? buildDashboardState(group, { executionId: execParam })
+          : buildDashboardState(group, { executionId: execParam });
+        res.write(formatSseMessage({ type: "snapshot", project: selection.name, state: ds }, undefined));
         for (const event of group) {
-          res.write(formatSseMessage({ type: "event", event }, event.seq));
+          res.write(formatSseMessage({ type: "event", project: selection.name, event }, event.seq));
         }
 
-        let set = detailClients.get(execParam);
-        if (!set) {
-          set = new Set();
-          detailClients.set(execParam, set);
+        let set;
+        if (selection.active) {
+          set = detailClients.get(execParam);
+          if (!set) {
+            set = new Set();
+            detailClients.set(execParam, set);
+          }
+          set.add(res);
         }
-        set.add(res);
         checkBrowserIdle();
 
         req.on("close", () => {
-          set.delete(res);
+          if (set) set.delete(res);
           checkBrowserIdle();
         });
       } else {
         // Canvas channel, project-wide.
-        res.write(formatSseMessage({ type: "canvas-snapshot", state: buildCanvas() }, undefined));
-        canvasClients.add(res);
+        const canvas = selection.active
+          ? buildCanvas()
+          : buildCanvasState(new AuditLog(selection.auditLogPath).read(), selection.name);
+        res.write(formatSseMessage({ type: "canvas-snapshot", project: canvas.projectName, state: canvas }, undefined));
+        if (selection.active) canvasClients.add(res);
         checkBrowserIdle();
 
         req.on("close", () => {
@@ -2217,6 +2582,9 @@ async function runCanvasMode(engine) {
       }
       return;
     }
+
+    // ── Dashboard Productization PR 2: provider settings endpoints ──
+    if (dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, parsedUrl)) return;
 
     // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
     if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;

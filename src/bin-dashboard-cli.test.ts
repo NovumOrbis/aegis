@@ -33,9 +33,9 @@ function killTree(pid: number) {
   try {
     const out = execFileSync("ps", ["-axo", "ppid,pid"], { encoding: "utf8" });
     for (const line of out.split("\n")) {
-      const [ppid, childPid] = line.trim().split(/\s+/).map(Number);
-      if (ppid !== pid) continue;
-      const cpid = childPid;
+      const [ppidRaw, pidRaw] = line.trim().split(/\s+/);
+      if (Number(ppidRaw) !== pid) continue;
+      const cpid = Number(pidRaw);
       if (cpid) { try { process.kill(cpid, "SIGKILL"); } catch { /* already gone */ } }
     }
   } catch { /* ps may find nothing, or not be available */ }

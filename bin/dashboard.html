@@ -328,6 +328,17 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 /* ── Canvas view ───────────────────────────────────────── */
 #canvas-view{display:none;flex-direction:column;height:100%;overflow:hidden}
 #canvas-view.visible{display:flex}
+#canvas-view.with-rail{display:none}
+#canvas-view.visible.with-rail{display:grid;grid-template-columns:180px minmax(0,1fr)}
+.app-rail{border-right:1px solid var(--border);background:var(--surface);padding:14px 10px;display:flex;flex-direction:column;gap:10px;overflow:hidden}
+.rail-brand{font-weight:700;color:var(--text);font-size:13px;letter-spacing:.08em}
+.rail-project label{display:block;font-size:11px;color:var(--text-dim);margin-bottom:4px}
+.rail-project select{width:100%;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-size:12px}
+.rail-legacy{font-size:11px;color:var(--text-dim);min-height:14px}
+.rail-nav{display:flex;flex-direction:column;gap:4px;margin-top:4px}
+.rail-nav button{background:transparent;border:0;color:var(--text2);text-align:left;padding:7px 8px;border-radius:6px;cursor:pointer}
+.rail-nav button.active{background:var(--accent-dim);color:var(--accent)}
+.canvas-main{min-width:0;display:flex;flex-direction:column;overflow:hidden}
 #canvas-header{display:flex;align-items:center;gap:20px;padding:14px 20px;background:var(--surface);border-bottom:1px solid var(--border);box-shadow:var(--shadow);flex-shrink:0;flex-wrap:wrap}
 #canvas-header .logo{flex-shrink:0}
 .project-name{font-size:13px;color:var(--text2)}
@@ -360,6 +371,30 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 .exec-card .card-mix{font-size:11px;color:var(--text-dim);font-family:var(--mono)}
 .exec-card .card-bottom{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--text-dim)}
 .badge-chip{font-size:11px;font-weight:700;padding:2px 8px;border-radius:10px;background:var(--surface2)}
+.settings-page{display:none;max-width:1180px;margin:0 auto;width:100%}
+.settings-page.visible{display:block}
+.settings-header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:18px}
+.settings-title{font-size:18px;font-weight:800}
+.settings-subtle{font-size:12px;color:var(--text2)}
+.provider-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}
+.provider-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:14px;display:flex;flex-direction:column;gap:10px}
+.provider-card.configured{border-color:rgba(34,197,94,.45)}
+.provider-card.missing{border-color:rgba(239,68,68,.35)}
+.provider-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.provider-name{font-weight:800;font-size:14px}
+.provider-compat{font-size:11px;color:var(--text2);margin-top:2px}
+.provider-status{font-size:10px;font-weight:800;text-transform:uppercase;padding:3px 8px;border-radius:10px}
+.provider-status.ready{background:var(--success-dim);color:var(--success)}
+.provider-status.missing{background:var(--error-dim);color:var(--error)}
+.provider-meta{display:grid;gap:5px;font-size:12px;color:var(--text2)}
+.provider-meta code{font-family:var(--mono);color:var(--text)}
+.provider-form{display:grid;gap:8px;margin-top:2px}
+.provider-form label{display:grid;gap:4px;font-size:11px;color:var(--text2)}
+.provider-form input{width:100%;background:var(--surface2);border:1px solid var(--border2);border-radius:var(--radius-sm);color:var(--text);font:inherit;font-size:12px;padding:7px 8px}
+.provider-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.provider-actions button{background:transparent;color:var(--text2);border:1px solid var(--border2);padding:6px 10px;border-radius:var(--radius-sm);font-size:12px}
+.provider-actions button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+.provider-message{font-size:11.5px;color:var(--text2);min-height:16px}
 
 /* ── Modal (New Execution) ─────────────────────────────── */
 .modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;z-index:200}
@@ -404,21 +439,47 @@ h2.section-title{font-size:11px;font-weight:700;color:var(--text2);text-transfor
 <div id="app">
 
 <!-- ── Canvas view (project-level grid of executions) ──── -->
-<div id="canvas-view">
-  <div id="canvas-header">
-    <div class="logo">◈ <span>AEGIS</span></div>
-    <div class="project-name">Project: <strong id="canvas-project-name">—</strong></div>
-    <div class="agg-bar">
-      <div class="agg-stat"><span class="agg-label">Tokens</span><span class="agg-value" id="agg-tokens">0</span></div>
-      <div class="agg-stat"><span class="agg-label">Cost</span><span class="agg-value" id="agg-cost">$0.00</span></div>
-      <div class="agg-stat"><span class="agg-label">Avg quality</span><span class="agg-value" id="agg-quality">0</span></div>
-      <div class="agg-stat"><span class="agg-label">Patterns</span><span class="agg-value" id="agg-patterns">0</span></div>
+<div id="canvas-view" class="with-rail">
+  <aside class="app-rail">
+    <div class="rail-brand">AEGIS</div>
+    <div class="rail-project">
+      <label for="project-switcher">Project</label>
+      <select id="project-switcher" onchange="switchProject(this.value)"></select>
+      <div class="rail-legacy" id="project-legacy-badge"></div>
     </div>
-    <button class="btn-new-exec" onclick="openNewExecModal()" title="Copy a /aegis:orchestrate command to paste into an external agent session (legacy flow)">+ Legacy Command</button>
-    <button class="btn-new-exec" onclick="openNewRunModal()" title="Start a live orchestrated run end-to-end — includes Spec Refinement, DAG decomposition, and real-time monitoring">+ New Run</button>
-  </div>
-  <div id="canvas-body">
-    <div class="exec-grid" id="exec-grid"></div>
+    <nav class="rail-nav">
+      <button class="active" type="button" id="nav-runs" onclick="location.hash='#/'">Runs</button>
+      <button type="button" disabled>Projects</button>
+      <button type="button" id="nav-settings" onclick="location.hash='#/settings'">Settings</button>
+      <button type="button" disabled>Graphs</button>
+    </nav>
+  </aside>
+  <div class="canvas-main">
+    <div id="canvas-header">
+      <div class="logo">◈ <span>AEGIS</span></div>
+      <div class="project-name">Project: <strong id="canvas-project-name">—</strong></div>
+      <div class="agg-bar">
+        <div class="agg-stat"><span class="agg-label">Tokens</span><span class="agg-value" id="agg-tokens">0</span></div>
+        <div class="agg-stat"><span class="agg-label">Cost</span><span class="agg-value" id="agg-cost">$0.00</span></div>
+        <div class="agg-stat"><span class="agg-label">Avg quality</span><span class="agg-value" id="agg-quality">0</span></div>
+        <div class="agg-stat"><span class="agg-label">Patterns</span><span class="agg-value" id="agg-patterns">0</span></div>
+      </div>
+      <button class="btn-new-exec" onclick="openNewExecModal()" title="Copy a /aegis:orchestrate command to paste into Claude Code (legacy flow)">+ New Execution</button>
+      <button class="btn-new-exec" onclick="openNewRunModal()" title="Start a live orchestrated run end-to-end — includes Spec Refinement, DAG decomposition, and real-time monitoring">+ New Run</button>
+    </div>
+    <div id="canvas-body">
+      <div class="exec-grid" id="exec-grid"></div>
+      <div class="settings-page" id="settings-page">
+        <div class="settings-header">
+          <div>
+            <div class="settings-title">Provider Settings</div>
+            <div class="settings-subtle" id="settings-project-label"></div>
+          </div>
+          <button class="btn-new-exec" type="button" onclick="loadProviderSettings()">Refresh</button>
+        </div>
+        <div class="provider-grid" id="provider-grid"></div>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -732,6 +793,87 @@ const RATE_PER_1K = { haiku: 0.001, sonnet: 0.003, opus: 0.015 };
 // 'canvas' → server was started with --canvas; hash routing switches between
 // the project-wide grid (#/) and a single execution's detail view (#/exec/<id>).
 let appMode = 'detail';
+let activeProject = 'default';
+let activeProjectLegacy = false;
+let projectEpoch = 0;
+let knownProjects = [];
+
+function activeProjectParam() {
+  return activeProjectLegacy ? null : activeProject;
+}
+
+function projectParamForValue(project) {
+  if (!project) return null;
+  if (activeProjectLegacy && project === activeProject) return null;
+  return project;
+}
+
+function projectQuery() {
+  const project = activeProjectParam();
+  return project ? `project=${encodeURIComponent(project)}` : '';
+}
+
+function withProject(url) {
+  const q = projectQuery();
+  if (!q) return url;
+  return url + (url.includes('?') ? '&' : '?') + q;
+}
+
+function clearProjectScopedState() {
+  canvasExecutions = [];
+  renderExecGrid();
+  renderAggregates({ totalTokens: 0, totalCost: 0, avgQuality: 0, patternsLearned: 0 });
+  disconnectNewRunStream();
+  newRunState = { runId: null, project: activeProject, status: null, es: null, nodes: {}, spec: { phase: null, round: 0, openQuestions: 0, questions: [] }, cost: null, quality: null, specKickedOff: false };
+  providerSettingsState = { providers: [] };
+}
+
+function renderProjectSwitcher(projects) {
+  knownProjects = projects || [];
+  const select = document.getElementById('project-switcher');
+  if (!select) return;
+  if (knownProjects.length === 0) knownProjects = [{ name: activeProject || 'default', legacy: true }];
+  select.innerHTML = knownProjects.map((p) =>
+    `<option value="${esc(p.legacy ? '__legacy_default__' : (p.projectParam || p.name))}" ${p.name === activeProject && !!p.legacy === activeProjectLegacy ? 'selected' : ''}>${esc(p.name)}</option>`
+  ).join('');
+  const active = knownProjects.find((p) => p.name === activeProject);
+  document.getElementById('project-legacy-badge').textContent = active && active.legacy ? 'legacy .aegis' : '';
+}
+
+async function loadProjects() {
+  try {
+    const resp = await fetch('/api/projects');
+    if (!resp.ok) return;
+    const body = await resp.json();
+    activeProject = body.activeProject || activeProject || 'default';
+    const active = (body.projects || []).find((p) => p.active) || (body.projects || []).find((p) => p.name === activeProject);
+    activeProjectLegacy = !!(active && active.legacy);
+    renderProjectSwitcher(body.projects || []);
+  } catch { /* project switcher falls back to the current project label */ }
+}
+
+function switchProject(projectToken) {
+  const selected = projectToken === '__legacy_default__'
+    ? knownProjects.find((p) => p.name === 'default' && p.legacy)
+    : knownProjects.find((p) => (p.projectParam || p.name) === projectToken && !p.legacy);
+  const nextName = selected ? selected.name : projectToken;
+  const nextLegacy = !!(selected && selected.legacy);
+  if (!nextName || (nextName === activeProject && nextLegacy === activeProjectLegacy)) return;
+  projectEpoch++;
+  activeProject = nextName;
+  activeProjectLegacy = nextLegacy;
+  clearProjectScopedState();
+  renderProjectSwitcher(knownProjects);
+  document.getElementById('canvas-project-name').textContent = nextName;
+  disconnectCanvas();
+  disconnectDetail();
+  if ((location.hash || '#/') === '#/settings') {
+    loadProviderSettings();
+  } else {
+    loadCanvasSnapshot();
+    connectCanvas();
+  }
+}
 
 // ── SSE (detail channel) ──────────────────────────────────────────────────────
 let es = null;
@@ -746,7 +888,8 @@ let reconnectTimer = null;
  */
 function connectDetail(execId) {
   if (es) { es.close(); es = null; }
-  const base = appMode === 'canvas' && execId ? `/events?exec=${encodeURIComponent(execId)}` : '/events';
+  const epoch = projectEpoch;
+  const base = appMode === 'canvas' && execId ? withProject(`/events?exec=${encodeURIComponent(execId)}`) : withProject('/events');
   const url = lastEventId ? `${base}${base.includes('?') ? '&' : '?'}lastEventId=${lastEventId}` : base;
   es = new EventSource(url);
   setConnStatus('connecting');
@@ -758,8 +901,10 @@ function connectDetail(execId) {
   };
 
   es.onmessage = (e) => {
+    if (epoch !== projectEpoch) return;
     try {
       const msg = JSON.parse(e.data);
+      if (msg.project && msg.project !== activeProject) return;
       lastEventId = e.lastEventId || lastEventId;
       handleMessage(msg);
     } catch(err) {
@@ -768,11 +913,14 @@ function connectDetail(execId) {
   };
 
   es.onerror = () => {
+    if (epoch !== projectEpoch) return;
     setConnStatus('disconnected');
     showToast();
     es.close(); es = null;
     clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(() => connectDetail(execId), 3000);
+    reconnectTimer = setTimeout(() => {
+      if (epoch === projectEpoch) connectDetail(execId);
+    }, 3000);
   };
 }
 
@@ -1800,20 +1948,28 @@ const BADGE_ICON = { Platinum:'🏆', Gold:'🥇', Silver:'🥈', Bronze:'🥉' 
 
 function connectCanvas() {
   if (canvasEs) { canvasEs.close(); canvasEs = null; }
-  canvasEs = new EventSource('/events');
+  const epoch = projectEpoch;
+  canvasEs = new EventSource(withProject('/events'));
 
   canvasEs.onmessage = (e) => {
+    if (epoch !== projectEpoch) return;
     try {
-      handleCanvasMessage(JSON.parse(e.data));
+      const msg = JSON.parse(e.data);
+      const msgProject = msg.project || msg.state?.projectName || msg.summary?.project;
+      if (msgProject && msgProject !== activeProject) return;
+      handleCanvasMessage(msg);
     } catch(err) {
       console.error('Canvas SSE parse error', err);
     }
   };
 
   canvasEs.onerror = () => {
+    if (epoch !== projectEpoch) return;
     canvasEs.close(); canvasEs = null;
     clearTimeout(canvasReconnectTimer);
-    canvasReconnectTimer = setTimeout(connectCanvas, 3000);
+    canvasReconnectTimer = setTimeout(() => {
+      if (epoch === projectEpoch) connectCanvas();
+    }, 3000);
   };
 }
 
@@ -1839,6 +1995,7 @@ function handleCanvasMessage(msg) {
 
 function applyCanvasSnapshot(s) {
   document.getElementById('canvas-project-name').textContent = s.projectName;
+  renderProjectSwitcher(knownProjects);
   canvasExecutions = s.executions.slice();
   renderExecGrid();
   renderAggregates(s);
@@ -1919,9 +2076,149 @@ function renderExecGrid() {
 
 async function loadCanvasSnapshot() {
   try {
-    const resp = await fetch('/api/canvas');
+    const epoch = projectEpoch;
+    const resp = await fetch(withProject('/api/canvas'));
+    if (epoch !== projectEpoch) return;
     if (resp.ok) applyCanvasSnapshot(await resp.json());
   } catch { /* SSE snapshot will arrive shortly anyway */ }
+}
+
+// ── Settings view (provider status + non-secret preferences) ─────────────────
+let providerSettingsState = { providers: [] };
+
+function selectedModelsLabel(models) {
+  const entries = Object.entries(models || {}).filter(([, v]) => v);
+  return entries.length ? entries.map(([tier, model]) => `${tier}: ${model}`).join(' · ') : 'default models';
+}
+
+function secretStatusLabel(secret) {
+  if (!secret || secret.source === 'none') return 'No API key required';
+  return `${secret.envVar || 'env var'}: ${secret.present ? 'present' : 'missing'}`;
+}
+
+function providerCardHtml(p) {
+  const statusClass = p.configured ? 'ready' : 'missing';
+  const baseUrl = p.baseUrl || '';
+  const selected = p.selectedModels || {};
+  const apiPath = p.executionPaths && p.executionPaths.anthropicApi
+    ? `<div>Anthropic API: <code>${esc(p.executionPaths.anthropicApi.envVar)}</code> ${p.executionPaths.anthropicApi.available ? 'present' : 'missing'}</div>`
+    : '';
+  const cliPath = p.executionPaths && p.executionPaths.claudeCli
+    ? `<div>Claude CLI: ${p.executionPaths.claudeCli.available ? 'available' : 'not detected'}</div>`
+    : '';
+  const customEnvInput = p.id === 'custom'
+    ? `<label>Custom auth env var<input id="provider-${esc(p.id)}-env" value="${esc(p.customAuthEnvVar || p.secret?.envVar || '')}" placeholder="AEGIS_CUSTOM_API_KEY"></label>`
+    : '';
+  const probeButton = p.id === 'ollama'
+    ? `<button type="button" onclick="probeProvider('${esc(p.id)}')">Probe</button>`
+    : '';
+  return `<div class="provider-card ${p.configured ? 'configured' : 'missing'}" data-provider="${esc(p.id)}">
+    <div class="provider-top">
+      <div>
+        <div class="provider-name">${esc(p.name)}</div>
+        <div class="provider-compat">${esc(p.compatibility || p.apiCompatibility)}</div>
+      </div>
+      <span class="provider-status ${statusClass}">${p.configured ? 'configured' : 'missing'}</span>
+    </div>
+    <div class="provider-meta">
+      <div>${esc(secretStatusLabel(p.secret))}</div>
+      ${apiPath}${cliPath}
+      <div>Models: ${esc(selectedModelsLabel(selected))}</div>
+      ${p.baseUrl ? `<div>Base URL: <code>${esc(p.baseUrl)}</code></div>` : ''}
+      ${p.setupHint ? `<div>${esc(p.setupHint)}</div>` : ''}
+    </div>
+    <div class="provider-form">
+      <label>Base URL<input id="provider-${esc(p.id)}-base" value="${esc(baseUrl)}" placeholder="https://api.example.com"></label>
+      <label>Opus model<input id="provider-${esc(p.id)}-opus" value="${esc(selected.opus || '')}" placeholder="${esc((p.models || [])[0] || '')}"></label>
+      <label>Sonnet model<input id="provider-${esc(p.id)}-sonnet" value="${esc(selected.sonnet || '')}"></label>
+      <label>Haiku model<input id="provider-${esc(p.id)}-haiku" value="${esc(selected.haiku || '')}"></label>
+      ${customEnvInput}
+    </div>
+    <div class="provider-actions">
+      <button class="primary" type="button" onclick="saveProviderSettings('${esc(p.id)}')">Save</button>
+      ${probeButton}
+      <span class="provider-message" id="provider-${esc(p.id)}-message"></span>
+    </div>
+  </div>`;
+}
+
+function renderProviderSettings(body) {
+  providerSettingsState = body || { providers: [] };
+  document.getElementById('settings-project-label').textContent = `Project: ${body.project || activeProject}`;
+  const grid = document.getElementById('provider-grid');
+  grid.innerHTML = (body.providers || []).map(providerCardHtml).join('');
+}
+
+async function loadProviderSettings() {
+  const epoch = projectEpoch;
+  try {
+    const resp = await fetch(withProject('/api/settings/providers'));
+    if (epoch !== projectEpoch) return;
+    if (!resp.ok) return;
+    renderProviderSettings(await resp.json());
+  } catch {
+    document.getElementById('provider-grid').innerHTML = '<div class="canvas-empty">Provider settings unavailable.</div>';
+  }
+}
+
+function providerInputValue(providerId, suffix) {
+  const el = document.getElementById(`provider-${providerId}-${suffix}`);
+  return el ? el.value.trim() : '';
+}
+
+function providerSettingsPayload(providerId) {
+  const body = {};
+  const baseUrl = providerInputValue(providerId, 'base');
+  if (baseUrl) body.baseUrl = baseUrl;
+  const selectedModels = {};
+  for (const tier of ['opus', 'sonnet', 'haiku']) {
+    const model = providerInputValue(providerId, tier);
+    if (model) selectedModels[tier] = model;
+  }
+  if (Object.keys(selectedModels).length) body.selectedModels = selectedModels;
+  if (providerId === 'custom') {
+    const envVar = providerInputValue(providerId, 'env');
+    if (envVar) body.customAuthEnvVar = envVar;
+  }
+  return body;
+}
+
+async function saveProviderSettings(providerId) {
+  const msg = document.getElementById(`provider-${providerId}-message`);
+  msg.textContent = 'Saving...';
+  try {
+    const resp = await fetch(withProject(`/api/settings/providers/${encodeURIComponent(providerId)}`), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(providerSettingsPayload(providerId)),
+    });
+    const json = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      msg.textContent = json.message || json.error || `Save failed (${resp.status})`;
+      return;
+    }
+    msg.textContent = 'Saved';
+    await loadProviderSettings();
+  } catch (err) {
+    msg.textContent = 'Save failed';
+  }
+}
+
+async function probeProvider(providerId) {
+  const msg = document.getElementById(`provider-${providerId}-message`);
+  msg.textContent = 'Probing...';
+  try {
+    const baseUrl = providerInputValue(providerId, 'base');
+    const resp = await fetch(withProject(`/api/settings/providers/${encodeURIComponent(providerId)}/probe`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(baseUrl ? { baseUrl } : {}),
+    });
+    const json = await resp.json().catch(() => ({}));
+    msg.textContent = json.message || (resp.ok ? 'Reachable' : `Probe failed (${resp.status})`);
+  } catch {
+    msg.textContent = 'Probe failed';
+  }
 }
 
 // ── New Execution modal (copy-paste command only — no pending-goal.txt) ──────
@@ -1960,8 +2257,15 @@ let newRunState = {
   specKickedOff: false,
 };
 
+function nrProjectParamForValue(project) {
+  if (typeof projectParamForValue === 'function') return projectParamForValue(project);
+  return project || null;
+}
+
 function nrApiUrl(path) {
-  const qs = newRunState.project ? `?project=${encodeURIComponent(newRunState.project)}` : '';
+  const project = newRunState.project || activeProject;
+  const projectParam = nrProjectParamForValue(project);
+  const qs = projectParam ? `?project=${encodeURIComponent(projectParam)}` : '';
   return path + qs;
 }
 
@@ -1984,7 +2288,7 @@ function resetNewRunForm() {
   document.getElementById('nr-error').classList.remove('visible');
   document.getElementById('nr-goal').value = '';
   const knownProject = document.getElementById('canvas-project-name').textContent;
-  document.getElementById('nr-project').value = (knownProject && knownProject !== '—') ? knownProject : '';
+  document.getElementById('nr-project').value = (activeProject || (knownProject && knownProject !== '—' ? knownProject : ''));
   document.getElementById('nr-start-btn').disabled = false;
 }
 
@@ -2023,13 +2327,14 @@ async function startNewRun() {
   nrClearError();
   document.getElementById('nr-start-btn').disabled = true;
 
-  const project = document.getElementById('nr-project').value.trim() || undefined;
+  const projectInput = document.getElementById('nr-project').value.trim() || activeProject || undefined;
+  const project = nrProjectParamForValue(projectInput);
   const body = {
     goal,
-    project,
     autonomy: document.getElementById('nr-autonomy').value,
     strategy: document.getElementById('nr-strategy').value,
   };
+  if (project) body.project = project;
 
   try {
     const resp = await fetch('/api/run', {
@@ -2059,9 +2364,16 @@ async function startNewRun() {
 function connectNewRunStream() {
   disconnectNewRunStream();
   if (!newRunState.runId) return;
+  const epoch = projectEpoch;
   const es = new EventSource(nrApiUrl(`/api/run/${encodeURIComponent(newRunState.runId)}/stream`));
   es.onmessage = (e) => {
-    try { handleNewRunMessage(JSON.parse(e.data)); } catch { /* ignore malformed frame */ }
+    if (epoch !== projectEpoch) return;
+    try {
+      const msg = JSON.parse(e.data);
+      if (msg.project && msg.project !== activeProject) return;
+      if (msg.runId && msg.runId !== newRunState.runId) return;
+      handleNewRunMessage(msg);
+    } catch { /* ignore malformed frame */ }
   };
   es.onerror = () => { /* EventSource auto-retries; the server closes the stream itself at shutdown */ };
   newRunState.es = es;
@@ -2327,6 +2639,23 @@ function navigateToCanvas() {
   location.hash = '#/';
 }
 
+function setRailActive(routeName) {
+  document.getElementById('nav-runs')?.classList.toggle('active', routeName === 'runs');
+  document.getElementById('nav-settings')?.classList.toggle('active', routeName === 'settings');
+}
+
+function showRunsPage() {
+  setRailActive('runs');
+  document.getElementById('exec-grid').style.display = '';
+  document.getElementById('settings-page').classList.remove('visible');
+}
+
+function showSettingsPage() {
+  setRailActive('settings');
+  document.getElementById('exec-grid').style.display = 'none';
+  document.getElementById('settings-page').classList.add('visible');
+}
+
 function route() {
   const hash = location.hash || '#/';
   const m = hash.match(/^#\/exec\/(.+)$/);
@@ -2337,8 +2666,14 @@ function route() {
       resetDetailState();
       connectDetail(execId);
     }
+  } else if (hash === '#/settings') {
+    showCanvasView();
+    showSettingsPage();
+    disconnectCanvas();
+    loadProviderSettings();
   } else {
     showCanvasView();
+    showRunsPage();
     loadCanvasSnapshot();
     connectCanvas();
   }
@@ -2889,6 +3224,7 @@ async function boot() {
     if (health && health.mode === 'canvas') mode = 'canvas';
   } catch { /* default to detail mode if /healthz is unreachable */ }
   appMode = mode;
+  await loadProjects();
 
   if (appMode === 'canvas') {
     window.addEventListener('hashchange', route);

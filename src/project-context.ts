@@ -54,6 +54,25 @@ export interface ProjectConfig {
   tags?: string[];
 }
 
+// ─── Project id validation ───────────────────────────────────────────────────
+
+export const PROJECT_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+
+export function validateProjectName(name: unknown): { valid: boolean; reason?: string } {
+  if (typeof name !== "string") return { valid: false, reason: "project name must be a string" };
+  if (name.length === 0) return { valid: false, reason: "project name is required" };
+  if (name.includes("/") || name.includes("\\")) return { valid: false, reason: "project name may not contain path separators" };
+  if (name.includes("..")) return { valid: false, reason: "project name may not contain traversal segments" };
+  if (!PROJECT_NAME_RE.test(name)) {
+    return { valid: false, reason: "project name must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$" };
+  }
+  return { valid: true };
+}
+
+export function isValidProjectName(name: unknown): name is string {
+  return validateProjectName(name).valid;
+}
+
 // ─── Root resolution ──────────────────────────────────────────────────────────
 
 /** `.aegis` relative to cwd. `AEGIS_ROOT` overrides it (test isolation / alt layouts). */
@@ -106,6 +125,8 @@ function matchByCwd(config: AegisGlobalConfig, cwd: string): string | undefined 
 
 /** Storage paths for a named project, regardless of whether it exists yet. */
 export function contextForProject(name: string, aegisRoot: string = getAegisRoot()): ProjectContext {
+  const validation = validateProjectName(name);
+  if (!validation.valid) throw new Error(`invalid project name: ${validation.reason}`);
   const root = join(aegisRoot, "projects", name);
   return {
     name,

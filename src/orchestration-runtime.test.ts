@@ -9,6 +9,7 @@ import {
   getRunState,
   resolveGate,
   createOrchestrationRuntime,
+  sanitizeFailureMessage,
   type OrchestrationRuntimeOptions,
 } from "./orchestration-runtime.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
@@ -455,5 +456,65 @@ describe("createOrchestrationRuntime", () => {
 
     await runtime.cancelRun(run.id);
     expect(runtime.getRunState(run.id).run.status).toBe("cancelled");
+  });
+});
+
+describe("sanitizeFailureMessage", () => {
+  it("passes short messages through unchanged", () => {
+    expect(sanitizeFailureMessage("Anthropic API 429: rate limit exceeded")).toBe(
+      "Anthropic API 429: rate limit exceeded"
+    );
+  });
+
+  it("truncates long messages at 200 chars and appends marker", () => {
+    const body = "x".repeat(300);
+    const raw = `Anthropic API 503: ${body}`;
+    const result = sanitizeFailureMessage(raw);
+    expect(result.length).toBe(200 + "...[truncated]".length);
+    expect(result.endsWith("...[truncated]")).toBe(true);
+    // First 200 chars preserved — status code prefix is intact
+    expect(result.startsWith("Anthropic API 503: ")).toBe(true);
+  });
+
+  it("preserves exactly 200 chars before the marker, not 199 or 201", () => {
+    const raw = "A".repeat(201);
+    const result = sanitizeFailureMessage(raw);
+    expect(result).toBe("A".repeat(200) + "...[truncated]");
+  });
+
+  it("does not append marker when message is exactly 200 chars", () => {
+    const raw = "B".repeat(200);
+    expect(sanitizeFailureMessage(raw)).toBe(raw);
+    expect(sanitizeFailureMessage(raw).includes("truncated")).toBe(false);
+  });
+
+  it("flows through decomposeAndPolicy: long provider error is truncated in ABORTED.reason", async () => {
+    const c = contextForProject("san-test", ".aegis/test-sanitize");
+    try {
+      const bigBody = "err".repeat(100); // 300 chars
+      const failFetcher = (async () =>
+        new Response(bigBody, { status: 429 })) as unknown as typeof fetch;
+
+      const run = createRun(c, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true }, "test goal");
+      await startRun(c, run.id, {
+        decompose: { apiKey: "k", fetcher: failFetcher },
+        executor: async () => "x",
+      });
+
+      const updated = getRun(c, run.id);
+      expect(updated?.status).toBe("failed");
+      expect(updated?.failureReason).toBeDefined();
+      // reason must be capped — if truncated, ends with marker
+      const reason = updated?.failureReason ?? "";
+      expect(reason.includes("decompose failed")).toBe(true);
+      if (reason.length > 200) {
+        expect(reason.endsWith("...[truncated]")).toBe(true);
+      }
+      // The combined prefix "decompose failed: Anthropic API 429: " + body is >200 chars
+      // so truncation must have fired
+      expect(reason.endsWith("...[truncated]")).toBe(true);
+    } finally {
+      rmSync(".aegis/test-sanitize", { recursive: true, force: true });
+    }
   });
 });

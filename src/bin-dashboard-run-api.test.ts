@@ -23,7 +23,7 @@
  */
 
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "fs";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, execFileSync, spawn } from "child_process";
@@ -47,6 +47,22 @@ function processLinesForParent(parentPid: number | undefined): string[] {
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.startsWith(`${parentPid} `));
+}
+
+function writeProjectAudit(tmpDir: string, project: string, execId: string): void {
+  const root = join(tmpDir, ".aegis", "projects", project);
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, "audit-log.jsonl"), [
+    JSON.stringify({
+      execution_id: execId,
+      event: "PLAN_CREATED",
+      seq: 1,
+      ts: "2026-01-01T00:00:00Z",
+      goal: `goal for ${project}`,
+      risk_level: "L1",
+      hmac: "x",
+    }),
+  ].join("\n") + "\n");
 }
 
 function spawnDashboard(mode: "canvas" | "detail", extraEnv: Record<string, string> = {}): Promise<ServerHandle> {
@@ -188,6 +204,69 @@ function sseCollect(
   });
 }
 
+function sseCollectWithStatus(
+  baseUrl: string,
+  path: string,
+  stopType: string,
+  timeoutMs = 2500
+): Promise<{ status: number; messages: Array<Record<string, unknown>> }> {
+  const parsed = new URL(baseUrl);
+  const http = require("http") as typeof import("http");
+  return new Promise((resolve, reject) => {
+    const messages: Array<Record<string, unknown>> = [];
+    let status = 0;
+    let settled = false;
+    const finish = (timer?: NodeJS.Timeout) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ status, messages });
+    };
+    const req = http.request(
+      { hostname: parsed.hostname, port: Number(parsed.port), path, method: "GET" },
+      (res) => {
+        status = res.statusCode ?? 0;
+        let buf = "";
+        const timer = setTimeout(() => {
+          req.destroy();
+          finish();
+        }, timeoutMs);
+        res.on("data", (chunk: Buffer) => {
+          buf += chunk.toString();
+          const frames = buf.split("\n\n");
+          buf = frames.pop() ?? "";
+          for (const frame of frames) {
+            const dataLine = frame.split("\n").find((l) => l.startsWith("data: "));
+            if (!dataLine) continue;
+            try {
+              const msg = JSON.parse(dataLine.slice("data: ".length));
+              messages.push(msg);
+              if (msg.type === stopType) {
+                finish(timer);
+                req.destroy();
+              }
+            } catch {
+              /* ignore */
+            }
+          }
+        });
+        res.on("end", () => {
+          finish(timer);
+        });
+        res.on("error", (err: NodeJS.ErrnoException) => {
+          if (err.code === "ECONNRESET") finish(timer);
+          else reject(err);
+        });
+      }
+    );
+    req.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ECONNRESET") finish();
+      else reject(err);
+    });
+    req.end();
+  });
+}
+
 async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 40, gapMs = 150): Promise<T> {
   let last = await fn();
   for (let i = 0; i < tries && !ok(last); i++) {
@@ -247,6 +326,8 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     expect(resp.status).toBe(200);
     const runs = (resp.json as Record<string, unknown>).runs as Array<Record<string, unknown>>;
     expect(runs.some((r) => r.id === runId)).toBe(true);
+    expect((resp.json as Record<string, unknown>).project).toBe(PROJECT);
+    expect(runs.find((r) => r.id === runId)?.project).toBe(PROJECT);
   });
 
   it("3. GET /api/run/:id returns run + graph + nodes for a freshly created run", async () => {
@@ -262,7 +343,21 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     const json = resp.json as Record<string, unknown>;
     const run = json.run as Record<string, unknown>;
     expect(run.id).toBe(runId);
+    expect(json.project).toBe(PROJECT);
     expect(json.nodes).toEqual({});
+  });
+
+  it("3b. GET /api/run/:id returns 404 when the run is requested under the wrong project", async () => {
+    server = await spawnDashboard("canvas");
+    const create = await httpRequest(server.url + "/api/run", {
+      method: "POST",
+      body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
+    });
+    const runId = (create.json as Record<string, unknown>).run_id as string;
+
+    const resp = await httpRequest(server.url + `/api/run/${runId}?project=other_project`);
+    expect(resp.status).toBe(404);
+    expect((resp.json as Record<string, unknown>).error).toBe("run_not_found");
   });
 
   it("4. GET /api/run/:id returns 404 for an unknown run id", async () => {
@@ -270,6 +365,26 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     const resp = await httpRequest(server.url + `/api/run/run_does_not_exist?project=${PROJECT}`);
     expect(resp.status).toBe(404);
     expect((resp.json as Record<string, unknown>).error).toBe("run_not_found");
+  });
+
+  it("4b. project query/body values are validated before path resolution", async () => {
+    server = await spawnDashboard("canvas");
+    for (const project of ["../evil", "a/b", "", "a..b", ".hidden"]) {
+      const resp = await httpRequest(server.url + `/api/runs?project=${encodeURIComponent(project)}`);
+      expect(resp.status).toBe(400);
+      expect((resp.json as Record<string, unknown>).error).toBe("invalid_project");
+    }
+
+    const bodyResp = await httpRequest(server.url + "/api/run", {
+      method: "POST",
+      body: JSON.stringify({ goal: "x", project: "../evil", skipSpec: true }),
+    });
+    expect(bodyResp.status).toBe(400);
+    expect((bodyResp.json as Record<string, unknown>).error).toBe("invalid_project");
+
+    const valid = await httpRequest(server.url + "/api/runs?project=Valid_1.name-ok");
+    expect(valid.status).toBe(200);
+    expect((valid.json as Record<string, unknown>).project).toBe("Valid_1.name-ok");
   });
 
   // ── cancel ──────────────────────────────────────────────────────────────
@@ -492,6 +607,85 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     const messages = await sseCollect(server.url, `/api/run/${runId}/stream?project=${PROJECT}`, "shutdown");
     expect(messages.some((m) => m.type === "run_status" && m.status === "cancelled")).toBe(true);
     expect(messages.some((m) => m.type === "shutdown")).toBe(true);
+    expect(messages.every((m) => m.project === PROJECT)).toBe(true);
+    expect(messages.every((m) => m.runId === runId)).toBe(true);
+  });
+
+  it("16b. GET /api/run/:id/stream returns 404 for the wrong project", async () => {
+    server = await spawnDashboard("canvas");
+    const create = await httpRequest(server.url + "/api/run", {
+      method: "POST",
+      body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
+    });
+    const runId = (create.json as Record<string, unknown>).run_id as string;
+
+    const resp = await httpRequest(server.url + `/api/run/${runId}/stream?project=other_project`);
+    expect(resp.status).toBe(404);
+    expect((resp.json as Record<string, unknown>).error).toBe("run_not_found");
+  });
+
+  it("16c. GET /api/projects lists the legacy default project without forcing migration", async () => {
+    server = await spawnDashboard("canvas");
+    const resp = await httpRequest(server.url + "/api/projects");
+    expect(resp.status).toBe(200);
+    const json = resp.json as Record<string, any>;
+    expect(json.activeProject).toBe("default");
+    const legacyDefault = json.projects.find((p: Record<string, unknown>) => p.name === "default");
+    expect(legacyDefault).toMatchObject({ legacy: true, projectParam: null, storage: "legacy-flat" });
+  });
+
+  it("16d. POST /api/run with legacy default does not force .aegis/projects/default", async () => {
+    server = await spawnDashboard("canvas");
+    const resp = await httpRequest(server.url + "/api/run", {
+      method: "POST",
+      body: JSON.stringify({ goal: "fix the typo in the title", project: "default", skipSpec: true }),
+    });
+    expect(resp.status).toBe(201);
+    expect((resp.json as Record<string, unknown>).project).toBe("default");
+    expect((resp.json as Record<string, unknown>).stream).not.toContain("project=default");
+
+    const aegisRunLine = processLinesForParent(server.child.pid).find((l) => l.includes("aegis.js") && l.includes("run"));
+    expect(aegisRunLine).toBeDefined();
+    expect(aegisRunLine).not.toContain("--project default");
+  });
+
+  it("16e. explicit real project named default is supported after migration", async () => {
+    server = await spawnDashboard("canvas");
+    mkdirSync(join(server.tmpDir, ".aegis", "projects"), { recursive: true });
+    const resp = await httpRequest(server.url + "/api/run", {
+      method: "POST",
+      body: JSON.stringify({ goal: "fix the typo in the title", project: "default", skipSpec: true }),
+    });
+    expect(resp.status).toBe(201);
+    expect((resp.json as Record<string, unknown>).stream).toContain("project=default");
+
+    const aegisRunLine = processLinesForParent(server.child.pid).find((l) => l.includes("aegis.js") && l.includes("run"));
+    expect(aegisRunLine).toBeDefined();
+    expect(aegisRunLine).toContain("--project default");
+  });
+
+  it("16f. /events and /api/execution are scoped to the requested project", async () => {
+    server = await spawnDashboard("canvas");
+    writeProjectAudit(server.tmpDir, "alpha", "exec_alpha");
+    writeProjectAudit(server.tmpDir, "beta", "exec_beta");
+
+    const alphaState = await httpRequest(server.url + "/api/execution/exec_alpha?project=alpha");
+    expect(alphaState.status).toBe(200);
+    expect((alphaState.json as Record<string, unknown>).project).toBe("alpha");
+
+    const wrongState = await httpRequest(server.url + "/api/execution/exec_alpha?project=beta");
+    expect(wrongState.status).toBe(404);
+    expect((wrongState.json as Record<string, unknown>).project).toBe("beta");
+
+    const stream = await sseCollectWithStatus(server.url, "/events?exec=exec_alpha&project=alpha", "event");
+    expect(stream.status).toBe(200);
+    expect(stream.messages.some((m) => m.type === "snapshot" && m.project === "alpha")).toBe(true);
+    const eventMsg = stream.messages.find((m) => m.type === "event");
+    expect(eventMsg?.project).toBe("alpha");
+    expect((eventMsg?.event as Record<string, unknown>).execution_id).toBe("exec_alpha");
+
+    const wrongStream = await sseCollectWithStatus(server.url, "/events?exec=exec_alpha&project=beta", "event");
+    expect(wrongStream.status).toBe(404);
   });
 
   // ── Detail mode wiring ──────────────────────────────────────────────────
@@ -515,5 +709,24 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     const resp = await httpRequest(server.url + `/api/run/run_does_not_exist?project=${PROJECT}`);
     expect(resp.status).toBe(404);
     expect((resp.json as Record<string, unknown>).error).toBe("run_not_found");
+  });
+});
+
+describe("dashboard project switcher client contract", () => {
+  const html = readFileSync(join(__dirname, "../bin/dashboard.html"), "utf8");
+
+  it("captures projectEpoch when creating EventSource callbacks", () => {
+    expect(html).toContain("let projectEpoch = 0;");
+    expect(html).toContain("const epoch = projectEpoch;");
+    expect(html).toContain("if (epoch !== projectEpoch) return;");
+  });
+
+  it("closes old streams and clears project-scoped state when switching projects", () => {
+    expect(html).toContain("function switchProject(projectToken)");
+    expect(html).toContain("activeProjectLegacy");
+    expect(html).toContain("projectEpoch++;");
+    expect(html).toContain("clearProjectScopedState();");
+    expect(html).toContain("disconnectCanvas();");
+    expect(html).toContain("disconnectDetail();");
   });
 });
