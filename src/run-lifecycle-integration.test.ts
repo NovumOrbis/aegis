@@ -121,6 +121,50 @@ describe("cancelRun — mid-execution (not just from draft)", () => {
     expect(events).toContain("NODE_COMPLETED");
     expect(events).toContain("ABORTED");
     expect(events).not.toContain("EXECUTION_COMPLETED");
+
+    // F5 regression: cancelRun's fresh-instance ABORTED lands while the
+    // orchestrator's long-lived instance still has a node in flight — the
+    // very interleaving that used to produce a duplicate seq and an HMAC
+    // fork. This assertion is the one this test was always missing.
+    expect(log.verify()).toEqual({ valid: true });
+    const seqs = log.read().map((e) => e.seq);
+    expect(new Set(seqs).size).toBe(seqs.length); // no duplicate seq anywhere
+  });
+
+  it("an out-of-band NODE_PAUSED written mid-flight (dashboard pattern) does not fork the chain (F5 pause variant)", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a pipeline");
+
+    // Mirror bin/aegis-dashboard.js appendNodeControl exactly: a fresh
+    // AuditLog instance appends NODE_PAUSED while the orchestrator's
+    // long-lived instance has n1 in flight.
+    let paused = false;
+    const pauseDuringN1: AgentExecutor = async (prompt: string) => {
+      if (prompt.includes("alpha") && !paused) {
+        paused = true;
+        const current = getRun(c, run.id);
+        const fresh = new AuditLog(c.auditLogPath);
+        fresh.append("NODE_PAUSED", current?.executionId as string, {
+          node_id: "n1",
+          source: "dashboard",
+        });
+      }
+      return "stub output";
+    };
+
+    await startRun(c, run.id, {
+      decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(chainPlan(run.goal)) },
+      executor: pauseDuringN1,
+    });
+
+    const log = new AuditLog(c.auditLogPath);
+    expect(log.verify()).toEqual({ valid: true });
+    const seqs = log.read().map((e) => e.seq);
+    expect(new Set(seqs).size).toBe(seqs.length);
+    // The orchestrator's post-pause appends chained on top of NODE_PAUSED.
+    const events = log.read().map((e) => e.event);
+    expect(events).toContain("NODE_PAUSED");
+    expect(events).toContain("EXECUTION_COMPLETED");
   });
 });
 

@@ -12,6 +12,7 @@ import {
   getGraph,
   saveGraph,
   rebuildRun,
+  isValidGraphId,
   type RunConfig,
 } from "./run-store.js";
 import { planGraphFromDAG } from "./plan-graph.js";
@@ -236,5 +237,36 @@ describe("rebuildRun", () => {
     log.append("NODE_COMPLETED", "exec_retry", { node_id: "n1" });
 
     expect(rebuildRun(c, run.id)?.status).toBe("running");
+  });
+});
+
+describe("isValidGraphId", () => {
+  it("accepts canonical graph_ ids", () => {
+    expect(isValidGraphId("graph_abc123")).toBe(true);
+    expect(isValidGraphId("graph_A1-B2_C3")).toBe(true);
+  });
+
+  it("rejects ids without the graph_ prefix", () => {
+    expect(isValidGraphId("run_abc")).toBe(false);
+    expect(isValidGraphId("abc123")).toBe(false);
+    expect(isValidGraphId("")).toBe(false);
+  });
+
+  it("rejects path-traversal payloads", () => {
+    expect(isValidGraphId("../etc/passwd")).toBe(false);
+    expect(isValidGraphId("graph_../../secret")).toBe(false);
+  });
+
+  it("rejects non-string inputs", () => {
+    expect(isValidGraphId(null)).toBe(false);
+    expect(isValidGraphId(undefined)).toBe(false);
+    expect(isValidGraphId(42)).toBe(false);
+  });
+
+  it("enforced in getGraph/saveGraph: throws on invalid graphId", () => {
+    const c = ctx();
+    expect(() => getGraph(c, "../../etc/passwd")).toThrow(/invalid graphId/);
+    const graph = planGraphFromDAG(samplePlan(), { project: "widget" });
+    expect(() => saveGraph(c, { ...graph, id: "bad/id" })).toThrow(/invalid graphId/);
   });
 });

@@ -11,7 +11,24 @@
  * cannot be loaded or created, the constructor throws.
  */
 
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import {
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  existsSync,
+  fstatSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+  writeSync,
+} from "fs";
 import { createHmac, randomBytes, randomUUID } from "crypto";
 import { dirname, join } from "path";
 
@@ -29,6 +46,7 @@ export type EventType =
   | "SCHEDULE_DECISION"
   | "AUDIT_PASS"
   | "AUDIT_FAIL"
+  | "AUDIT_SKIPPED"         // a layer could not run (observability, F6): e.g. judge model access denied (401/403). NOT a quality verdict — scorers must not count it as pass or fail.
   | "STRATEGY_ADAPTED"
   | "EXECUTION_COMPLETED"
   | "ABORTED"
@@ -303,6 +321,61 @@ export interface ChainRepairedFields {
   was_broken: boolean;
 }
 
+// ─── F5 append-lock configuration ─────────────────────────
+
+/** A held lock older than this is considered abandoned (crashed holder). */
+const LOCK_STALE_MS = 10_000;
+/**
+ * How long acquireAppendLock spins before giving up with an error.
+ * Deliberately LONGER than LOCK_STALE_MS: a lock abandoned in a state that
+ * only the age check can clear (unreadable content, pid reuse by an
+ * unrelated live process) must be recoverable within a single append() call
+ * — with a timeout shorter than staleness, the staleness escape hatch could
+ * never fire and the first appends after such a crash would fail spuriously.
+ */
+const LOCK_ACQUIRE_TIMEOUT_MS = 12_000;
+/** Sleep between lock-acquisition retries. */
+const LOCK_RETRY_MS = 5;
+/** How often repair()'s re-sign loop refreshes the lock mtime (heartbeat). */
+const LOCK_HEARTBEAT_EVERY_ENTRIES = 1_000;
+
+/** Test-only overrides so staleness/timeout behavior is testable in ms, not seconds. */
+function lockStaleMs(): number {
+  const v = Number(process.env.AEGIS_LOCK_STALE_MS);
+  return Number.isFinite(v) && v > 0 ? v : LOCK_STALE_MS;
+}
+function lockAcquireTimeoutMs(): number {
+  const v = Number(process.env.AEGIS_LOCK_TIMEOUT_MS);
+  return Number.isFinite(v) && v > 0 ? v : LOCK_ACQUIRE_TIMEOUT_MS;
+}
+/** Bounded tail window for per-append re-seed (see readTailEntry). */
+const TAIL_READ_BYTES = 64 * 1024;
+
+/** Synchronous sleep (append() must stay synchronous — see acquireAppendLock). */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Clamp a tail entry's seq to a usable number. A tampered tail like
+ * `{"seq":1e999}` parses to Infinity; seeding from it would make every later
+ * seq Infinity (serialized as null by JSON.stringify), compounding the
+ * corruption instead of just leaving the chain invalid.
+ */
+function safeSeq(seq: unknown): number {
+  return typeof seq === "number" && Number.isFinite(seq) ? seq : 0;
+}
+
+/** Is `pid` a live process? EPERM means "alive but not ours" — still live. */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 // ─── AuditLog class ───────────────────────────────────────
 
 export class AuditLog {
@@ -320,22 +393,49 @@ export class AuditLog {
 
   // ── Public API ──────────────────────────────────────────
 
+  /**
+   * Append one event, atomically with respect to every other AuditLog
+   * instance — in this process or any other — writing to the same file.
+   *
+   * F5 fix: seq/prevHash are re-seeded from the log's actual tail *inside*
+   * the append critical section, not just at construction. A long-lived
+   * instance (the orchestrator holds one across an entire run) therefore
+   * self-heals after any out-of-band append (cancelRun's ABORTED, the
+   * dashboard's NODE_PAUSED / EXECUTION_RESUMED) instead of writing a
+   * duplicate seq HMAC-chained to the wrong predecessor. The critical
+   * section (tail-read → compose → write) is serialized by an advisory
+   * lock file:
+   *   - cross-process: the exclusive-create lock is the mutual exclusion;
+   *   - in-process: append() is fully synchronous (no awaits), so two
+   *     appends can never interleave on the event loop — the lock is
+   *     redundant there but harmless.
+   */
   append(event: EventType, executionId: string, fields: Record<string, unknown>): AuditEvent {
-    this.seq += 1;
-    const entry: AuditEvent = {
-      ...fields,
-      ts: new Date().toISOString(),
-      event,
-      execution_id: executionId,
-      seq: this.seq,
-      hmac: "",
-    };
-    entry.hmac = this.computeHmac(entry, this.prevHash);
-    this.prevHash = entry.hmac;
+    this.acquireAppendLock();
+    try {
+      this.reseedFromTail();
+      this.seq += 1;
+      const entry: AuditEvent = {
+        ...fields,
+        ts: new Date().toISOString(),
+        event,
+        execution_id: executionId,
+        seq: this.seq,
+        hmac: "",
+      };
+      entry.hmac = this.computeHmac(entry, this.prevHash);
+      this.prevHash = entry.hmac;
 
-    // mode 0600 applies only when appendFileSync creates the file (SEC-2).
-    appendFileSync(this.path, JSON.stringify(entry) + "\n", { encoding: "utf8", mode: 0o600 });
-    return entry;
+      // mode 0600 applies only when appendFileSync creates the file (SEC-2).
+      appendFileSync(this.path, JSON.stringify(entry) + "\n", { encoding: "utf8", mode: 0o600 });
+      // If the chain was broken at load, this entry deliberately anchored a
+      // fresh chain at "genesis" (see loadState); subsequent appends follow
+      // the tail normally so the fresh chain stays self-consistent.
+      this._chainBroken = false;
+      return entry;
+    } finally {
+      this.releaseAppendLock();
+    }
   }
 
   /** Read all entries, optionally filtered by execution_id */
@@ -438,34 +538,48 @@ export class AuditLog {
    * bin/aegis.js cmdVerifyChain). Do not call this from automated paths.
    */
   repair(): number {
-    if (!existsSync(this.path)) return 0;
-    const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
-    if (lines.length === 0) return 0;
+    // Same lock as append(): a repair racing a concurrent append would
+    // otherwise lose that append (read-lines → rewrite is not atomic).
+    this.acquireAppendLock();
+    try {
+      if (!existsSync(this.path)) return 0;
+      const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
+      if (lines.length === 0) return 0;
 
-    const repaired: string[] = [];
-    let prev = "genesis";
-    let count = 0;
+      const repaired: string[] = [];
+      let prev = "genesis";
+      let count = 0;
 
-    for (const raw of lines) {
-      let entry: AuditEvent;
-      try {
-        entry = JSON.parse(raw) as AuditEvent;
-      } catch {
-        repaired.push(raw); // preserve malformed lines as-is
-        continue;
+      for (const raw of lines) {
+        // Heartbeat: a repair over a very large log can exceed LOCK_STALE_MS;
+        // refreshing the lock mtime tells waiters the holder is live so the
+        // staleness escape doesn't steal the lock mid-rewrite.
+        if (count > 0 && count % LOCK_HEARTBEAT_EVERY_ENTRIES === 0) {
+          this.touchAppendLock();
+        }
+        let entry: AuditEvent;
+        try {
+          entry = JSON.parse(raw) as AuditEvent;
+        } catch {
+          repaired.push(raw); // preserve malformed lines as-is
+          continue;
+        }
+        entry.hmac = this.computeHmac(entry, prev);
+        prev = entry.hmac;
+        repaired.push(JSON.stringify(entry));
+        count++;
       }
-      entry.hmac = this.computeHmac(entry, prev);
-      prev = entry.hmac;
-      repaired.push(JSON.stringify(entry));
-      count++;
+      this.touchAppendLock(); // fresh mtime for the rewrite itself
+
+      writeFileSync(this.path, repaired.join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
+
+      // Re-seed state from the repaired log so the next append chains correctly.
+      this._chainBroken = false;
+      this.loadState();
+      return count;
+    } finally {
+      this.releaseAppendLock();
     }
-
-    writeFileSync(this.path, repaired.join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
-
-    // Re-seed state from the repaired log so the next append chains correctly.
-    this._chainBroken = false;
-    this.loadState();
-    return count;
   }
 
   // ── Private helpers ─────────────────────────────────────
@@ -484,6 +598,248 @@ export class AuditLog {
    */
   private resolveSecret(explicit?: string): string {
     return resolveHmacSecret(dirname(this.path), explicit);
+  }
+
+  // ── F5: append serialization + tail re-seed ─────────────
+
+  private lockPath(): string {
+    return this.path + ".lock";
+  }
+
+  /** Token identifying THIS holder's lock (pid:random). Null when not held. */
+  private lockToken: string | null = null;
+
+  /**
+   * Advisory cross-process lock. Hardened after the adversarial audit found
+   * the original scheme (openSync "wx" then a separate writeSync of the pid,
+   * with "empty/unreadable ⇒ dead ⇒ unlink immediately") lost mutual
+   * exclusion under real contention: a waiter reading the lock in the window
+   * between the holder's create and pid-write saw an empty file, judged the
+   * holder dead, and broke a live lock — 10 concurrent writer processes
+   * corrupted the chain on every trial.
+   *
+   * Scheme now:
+   *   - CREATE atomically WITH content: the holder token (pid:random) is
+   *     written to a private temp file which is linkSync()ed into place —
+   *     the lock is never observable empty. (Filesystems without hardlink
+   *     support fall back to wx-create; see tryCreateLock.)
+   *   - Empty or unreadable lock content is NOT evidence of a dead holder;
+   *     such locks are only broken by age (> LOCK_STALE_MS).
+   *   - A lock is broken only when the recorded pid is provably dead, or the
+   *     lock has exceeded the staleness age. Breaking uses renameSync (atomic,
+   *     single winner among concurrent breakers), then verifies it judged the
+   *     right lock — if a fresh holder replaced the stale lock in the
+   *     read→rename window, the rename is rolled back.
+   *   - Release only unlinks the lock if it still carries OUR token, so a
+   *     holder whose lock was stolen (staleness) cannot unlink the thief's.
+   *   - The deadline is checked on EVERY iteration — an unremovable lock
+   *     path (e.g. a directory) fails loudly at the timeout instead of
+   *     spinning forever.
+   *
+   * Long critical sections keep their lock fresh via mtime heartbeats
+   * (repair() touches the lock every LOCK_HEARTBEAT_EVERY_ENTRIES entries),
+   * so the staleness escape only fires for genuinely abandoned locks.
+   *
+   * Synchronous by design: append() must stay synchronous (every call site
+   * relies on it), and a synchronous critical section is also what makes
+   * same-process appends atomic on the event loop. The cost: a contended
+   * acquire blocks this process's event loop (worst case the full timeout);
+   * with exclusion actually held, real contention windows are sub-ms.
+   */
+  private acquireAppendLock(): void {
+    const lock = this.lockPath();
+    const token = `${process.pid}:${randomBytes(8).toString("hex")}`;
+    const tmp = `${lock}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    const timeoutMs = lockAcquireTimeoutMs();
+    const deadline = Date.now() + timeoutMs;
+    try {
+      for (;;) {
+        if (this.tryCreateLock(lock, tmp, token)) {
+          this.lockToken = token;
+          return;
+        }
+        if (Date.now() > deadline) {
+          throw new Error(
+            `audit-log: could not acquire append lock ${lock} within ` +
+            `${timeoutMs}ms — another writer is holding it. ` +
+            `If no aegis process is running, delete the lock file.`
+          );
+        }
+        this.maybeBreakStaleLock(lock);
+        sleepSync(LOCK_RETRY_MS);
+      }
+    } finally {
+      try { unlinkSync(tmp); } catch { /* not created or already cleaned */ }
+    }
+  }
+
+  /**
+   * Attempt to create the lock atomically WITH its content (temp file +
+   * hardlink). Returns true on success, false when the lock already exists.
+   * On filesystems without hardlink support, falls back to the wx-create +
+   * write scheme — that path re-opens the (tiny) empty-lock window, but
+   * empty locks are no longer instantly breakable, so the fallback degrades
+   * to slower stale-recovery, not to lost exclusion.
+   */
+  private tryCreateLock(lock: string, tmp: string, token: string): boolean {
+    writeFileSync(tmp, token, { encoding: "utf8", mode: 0o600 });
+    try {
+      linkSync(tmp, lock);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return false;
+      if (code !== "ENOSYS" && code !== "EPERM" && code !== "EOPNOTSUPP") throw err;
+    }
+    try {
+      const fd = openSync(lock, "wx", 0o600);
+      writeSync(fd, token);
+      closeSync(fd);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw err;
+    }
+  }
+
+  /**
+   * Break the lock at `lock` if it is provably abandoned: recorded holder pid
+   * is dead, or the lock's mtime exceeds the staleness threshold. Uses
+   * rename-then-verify so (a) exactly one of several concurrent breakers
+   * wins, and (b) a fresh lock that replaced the stale one in the
+   * read→rename window is restored, not stolen.
+   */
+  private maybeBreakStaleLock(lock: string): void {
+    let st;
+    try {
+      st = statSync(lock);
+    } catch {
+      return; // vanished — the acquire loop will retry the create
+    }
+    // A directory (or any non-regular file) at the lock path can never be a
+    // lock we created; it also cannot be unlinked as one. Leave it — the
+    // acquire loop's deadline turns this into a loud error.
+    if (!st.isFile()) return;
+    const ageMs = Date.now() - st.mtimeMs;
+    let content = "";
+    try {
+      content = readFileSync(lock, "utf8");
+    } catch { /* unreadable (e.g. another user's 0600 lock): rely on age */ }
+    const pid = Number(content.split(":")[0]);
+    const holderKnownDead =
+      content.length > 0 && Number.isInteger(pid) && pid > 0 && !processAlive(pid);
+    if (!holderKnownDead && ageMs <= lockStaleMs()) return;
+
+    const grave = `${lock}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+    try {
+      renameSync(lock, grave);
+    } catch {
+      return; // another breaker won, or the holder released — retry create
+    }
+    try {
+      // Did we move the lock we actually judged stale? If a NEW holder's
+      // lock landed between our read and our rename, put it back.
+      const moved = readFileSync(grave, "utf8");
+      if (moved !== content) {
+        const movedPid = Number(moved.split(":")[0]);
+        const movedAge = Date.now() - statSync(grave).mtimeMs;
+        const movedLive =
+          Number.isInteger(movedPid) && movedPid > 0 &&
+          processAlive(movedPid) && movedAge <= lockStaleMs();
+        if (movedLive) {
+          try { linkSync(grave, lock); } catch { /* a third writer locked meanwhile */ }
+        }
+      }
+    } catch { /* grave unreadable — treat as broken */ }
+    try { unlinkSync(grave); } catch { /* best effort */ }
+  }
+
+  /** Refresh the held lock's mtime so waiters don't judge it stale. */
+  private touchAppendLock(): void {
+    if (this.lockToken === null) return;
+    const now = new Date();
+    try { utimesSync(this.lockPath(), now, now); } catch { /* lock stolen/gone */ }
+  }
+
+  private releaseAppendLock(): void {
+    const lock = this.lockPath();
+    const token = this.lockToken;
+    this.lockToken = null;
+    if (token === null) return;
+    try {
+      // Only remove the lock if it is still OURS. If a waiter stale-broke our
+      // lock (we held it past LOCK_STALE_MS without a heartbeat), the current
+      // lock belongs to someone else — unlinking it would cascade the
+      // exclusion failure to a third writer.
+      if (readFileSync(lock, "utf8") === token) unlinkSync(lock);
+    } catch { /* already removed or unreadable */ }
+  }
+
+  /**
+   * Re-seed seq/prevHash from the log's actual last entry. Called inside the
+   * append critical section so the composed entry always chains onto the
+   * true tip, even when another AuditLog instance (this process or another)
+   * appended since this instance last looked. Reads a bounded tail window,
+   * not the whole file — append() must stay O(1)-ish on long logs.
+   *
+   * When the chain was detected broken at load (_chainBroken), prevHash is
+   * left at "genesis" for the next append — preserving loadState()'s
+   * documented fresh-chain-until-repair behavior — but seq still adopts the
+   * tail so even a broken log never gets duplicate seq numbers.
+   */
+  private reseedFromTail(): void {
+    const tail = this.readTailEntry();
+    if (tail === null) return; // missing/empty log: keep constructor state
+    if (typeof tail.seq === "number" && Number.isFinite(tail.seq)) {
+      this.seq = tail.seq;
+    }
+    if (!this._chainBroken) {
+      this.prevHash =
+        typeof tail.hmac === "string" && tail.hmac.length > 0 ? tail.hmac : "genesis";
+    }
+  }
+
+  /** Parse the last complete JSONL entry using a bounded read from the end. */
+  private readTailEntry(): AuditEvent | null {
+    let fd: number;
+    try {
+      fd = openSync(this.path, "r");
+    } catch {
+      return null; // no log file yet
+    }
+    try {
+      const size = fstatSync(fd).size;
+      if (size === 0) return null;
+      const len = Math.min(size, TAIL_READ_BYTES);
+      const buf = Buffer.alloc(len);
+      readSync(fd, buf, 0, len, size - len);
+      let text = buf.toString("utf8");
+      // A mid-file window starts mid-line: drop the first, partial line.
+      if (len < size) text = text.slice(text.indexOf("\n") + 1);
+      const lines = text.split("\n").filter((l) => l.trim().length > 0);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const parsed = JSON.parse(lines[i] as string) as AuditEvent;
+          if (typeof parsed.seq === "number") return parsed;
+        } catch {
+          // torn/malformed trailing line — walk back to the previous one
+        }
+      }
+      if (len < size) {
+        // Pathological: no parseable entry in the tail window (a single line
+        // larger than the window). Fall back to a full read.
+        const all = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
+        for (let i = all.length - 1; i >= 0; i--) {
+          try {
+            const parsed = JSON.parse(all[i] as string) as AuditEvent;
+            if (typeof parsed.seq === "number") return parsed;
+          } catch { /* skip */ }
+        }
+      }
+      return null;
+    } finally {
+      closeSync(fd);
+    }
   }
 
   /** Seed seq and prevHash from last line of existing log. */
@@ -515,13 +871,13 @@ export class AuditLog {
         `existing entries will remain unverifiable until you run ` +
         `\`aegis verify-chain --repair --confirm-repair\`.\n`
       );
-      this.seq = last.seq ?? 0;
+      this.seq = safeSeq(last.seq);
       this.prevHash = "genesis"; // break the chain deliberately so repairs are explicit
       this._chainBroken = true;
       return;
     }
 
-    this.seq = last.seq ?? 0;
+    this.seq = safeSeq(last.seq);
     this.prevHash = typeof last.hmac === "string" && last.hmac.length > 0 ? last.hmac : "genesis";
   }
 

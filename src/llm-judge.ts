@@ -43,6 +43,21 @@ export interface JudgeOptions {
   fetcher?: typeof fetch;
 }
 
+/**
+ * Thrown when the judge API answers with a non-OK HTTP status. Carries the
+ * status so callers can distinguish deterministic entitlement denials
+ * (401/403 — the key cannot use the reviewer model, ever) from transient or
+ * ambiguous failures (5xx, timeouts), which must stay fail-closed (P1).
+ */
+export class JudgeApiError extends Error {
+  readonly status: number;
+  constructor(status: number, body: string) {
+    super(`LLM Judge API ${status}: ${body}`);
+    this.name = "JudgeApiError";
+    this.status = status;
+  }
+}
+
 // ─── System prompt ───────────────────────────────────────────────────────────
 
 function buildSystemPrompt(nodeType: NodeType, taskDescription: string): string {
@@ -106,7 +121,7 @@ export async function runLlmJudge(
   });
 
   if (!response.ok) {
-    throw new Error(`LLM Judge API ${response.status}: ${await response.text()}`);
+    throw new JudgeApiError(response.status, await response.text());
   }
 
   const data = await response.json() as {

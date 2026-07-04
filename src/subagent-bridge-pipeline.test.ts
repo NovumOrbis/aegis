@@ -6,14 +6,18 @@
  * failure at any layer writes AUDIT_FAIL and triggers a remediation decision.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { existsSync, rmSync } from "fs";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { existsSync, rmSync, mkdtempSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import {
   SubAgentBridge,
   type AgentExecutor,
   type AuditJudge,
 } from "./subagent-bridge.js";
-import type { JudgeReport } from "./llm-judge.js";
+import { JudgeApiError, type JudgeReport } from "./llm-judge.js";
+import { AuditLog } from "./audit-log.js";
+import { scoreExecution } from "./quality-scorer.js";
 import type { DAGPlan } from "./decomposer.js";
 
 const EXEC_ID = "exec_pipeline";
@@ -301,6 +305,249 @@ describe("audit pipeline — acceptance", () => {
       .map(e => e["audit_layer"]);
     expect(passLayers).toEqual(["static", "llm_judge", "consistency"]);
     expect(events.some(e => e.event === "AUDIT_FAIL")).toBe(false);
+  });
+});
+
+// ─── F6: judge unavailability classification ─────────────────────────────────
+//
+// A 401/403 from the judge call is a deterministic entitlement denial — the
+// key cannot use the reviewer model, so the reviewer never saw the output.
+// That must degrade exactly like the no-key skip (no AUDIT_FAIL, no score
+// impact, consistency still runs) but leave a visible AUDIT_SKIPPED marker.
+// Every other failure (parse error, 5xx, timeout) stays fail-closed per P1.
+
+function throwingJudge(err: unknown): AuditJudge {
+  return (async () => { throw err; }) as AuditJudge;
+}
+
+function singleNodePlan(): DAGPlan {
+  return {
+    goal: "g",
+    risk_level: "L2",
+    nodes: [
+      { id: "n1", name: "R", description: "research", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100 },
+    ],
+  };
+}
+
+describe("audit pipeline — judge unavailability classification (F6)", () => {
+  it("HTTP 403 → skip-equivalent: no AUDIT_FAIL, AUDIT_SKIPPED marker, consistency still runs, node passes", async () => {
+    const { events, log } = captureLog();
+    const bridge = new SubAgentBridge(EXEC_ID, {
+      executor: makeExecutor(GOOD_RESEARCH),
+      judge: throwingJudge(new JudgeApiError(403, "model access denied")),
+      plan: singleNodePlan(),
+      auditLog: log,
+    });
+
+    const r = await bridge.execute(
+      { nodeId: "n1", nodeName: "R", nodeType: "research", description: "research auth" },
+      EXEC_ID,
+    );
+
+    // Mirrors the no-key result shape: judge layer did not run.
+    expect(r.audit.passed).toBe(true);
+    expect(r.audit.judge).toBeUndefined();
+    expect(r.audit.layersRun).toEqual(["static", "consistency"]);
+    expect(r.audit.remediation).toBeUndefined();
+
+    // No failure recorded; the skip is marked visibly instead.
+    expect(events.some(e => e.event === "AUDIT_FAIL")).toBe(false);
+    const skipped = events.find(e => e.event === "AUDIT_SKIPPED");
+    expect(skipped).toBeDefined();
+    expect(skipped!["audit_layer"]).toBe("llm_judge");
+    expect(skipped!["http_status"]).toBe(403);
+    expect(String(skipped!["reason"])).toContain("HTTP 403");
+
+    // Consistency layer still ran and passed.
+    const consistencyPass = events.find(
+      e => e.event === "AUDIT_PASS" && e["audit_layer"] === "consistency",
+    );
+    expect(consistencyPass).toBeDefined();
+  });
+
+  it("HTTP 401 → same skip-equivalent path as 403", async () => {
+    const { events, log } = captureLog();
+    const bridge = new SubAgentBridge(EXEC_ID, {
+      executor: makeExecutor(GOOD_RESEARCH),
+      judge: throwingJudge(new JudgeApiError(401, "invalid x-api-key")),
+      plan: singleNodePlan(),
+      auditLog: log,
+    });
+
+    const r = await bridge.execute(
+      { nodeId: "n1", nodeName: "R", nodeType: "research", description: "research auth" },
+      EXEC_ID,
+    );
+
+    expect(r.audit.passed).toBe(true);
+    expect(r.audit.judge).toBeUndefined();
+    expect(events.some(e => e.event === "AUDIT_FAIL")).toBe(false);
+    const skipped = events.find(e => e.event === "AUDIT_SKIPPED");
+    expect(skipped!["http_status"]).toBe(401);
+  });
+
+  it("the AUDIT_SKIPPED marker distinguishes 403-skip from the silent no-key skip", async () => {
+    // No-key path: judge is undefined → layer skipped with NO marker event.
+    const noKey = captureLog();
+    const noKeyBridge = new SubAgentBridge(EXEC_ID, {
+      executor: makeExecutor(GOOD_RESEARCH),
+      plan: singleNodePlan(),
+      auditLog: noKey.log,
+      // no judge injected; ANTHROPIC_API_KEY absence handled below
+    });
+    const savedKey = process.env["ANTHROPIC_API_KEY"];
+    delete process.env["ANTHROPIC_API_KEY"];
+    try {
+      await noKeyBridge.execute(
+        { nodeId: "n1", nodeName: "R", nodeType: "research", description: "research" },
+        EXEC_ID,
+      );
+    } finally {
+      if (savedKey !== undefined) process.env["ANTHROPIC_API_KEY"] = savedKey;
+    }
+    expect(noKey.events.some(e => e.event === "AUDIT_SKIPPED")).toBe(false);
+
+    // 403 path: same score-neutral skip, but WITH the marker.
+    const denied = captureLog();
+    const deniedBridge = new SubAgentBridge(EXEC_ID, {
+      executor: makeExecutor(GOOD_RESEARCH),
+      judge: throwingJudge(new JudgeApiError(403, "forbidden")),
+      plan: singleNodePlan(),
+      auditLog: denied.log,
+    });
+    await deniedBridge.execute(
+      { nodeId: "n1", nodeName: "R", nodeType: "research", description: "research" },
+      EXEC_ID,
+    );
+    expect(denied.events.some(e => e.event === "AUDIT_SKIPPED")).toBe(true);
+  });
+
+  it("emits a loud stderr operator warning, once per bridge instance across multiple nodes", async () => {
+    const writes: string[] = [];
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    try {
+      const { log } = captureLog();
+      const bridge = new SubAgentBridge(EXEC_ID, {
+        executor: makeExecutor(GOOD_RESEARCH),
+        judge: throwingJudge(new JudgeApiError(403, "forbidden")),
+        auditLog: log,
+      });
+      await bridge.execute(
+        { nodeId: "n1", nodeName: "R", nodeType: "research", description: "research" },
+        EXEC_ID,
+      );
+      await bridge.execute(
+        { nodeId: "n2", nodeName: "R2", nodeType: "research", description: "research more" },
+        EXEC_ID,
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    const warnings = writes.filter(w => w.includes("LLM Judge unavailable: HTTP 403"));
+    expect(warnings.length).toBe(1);
+  });
+
+  it("REGRESSION: a judge parse error stays fail-closed (critical issue → human_required AUDIT_FAIL)", async () => {
+    const { events, log } = captureLog();
+    const bridge = new SubAgentBridge(EXEC_ID, {
+      executor: makeExecutor(GOOD_RESEARCH),
+      judge: throwingJudge(new Error("LLM Judge returned invalid JSON: not json")),
+      plan: singleNodePlan(),
+      auditLog: log,
+    });
+
+    const r = await bridge.execute(
+      { nodeId: "n1", nodeName: "R", nodeType: "research", description: "research" },
+      EXEC_ID,
+    );
+
+    expect(r.audit.passed).toBe(false);
+    expect(r.audit.failedLayer).toBe("llm_judge");
+    expect(r.audit.consistency).toBeUndefined(); // short-circuited, unchanged
+    expect(r.audit.remediation?.action).toBe("human_required");
+    const fail = events.find(e => e.event === "AUDIT_FAIL");
+    expect(fail!["audit_layer"]).toBe("llm_judge");
+    expect(events.some(e => e.event === "AUDIT_SKIPPED")).toBe(false);
+  });
+
+  it("REGRESSION: a judge 5xx stays fail-closed", async () => {
+    const { events, log } = captureLog();
+    const bridge = new SubAgentBridge(EXEC_ID, {
+      executor: makeExecutor(GOOD_RESEARCH),
+      judge: throwingJudge(new JudgeApiError(500, "internal server error")),
+      plan: singleNodePlan(),
+      auditLog: log,
+    });
+
+    const r = await bridge.execute(
+      { nodeId: "n1", nodeName: "R", nodeType: "research", description: "research" },
+      EXEC_ID,
+    );
+
+    expect(r.audit.passed).toBe(false);
+    expect(r.audit.failedLayer).toBe("llm_judge");
+    expect(r.audit.remediation?.action).toBe("human_required");
+    expect(events.some(e => e.event === "AUDIT_SKIPPED")).toBe(false);
+  });
+
+  it("REGRESSION: a timeout/network error stays fail-closed (transient ≠ unavailable)", async () => {
+    const { events, log } = captureLog();
+    const bridge = new SubAgentBridge(EXEC_ID, {
+      executor: makeExecutor(GOOD_RESEARCH),
+      judge: throwingJudge(new Error("fetch failed: request timed out")),
+      plan: singleNodePlan(),
+      auditLog: log,
+    });
+
+    const r = await bridge.execute(
+      { nodeId: "n1", nodeName: "R", nodeType: "research", description: "research" },
+      EXEC_ID,
+    );
+
+    expect(r.audit.passed).toBe(false);
+    expect(r.audit.failedLayer).toBe("llm_judge");
+    expect(events.some(e => e.event === "AUDIT_SKIPPED")).toBe(false);
+  });
+
+  it("scoring: a 403-skipped execution scores identically to a no-key-skipped one (AUDIT_SKIPPED is score-neutral)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aegis-f6-score-"));
+    const saved = process.env["AEGIS_HMAC_SECRET"];
+    process.env["AEGIS_HMAC_SECRET"] = "f6-test";
+    try {
+      const writeExec = (name: string, withSkipMarker: boolean) => {
+        const log = new AuditLog(join(dir, `${name}.jsonl`));
+        const ex = `exec_${name}`;
+        log.append("PLAN_CREATED", ex, { estimated_tokens: 300 });
+        for (const n of ["n1", "n2", "n3"]) {
+          log.append("NODE_STARTED", ex, { node_id: n });
+          log.append("AUDIT_PASS", ex, { node_id: n, audit_layer: "static" });
+          if (withSkipMarker) {
+            log.append("AUDIT_SKIPPED", ex, { node_id: n, audit_layer: "llm_judge", http_status: 403 });
+          }
+          log.append("AUDIT_PASS", ex, { node_id: n, audit_layer: "consistency" });
+          log.append("NODE_COMPLETED", ex, { node_id: n, tokens_used: 100 });
+        }
+        log.append("EXECUTION_COMPLETED", ex, {});
+        return scoreExecution(ex, log);
+      };
+
+      const noKey = writeExec("nokey", false);
+      const denied = writeExec("denied", true);
+
+      expect(denied.score).toBe(noKey.score);
+      expect(denied.badge).toBe(noKey.badge);
+      expect(denied.auditPassRate).toBe(noKey.auditPassRate);
+      expect(denied.remediationCount).toBe(0);
+      expect(denied.humanInterventions).toBe(0);
+    } finally {
+      if (saved !== undefined) process.env["AEGIS_HMAC_SECRET"] = saved;
+      else delete process.env["AEGIS_HMAC_SECRET"];
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

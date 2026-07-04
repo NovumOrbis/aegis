@@ -124,3 +124,148 @@ describe("dashboard provider settings security model", () => {
     expect(ok.ok).toBe(true);
   });
 });
+
+describe("Fix 1: customAuthEnvVarNotSet flag for custom provider", () => {
+  it("sets customAuthEnvVarNotSet:true when customAuthEnvVar is configured but the env var is absent", () => {
+    const settings = updateProviderPreference(emptyDashboardSettings(), "custom", {
+      customAuthEnvVar: "MY_CUSTOM_API_KEY",
+      enabled: true,
+    });
+    const status = buildProviderSettingsStatus({
+      projectName: "p",
+      globalSettings: settings,
+      projectSettings: emptyDashboardSettings(),
+      globalPath: ".aegis/dashboard-settings.json",
+      projectPath: null,
+      env: { PATH: "" }, // MY_CUSTOM_API_KEY is absent
+    });
+    const custom = status.providers.find((p) => p.id === "custom")!;
+    expect(custom.customAuthEnvVar).toBe("MY_CUSTOM_API_KEY");
+    expect(custom.customAuthEnvVarNotSet).toBe(true);
+  });
+
+  it("does not set customAuthEnvVarNotSet when the env var is present", () => {
+    const settings = updateProviderPreference(emptyDashboardSettings(), "custom", {
+      customAuthEnvVar: "MY_CUSTOM_API_KEY",
+      enabled: true,
+    });
+    const status = buildProviderSettingsStatus({
+      projectName: "p",
+      globalSettings: settings,
+      projectSettings: emptyDashboardSettings(),
+      globalPath: ".aegis/dashboard-settings.json",
+      projectPath: null,
+      env: { MY_CUSTOM_API_KEY: "sk-some-value", PATH: "" },
+    });
+    const custom = status.providers.find((p) => p.id === "custom")!;
+    expect(custom.customAuthEnvVarNotSet).toBeUndefined();
+  });
+
+  it("does not set customAuthEnvVarNotSet when no customAuthEnvVar is configured", () => {
+    const status = buildProviderSettingsStatus({
+      projectName: "p",
+      globalSettings: emptyDashboardSettings(),
+      projectSettings: emptyDashboardSettings(),
+      globalPath: ".aegis/dashboard-settings.json",
+      projectPath: null,
+      env: { PATH: "" },
+    });
+    const custom = status.providers.find((p) => p.id === "custom")!;
+    expect(custom.customAuthEnvVarNotSet).toBeUndefined();
+  });
+
+  it("never sets customAuthEnvVarNotSet for non-custom providers", () => {
+    const status = buildProviderSettingsStatus({
+      projectName: "p",
+      globalSettings: emptyDashboardSettings(),
+      projectSettings: emptyDashboardSettings(),
+      globalPath: ".aegis/dashboard-settings.json",
+      projectPath: null,
+      env: { PATH: "" },
+    });
+    for (const p of status.providers.filter((r) => r.id !== "custom")) {
+      expect(p.customAuthEnvVarNotSet).toBeUndefined();
+    }
+  });
+});
+
+describe("Fix 2: Ollama probe rate limiting (1 probe per 5 seconds per baseUrl)", () => {
+  it("allows the first probe through", async () => {
+    const result = await probeProvider({
+      providerId: "ollama",
+      baseUrl: "http://127.0.0.1:19998",
+      fetchImpl: (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch,
+      timeoutMs: 50,
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it("rate-limits a second probe to the same URL within 5 seconds", async () => {
+    const url = "http://127.0.0.1:19997";
+    // First probe — allowed.
+    await probeProvider({
+      providerId: "ollama",
+      baseUrl: url,
+      fetchImpl: (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch,
+      timeoutMs: 50,
+    });
+    // Second probe immediately after — rate-limited.
+    const result = await probeProvider({
+      providerId: "ollama",
+      baseUrl: url,
+      fetchImpl: (() => { throw new Error("should not be called"); }) as unknown as typeof fetch,
+      timeoutMs: 50,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/rate-limit/i);
+  });
+
+  it("does not rate-limit different baseUrls independently", async () => {
+    const url1 = "http://127.0.0.1:19996";
+    const url2 = "http://127.0.0.1:19995";
+    await probeProvider({
+      providerId: "ollama",
+      baseUrl: url1,
+      fetchImpl: (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch,
+      timeoutMs: 50,
+    });
+    // url2 is not rate-limited
+    const result = await probeProvider({
+      providerId: "ollama",
+      baseUrl: url2,
+      fetchImpl: (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch,
+      timeoutMs: 50,
+    });
+    expect(result.ok).toBe(true);
+  });
+});
+
+describe("Fix 3: writeDashboardSettings atomic write (temp-file + rename)", () => {
+  it("writes the file and the result is valid JSON with correct content", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aegis-atomic-write-test-"));
+    try {
+      const file = globalDashboardSettingsPath(join(dir, ".aegis"));
+      const settings = updateProviderPreference(emptyDashboardSettings(), "openai", {
+        baseUrl: "https://api.openai.com",
+      });
+      writeDashboardSettings(file, settings);
+      const loaded = readDashboardSettings(file);
+      expect(loaded.providers.openai?.baseUrl).toBe("https://api.openai.com");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves no .tmp file after a successful write", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aegis-atomic-write-test-"));
+    try {
+      const file = globalDashboardSettingsPath(join(dir, ".aegis"));
+      writeDashboardSettings(file, emptyDashboardSettings());
+      const { readdirSync } = require("fs");
+      const files = readdirSync(join(dir, ".aegis")) as string[];
+      expect(files.some((f: string) => f.includes(".tmp"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

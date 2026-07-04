@@ -14,6 +14,7 @@ import {
 } from "./orchestration-runtime.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
 import type { DAGPlan } from "./decomposer.js";
+import { JudgeApiError } from "./llm-judge.js";
 
 const ROOT = ".aegis/test-orchestration-runtime";
 
@@ -436,6 +437,60 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     const log = new AuditLog(c.auditLogPath);
     const events = log.read(final?.executionId as string);
     expect(events.filter(e => e["audit_layer"] === "llm_judge" && e.event === "AUDIT_PASS").length).toBe(2);
+  });
+
+  // F7 (W0.1 e2e finding): the runtime's post-wave audit pipeline is a second,
+  // independent copy of the three-layer audit (the per-node bridge pipeline in
+  // subagent-bridge.ts is the other). F6 taught the bridge to treat a judge
+  // 401/403 as "unavailable" → AUDIT_SKIPPED, but the runtime copy still
+  // fail-closed it into AUDIT_FAIL(score 0, human_required). A real `aegis run`
+  // with a key lacking reviewer-model access therefore collapsed the quality
+  // score and demanded human review for a purely environmental denial. These
+  // pin the two halves of the corrected classification.
+  it("F7: a judge 401/403 is skipped (AUDIT_SKIPPED), not failed — score-neutral, run still completes", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    const deniedJudge = async () => { throw new JudgeApiError(403, "invalid x-api-key"); };
+
+    await startRun(c, run.id, {
+      ...optionsFor(run.goal, qualityExecutor()),
+      judge: deniedJudge as never,
+    });
+
+    const final = getRun(c, run.id);
+    const log = new AuditLog(c.auditLogPath);
+    const events = log.read(final?.executionId as string);
+    const judgeEvents = events.filter(e => e["audit_layer"] === "llm_judge");
+
+    // Every node's judge layer is SKIPPED, none FAILED.
+    expect(judgeEvents.length).toBeGreaterThan(0);
+    expect(judgeEvents.every(e => e.event === "AUDIT_SKIPPED")).toBe(true);
+    expect(events.some(e => e.event === "AUDIT_FAIL" && e["audit_layer"] === "llm_judge")).toBe(false);
+    expect(judgeEvents.every(e => e["http_status"] === 403)).toBe(true);
+    // The run still reaches a terminal completed state (the denial is not a gate).
+    expect(final?.status).toBe("completed");
+    // Score-neutral: identical to the no-key skip, the judge layer contributes
+    // no AUDIT_FAIL, so it does not drag the pass ratio down.
+    expect(events.some(e => e.event === "AUDIT_FAIL" && e["remediation_action"] === "human_required" && e["audit_layer"] === "llm_judge")).toBe(false);
+  });
+
+  it("F7 boundary: a NON-entitlement judge error (500) stays fail-closed (AUDIT_FAIL), not skipped", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    const brokenJudge = async () => { throw new JudgeApiError(500, "internal error"); };
+
+    await startRun(c, run.id, {
+      ...optionsFor(run.goal, qualityExecutor()),
+      judge: brokenJudge as never,
+    });
+
+    const final = getRun(c, run.id);
+    const log = new AuditLog(c.auditLogPath);
+    const events = log.read(final?.executionId as string);
+
+    // A transient/opaque failure must NOT be laundered into a skip (P1).
+    expect(events.some(e => e.event === "AUDIT_FAIL" && e["audit_layer"] === "llm_judge")).toBe(true);
+    expect(events.some(e => e.event === "AUDIT_SKIPPED")).toBe(false);
   });
 });
 

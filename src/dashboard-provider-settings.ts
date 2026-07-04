@@ -1,4 +1,4 @@
-import { accessSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { accessSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { constants } from "fs";
 import { PROVIDER_REGISTRY, type ApiCompatibility, type ModelTier } from "./provider-registry.js";
@@ -50,6 +50,8 @@ export interface ProviderStatusRow {
   models: string[];
   selectedModels: Partial<Record<ModelTier, string>>;
   customAuthEnvVar?: string;
+  /** True when `custom` provider has a `customAuthEnvVar` name configured but the env var is absent. */
+  customAuthEnvVarNotSet?: boolean;
   executionPaths?: ProviderExecutionPaths;
   setupHint: string | null;
 }
@@ -139,11 +141,14 @@ export function writeDashboardSettings(filePath: string, settings: DashboardSett
     providers: settings.providers,
     ...(settings.ui ? { ui: settings.ui } : {}),
   };
-  writeFileSync(filePath, JSON.stringify(normalized, null, 2) + "\n", { mode: 0o600 });
+  const tmp = `${filePath}.tmp.${process.pid}`;
   try {
-    chmodSync(filePath, 0o600);
-  } catch {
-    // Best effort on platforms/filesystems that do not support chmod.
+    writeFileSync(tmp, JSON.stringify(normalized, null, 2) + "\n", { mode: 0o600 });
+    try { chmodSync(tmp, 0o600); } catch { /* best effort */ }
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+    throw err;
   }
 }
 
@@ -368,6 +373,11 @@ export function buildProviderSettingsStatus(args: {
           ? `Set ${envVar} in the dashboard server environment and restart the dashboard.`
           : "No API key is required; use Probe to check local availability.";
 
+    const customAuthEnvVarNotSet =
+      providerId === "custom" && !!effective.customAuthEnvVar && !present
+        ? true
+        : undefined;
+
     return {
       id: providerId,
       name: provider.name,
@@ -380,6 +390,7 @@ export function buildProviderSettingsStatus(args: {
       models: provider.models.map((m) => m.id),
       selectedModels,
       ...(effective.customAuthEnvVar ? { customAuthEnvVar: effective.customAuthEnvVar } : {}),
+      ...(customAuthEnvVarNotSet !== undefined ? { customAuthEnvVarNotSet } : {}),
       ...(executionPaths ? { executionPaths } : {}),
       setupHint,
     };
@@ -390,6 +401,10 @@ export function buildProviderSettingsStatus(args: {
     providers,
   };
 }
+
+/** Per-baseUrl last-probe timestamp for rate limiting (1 probe per 5 seconds). */
+const probeLastCallMs = new Map<string, number>();
+const PROBE_RATE_LIMIT_MS = 5_000;
 
 export async function probeProvider(args: {
   providerId: ProviderId;
@@ -413,6 +428,16 @@ export async function probeProvider(args: {
       message: "Ollama probe only supports loopback base URLs.",
     };
   }
+  const lastMs = probeLastCallMs.get(args.baseUrl);
+  if (lastMs !== undefined && Date.now() - lastMs < PROBE_RATE_LIMIT_MS) {
+    return {
+      providerId: args.providerId,
+      ok: false,
+      baseUrl: args.baseUrl,
+      message: "Probe rate-limited: please wait before probing again.",
+    };
+  }
+  probeLastCallMs.set(args.baseUrl, Date.now());
   const fetchImpl = args.fetchImpl ?? fetch;
   const timeoutMs = args.timeoutMs ?? 700;
   const controller = new AbortController();

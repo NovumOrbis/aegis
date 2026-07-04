@@ -83,6 +83,7 @@ export interface RunRecord {
 // ─── Validation ─────────────────────────────────────────────────────────────
 
 const RUN_ID_RE = /^run_[A-Za-z0-9_-]+$/;
+const GRAPH_ID_RE = /^graph_[A-Za-z0-9_-]+$/;
 
 /**
  * Returns true when `id` is a safe runId (H3-1: prevents path traversal).
@@ -90,6 +91,14 @@ const RUN_ID_RE = /^run_[A-Za-z0-9_-]+$/;
  */
 export function isValidRunId(id: unknown): id is string {
   return typeof id === "string" && RUN_ID_RE.test(id);
+}
+
+/**
+ * Returns true when `id` is a safe graphId (path-traversal prevention).
+ * Only the canonical format produced by `planGraphFromDAG` is valid.
+ */
+export function isValidGraphId(id: unknown): id is string {
+  return typeof id === "string" && GRAPH_ID_RE.test(id);
 }
 
 // ─── Paths ──────────────────────────────────────────────────────────────────
@@ -100,6 +109,7 @@ function runPath(runsDir: string, runId: string): string {
 }
 
 function graphPath(graphsDir: string, graphId: string): string {
+  if (!isValidGraphId(graphId)) throw new Error(`invalid graphId: ${graphId}`);
   return join(graphsDir, `${graphId}.json`);
 }
 

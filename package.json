@@ -1,9 +1,10 @@
 {
   "name": "aegis",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Spec-driven multi-agent orchestration for Claude Code",
   "private": true,
   "type": "module",
+  "engines": { "node": ">=18" },
   "keywords": ["orchestration","multi-agent","spec-refinement","claude","autonomous","cost-aware","llm"],
   "repository": { "type": "git", "url": "https://github.com/NovumOrbis/aegis" },
   "homepage": "https://github.com/NovumOrbis/aegis",

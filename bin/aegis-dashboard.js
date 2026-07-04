@@ -36,16 +36,38 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import path from "path";
 import { exec, spawn } from "child_process";
+import { randomUUID } from "crypto";
 
 // ─── ESM __dirname equivalent ────────────────────────────────────────────────
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// ─── Defense-in-depth: never let one bad request kill the whole dashboard ────
+// Every request handler that touches attacker-controlled input is expected to
+// catch its own errors and return a 500 (the primary defense — see the graph
+// API's handleValidateGraph/handleCreateGraph/handlePutGraph). This is the
+// backstop: if something still throws asynchronously outside a handler's own
+// try/catch, log it and keep the process (and every other client's
+// connection) alive instead of exiting.
+process.on("uncaughtException", (err) => {
+  process.stderr.write(`[aegis-dashboard] uncaughtException (server kept alive): ${err?.stack ?? err}\n`);
+});
+process.on("unhandledRejection", (reason) => {
+  process.stderr.write(`[aegis-dashboard] unhandledRejection (server kept alive): ${reason instanceof Error ? reason.stack : String(reason)}\n`);
+});
+
 // ─── Configuration ────────────────────────────────────────────────────────────
 const DEFAULT_PORT = 7432;
 const MAX_PORT_ATTEMPTS = 10;
 const LINGER_MS = 5_000;
-const BROWSER_IDLE_GRACE_MS = 30_000;
+// Test-only override (not a documented CLI/user-facing knob): lets tests use a
+// short grace period instead of waiting out the real 30s.
+const BROWSER_IDLE_GRACE_MS = (() => {
+  const raw = process.env.AEGIS_BROWSER_IDLE_GRACE_MS;
+  if (raw === undefined) return 30_000;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 30_000;
+})();
 const HEARTBEAT_INTERVAL_MS = 30_000;
 
 const AUDIT_LOG_PATH = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
@@ -81,6 +103,11 @@ const LOOPBACK_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$
 const VALID_RUN_ID_RE = /^run_[A-Za-z0-9_-]+$/;
 function isValidRunId(id) {
   return typeof id === "string" && VALID_RUN_ID_RE.test(id);
+}
+
+const VALID_GRAPH_ID_RE = /^graph_[A-Za-z0-9_-]+$/;
+function isValidGraphId(id) {
+  return typeof id === "string" && VALID_GRAPH_ID_RE.test(id);
 }
 
 /** Returns a rejection reason string when a request is cross-origin, else null. */
@@ -166,6 +193,7 @@ async function loadEngine() {
       projectContextMod,
       specStateMod,
       providerSettingsMod,
+      keyedMutexMod,
     ] = await Promise.all([
       import("../dist/dashboard-state.js"),
       import("../dist/audit-log.js"),
@@ -180,6 +208,7 @@ async function loadEngine() {
       import("../dist/project-context.js"),
       import("../dist/spec-state.js"),
       import("../dist/dashboard-provider-settings.js"),
+      import("../dist/keyed-mutex.js"),
     ]);
     return {
       ...dashState,
@@ -195,6 +224,7 @@ async function loadEngine() {
       ...projectContextMod,
       ...specStateMod,
       ...providerSettingsMod,
+      ...keyedMutexMod,
     };
   } catch (err) {
     process.stderr.write(
@@ -1023,9 +1053,14 @@ function createProviderSettingsApi(engine) {
     updateProviderPreference,
     buildProviderSettingsStatus,
     probeProvider,
+    createKeyedMutex,
   } = engine;
 
   const providerIds = new Set(DASHBOARD_PROVIDER_IDS);
+
+  /** In-process per-filePath mutex for provider settings writes. */
+  const settingsMutex = createKeyedMutex();
+  const withSettingsLock = (filePath, fn) => settingsMutex.withLock(filePath, fn);
 
   function invalidProvider(res, providerId) {
     res.writeHead(404, { "Content-Type": "application/json" });
@@ -1124,24 +1159,26 @@ function createProviderSettingsApi(engine) {
       const selection = resolveSettingsProject(parsedUrl, res);
       if (!selection) return;
       const targetPath = targetScope === "global" || !selection.projectPath ? selection.globalPath : selection.projectPath;
-      const current = readDashboardSettings(targetPath);
-      const updated = updateProviderPreference(current, providerId, sanitized.preference);
-      try {
-        writeDashboardSettings(targetPath, updated);
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "settings_write_failed", message: err?.message ?? String(err) }));
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({
-        ok: true,
-        project: selection.ctx.name,
-        providerId,
-        scope: targetScope === "global" || !selection.projectPath ? "global" : "project",
-        legacyDefault: selection.legacyDefault,
-        status: loadStatus(selection).providers.find((p) => p.id === providerId) ?? null,
-      }, null, 2));
+      withSettingsLock(targetPath, () => new Promise((resolve) => {
+        try {
+          const current = readDashboardSettings(targetPath);
+          const updated = updateProviderPreference(current, providerId, sanitized.preference);
+          writeDashboardSettings(targetPath, updated);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            ok: true,
+            project: selection.ctx.name,
+            providerId,
+            scope: targetScope === "global" || !selection.projectPath ? "global" : "project",
+            legacyDefault: selection.legacyDefault,
+            status: loadStatus(selection).providers.find((p) => p.id === providerId) ?? null,
+          }, null, 2));
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "settings_write_failed", message: err?.message ?? String(err) }));
+        }
+        resolve();
+      })).catch(() => {});
     });
   }
 
@@ -1212,6 +1249,361 @@ function dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, pa
   return false;
 }
 
+// ─── Graph API (Dashboard Productization PR 3) ───────────────────────────────
+
+const ACTIVE_RUN_STATUSES = new Set(["running", "spec_refining", "spec_confirmed", "waiting_for_approval", "waiting_for_human_edit"]);
+
+function createGraphApi(engine) {
+  const {
+    resolveProject,
+    validateProjectName,
+    isLegacyLayout,
+    getAegisRoot,
+    getGraph,
+    saveGraph,
+    listRuns,
+    validatePlanGraph,
+    createKeyedMutex,
+  } = engine;
+
+  /** In-process per-graphId mutex (Promise-chain tail pattern). */
+  const graphMutex = createKeyedMutex();
+  const withGraphLock = (graphId, fn) => graphMutex.withLock(graphId, fn);
+
+  function resolveGraphProject(parsedUrl, res) {
+    const projectName = projectQueryValue(parsedUrl);
+    if (projectName !== undefined) {
+      const validation = validateProjectName(projectName);
+      if (!validation.valid) {
+        invalidProjectResponse(res, validation.reason);
+        return null;
+      }
+    }
+    const aegisRoot = getAegisRoot();
+    const legacyDefault = projectName === "default" && isLegacyLayout(aegisRoot);
+    return (projectName === undefined || legacyDefault)
+      ? resolveProject({})
+      : resolveProject({ project: projectName });
+  }
+
+  /** GET /api/graphs → list graphs referenced by runs in this project. */
+  function handleListGraphs(req, res, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    const ctx = resolveGraphProject(parsedUrl, res);
+    if (!ctx) return;
+    const runs = listRuns(ctx);
+    const seen = new Set();
+    const graphs = [];
+    for (const run of runs) {
+      if (!run.graphId || seen.has(run.graphId)) continue;
+      seen.add(run.graphId);
+      let graph;
+      try {
+        graph = getGraph(ctx, run.graphId);
+      } catch {
+        // Invalid graphId on a persisted run — skip rather than 500 the list.
+        continue;
+      }
+      // Defense-in-depth: skip a malformed graph file (e.g. missing/invalid
+      // metadata) instead of crashing the whole list on a bad dereference.
+      if (
+        !graph ||
+        typeof graph.metadata !== "object" ||
+        graph.metadata === null ||
+        !Array.isArray(graph.nodes) ||
+        !Array.isArray(graph.edges)
+      ) {
+        continue;
+      }
+      graphs.push({
+        id: graph.id,
+        goal: graph.goal,
+        riskLevel: graph.riskLevel,
+        nodeCount: graph.nodes.length,
+        edgeCount: graph.edges.length,
+        version: graph.metadata.version,
+        source: graph.metadata.source,
+        createdAt: graph.metadata.createdAt,
+        project: graph.metadata.project,
+      });
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ project: ctx.name, graphs }, null, 2));
+  }
+
+  /** GET /api/graphs/:graphId → get one PlanGraph. */
+  function handleGetGraph(req, res, graphId, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    const ctx = resolveGraphProject(parsedUrl, res);
+    if (!ctx) return;
+    const graph = getGraph(ctx, graphId);
+    if (!graph) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "graph_not_found", graphId }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(graph, null, 2));
+  }
+
+  /** POST /api/graphs/:graphId/validate → validate without saving. */
+  function handleValidateGraph(req, res, graphId, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    const ctx = resolveGraphProject(parsedUrl, res);
+    if (!ctx) return;
+    readBodyCapped(req, res, (body) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(body || "{}");
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_json" }));
+        return;
+      }
+      try {
+        // Use body as the graph if supplied, otherwise load from disk.
+        const graphCandidate = (parsed && typeof parsed === "object" && parsed.nodes) ? parsed : getGraph(ctx, graphId);
+        if (!graphCandidate) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "graph_not_found", graphId }));
+          return;
+        }
+        if (graphCandidate.id && graphCandidate.id !== graphId) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "graph_id_mismatch", expected: graphId, got: graphCandidate.id }));
+          return;
+        }
+        const result = validatePlanGraph({ ...graphCandidate, id: graphId });
+        if (!result.ok) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: result.error, ...(result.code ? { code: result.code } : {}) }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, graphId, nodeCount: graphCandidate.nodes?.length ?? 0 }));
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "internal_error", message: err?.message ?? String(err) }));
+      }
+    });
+  }
+
+  /** PUT /api/graphs/:graphId → update graph (version CAS + active-run lock + mutex). */
+  function handlePutGraph(req, res, graphId, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    const ctx = resolveGraphProject(parsedUrl, res);
+    if (!ctx) return;
+    readBodyCapped(req, res, (body) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(body || "{}");
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_json" }));
+        return;
+      }
+      try {
+      if (typeof parsed !== "object" || parsed === null) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_body", hint: "body must be a JSON object" }));
+        return;
+      }
+      if (typeof parsed.expectedVersion !== "number") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "missing_expected_version", hint: "supply expectedVersion matching the graph's current metadata.version" }));
+        return;
+      }
+      const expectedVersion = parsed.expectedVersion;
+      const graphPatch = parsed.graph ?? parsed;
+
+      withGraphLock(graphId, () => new Promise((resolve) => {
+        try {
+          // Active-run check inside the lock (§4.3).
+          const runs = listRuns(ctx);
+          const hasActiveRun = runs.some((r) => r.graphId === graphId && ACTIVE_RUN_STATUSES.has(r.status));
+          if (hasActiveRun) {
+            res.writeHead(423, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "graph_locked_active_run", hint: "the graph is in use by an active run; save as a copy via POST /api/graphs" }));
+            resolve();
+            return;
+          }
+          // CAS: verify expected version matches current.
+          const current = getGraph(ctx, graphId);
+          if (!current) {
+            res.writeHead(404, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "graph_not_found", graphId }));
+            resolve();
+            return;
+          }
+          if (current.metadata.version !== expectedVersion) {
+            res.writeHead(409, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "version_conflict", currentVersion: current.metadata.version, expectedVersion }));
+            resolve();
+            return;
+          }
+          // Merge patch onto the current graph.
+          const updated = {
+            ...current,
+            ...graphPatch,
+            id: graphId,
+            metadata: {
+              ...current.metadata,
+              ...(graphPatch.metadata ?? {}),
+              version: current.metadata.version,
+            },
+          };
+          // Validate before saving.
+          const validationResult = validatePlanGraph(updated);
+          if (!validationResult.ok) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: validationResult.code ?? "validation_failed", message: validationResult.error }));
+            resolve();
+            return;
+          }
+          saveGraph(ctx, updated);
+          const saved = getGraph(ctx, graphId);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, graph: saved }, null, 2));
+          resolve();
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "save_failed", message: err?.message ?? String(err) }));
+          resolve();
+        }
+      })).catch(() => {});
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_request", message: err?.message ?? String(err) }));
+      }
+    });
+  }
+
+  /**
+   * POST /api/graphs → create a new PlanGraph. Always creates: this endpoint
+   * never touches an existing graph file, so it can never bypass the
+   * withGraphLock + expectedVersion CAS + active-run 423 protections that
+   * guard PUT /api/graphs/:graphId (§4.3 of the design doc). A server-side
+   * id is minted regardless of any `id` the client supplies, either as a
+   * fresh graph (`{ graph }`) or as a save-as-copy of an existing graph
+   * (`{ fromGraphId }`).
+   */
+  function handleCreateGraph(req, res, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    const ctx = resolveGraphProject(parsedUrl, res);
+    if (!ctx) return;
+    readBodyCapped(req, res, (body) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(body || "{}");
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_json" }));
+        return;
+      }
+      try {
+        let graph;
+        if (typeof parsed.fromGraphId === "string") {
+          if (!isValidGraphId(parsed.fromGraphId)) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "invalid_graph_id", field: "fromGraphId" }));
+            return;
+          }
+          const source = getGraph(ctx, parsed.fromGraphId);
+          if (!source) {
+            res.writeHead(404, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "source_graph_not_found", graphId: parsed.fromGraphId }));
+            return;
+          }
+          graph = { ...source, id: `graph_${randomUUID()}`, metadata: { ...source.metadata, version: 1 } };
+        } else {
+          const bodyGraph = parsed.graph ?? (parsed.nodes ? parsed : null);
+          if (!bodyGraph || typeof bodyGraph !== "object") {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "missing_graph", hint: "supply { graph: <PlanGraph> } or { fromGraphId } to create a graph" }));
+            return;
+          }
+          // Server-side id always wins: never trust a client-supplied id for
+          // the primary graphId, otherwise POST could overwrite an existing
+          // (possibly active-run-locked) graph file (H1 audit finding).
+          graph = {
+            ...bodyGraph,
+            id: `graph_${randomUUID()}`,
+            metadata: {
+              ...(bodyGraph.metadata && typeof bodyGraph.metadata === "object" ? bodyGraph.metadata : {}),
+              version: 1,
+              project: ctx.name,
+              source: "dashboard",
+            },
+          };
+        }
+        // Defense-in-depth: a fresh randomUUID() colliding with an existing
+        // graph file is not expected to happen, but if it ever did, refuse
+        // rather than silently overwrite.
+        if (getGraph(ctx, graph.id)) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "graph_id_collision", graphId: graph.id }));
+          return;
+        }
+        const validationResult = validatePlanGraph(graph);
+        if (!validationResult.ok) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: validationResult.code ?? "validation_failed", message: validationResult.error }));
+          return;
+        }
+        saveGraph(ctx, graph);
+        const saved = getGraph(ctx, graph.id);
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, graphId: graph.id, graph: saved }, null, 2));
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "internal_error", message: err?.message ?? String(err) }));
+      }
+    });
+  }
+
+  return {
+    handleListGraphs,
+    handleGetGraph,
+    handleValidateGraph,
+    handlePutGraph,
+    handleCreateGraph,
+  };
+}
+
+function dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl) {
+  if (pathname === "/api/graphs" && method === "GET") {
+    graphApi.handleListGraphs(req, res, parsedUrl);
+    return true;
+  }
+  if (pathname === "/api/graphs" && method === "POST") {
+    graphApi.handleCreateGraph(req, res, parsedUrl);
+    return true;
+  }
+  const graphMatch = pathname.match(/^\/api\/graphs\/([^/]+)(?:\/(validate))?$/);
+  if (!graphMatch) return false;
+  const rawGraphId = decodeURIComponent(graphMatch[1]);
+  if (!isValidGraphId(rawGraphId)) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid_graph_id" }));
+    return true;
+  }
+  const graphId = rawGraphId;
+  const sub = graphMatch[2];
+  if (!sub && method === "GET") {
+    graphApi.handleGetGraph(req, res, graphId, parsedUrl);
+    return true;
+  }
+  if (!sub && method === "PUT") {
+    graphApi.handlePutGraph(req, res, graphId, parsedUrl);
+    return true;
+  }
+  if (sub === "validate" && method === "POST") {
+    graphApi.handleValidateGraph(req, res, graphId, parsedUrl);
+    return true;
+  }
+  return false;
+}
+
 // ─── DETAIL mode (v3.1, unchanged behaviour) ─────────────────────────────────
 async function runDetailMode(engine) {
   const {
@@ -1229,6 +1621,7 @@ async function runDetailMode(engine) {
   const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
   const runApi = createRunApi(engine);
   const settingsApi = createProviderSettingsApi(engine);
+  const graphApi = createGraphApi(engine);
 
   // ── State ──
   /** @type {import('../dist/dashboard-state.js').DashboardState} */
@@ -1387,7 +1780,10 @@ async function runDetailMode(engine) {
   }
 
   // ── Handle browser-idle grace period ──
+  // --no-open signals headless/programmatic driving (no browser will ever
+  // connect), so the caller owns lifecycle in that mode: never arm the timer.
   function checkBrowserIdle() {
+    if (noOpen) return;
     if (clients.size === 0 && (state.phase === "review" || state.phase === "complete")) {
       if (!browserIdleTimer) {
         browserIdleTimer = setTimeout(() => {
@@ -1426,6 +1822,8 @@ async function runDetailMode(engine) {
 
     tailer.stop();
     server.close(() => process.exit(0));
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
   }
 
   // ── Handle EXECUTION_COMPLETED ──
@@ -1511,6 +1909,7 @@ async function runDetailMode(engine) {
   // how v4.5's node pause/resume re-reads seq/prevHash from disk so the
   // dashboard-initiated write correctly continues the orchestrator's HMAC chain.
   function handleExecutionCheckpointApi(req, res, method, id, sub) {
+    if (denyIfCrossOrigin(req, res)) return;
     const decodedId = decodeURIComponent(id);
     if (decodedId !== executionId) {
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -1525,7 +1924,6 @@ async function runDetailMode(engine) {
     }
 
     if (method === "POST" && sub === "resume") {
-      if (denyIfCrossOrigin(req, res)) return;
       readBodyCapped(req, res, (body) => {
         let parsed;
         try {
@@ -1594,6 +1992,7 @@ async function runDetailMode(engine) {
   // still shows the edit form.
   function handlePlanApi(req, res, method, sub) {
     if (method === "GET" && !sub) {
+      if (denyIfCrossOrigin(req, res)) return;
       if (!fs.existsSync(PLAN_PATH)) {
         res.writeHead(404, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "plan_not_found" }));
@@ -1724,6 +2123,7 @@ async function runDetailMode(engine) {
 
     // ── GET /events → SSE stream ──
     if (method === "GET" && pathname === "/events") {
+      if (denyIfCrossOrigin(req, res)) return;
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
@@ -1780,6 +2180,7 @@ async function runDetailMode(engine) {
 
     // ── GET /state → current state as JSON ──
     if (method === "GET" && pathname === "/state") {
+      if (denyIfCrossOrigin(req, res)) return;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(state, null, 2));
       return;
@@ -1801,6 +2202,9 @@ async function runDetailMode(engine) {
 
     // ── Dashboard Productization PR 2: provider settings endpoints ──
     if (dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, parsedUrl)) return;
+
+    // ── Dashboard Productization PR 3: graph API endpoints ──
+    if (dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl)) return;
 
     // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
     if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
@@ -1870,6 +2274,7 @@ async function runDetailMode(engine) {
 
     // ── GET /api/node/:id/output → per-node output SSE stream (v4.5) ──
     if (method === "GET" && pathname.startsWith("/api/node/") && pathname.endsWith("/output")) {
+      if (denyIfCrossOrigin(req, res)) return;
       const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -"/output".length));
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
@@ -2010,6 +2415,7 @@ async function runCanvasMode(engine) {
   const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
   const runApi = createRunApi(engine);
   const settingsApi = createProviderSettingsApi(engine);
+  const graphApi = createGraphApi(engine);
 
   /** @type {Map<string, object[]>} execution_id → that execution's events, in arrival order. */
   const executionsMap = new Map();
@@ -2109,7 +2515,10 @@ async function runCanvasMode(engine) {
     }
   }
 
+  // --no-open signals headless/programmatic driving (no browser will ever
+  // connect), so the caller owns lifecycle in that mode: never arm the timer.
   function checkBrowserIdle() {
+    if (noOpen) return;
     if (totalClientCount() === 0) {
       if (!browserIdleTimer) {
         browserIdleTimer = setTimeout(() => {
@@ -2178,6 +2587,8 @@ async function runCanvasMode(engine) {
 
     tailer.stop();
     server.close(() => process.exit(0));
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
     void reason;
   }
 
@@ -2250,6 +2661,7 @@ async function runCanvasMode(engine) {
   // scoped by the :id path segment (canvas mode serves many executions, so
   // there is no implicit ?exec= the way node pause/resume needs one).
   function handleExecutionCheckpointApi(req, res, method, id, sub) {
+    if (denyIfCrossOrigin(req, res)) return;
     const execId = decodeURIComponent(id);
     const group = executionsMap.get(execId);
     if (!group) {
@@ -2266,7 +2678,6 @@ async function runCanvasMode(engine) {
     }
 
     if (method === "POST" && sub === "resume") {
-      if (denyIfCrossOrigin(req, res)) return;
       readBodyCapped(req, res, (body) => {
         let parsed;
         try {
@@ -2355,6 +2766,7 @@ async function runCanvasMode(engine) {
 
     // ── GET /api/canvas → CanvasState JSON ──
     if (method === "GET" && pathname === "/api/canvas") {
+      if (denyIfCrossOrigin(req, res)) return;
       const selection = resolveCanvasProject(parsedUrl, res);
       if (!selection) return;
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -2369,6 +2781,7 @@ async function runCanvasMode(engine) {
 
     // ── GET /api/plan → returns { plan, version } or 404 ──
     if (method === "GET" && pathname === "/api/plan") {
+      if (denyIfCrossOrigin(req, res)) return;
       if (!fs.existsSync(PLAN_PATH)) {
         res.writeHead(404, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "plan_not_found" }));
@@ -2503,6 +2916,7 @@ async function runCanvasMode(engine) {
 
     // ── GET /api/execution/:id → DashboardState JSON for one execution ──
     if (method === "GET" && pathname.startsWith("/api/execution/")) {
+      if (denyIfCrossOrigin(req, res)) return;
       const id = decodeURIComponent(pathname.slice("/api/execution/".length));
       const selection = resolveCanvasProject(parsedUrl, res);
       if (!selection) return;
@@ -2520,6 +2934,7 @@ async function runCanvasMode(engine) {
 
     // ── GET /events[?exec=<id>] → canvas or detail SSE channel ──
     if (method === "GET" && pathname === "/events") {
+      if (denyIfCrossOrigin(req, res)) return;
       const execParam = parsedUrl.searchParams.get("exec");
       const selection = resolveCanvasProject(parsedUrl, res);
       if (!selection) return;
@@ -2546,11 +2961,6 @@ async function runCanvasMode(engine) {
         const ds = selection.active
           ? detailState.get(execParam) ?? buildDashboardState(group, { executionId: execParam })
           : buildDashboardState(group, { executionId: execParam });
-        res.write(formatSseMessage({ type: "snapshot", project: selection.name, state: ds }, undefined));
-        for (const event of group) {
-          res.write(formatSseMessage({ type: "event", project: selection.name, event }, event.seq));
-        }
-
         let set;
         if (selection.active) {
           set = detailClients.get(execParam);
@@ -2560,31 +2970,42 @@ async function runCanvasMode(engine) {
           }
           set.add(res);
         }
-        checkBrowserIdle();
-
-        req.on("close", () => {
+        const onClose = () => {
           if (set) set.delete(res);
           checkBrowserIdle();
-        });
+        };
+        req.on("close", onClose);
+        res.on("close", onClose);
+
+        res.write(formatSseMessage({ type: "snapshot", project: selection.name, state: ds }, undefined));
+        for (const event of group) {
+          res.write(formatSseMessage({ type: "event", project: selection.name, event }, event.seq));
+        }
+        checkBrowserIdle();
       } else {
         // Canvas channel, project-wide.
         const canvas = selection.active
           ? buildCanvas()
           : buildCanvasState(new AuditLog(selection.auditLogPath).read(), selection.name);
-        res.write(formatSseMessage({ type: "canvas-snapshot", project: canvas.projectName, state: canvas }, undefined));
         if (selection.active) canvasClients.add(res);
-        checkBrowserIdle();
-
-        req.on("close", () => {
+        const onClose = () => {
           canvasClients.delete(res);
           checkBrowserIdle();
-        });
+        };
+        req.on("close", onClose);
+        res.on("close", onClose);
+
+        res.write(formatSseMessage({ type: "canvas-snapshot", project: canvas.projectName, state: canvas }, undefined));
+        checkBrowserIdle();
       }
       return;
     }
 
     // ── Dashboard Productization PR 2: provider settings endpoints ──
     if (dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, parsedUrl)) return;
+
+    // ── Dashboard Productization PR 3: graph API endpoints ──
+    if (dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl)) return;
 
     // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
     if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
@@ -2646,6 +3067,7 @@ async function runCanvasMode(engine) {
 
     // ── GET /api/node/:id/output?exec=<id> → per-node output SSE (v4.5) ──
     if (method === "GET" && pathname.startsWith("/api/node/") && pathname.endsWith("/output")) {
+      if (denyIfCrossOrigin(req, res)) return;
       const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -"/output".length));
       const execId = parsedUrl.searchParams.get("exec");
       if (!execId) {

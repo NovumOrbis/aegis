@@ -58,6 +58,12 @@ User Goal
 | Autonomy | src/autonomy.ts | Hard floor + level decisions |
 | Pattern Store | src/pattern-store.ts | DAG pattern learning |
 | Dashboard State | src/dashboard-state.ts | UI state from audit events |
+| Orchestration Runtime | src/orchestration-runtime.ts | Orchestration engine, `aegis run` driver |
+| Run Store | src/run-store.ts | RunRecord persistence + rebuild, execution state cache |
+| Plan Graph | src/plan-graph.ts | PlanGraph type, DAGPlan conversion, validation |
+| Keyed Mutex | src/keyed-mutex.ts | Per-key concurrent-safe locking |
+| Dashboard Provider Settings | src/dashboard-provider-settings.ts | Provider config UI + validation |
+| Graph API | bin/aegis-dashboard.js (Graph API endpoints) | Interactive DAG editor server surface |
 
 ## Key Design Decisions
 
@@ -96,3 +102,4 @@ Conventions require confidence > 0.6 + seenCount >= 2 before injection.
 | v4.8 | Two-layer memory (project + personal, confidence decay) |
 | v4.9 | Interactive DAG editor (D3.js, cycle detection, optimistic lock) |
 | v5.0 | Claude API executor (CLI → HTTP fallback, no CLI required) |
+| v0.5.0 | Orchestration Runtime (`aegis run`), Dashboard Productization (Graph API, Provider Settings, Project Context) |

@@ -44,7 +44,7 @@ import type { ProjectContext } from "./project-context.js";
 import { Scheduler } from "./scheduler.js";
 import { resolveAnthropicKey } from "./env-config.js";
 import { runStaticAudit } from "./static-audit.js";
-import { runAdversarialReview, type JudgeIssue } from "./llm-judge.js";
+import { runAdversarialReview, JudgeApiError, type JudgeIssue } from "./llm-judge.js";
 import { checkConsistency, type NodeOutput } from "./consistency-checker.js";
 import { remediate } from "./remediation.js";
 import {
@@ -244,6 +244,23 @@ async function decomposeAndPolicy(
 // ─── Post-wave audit pipeline (BUG A: P5 three-layer quality) ──────────────
 
 /**
+ * F6/F7: loud, once-per-process operator warning when the LLM Judge is skipped
+ * for a 401/403. Each run is its own process (CLI invocation, or the
+ * dashboard's spawned `aegis run` child — invariant 3), so once-per-process is
+ * once-per-run in practice, mirroring the bridge's once-per-instance latch.
+ */
+let judgeUnavailableWarned = false;
+function warnJudgeUnavailableOnce(status: number): void {
+  if (judgeUnavailableWarned) return;
+  judgeUnavailableWarned = true;
+  process.stderr.write(
+    `[aegis] LLM Judge skipped: the configured key returned HTTP ${status} for the ` +
+    `reviewer model (no access). Audit continues without the cross-model layer; ` +
+    `set a key with reviewer-model access to re-enable it.\n`
+  );
+}
+
+/**
  * Runs the three-layer audit (Static → LLM Judge → Consistency) once all
  * waves finish, before EXECUTION_COMPLETED is written. `execute-node.ts`
  * defers this on purpose (`deferredJudge`) — it was historically the skill's
@@ -311,6 +328,24 @@ async function runPostWaveAudit(
       try {
         judge = await judgeFn(node.type, node.description, output);
       } catch (err) {
+        // F6/F7: a deterministic entitlement denial (401/403) means the
+        // reviewer key can never see this output — informationally identical
+        // to "no key configured", so degrade the SAME way the per-node bridge
+        // pipeline does (subagent-bridge.ts invokeJudge): skip the layer
+        // (no pass, no fail, score-neutral — the quality scorer counts only
+        // AUDIT_PASS/AUDIT_FAIL) and continue, marking it in the log so an
+        // operator can tell "key lacks model access" apart from "no key".
+        // Any OTHER judge error stays fail-closed (P1) below.
+        if (err instanceof JudgeApiError && (err.status === 401 || err.status === 403)) {
+          log.append("AUDIT_SKIPPED", executionId, {
+            node_id: nodeId,
+            audit_layer: "llm_judge",
+            reason: `LLM Judge unavailable: HTTP ${err.status} (key lacks access to the reviewer model)`,
+            http_status: err.status,
+          });
+          warnJudgeUnavailableOnce(err.status);
+          continue; // skip llm_judge for this node; on to the next node
+        }
         const msg = err instanceof Error ? err.message : String(err);
         const issue: JudgeIssue = {
           severity: "major",

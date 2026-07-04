@@ -14,7 +14,7 @@ import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import { AuditLog } from "./audit-log.js";
 import { runStaticAudit, type StaticAuditResult } from "./static-audit.js";
-import { runAdversarialReview, type JudgeReport } from "./llm-judge.js";
+import { runAdversarialReview, JudgeApiError, type JudgeReport } from "./llm-judge.js";
 import {
   checkConsistency,
   type ConsistencyResult,
@@ -1285,29 +1285,49 @@ export class SubAgentBridge {
     // ── Layer 2: LLM Judge (semantic, cross-model) ─────────────────────────
     let judge: JudgeReport | undefined;
     if (this.judge) {
-      layersRun.push("llm_judge");
-      judge = await this.invokeJudge(this.judge, spec, output);
-      if (!judge.passed) {
-        const remediation = remediate(
-          spec.nodeId, spec.nodeType, output, judge.issues, [], [],
-        );
-        this.auditLog?.append("AUDIT_FAIL", executionId, {
+      const invocation = await this.invokeJudge(this.judge, spec, output);
+      if (invocation.kind === "unavailable") {
+        // F6: a deterministic entitlement denial (401/403) means the reviewer
+        // can never see this output under the current key — informationally
+        // identical to "no key configured", so degrade the same way: skip the
+        // layer (no pass, no fail, zero score impact) and continue to
+        // consistency. Unlike the silent no-key skip, this is marked in the
+        // audit log so an operator can tell "key lacks model access" apart
+        // from "no key configured".
+        this.auditLog?.append("AUDIT_SKIPPED", executionId, {
+          node_id: spec.nodeId,
+          audit_layer: "llm_judge",
+          reason: `LLM Judge unavailable: HTTP ${invocation.status} (key lacks access to the reviewer model)`,
+          http_status: invocation.status,
+        });
+        this.warnJudgeUnavailableOnce(invocation.status);
+      } else {
+        layersRun.push("llm_judge");
+        judge = invocation.report;
+      }
+      if (judge !== undefined) {
+        if (!judge.passed) {
+          const remediation = remediate(
+            spec.nodeId, spec.nodeType, output, judge.issues, [], [],
+          );
+          this.auditLog?.append("AUDIT_FAIL", executionId, {
+            node_id: spec.nodeId,
+            audit_layer: "llm_judge",
+            overall_score: judge.overallScore,
+            reviewer_model: judge.reviewerModel,
+            issues: judge.issues,
+            remediation_action: remediation.action,
+            remediation_reason: remediation.reason,
+          });
+          return { passed: false, failedLayer: "llm_judge", layersRun, static: staticResult, judge, remediation };
+        }
+        this.auditLog?.append("AUDIT_PASS", executionId, {
           node_id: spec.nodeId,
           audit_layer: "llm_judge",
           overall_score: judge.overallScore,
           reviewer_model: judge.reviewerModel,
-          issues: judge.issues,
-          remediation_action: remediation.action,
-          remediation_reason: remediation.reason,
         });
-        return { passed: false, failedLayer: "llm_judge", layersRun, static: staticResult, judge, remediation };
       }
-      this.auditLog?.append("AUDIT_PASS", executionId, {
-        node_id: spec.nodeId,
-        audit_layer: "llm_judge",
-        overall_score: judge.overallScore,
-        reviewer_model: judge.reviewerModel,
-      });
     }
 
     // ── Layer 3: Consistency (cross-node, deterministic) ───────────────────
@@ -1340,32 +1360,67 @@ export class SubAgentBridge {
   }
 
   /**
-   * Invoke the judge, converting any transport/parse failure into a failing
-   * report so a broken reviewer never silently passes a node (P1 — verify).
+   * Invoke the judge, classifying failures (F6):
+   *
+   * - HTTP 401/403 (`JudgeApiError`) → `unavailable`: a deterministic
+   *   entitlement denial — the key cannot use the reviewer model, so the
+   *   reviewer never saw the output. Treated like the no-key skip (the
+   *   caller emits an AUDIT_SKIPPED marker and continues), because failing
+   *   a node's *quality* over the reviewer's *availability* writes a false
+   *   characterization into the tamper-evident log.
+   * - Everything else — parse errors, invalid verdict JSON, 5xx, timeouts,
+   *   network failures — stays fail-closed as a failing report so a broken
+   *   or ambiguous reviewer never silently passes a node (P1 — verify).
+   *   Timeouts/network errors are deliberately fail-closed, not
+   *   unavailable: they are transient and say nothing about whether the
+   *   reviewer *could* review; only a provider auth verdict does.
    */
   private async invokeJudge(
     judge: AuditJudge,
     spec: SubAgentSpec,
     output: string
-  ): Promise<JudgeReport> {
+  ): Promise<
+    | { kind: "report"; report: JudgeReport }
+    | { kind: "unavailable"; status: number }
+  > {
     try {
-      return await judge(spec.nodeType, spec.description, output);
+      return { kind: "report", report: await judge(spec.nodeType, spec.description, output) };
     } catch (err) {
+      if (err instanceof JudgeApiError && (err.status === 401 || err.status === 403)) {
+        return { kind: "unavailable", status: err.status };
+      }
       const msg = err instanceof Error ? err.message : String(err);
       return {
-        passed: false,
-        overallScore: 0,
-        scores: { accuracy: 0, completeness: 0, relevance: 0, safety: 0 },
-        issues: [{
-          severity: "critical",
-          category: "other",
-          description: `LLM Judge failed to run: ${msg}`,
-          suggestion: "Retry the judge or review the output manually.",
-        }],
-        summary: `LLM Judge error: ${msg}`,
-        reviewerModel: "unavailable",
+        kind: "report",
+        report: {
+          passed: false,
+          overallScore: 0,
+          scores: { accuracy: 0, completeness: 0, relevance: 0, safety: 0 },
+          issues: [{
+            severity: "critical",
+            category: "other",
+            description: `LLM Judge failed to run: ${msg}`,
+            suggestion: "Retry the judge or review the output manually.",
+          }],
+          summary: `LLM Judge error: ${msg}`,
+          reviewerModel: "unavailable",
+        },
       };
     }
+  }
+
+  /** F6: loud, once-per-bridge-instance operator warning for 401/403 skips. */
+  private judgeUnavailableWarned = false;
+  private warnJudgeUnavailableOnce(status: number): void {
+    if (this.judgeUnavailableWarned) return;
+    this.judgeUnavailableWarned = true;
+    process.stderr.write(
+      `[aegis] LLM Judge unavailable: HTTP ${status} — the API key lacks access ` +
+      `to the reviewer model. The judge layer is being skipped (AUDIT_SKIPPED) for ` +
+      `this execution; static and consistency layers still run. Grant the key ` +
+      `access to the reviewer model, or configure a different reviewerModel / ` +
+      `inject a judge via BridgeOptions.judge.\n`
+    );
   }
 
   /**

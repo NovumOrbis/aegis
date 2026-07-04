@@ -8,6 +8,7 @@
  */
 
 import { randomUUID } from "crypto";
+import { validateDAG } from "./decomposer.js";
 import type { RiskLevel, NodeType, DAGPlan, DAGNode, NodeExecutionAnnotation } from "./decomposer.js";
 import type { ModelTier } from "./policy-gate.js";
 
@@ -266,4 +267,122 @@ export function dagFromPlanGraph(graph: PlanGraph): DAGPlan {
   });
 
   return { goal: graph.goal, risk_level: graph.riskLevel, nodes };
+}
+
+// ─── validatePlanGraph ──────────────────────────────────────────────────────
+
+export type ValidatePlanGraphResult =
+  | { ok: true; dag: DAGPlan }
+  | { ok: false; error: string; code?: string };
+
+const GRAPH_ID_RE_VALIDATE = /^graph_[A-Za-z0-9_-]+$/;
+const NODE_ID_RE_VALIDATE = /^[a-zA-Z0-9_-]{1,32}$/;
+
+/**
+ * Three-phase validation before a PlanGraph is persisted or lowered (§5.3).
+ *
+ * Phase 1 — PlanGraph-level structural checks:
+ *   graphId format, goal, node count/ids, duplicate ids, edge count, self-edges,
+ *   missing edge endpoints, duplicate edges, unsupported edge kinds, position finiteness.
+ * Phase 2 — lower via dagFromPlanGraph (must not throw after phase 1 passes).
+ * Phase 3 — validateDAG on the lowered DAGPlan (cycles, types, risk fields).
+ */
+export function validatePlanGraph(graph: PlanGraph): ValidatePlanGraphResult {
+  // Phase 1: PlanGraph-level checks.
+  if (typeof graph !== "object" || graph === null) {
+    return { ok: false, error: "graph must be an object" };
+  }
+  if (!GRAPH_ID_RE_VALIDATE.test(graph.id)) {
+    return { ok: false, error: `invalid graphId: "${graph.id}"`, code: "invalid_graph_id" };
+  }
+  if (!graph.goal || graph.goal.trim().length === 0) {
+    return { ok: false, error: "graph must have a non-empty goal" };
+  }
+  if (
+    typeof graph.metadata !== "object" ||
+    graph.metadata === null ||
+    !Number.isFinite(graph.metadata.version)
+  ) {
+    return { ok: false, error: "graph.metadata must be an object with a numeric version" };
+  }
+  if (!Array.isArray(graph.nodes)) {
+    return { ok: false, error: "graph.nodes must be an array" };
+  }
+  if (graph.nodes.length < 2) {
+    return { ok: false, error: "graph must have at least 2 nodes" };
+  }
+  if (graph.nodes.length > 12) {
+    return { ok: false, error: "graph must have at most 12 nodes" };
+  }
+
+  const nodeIdSet = new Set<string>();
+  for (const node of graph.nodes) {
+    if (typeof node !== "object" || node === null) {
+      return { ok: false, error: "every node must be an object" };
+    }
+    if (!NODE_ID_RE_VALIDATE.test(node.id)) {
+      return { ok: false, error: `node id "${node.id}" is invalid (must match ^[a-zA-Z0-9_-]{1,32}$)` };
+    }
+    if (nodeIdSet.has(node.id)) {
+      return { ok: false, error: `duplicate node id: "${node.id}"` };
+    }
+    nodeIdSet.add(node.id);
+    if (node.position !== undefined) {
+      if (
+        typeof node.position !== "object" ||
+        node.position === null ||
+        !Number.isFinite(node.position.x) ||
+        !Number.isFinite(node.position.y)
+      ) {
+        return { ok: false, error: `node "${node.id}" position must be an object with finite x and y` };
+      }
+    }
+  }
+
+  if (!Array.isArray(graph.edges)) {
+    return { ok: false, error: "graph.edges must be an array" };
+  }
+  if (graph.edges.length > 64) {
+    return { ok: false, error: "graph must have at most 64 edges" };
+  }
+
+  const edgeKeySet = new Set<string>();
+  for (const edge of graph.edges) {
+    if (typeof edge !== "object" || edge === null) {
+      return { ok: false, error: "every edge must be an object" };
+    }
+    if (edge.kind !== "depends_on") {
+      return { ok: false, error: `unsupported edge kind: "${edge.kind}"`, code: "unsupported_edge_kind" };
+    }
+    if (edge.from === edge.to) {
+      return { ok: false, error: `self-edge detected: node "${edge.from}" depends on itself` };
+    }
+    if (!nodeIdSet.has(edge.from)) {
+      return { ok: false, error: `edge references unknown source node: "${edge.from}"` };
+    }
+    if (!nodeIdSet.has(edge.to)) {
+      return { ok: false, error: `edge references unknown target node: "${edge.to}"` };
+    }
+    const edgeKey = `${edge.from}\x00${edge.to}\x00${edge.kind}`;
+    if (edgeKeySet.has(edgeKey)) {
+      return { ok: false, error: `duplicate edge: "${edge.from}" → "${edge.to}" (${edge.kind})` };
+    }
+    edgeKeySet.add(edgeKey);
+  }
+
+  // Phase 2: lower to DAGPlan (should not throw after phase 1 passes).
+  let dag: DAGPlan;
+  try {
+    dag = dagFromPlanGraph(graph);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+
+  // Phase 3: validateDAG on the lowered plan.
+  const dagResult = validateDAG(dag);
+  if (!dagResult.valid) {
+    return { ok: false, error: dagResult.errors[0] ?? "invalid DAG" };
+  }
+
+  return { ok: true, dag };
 }
