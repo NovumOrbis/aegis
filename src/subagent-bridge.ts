@@ -416,6 +416,61 @@ function resolveTokens(raw: string | ExecutorResult): ResolvedTokens {
   return { output, inputTokens: 0, outputTokens: estimated, tokensUsed: estimated, tokensEstimated: true };
 }
 
+// ─── MoA tier helpers (v5.7) ─────────────────────────────────────────────────
+
+/** Ordered tiers, highest first — defines aggregator precedence. */
+const MODEL_TIERS: ReadonlyArray<"opus" | "sonnet" | "haiku"> = ["opus", "sonnet", "haiku"];
+
+/** Map a concrete model id to its abstract tier name. */
+function tierOf(model: string): "opus" | "sonnet" | "haiku" {
+  if (model.includes("opus"))   return "opus";
+  if (model.includes("haiku"))  return "haiku";
+  return "sonnet";
+}
+
+/**
+ * Resolve the concrete model for one MoA proposer (deterministic, P2).
+ * model_hint wins (floored/clamped by existing resolveModel/policy path);
+ * otherwise rotate ["sonnet","haiku"][index%2].
+ */
+function resolveProposerModel(
+  sub: SubTaskSpec,
+  index: number,
+  nodePolicy: NodePolicy | undefined,
+  bridgeModel: string
+): string {
+  if (sub.model_hint !== undefined) {
+    const { model } = resolveModel({ preferredModel: sub.model_hint }, nodePolicy, bridgeModel);
+    return model;
+  }
+  const rotation = index % 2 === 0 ? "claude-sonnet-4-6" : "claude-haiku-4-5-20251001";
+  return rotation;
+}
+
+/**
+ * Pick the aggregator model for MoA (P6: aggregator tier ∉ proposer tiers).
+ * Returns the first tier in ["opus","sonnet","haiku"] not present in proposerModels.
+ * Throws when all tiers are covered — plan validation should have caught this first.
+ */
+function resolveAggregatorModel(
+  proposerModels: string[],
+  tierMap?: Partial<Record<"opus" | "sonnet" | "haiku", string>>
+): string {
+  const usedTiers = new Set(proposerModels.map(tierOf));
+  const defaults: Record<"opus" | "sonnet" | "haiku", string> = {
+    opus:   "claude-opus-4-8",
+    sonnet: "claude-sonnet-4-6",
+    haiku:  "claude-haiku-4-5-20251001",
+  };
+  for (const tier of MODEL_TIERS) {
+    if (!usedTiers.has(tier)) {
+      return tierMap?.[tier] ?? defaults[tier];
+    }
+  }
+  // Defense-in-depth: plan validation already rejects this case at build time.
+  throw new Error("moa: no P6-clean aggregator tier — proposers span all model tiers");
+}
+
 /** One intra-node sub-agent's result (a slice or a round) before merging. */
 interface SubAgentRunOutput {
   subId: string;
@@ -582,6 +637,9 @@ export class SubAgentBridge {
         case "debate":
           outputs = await this.runDebate(node, plan, tools, model, executor, executionId);
           break;
+        case "moa":
+          outputs = await this.runMoA(node, plan, tools, model, executor, executionId);
+          break;
         default: {
           // Exhaustiveness guard — unreachable for a valid strategy.
           const never: never = plan.strategy;
@@ -590,16 +648,31 @@ export class SubAgentBridge {
       }
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
-      this.auditLog?.append("NODE_FAILED", executionId, {
-        node_id: node.id,
-        node_name: node.name,
-        error,
-      });
+      // runMoA already appended NODE_FAILED with quorum details; avoid double-append.
+      if (!(err instanceof Error && err.message.includes("moa quorum not met"))) {
+        this.auditLog?.append("NODE_FAILED", executionId, {
+          node_id: node.id,
+          node_name: node.name,
+          error,
+        });
+      }
       throw new Error(`Node ${node.id} failed: ${error}`);
     }
 
+    // For MoA, resolve the aggregator model (P6: ∉ proposer tiers).
+    const aggregatorModel = plan.strategy === "moa"
+      ? resolveAggregatorModel(outputs.map(o => {
+          // Look up the proposer model from the subTask's resolved model; fall back to bridge model.
+          const subIdx = plan.subTasks.findIndex(s => s.subId === o.subId);
+          const nodePolicy: NodePolicy | undefined = this.decision?.nodes[node.id];
+          return subIdx >= 0
+            ? resolveProposerModel(plan.subTasks[subIdx]!, subIdx, nodePolicy, this.model)
+            : this.model;
+        }))
+      : undefined;
+
     // Merge the sub-agent outputs into the node's single output.
-    const merged = await this.mergeNodeOutputs(outputs, plan, spec, tools, model, executor);
+    const merged = await this.mergeNodeOutputs(outputs, plan, spec, tools, model, executor, aggregatorModel);
 
     // Token accounting: sum of all sub-agent rounds/slices.
     const inputTokens = outputs.reduce((s, o) => s + o.inputTokens, 0);
@@ -621,6 +694,11 @@ export class SubAgentBridge {
       output_preview: merged.slice(0, 200),
       strategy: plan.strategy,
       sub_agent_count: outputs.length,
+      ...(plan.strategy === "moa" ? {
+        proposer_count: plan.subTasks.length,
+        proposers_succeeded: outputs.length,
+        aggregator_model: aggregatorModel,
+      } : {}),
     });
 
     this.ledger?.record({
@@ -795,6 +873,65 @@ export class SubAgentBridge {
     };
   }
 
+  /**
+   * moa: N proposers run the SAME task on DIFFERENT models concurrently.
+   * Quorum: ≥2 of N must succeed; below quorum → NODE_FAILED (reason "moa_quorum").
+   * P6 (writer≠reviewer): each proposer gets a distinct model via rotation;
+   * the aggregator model is resolved separately in executePlan via resolveAggregatorModel.
+   */
+  private async runMoA(
+    node: DAGNode,
+    plan: NodeExecutionPlan,
+    tools: string[],
+    _model: string,
+    executor: AgentExecutor,
+    executionId: string
+  ): Promise<SubAgentRunOutput[]> {
+    const nodePolicy: NodePolicy | undefined = this.decision?.nodes[node.id];
+    const total = plan.subTasks.length;
+
+    // Resolve per-proposer models (deterministic, P2).
+    const proposerModels = plan.subTasks.map((sub, i) =>
+      resolveProposerModel(sub, i, nodePolicy, this.model)
+    );
+
+    // Dispatch all proposers concurrently; use allSettled so one failure doesn't abort the rest.
+    const settled = await Promise.allSettled(
+      plan.subTasks.map((sub, i) =>
+        this.dispatchRound(
+          node.id,
+          sub,
+          i + 1,
+          total,
+          sub.description,
+          tools,
+          proposerModels[i]!,
+          executor,
+          executionId,
+          proposerModels[i]
+        )
+      )
+    );
+
+    const fulfilled = settled
+      .filter((r): r is PromiseFulfilledResult<SubAgentRunOutput> => r.status === "fulfilled")
+      .map(r => r.value);
+
+    if (fulfilled.length < 2) {
+      this.auditLog?.append("NODE_FAILED", executionId, {
+        node_id: node.id,
+        node_name: node.name,
+        error: `moa quorum not met (${fulfilled.length} of ${total} proposers succeeded)`,
+        reason: "moa_quorum",
+        proposers_succeeded: fulfilled.length,
+        proposer_count: total,
+      });
+      throw new Error(`Node ${node.id} failed: moa quorum not met (${fulfilled.length}/${total})`);
+    }
+
+    return fulfilled;
+  }
+
   // ── Intra-node helpers (v3.2) ───────────────────────────────────────────────
 
   /**
@@ -810,7 +947,8 @@ export class SubAgentBridge {
     tools: string[],
     model: string,
     executor: AgentExecutor,
-    executionId: string
+    executionId: string,
+    proposerModel?: string
   ): Promise<SubAgentRunOutput> {
     this.auditLog?.append("NODE_ROUND_STARTED", executionId, {
       node_id: nodeId,
@@ -818,6 +956,7 @@ export class SubAgentBridge {
       total_rounds: totalRounds,
       role: sub.role,
       executor_type: this.executorTypeOf(executor),
+      ...(proposerModel !== undefined ? { proposer_model: proposerModel } : {}),
     });
 
     const raw = await executor(prompt, tools, model);
@@ -1068,7 +1207,8 @@ export class SubAgentBridge {
     spec: SubAgentSpec,
     tools: string[],
     model: string,
-    executor: AgentExecutor
+    executor: AgentExecutor,
+    aggregatorModel?: string
   ): Promise<string> {
     if (outputs.length === 0) return "";
     if (outputs.length === 1) return outputs[0]!.output;
@@ -1084,12 +1224,17 @@ export class SubAgentBridge {
       tokensUsed: o.tokensUsed,
     }));
 
+    // MoA (P6): use the aggregator model (∉ proposer tiers); otherwise the node model.
+    const mergeModel = plan.strategy === "moa" && aggregatorModel !== undefined
+      ? aggregatorModel
+      : model;
+
     return mergeOutputs(inputs, plan.mergeStrategy, {
       executor,
       ...(this.buildVoteScorer(spec) !== undefined ? { scorer: this.buildVoteScorer(spec) } : {}),
       nodeType: spec.nodeType,
       taskDescription: spec.description,
-      model,
+      model: mergeModel,
       tools,
     });
   }

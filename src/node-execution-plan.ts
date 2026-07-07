@@ -17,7 +17,8 @@ export type IntraNodeStrategy =
   | "single"               // today's behavior: 1 sub-agent, 1 output
   | "parallel-split"       // N sub-agents own disjoint slices, run concurrently
   | "sequential-pipeline"  // N rounds, each refines the previous (drafter→reviser)
-  | "debate";              // adversarial rounds (propose→critique→defend→synthesize)
+  | "debate"               // adversarial rounds (propose→critique→defend→synthesize)
+  | "moa";                 // Mixture-of-Agents: N proposers on different models → aggregator (P6)
 
 /** How multiple sub-agent outputs become the node's single output. */
 export type MergeStrategy =
@@ -32,7 +33,8 @@ export type SubAgentRole =
   | "critic"               // adversarially reviews the draft (P6: ≠ drafter model)
   | "reviser"              // incorporates critique (sequential-pipeline)
   | "synthesizer"          // merges all rounds/slices into the final output
-  | "defender";            // debate: proposes and defends against the critic
+  | "defender"             // debate: proposes and defends against the critic
+  | "proposer";            // moa: one of N proposers attempting the task on a distinct model
 
 /** How state passes from one round to the next in pipeline / debate. */
 export type RoundHandoff =
@@ -122,7 +124,8 @@ function defaultRounds(strategy: IntraNodeStrategy): number {
     case "sequential-pipeline": return 2;  // drafter → reviser
     case "debate":              return 3;  // propose → critique → defend
     case "single":
-    case "parallel-split":      return 1;
+    case "parallel-split":
+    case "moa":                 return 1;
   }
 }
 
@@ -133,6 +136,7 @@ function defaultMerge(strategy: IntraNodeStrategy): MergeStrategy {
     case "debate":              return "synthesize";  // one artifact absorbs critique
     case "sequential-pipeline": return "concat";      // the final round IS the output
     case "single":              return "concat";
+    case "moa":                 return "synthesize";  // aggregator fuses proposer outputs
   }
 }
 
@@ -162,7 +166,7 @@ export function buildNodeExecutionPlan(node: DAGNode): NodeExecutionPlan {
   const maxConcurrency =
     annotation?.maxConcurrency && annotation.maxConcurrency >= 1
       ? annotation.maxConcurrency
-      : strategy === "parallel-split"
+      : (strategy === "parallel-split" || strategy === "moa")
         ? Math.max(1, subTasks.length)
         : 1;
 
@@ -221,6 +225,15 @@ function defaultSubTasks(
             : `Defend and revise for: ${node.description}`,
       }));
     }
+
+    case "moa":
+      // Default N=3 proposers; identical task, empty scope, distinct models assigned at runtime.
+      return Array.from({ length: 3 }, (_, k) => ({
+        subId: `${node.id}.p${k + 1}`,
+        scope: [],
+        role: "proposer" as SubAgentRole,
+        description: node.description,
+      }));
   }
 }
 

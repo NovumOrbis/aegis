@@ -126,6 +126,11 @@ export interface NodeCompletedFields {
   cost_usd: number;            // computeCost(input, output, model)
   duration_seconds?: number;
   output_preview?: string;    // first 200 chars of output
+  // MoA (v5.7) — additive fields, only present when strategy === "moa"
+  strategy?: string;
+  proposer_count?: number;
+  proposers_succeeded?: number;
+  aggregator_model?: string;
 }
 
 export interface CostSummaryFields {
@@ -186,6 +191,8 @@ export interface NodeRoundStartedFields {
   role: string;             // SubAgentRole
   /** Which executor backend ran this round (§15 Omnigent integration). */
   executor_type?: "claude" | "omnigent";
+  /** MoA (v5.7): the concrete model id assigned to this proposer round. */
+  proposer_model?: string;
 }
 
 export interface NodeRoundCompletedFields {

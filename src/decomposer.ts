@@ -131,7 +131,7 @@ export function isKnownHarnessHint(harness: string): boolean {
 
 const VALID_NODE_TYPES: ReadonlySet<string> = new Set<NodeType>(["research", "implement", "review", "test", "deliver"]);
 const VALID_RISK_LEVELS: ReadonlySet<string> = new Set<RiskLevel>(["L1", "L2", "L3", "L4"]);
-const VALID_STRATEGIES: ReadonlySet<string> = new Set(["single", "parallel-split", "sequential-pipeline", "debate"]);
+const VALID_STRATEGIES: ReadonlySet<string> = new Set(["single", "parallel-split", "sequential-pipeline", "debate", "moa"]);
 const VALID_MERGE_STRATEGIES: ReadonlySet<string> = new Set(["concat", "synthesize", "vote"]);
 
 /**
@@ -157,7 +157,41 @@ function validateExecutionPlan(nodeId: string, plan: NodeExecutionAnnotation): s
   if (plan.strategy === "parallel-split" && (!Array.isArray(plan.subTasks) || plan.subTasks.length === 0)) {
     errors.push(`Node ${nodeId} executionPlan: parallel-split requires a non-empty subTasks array`);
   }
+  // moa: proposer count in [2,5] and must leave at least one free aggregator tier (P6).
+  if (plan.strategy === "moa") {
+    const count = Array.isArray(plan.subTasks) ? plan.subTasks.length : 0;
+    if (count < 2 || count > 5) {
+      errors.push(`Node ${nodeId} executionPlan: moa requires 2–5 proposers, got ${count}`);
+    }
+    if (Array.isArray(plan.subTasks) && plan.subTasks.length >= 2) {
+      const proposerTiers = new Set(
+        plan.subTasks.map((s, i) => tierOfHint(s.model_hint, i))
+      );
+      if (proposerTiers.size >= 3) {
+        errors.push(`Node ${nodeId} executionPlan: moa: no P6-clean aggregator tier (proposers span all tiers)`);
+      }
+    }
+    if (
+      plan.tokenBudget !== undefined &&
+      Array.isArray(plan.subTasks) &&
+      plan.subTasks.length > 0 &&
+      plan.tokenBudget < plan.subTasks.length * 1000
+    ) {
+      warnHint(`Node ${nodeId} executionPlan: moa token budget ${plan.tokenBudget} may be too low for ${plan.subTasks.length} proposers`);
+    }
+  }
   return errors;
+}
+
+/** Map a model hint string to a tier name (for moa P6 validation). */
+function tierOfHint(hint: string | undefined, index: number): "opus" | "sonnet" | "haiku" {
+  if (hint !== undefined) {
+    if (hint.includes("opus"))   return "opus";
+    if (hint.includes("haiku"))  return "haiku";
+    if (hint.includes("sonnet")) return "sonnet";
+  }
+  // Default MoA rotation matches the runtime: ["sonnet","haiku"][index%2]
+  return index % 2 === 0 ? "sonnet" : "haiku";
 }
 
 /** Emit a non-fatal validation warning (§D.1 — unknown hints warn, don't fail). */
