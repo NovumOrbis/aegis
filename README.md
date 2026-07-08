@@ -1,6 +1,6 @@
 # Aegis
 
-> Spec-driven multi-agent orchestration for Claude Code
+> Spec-driven multi-agent orchestration for AI coding agents
 
 Aegis turns a vague goal into audited, cost-tracked, production-quality code.
 It clarifies intent through Socratic spec refinement, decomposes the
@@ -101,7 +101,7 @@ automated flow.
 - `src/` — source code (TypeScript)
 - `bin/` — CLI (`aegis`) + Dashboard server (`aegis-dashboard`)
 - `bin/dashboard.html` — single-file dashboard UI
-- `skills/` — Claude Code skill for the orchestrate workflow
+- `skills/` — skill definitions for the orchestrate workflow
 - `docs/` — architecture, design, external references
 
 ## Features

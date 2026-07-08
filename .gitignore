@@ -17,5 +17,5 @@ dist/
 # OS cruft
 .DS_Store
 
-# Claude Code harness artifacts (agent worktrees, etc.)
+# Local agent harness artifacts (worktrees, etc.)
 .claude/worktrees/

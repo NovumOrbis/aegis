@@ -699,6 +699,27 @@ async function cmdDashboard(_engine, args, ctx) {
 }
 
 /**
+ * serve [--port 8088] — OpenAI-compatible API server.
+ *
+ * Runs in-process through startServeServer, so it uses the same project
+ * context and orchestration runtime as the CLI without spawning another
+ * `aegis` process. The server binds 127.0.0.1 only.
+ */
+async function cmdServe(_engine, args, ctx) {
+  const rawPort = flagValue(args, "--port") ?? "8088";
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    fail(`invalid --port ${rawPort} (expected integer 0-65535)`);
+  }
+  const serveHandler = await import("../dist/serve-handler.js");
+  const { url, port: boundPort } = await serveHandler.startServeServer(ctx, port);
+  console.log(JSON.stringify({ url, port: boundPort, project: ctx.name }));
+  console.log(`aegis serve listening at ${url} (project: ${ctx.name})`);
+  console.log(`POST ${url}/v1/chat/completions — model: aegis | aegis-full | aegis-careful`);
+  await new Promise(() => {});
+}
+
+/**
  * await-approval <execution_id> — block until a Go/Abort decision is made.
  *
  * Resolves via whichever fires first:
@@ -1542,6 +1563,7 @@ Commands:
   policy-eval <plan.yml>          run PolicyGate, print decision + per-node table (v3.0.0)
   policy-sign [policy.json]       write policy.json.sig so PolicyGate trusts the file
   dashboard [--exec <id>]         launch dashboard: canvas of all executions, or one (v4.1.0)
+  serve [--port 8088]             OpenAI-compatible API server on 127.0.0.1
   await-approval <exec_id>        block until Go/Abort decision (terminal or dashboard)
   resume <exec_id> [--budget N]   list, or continue, checkpointed nodes (§14)
   spec <goal>                     start spec refinement (--exec, --max-rounds N, --spec/--no-spec)
@@ -1603,6 +1625,7 @@ async function main() {
     case "policy-eval": return cmdPolicyEval(engine, args, ctx);
     case "policy-sign": return cmdPolicySign(engine, args, ctx);
     case "dashboard": return cmdDashboard(engine, args, ctx);
+    case "serve": return cmdServe(engine, args, ctx);
     case "await-approval": return cmdAwaitApproval(engine, args, ctx);
     case "resume": return cmdResume(engine, args, ctx);
     case "spec": return cmdSpec(engine, args, ctx);
