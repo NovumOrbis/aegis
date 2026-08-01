@@ -24,9 +24,9 @@ import { createHash, timingSafeEqual } from "crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "http";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
-import { AuditLog, newExecutionId, type AuditEvent } from "./audit-log.js";
+import { AuditLog, newExecutionId } from "./audit-log.js";
 import { computeCostSummary } from "./cost-summary.js";
-import { resolveDeliverable } from "./deliverable-authority.js";
+import { loadVerifiedAuditSnapshot, resolveDeliverable } from "./deliverable-authority.js";
 import { executionScopedOutputsDir } from "./output-paths.js";
 import { scoreExecution } from "./quality-scorer.js";
 import {
@@ -223,11 +223,19 @@ function countingFetcher(base: typeof fetch, counter: { tokens: number }): typeo
  * from the audit chain — it never touches the filesystem — so it cannot
  * re-introduce filename inference.
  */
-function extractDeliverable(ctx: ProjectContext, state: RunState, events: AuditEvent[]): string {
-  const executionId = events.find((e) => typeof e.execution_id === "string")?.execution_id ?? "";
+export function extractDeliverable(
+  ctx: ProjectContext,
+  state: RunState,
+  log: AuditLog,
+  executionId: string
+): string {
+  const verified = loadVerifiedAuditSnapshot(log, executionId);
+  if (verified.status === "invalid") {
+    process.stderr.write(`[aegis] serve: ${verified.reason}\n`);
+    return `[aegis] no authoritative deliverable: ${verified.reason}`;
+  }
   const resolution = resolveDeliverable({
-    executionId,
-    events,
+    snapshot: verified.snapshot,
     outputRoot: executionScopedOutputsDir(ctx.outputsDir, executionId),
     preferredNodeTypes: ["deliver"],
     nodeTypeOf: (nodeId: string) => state.graph?.nodes.find((n) => n.id === nodeId)?.type ?? "",
@@ -239,10 +247,13 @@ function extractDeliverable(ctx: ProjectContext, state: RunState, events: AuditE
     `[aegis] serve: no authoritative deliverable for execution ${executionId}: ` +
       `${resolution.reason}\n`
   );
-  return events
+  const previews = verified.snapshot.events
     .filter((e) => e.event === "NODE_COMPLETED" && typeof e["output_preview"] === "string")
     .map((e) => e["output_preview"] as string)
     .join("\n");
+  return previews.length > 0
+    ? `[aegis] non-authoritative output preview:\n${previews}`
+    : "[aegis] no authoritative deliverable was produced";
 }
 
 // ─── Completion payload ───────────────────────────────────────────────────────
@@ -258,7 +269,7 @@ function buildCompletionPayload(
   const events = log.read(executionId);
   const cost = computeCostSummary(events, executionId);
   const quality = scoreExecution(executionId, log);
-  const content = extractDeliverable(ctx, state, events);
+  const content = extractDeliverable(ctx, state, log, executionId);
   const workTokens = cost.total_input_tokens + cost.total_output_tokens;
   return {
     id: `chatcmpl-${run.id}`,
@@ -520,8 +531,9 @@ export function createServeHandler(
         if (TERMINAL.has(state.run.status)) {
           if (state.run.status === "completed") {
             orchTelemetry.set(run.id, counter.tokens);
-            const events = new AuditLog(ctx.auditLogPath).read(state.run.executionId ?? "");
-            finish(extractDeliverable(ctx, state, events));
+            const executionId = state.run.executionId ?? "";
+            const log = new AuditLog(ctx.auditLogPath);
+            finish(extractDeliverable(ctx, state, log, executionId));
           } else {
             const reason =
               state.run.status === "failed"

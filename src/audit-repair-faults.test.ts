@@ -22,6 +22,10 @@ const faults = vi.hoisted(() => ({
   /** Return corrupted bytes when reading back the quarantined original. */
   corruptQuarantineReadback: false,
   fsyncCalls: 0,
+  quarantineFds: new Set<number>(),
+  replaceRootAfterWriteCall: 0,
+  writeCalls: 0,
+  rootToReplace: "",
 }));
 
 vi.mock("fs", async importOriginal => {
@@ -36,16 +40,41 @@ vi.mock("fs", async importOriginal => {
       }
       return actual.fsyncSync(fd);
     },
+    openSync: ((...args: Parameters<typeof actual.openSync>) => {
+      const fd = actual.openSync(...args);
+      if (typeof args[0] === "string" && args[0].includes("quarantine")) {
+        faults.quarantineFds.add(fd);
+      }
+      return fd;
+    }) as typeof actual.openSync,
+    closeSync: (fd: number) => {
+      faults.quarantineFds.delete(fd);
+      return actual.closeSync(fd);
+    },
+    writeSync: ((...args: Parameters<typeof actual.writeSync>) => {
+      const result = actual.writeSync(...args);
+      faults.writeCalls++;
+      if (faults.replaceRootAfterWriteCall === faults.writeCalls && faults.rootToReplace) {
+        actual.renameSync(faults.rootToReplace, `${faults.rootToReplace}.replaced`);
+        actual.mkdirSync(faults.rootToReplace);
+      }
+      return result;
+    }) as typeof actual.writeSync,
     renameSync: (from: string, to: string) => {
-      if (faults.failRename) throw new Error("simulated publication failure");
+      // Capability preflight also exercises same-directory rename.  Inject
+      // only at the repair transaction's publication edge so this test proves
+      // the original has already reached quarantine before publication fails.
+      if (faults.failRename && from.includes(".repair-") && to.endsWith("audit-log.jsonl")) {
+        throw new Error("simulated publication failure");
+      }
       return actual.renameSync(from, to);
     },
     readFileSync: ((...args: Parameters<typeof actual.readFileSync>) => {
       const [p] = args;
       if (
         faults.corruptQuarantineReadback &&
-        typeof p === "string" &&
-        p.includes("quarantine")
+        ((typeof p === "string" && p.includes("quarantine")) ||
+          (typeof p === "number" && faults.quarantineFds.has(p)))
       ) {
         return Buffer.from("corrupted-quarantine-bytes");
       }
@@ -72,12 +101,17 @@ describe("audit repair under injected faults (Security work A)", () => {
     faults.failRename = false;
     faults.corruptQuarantineReadback = false;
     faults.fsyncCalls = 0;
+    faults.quarantineFds.clear();
+    faults.replaceRootAfterWriteCall = 0;
+    faults.writeCalls = 0;
+    faults.rootToReplace = "";
     dir = mkdtempSync(join(tmpdir(), "aegis-repair-fault-"));
     logPath = join(dir, "audit-log.jsonl");
   });
 
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(`${dir}.replaced`, { recursive: true, force: true });
   });
 
   function healthyLog(n = 3): void {
@@ -85,6 +119,10 @@ describe("audit repair under injected faults (Security work A)", () => {
     for (let i = 0; i < n; i++) {
       log.append("NODE_COMPLETED", "exec_fault0000001", { node_id: `n${i}`, i });
     }
+    // AuditLog append is durable now; repair fault ordinals start at the
+    // transaction boundary, not at setup writes.
+    faults.fsyncCalls = 0;
+    faults.writeCalls = 0;
   }
 
   function tamper(idx = 0): void {
@@ -221,5 +259,23 @@ describe("audit repair under injected faults (Security work A)", () => {
       expect(readFileSync(logPath)).toEqual(brokenBefore);
       expect(new AuditLog(logPath, SECRET).verify().valid).toBe(false);
     });
+  });
+
+  describe("immutable parent-generation checkpoints (B2-005 A.2-A.4)", () => {
+    it.each([1, 2, 3])(
+      "aborts when the audit parent is replaced after transaction write %i",
+      (writeCall) => {
+        healthyLog(3);
+        const before = readFileSync(logPath);
+        faults.rootToReplace = dir;
+        faults.replaceRootAfterWriteCall = writeCall;
+
+        expect(() => performRepair(logPath, SECRET, { operator: "op" })).toThrow(
+          /anchor component changed|root generation changed|provenance append failed/i
+        );
+        expect(readFileSync(join(`${dir}.replaced`, "audit-log.jsonl"))).toEqual(before);
+        expect(existsSync(logPath)).toBe(false);
+      }
+    );
   });
 });

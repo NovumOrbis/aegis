@@ -50,6 +50,7 @@ describe("output containment guard (Security work C / U044)", () => {
     root = join(dir, "outputs", EXEC);
     outside = join(dir, "outside");
     mkdirSync(root, { recursive: true, mode: 0o700 });
+    writeFileSync(join(root, EXECUTION_MARKER), EXEC, { mode: 0o600 });
     mkdirSync(outside, { recursive: true, mode: 0o700 });
   });
 
@@ -60,12 +61,12 @@ describe("output containment guard (Security work C / U044)", () => {
   // ── containment established before authority is accepted ─────────────────
 
   describe("authority is established before it is accepted", () => {
-    it("refuses a root that does not exist", () => {
-      expect(() => OutputScope.open(join(dir, "nope", "deeper"), EXEC)).not.toThrow();
-      // (open creates it) — but inspecting a non-existent root directly fails:
+    it("creates a missing execution root without accepting an unscoped path", () => {
+      expect(() => OutputScope.open(join(dir, "nope", EXEC), EXEC)).not.toThrow();
       expect(() => inspectAnchorChain(join(dir, "definitely-absent"))).toThrow(
         OutputAuthorityError
       );
+      expect(() => OutputScope.open(join(dir, "nope", "shared"), EXEC)).toThrow(/only execution-scoped/);
     });
 
     it("refuses a root that is a regular file, not a directory", () => {
@@ -119,6 +120,12 @@ describe("output containment guard (Security work C / U044)", () => {
       }
     });
 
+    it("uses the central node-id grammar for flag-like and padded names", () => {
+      for (const bad of ["-flag", "node ", " node", "node.name"]) {
+        expect(() => assertSafeNodeId(bad)).toThrow(OutputAuthorityError);
+      }
+    });
+
     it("assertContained rejects a leaf outside the root", () => {
       expect(() => assertContained(root, join(outside, "x.txt"))).toThrow(/outside the output root/);
     });
@@ -158,6 +165,22 @@ describe("output containment guard (Security work C / U044)", () => {
 
       const scope = OutputScope.open(root, EXEC);
       expect(() => scope.readLeaf("n1")).toThrow(OutputAuthorityError);
+    });
+
+    it("M9: refuses when a regular leaf becomes a symlink after containment", () => {
+      const scope = OutputScope.open(root, EXEC);
+      const leaf = scope.writeLeaf("n1", "ORIGINAL");
+      const victim = join(outside, "m9-victim.txt");
+      writeFileSync(victim, "VICTIM", "utf8");
+
+      expect(() => scope.readLeaf("n1", {
+        afterContainment: (observedLeaf) => {
+          expect(observedLeaf.endsWith(join("n1", "n1.txt"))).toBe(true);
+          unlinkSync(observedLeaf);
+          symlinkSync(victim, observedLeaf);
+        },
+      })).toThrow(/symlink/);
+      expect(readFileSync(victim, "utf8")).toBe("VICTIM");
     });
 
     it("refuses a symlinked intermediate directory inside the root", () => {
@@ -259,15 +282,16 @@ describe("output containment guard (Security work C / U044)", () => {
 
   describe("cross-execution reuse fails on an execution-exclusive root", () => {
     it("writes an execution marker when the root is exclusive", () => {
-      OutputScope.open(root, EXEC);
-      expect(existsSync(join(root, EXECUTION_MARKER))).toBe(true);
-      expect(readFileSync(join(root, EXECUTION_MARKER), "utf8")).toBe(EXEC);
+      const fresh = join(dir, "marker-create", EXEC);
+      OutputScope.open(fresh, EXEC);
+      expect(existsSync(join(fresh, EXECUTION_MARKER))).toBe(true);
+      expect(readFileSync(join(fresh, EXECUTION_MARKER), "utf8")).toBe(EXEC);
     });
 
     it("refuses a second execution opening the same exclusive root", () => {
       OutputScope.open(root, EXEC);
       expect(() => OutputScope.open(root, "exec_intruder00001", { exclusiveToExecution: true }))
-        .toThrow(/belongs to execution/);
+        .toThrow(/only execution-scoped|belongs to execution/);
     });
 
     it("allows the SAME execution to reopen its root", () => {
@@ -275,9 +299,38 @@ describe("output containment guard (Security work C / U044)", () => {
       expect(() => OutputScope.open(root, EXEC)).not.toThrow();
     });
 
+    it("refuses an existing execution directory with no ownership marker", () => {
+      const unbound = join(dir, "unbound", EXEC);
+      mkdirSync(unbound, { recursive: true, mode: 0o700 });
+      expect(() => OutputScope.open(unbound, EXEC)).toThrow(/has no execution marker/);
+    });
+
+    it("refuses an existing execution directory with a foreign marker", () => {
+      const foreign = join(dir, "foreign", EXEC);
+      mkdirSync(foreign, { recursive: true, mode: 0o700 });
+      writeFileSync(join(foreign, EXECUTION_MARKER), "exec_foreign000001", { mode: 0o600 });
+      expect(() => OutputScope.open(foreign, EXEC)).toThrow(/belongs to execution/);
+    });
+
+    it("revokes authority if the execution marker is replaced after open", () => {
+      const scope = OutputScope.open(root, EXEC);
+      unlinkSync(join(root, EXECUTION_MARKER));
+      writeFileSync(join(root, EXECUTION_MARKER), EXEC, { mode: 0o600 });
+      expect(() => scope.writeLeaf("n1", "must not write")).toThrow(/execution marker.*changed/);
+      expect(existsSync(join(root, "n1", "n1.txt"))).toBe(false);
+    });
+
+    it("revokes authority if marker content changes in place", () => {
+      const scope = OutputScope.open(root, EXEC);
+      writeFileSync(join(root, EXECUTION_MARKER), "exec_foreign000001", { mode: 0o600 });
+      expect(() => scope.writeLeaf("n1", "must not write")).toThrow(/no longer names/);
+      expect(existsSync(join(root, "n1", "n1.txt"))).toBe(false);
+    });
+
     it("refuses a symlinked execution marker", () => {
       const target = join(outside, "marker");
       writeFileSync(target, "exec_intruder00001");
+      unlinkSync(join(root, EXECUTION_MARKER));
       symlinkSync(target, join(root, EXECUTION_MARKER));
       expect(() => OutputScope.open(root, EXEC, { exclusiveToExecution: true })).toThrow(
         OutputAuthorityError
@@ -295,29 +348,28 @@ describe("output containment guard (Security work C / U044)", () => {
     });
   });
 
-  // ── shared root: exclusivity is NOT silently assumed ─────────────────────
+  // ── rejected shared-root API is unavailable ──────────────────────────────
 
   describe("shared project root", () => {
-    it("does not claim exclusivity for a root that is not per-execution", () => {
+    it("refuses a root that is not scoped by execution id", () => {
       const shared = join(dir, "project-outputs");
       mkdirSync(shared, { recursive: true, mode: 0o700 });
-      const scope = OutputScope.open(shared, EXEC);
-      expect(scope.exclusiveToExecution).toBe(false);
+      expect(() => OutputScope.open(shared, EXEC)).toThrow(/only execution-scoped/);
       expect(existsSync(join(shared, EXECUTION_MARKER))).toBe(false);
     });
 
-    it("permits concurrent executions on a shared root", () => {
+    it("refuses every execution on the same shared root", () => {
       const shared = join(dir, "project-outputs2");
       mkdirSync(shared, { recursive: true, mode: 0o700 });
-      expect(() => OutputScope.open(shared, "exec_a000000000001")).not.toThrow();
-      expect(() => OutputScope.open(shared, "exec_b000000000001")).not.toThrow();
+      expect(() => OutputScope.open(shared, "exec_a000000000001")).toThrow(/only execution-scoped/);
+      expect(() => OutputScope.open(shared, "exec_b000000000001")).toThrow(/only execution-scoped/);
     });
 
-    it("still enforces containment on a shared root", () => {
+    it("explicit false cannot restore shared authority at runtime", () => {
       const shared = join(dir, "project-outputs3");
       mkdirSync(shared, { recursive: true, mode: 0o700 });
-      const scope = OutputScope.open(shared, EXEC);
-      expect(() => scope.leafPath("../escape")).toThrow(OutputAuthorityError);
+      expect(() => (OutputScope.open as unknown as Function)(shared, EXEC, { exclusiveToExecution: false }))
+        .toThrow(/only execution-scoped/);
     });
   });
 
@@ -357,6 +409,13 @@ describe("output containment guard (Security work C / U044)", () => {
   });
 });
 
+describe("identity observability", () => {
+  it("never accepts two unusable inode-zero snapshots as the same object", () => {
+    const zero = { dev: 1n, ino: 0n, type: "file" as const, mode: 0o600, uid: 1, gid: 1 };
+    expect(sameObject(zero, { ...zero })).toBe(false);
+  });
+});
+
 // ─── Security work G: enforcement happens BEFORE I/O ────────────────────────
 
 describe("pre-I/O enforcement ordering (Security work G)", () => {
@@ -367,6 +426,7 @@ describe("pre-I/O enforcement ordering (Security work G)", () => {
     dir = mkdtempSync(join(tmpdir(), "aegis-preio-"));
     root = join(dir, "outputs", "exec_preio00000001");
     mkdirSync(root, { recursive: true, mode: 0o700 });
+    writeFileSync(join(root, EXECUTION_MARKER), "exec_preio00000001", { mode: 0o600 });
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -501,7 +561,7 @@ describe("execution-scoped output layout (U044, decision 3)", () => {
       OutputScope.open(executionScopedOutputsDir(outputsRoot, A), B, {
         exclusiveToExecution: true,
       })
-    ).toThrow(/belongs to execution/);
+    ).toThrow(/only execution-scoped|belongs to execution/);
   });
 
   it("the execution root is exclusive by construction (basename is the exec id)", () => {

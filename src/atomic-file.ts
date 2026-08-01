@@ -24,15 +24,27 @@
 
 import {
   closeSync,
+  constants,
+  fstatSync,
   fsyncSync,
+  mkdirSync,
   lstatSync,
   openSync,
   renameSync,
   unlinkSync,
   writeSync,
 } from "fs";
-import { basename, dirname, join } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { randomBytes } from "crypto";
+import { requireFilesystemCapabilities } from "./platform-capability-enforcement.js";
+import {
+  assertContained,
+  inspectAnchorChain,
+  observeIdentity,
+  sameObject,
+  type AnchorChainInspection,
+  type IdentitySnapshot,
+} from "./output-paths.js";
 
 /** Thrown when a destination fails its pre-write identity checks. */
 export class UnsafeDestinationError extends Error {
@@ -40,6 +52,32 @@ export class UnsafeDestinationError extends Error {
     super(message);
     this.name = "UnsafeDestinationError";
   }
+}
+
+export interface AtomicWriteHooks {
+  /** Deterministic fault-injection seam; production callers omit it. */
+  beforePublish?: (path: string) => void;
+}
+
+/**
+ * The exact prior state a caller proved before it decided to publish.
+ *
+ * `absent` means the caller observed nothing at the destination; `replace`
+ * names the exact object it intends to supersede.
+ */
+export type AtomicWritePriorState =
+  | { kind: "absent" }
+  | { kind: "replace"; identity: IdentitySnapshot };
+
+export interface AtomicWriteOptions extends AtomicWriteHooks {
+  /**
+   * Required whenever anything already exists at the destination. Publication
+   * is atomic replacement of whatever is there, so without a captured prior
+   * identity a writer can silently overwrite a malformed, foreign, or simply
+   * unrelated record it has no claim to — exactly what happened when a loader
+   * collapsed such a record into "absent".
+   */
+  priorState?: AtomicWritePriorState;
 }
 
 /**
@@ -69,6 +107,136 @@ export function assertNoSymlink(path: string): void {
   }
 }
 
+function compareParentChain(captured: AnchorChainInspection, current: AnchorChainInspection): void {
+  if (captured.physicalRoot !== current.physicalRoot ||
+      !sameObject(captured.rootIdentity, current.rootIdentity)) {
+    throw new UnsafeDestinationError("persisted-state parent generation changed", captured.configuredRoot);
+  }
+  for (const [label, before, now] of [
+    ["lexical", captured.lexicalComponents, current.lexicalComponents],
+    ["physical", captured.physicalComponents, current.physicalComponents],
+  ] as const) {
+    if (before.length !== now.length) {
+      throw new UnsafeDestinationError(`${label} persisted-state parent chain changed`, captured.configuredRoot);
+    }
+    for (let index = 0; index < before.length; index++) {
+      if (before[index]!.path !== now[index]!.path ||
+          before[index]!.identity.type !== now[index]!.identity.type ||
+          !sameObject(before[index]!.identity, now[index]!.identity)) {
+        throw new UnsafeDestinationError(
+          `${label} persisted-state parent component changed at ${before[index]!.path}`,
+          before[index]!.path
+        );
+      }
+    }
+  }
+}
+
+function revalidateParent(captured: AnchorChainInspection): void {
+  compareParentChain(captured, inspectAnchorChain(captured.configuredRoot));
+}
+
+/**
+ * Create missing parent components one at a time under a captured, revalidated
+ * anchor chain. No recursive mkdir is permitted to traverse an unchecked link.
+ */
+export function ensureProtectedParent(path: string, operation: string): AnchorChainInspection {
+  const target = resolve(dirname(path));
+  const missing: string[] = [];
+  let current = target;
+  for (;;) {
+    const identity = observeIdentity(current);
+    if (identity !== null) break;
+    missing.unshift(current);
+    const parent = dirname(current);
+    if (parent === current) throw new UnsafeDestinationError("no existing persisted-state anchor", target);
+    current = parent;
+  }
+  let inspection = inspectAnchorChain(current);
+  for (const next of missing) {
+    requireFilesystemCapabilities(inspection.physicalRoot, operation, [
+      "lstat_dev_ino", "o_excl", "symlink_detection", "ownership_permission",
+    ]);
+    revalidateParent(inspection);
+    try {
+      mkdirSync(next, { recursive: false, mode: 0o700 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    inspection = inspectAnchorChain(next);
+  }
+  return inspection.configuredRoot === target ? inspection : inspectAnchorChain(target);
+}
+
+function descriptorIdentity(fd: number, path: string): IdentitySnapshot {
+  const st = fstatSync(fd, { bigint: true });
+  if (!st.isFile() || st.ino === 0n) {
+    throw new UnsafeDestinationError("persisted-state descriptor has no usable file identity", path);
+  }
+  return {
+    dev: st.dev,
+    ino: st.ino,
+    type: "file",
+    mode: Number(st.mode) & 0o7777,
+    uid: Number(st.uid),
+    gid: Number(st.gid),
+  };
+}
+
+/**
+ * Zero-overwrite authority (C9): publication may only replace an object the
+ * caller captured, or create one where the caller proved nothing was.
+ *
+ * Publishing by atomic rename is unconditional at the filesystem level, so this
+ * is the only place the distinction between "new state" and "overwrite existing
+ * state" can be enforced.
+ */
+function assertPriorStateAuthorizes(
+  leaf: string,
+  initial: IdentitySnapshot | null,
+  prior: AtomicWritePriorState | undefined
+): void {
+  if (prior === undefined) {
+    if (initial !== null) {
+      throw new UnsafeDestinationError(
+        `refusing to replace existing persisted state at ${leaf}: ` +
+          `the caller captured no prior identity for it`,
+        leaf
+      );
+    }
+    return;
+  }
+  if (prior.kind === "absent") {
+    if (initial !== null) {
+      throw new UnsafeDestinationError(
+        `persisted state appeared at ${leaf} after the caller proved it absent`,
+        leaf
+      );
+    }
+    return;
+  }
+  if (initial === null) {
+    throw new UnsafeDestinationError(
+      `persisted state at ${leaf} vanished after the caller captured it`,
+      leaf
+    );
+  }
+  if (initial.type !== "file" || !sameObject(initial, prior.identity)) {
+    throw new UnsafeDestinationError(
+      `persisted-state destination ${leaf} is not the object the caller captured`,
+      leaf
+    );
+  }
+}
+
+function assertLeaf(path: string, expected: IdentitySnapshot | null, label: string): void {
+  const current = observeIdentity(path);
+  if (expected === null ? current !== null :
+      current === null || current.type !== "file" || !sameObject(current, expected)) {
+    throw new UnsafeDestinationError(`${label} identity changed`, path);
+  }
+}
+
 /**
  * Write `data` to `path` atomically: a fresh same-directory temp file, fsync'd
  * for durability, then renamed over the destination (C10).
@@ -76,20 +244,60 @@ export function assertNoSymlink(path: string): void {
  * A reader therefore sees either the previous complete contents or the new
  * complete contents — never a partial file.
  */
-export function atomicWriteFile(path: string, data: string | Buffer, mode = 0o600): void {
-  assertNoSymlink(path);
-  const tmp = join(dirname(path), `.${basename(path)}.${randomBytes(6).toString("hex")}.tmp`);
-  const fd = openSync(tmp, "wx", mode); // O_EXCL: never adopt an existing temp
+export function atomicWriteFile(
+  path: string,
+  data: string | Buffer,
+  mode = 0o600,
+  hooks: AtomicWriteOptions = {}
+): void {
+  const parent = ensureProtectedParent(path, "atomic-persisted-state-parent-create");
+  const leaf = join(parent.physicalRoot, basename(path));
+  const initial = observeIdentity(leaf);
+  if (initial !== null && initial.type !== "file") {
+    throw new UnsafeDestinationError(`refusing non-file persisted-state destination ${leaf}`, leaf);
+  }
+  assertPriorStateAuthorizes(leaf, initial, hooks.priorState);
+  assertContained(parent.physicalRoot, leaf);
+  requireFilesystemCapabilities(parent.physicalRoot, "atomic-persisted-state-publication", [
+    "lstat_dev_ino",
+    "o_nofollow",
+    "o_excl",
+    "symlink_detection",
+    "atomic_same_dir_rename",
+    "ownership_permission",
+  ]);
+  revalidateParent(parent);
+  assertLeaf(leaf, initial, "persisted-state destination");
+  const tmp = join(parent.physicalRoot, `.${basename(path)}.${randomBytes(6).toString("hex")}.tmp`);
+  const fd = openSync(
+    tmp,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    mode
+  );
+  const tempIdentity = descriptorIdentity(fd, tmp);
   try {
+    revalidateParent(parent);
+    assertLeaf(tmp, tempIdentity, "persisted-state temporary");
+    assertLeaf(leaf, initial, "persisted-state destination");
     writeSync(fd, typeof data === "string" ? Buffer.from(data, "utf8") : data);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
   try {
-    renameSync(tmp, path);
+    hooks.beforePublish?.(leaf);
+    revalidateParent(parent);
+    assertLeaf(tmp, tempIdentity, "persisted-state temporary");
+    assertLeaf(leaf, initial, "persisted-state destination");
+    renameSync(tmp, leaf);
+    revalidateParent(parent);
+    assertLeaf(leaf, tempIdentity, "published persisted state");
   } catch (err) {
-    try { unlinkSync(tmp); } catch { /* best effort cleanup */ }
+    try {
+      revalidateParent(parent);
+      assertLeaf(tmp, tempIdentity, "persisted-state temporary");
+      unlinkSync(tmp);
+    } catch { /* retain contradictory forensic state */ }
     throw err;
   }
 }
@@ -100,9 +308,28 @@ export function atomicWriteFile(path: string, data: string | Buffer, mode = 0o60
  * and a foreign object is never silently replaced.
  */
 export function exclusiveCreateFile(path: string, data: string | Buffer, mode = 0o600): void {
-  assertNoSymlink(path);
-  const fd = openSync(path, "wx", mode);
+  const parent = ensureProtectedParent(path, "exclusive-persisted-state-parent-create");
+  const leaf = join(parent.physicalRoot, basename(path));
+  assertLeaf(leaf, null, "exclusive persisted-state destination");
+  assertContained(parent.physicalRoot, leaf);
+  requireFilesystemCapabilities(parent.physicalRoot, "exclusive-persisted-state-creation", [
+    "lstat_dev_ino",
+    "o_nofollow",
+    "o_excl",
+    "symlink_detection",
+    "ownership_permission",
+  ]);
+  revalidateParent(parent);
+  assertLeaf(leaf, null, "exclusive persisted-state destination");
+  const fd = openSync(
+    leaf,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    mode
+  );
+  const created = descriptorIdentity(fd, leaf);
   try {
+    revalidateParent(parent);
+    assertLeaf(leaf, created, "exclusive persisted-state destination");
     writeSync(fd, typeof data === "string" ? Buffer.from(data, "utf8") : data);
     fsyncSync(fd);
   } finally {

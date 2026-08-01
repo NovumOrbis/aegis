@@ -10,11 +10,16 @@
 import {
   existsSync,
   mkdirSync,
-  readFileSync,
   readdirSync,
   unlinkSync,
 } from "fs";
 import { atomicWriteFile } from "./atomic-file.js";
+import {
+  inspectPersistedLeaf,
+  PersistedStateContradictionError,
+  securePersistedSnapshot,
+} from "./persisted-append.js";
+import type { IdentitySnapshot } from "./output-paths.js";
 import { assertValidExecutionId, assertValidNodeId } from "./execution-id.js";
 import { join } from "path";
 import type { IntraNodeStrategy, SubAgentRole, SubTaskSpec } from "./node-execution-plan.js";
@@ -82,25 +87,59 @@ export class CheckpointStore {
    * a torn write would silently lose completed rounds.
    */
   saveCheckpoint(checkpoint: NodeCheckpoint): void {
-    const dir = join(this.baseDir, checkpoint.executionId);
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const path = this.pathFor(checkpoint.executionId, checkpoint.nodeId);
-    atomicWriteFile(path, JSON.stringify(checkpoint, null, 2), 0o600);
+    // Zero-overwrite authority: a malformed or foreign checkpoint already at
+    // this path is a contradiction, not an empty slot to publish over.
+    const record = this.readRecord(checkpoint.executionId, checkpoint.nodeId);
+    atomicWriteFile(path, JSON.stringify(checkpoint, null, 2), 0o600, {
+      priorState:
+        record.kind === "absent"
+          ? { kind: "absent" }
+          : { kind: "replace", identity: record.identity },
+    });
   }
 
-  /** Returns null when no checkpoint exists. Throws on an unsupported schema version (P1). */
-  loadCheckpoint(executionId: string, nodeId: string): NodeCheckpoint | null {
+  /**
+   * Read the checkpoint leaf without collapsing a contradiction into absence.
+   *
+   * Only a genuinely missing leaf is `absent`. A symlink, dangling, malformed
+   * or foreign-identity record raises `PersistedStateContradictionError`:
+   * resume state is authority state, and losing the contradiction signal is
+   * what let it be silently replaced.
+   */
+  private readRecord(
+    executionId: string,
+    nodeId: string
+  ):
+    | { kind: "absent" }
+    | { kind: "checkpoint"; checkpoint: NodeCheckpoint; identity: IdentitySnapshot } {
     const path = this.pathFor(executionId, nodeId);
-    if (!existsSync(path)) return null;
+    const leaf = inspectPersistedLeaf(path);
+    if (leaf.kind === "absent") return { kind: "absent" };
+    if (leaf.kind === "contradiction") {
+      throw new PersistedStateContradictionError(
+        `checkpoint ${nodeId} (${executionId}): ${leaf.reason}`,
+        path
+      );
+    }
+    const snapshot = securePersistedSnapshot(path, "checkpoint-read");
+    if (snapshot === null) return { kind: "absent" };
     let data: NodeCheckpoint;
     try {
-      data = JSON.parse(readFileSync(path, "utf8")) as NodeCheckpoint;
-    } catch {
-      // Malformed state is NOT converted into accepted state: an unparseable
-      // checkpoint means "no resumable checkpoint", never a partial one.
-      return null;
+      data = JSON.parse(snapshot.toString("utf8")) as NodeCheckpoint;
+    } catch (err) {
+      throw new PersistedStateContradictionError(
+        `checkpoint ${nodeId} (${executionId}) is malformed: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+        path
+      );
     }
-    if (data === null || typeof data !== "object") return null;
+    if (data === null || typeof data !== "object") {
+      throw new PersistedStateContradictionError(
+        `checkpoint ${nodeId} (${executionId}) is not a checkpoint object`,
+        path
+      );
+    }
     if (data.version !== 1) {
       throw new Error(
         `Aegis: checkpoint ${nodeId} (${executionId}) has unsupported version ${String(data.version)} — expected 1`
@@ -109,8 +148,23 @@ export class CheckpointStore {
     // Identity binding: the checkpoint must name the execution and node it was
     // loaded for. A checkpoint file moved, copied, or planted under another
     // node's name is refused rather than resumed under the wrong identity.
-    if (data.executionId !== executionId || data.nodeId !== nodeId) return null;
-    return data;
+    if (data.executionId !== executionId || data.nodeId !== nodeId) {
+      throw new PersistedStateContradictionError(
+        `checkpoint at ${path} names ${data.nodeId} (${data.executionId}), ` +
+          `not ${nodeId} (${executionId})`,
+        path
+      );
+    }
+    return { kind: "checkpoint", checkpoint: data, identity: leaf.identity };
+  }
+
+  /**
+   * Returns null ONLY when no checkpoint exists. Throws on an unsupported
+   * schema version (P1) and on any contradictory record.
+   */
+  loadCheckpoint(executionId: string, nodeId: string): NodeCheckpoint | null {
+    const record = this.readRecord(executionId, nodeId);
+    return record.kind === "absent" ? null : record.checkpoint;
   }
 
   listCheckpoints(executionId: string): NodeCheckpoint[] {

@@ -19,11 +19,18 @@
  */
 
 import { createHash } from "crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "fs";
 import { atomicWriteFile } from "./atomic-file.js";
 import { assertValidExecutionId } from "./execution-id.js";
-import { dirname, join } from "path";
+import { join } from "path";
 import type { ProjectContext } from "./project-context.js";
+import type { IdentitySnapshot } from "./output-paths.js";
+import {
+  inspectPersistedLeaf,
+  PersistedStateContradictionError,
+  securePersistedAppend,
+  securePersistedSnapshot,
+  type PersistedAppendHooks,
+} from "./persisted-append.js";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -165,11 +172,6 @@ export function hashSpec(spec: RefinedSpec): string {
 
 // ─── Persistence ───────────────────────────────────────────────────────────
 
-function ensureDir(path: string): void {
-  const dir = dirname(path);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-}
-
 /**
  * Persist the full spec-state JSON (creates specs/ as needed).
  *
@@ -180,43 +182,100 @@ function ensureDir(path: string): void {
  */
 export function saveSpecState(ctx: ProjectContext, state: SpecState): void {
   const path = specPath(ctx, state.executionId);
-  ensureDir(path);
-  atomicWriteFile(path, JSON.stringify(state, null, 2), 0o600);
+  // Zero-overwrite authority: whatever is already at this path must be
+  // accounted for before it can be replaced. A malformed or foreign record
+  // fails closed here instead of being collapsed into absence and overwritten.
+  const record = readSpecStateRecord(path, state.executionId);
+  atomicWriteFile(path, JSON.stringify(state, null, 2), 0o600, {
+    priorState:
+      record.kind === "absent"
+        ? { kind: "absent" }
+        : { kind: "replace", identity: record.identity },
+  });
 }
 
-/** Load spec-state from disk; returns null when no spec exists for this id. */
-export function loadSpecState(ctx: ProjectContext, executionId: string): SpecState | null {
-  const path = specPath(ctx, executionId);
-  if (!existsSync(path)) return null;
+type SpecStateRecord =
+  | { kind: "absent" }
+  | { kind: "state"; state: SpecState; identity: IdentitySnapshot };
+
+/**
+ * Read the spec-state leaf without collapsing a contradiction into absence.
+ *
+ * Only a genuinely missing leaf is `absent`. A symlink, dangling, malformed or
+ * foreign-execution record raises `PersistedStateContradictionError` — it is
+ * authority state, and it must stay distinguishable from "nothing here".
+ */
+function readSpecStateRecord(path: string, executionId: string): SpecStateRecord {
+  const leaf = inspectPersistedLeaf(path);
+  if (leaf.kind === "absent") return { kind: "absent" };
+  if (leaf.kind === "contradiction") {
+    throw new PersistedStateContradictionError(
+      `spec state for ${executionId}: ${leaf.reason}`,
+      path
+    );
+  }
+  const snapshot = securePersistedSnapshot(path, "spec-state-read");
+  if (snapshot === null) return { kind: "absent" };
+  let parsed: Partial<SpecState>;
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<SpecState>;
-    if (!parsed || typeof parsed.executionId !== "string") return null;
-    // Identity binding: the state must belong to the execution being asked
-    // for. Previously whatever executionId the file claimed was returned, so a
-    // file placed at this path carrying a different id was adopted wholesale.
-    if (parsed.executionId !== executionId) return null;
-    return {
+    parsed = JSON.parse(snapshot.toString("utf8")) as Partial<SpecState>;
+  } catch (err) {
+    throw new PersistedStateContradictionError(
+      `spec state at ${path} is malformed: ${err instanceof Error ? err.message : String(err)}`,
+      path
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || typeof parsed.executionId !== "string") {
+    throw new PersistedStateContradictionError(
+      `spec state at ${path} carries no execution identity`,
+      path
+    );
+  }
+  // Identity binding: the state must belong to the execution being asked for.
+  // Previously whatever executionId the file claimed was returned, so a file
+  // placed at this path carrying a different id was adopted wholesale.
+  if (parsed.executionId !== executionId) {
+    throw new PersistedStateContradictionError(
+      `spec state at ${path} belongs to execution ${parsed.executionId}, not ${executionId}`,
+      path
+    );
+  }
+  return {
+    kind: "state",
+    identity: leaf.identity,
+    state: {
       executionId: parsed.executionId,
       phase: (parsed.phase ?? "asking") as SpecPhase,
       ...(parsed.spec ? { spec: parsed.spec } : {}),
       transcript: Array.isArray(parsed.transcript) ? parsed.transcript : [],
       ...(parsed.specHash ? { specHash: parsed.specHash } : {}),
       maxRounds: clampRounds(parsed.maxRounds ?? DEFAULT_MAX_ROUNDS),
-    };
-  } catch {
-    return null;
-  }
+    },
+  };
+}
+
+/**
+ * Load spec-state from disk; returns null ONLY when no spec exists for this id.
+ * A contradictory record raises `PersistedStateContradictionError`.
+ */
+export function loadSpecState(ctx: ProjectContext, executionId: string): SpecState | null {
+  const record = readSpecStateRecord(specPath(ctx, executionId), executionId);
+  return record.kind === "absent" ? null : record.state;
 }
 
 /** Append one transcript entry to both the in-memory state and the jsonl file. */
-export function appendTranscript(ctx: ProjectContext, state: SpecState, entry: TranscriptEntry): void {
-  state.transcript.push(entry);
+export function appendTranscript(
+  ctx: ProjectContext,
+  state: SpecState,
+  entry: TranscriptEntry,
+  hooks: PersistedAppendHooks = {}
+): void {
   const path = transcriptPath(ctx, state.executionId);
-  ensureDir(path);
   const line = JSON.stringify(entry) + "\n";
-  // appendFileSync avoids the O(n^2) read-whole-file-then-rewrite pattern as
-  // the transcript grows across many refinement rounds (fix M5).
-  appendFileSync(path, line, { encoding: "utf8", mode: 0o600 });
+  securePersistedAppend(path, line, 0o600, hooks);
+  // Memory changes only after durable append succeeds; a refused filesystem
+  // mutation cannot make the process believe an unpersisted turn exists.
+  state.transcript.push(entry);
 }
 
 // ─── Convergence verdict (deterministic — design §4.3) ─────────────────────

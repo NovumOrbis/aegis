@@ -42,10 +42,16 @@ import { computeCost } from "./pricing.js";
 import { buildNodeContext } from "./node-context.js";
 import { omnigentConfigFromEnv } from "./omnigent-executor.js";
 import { computeCostSummary } from "./cost-summary.js";
-import { evaluatePolicyWithConfig, type PolicyConfig, type PolicyDecision, type NodePolicy } from "./policy-gate.js";
+import { type PolicyConfig, type PolicyDecision, type NodePolicy } from "./policy-gate.js";
 import { deriveOperations, HARD_FLOOR_OPS } from "./autonomy.js";
-import { decisionPath, loadDecision } from "./decision-store.js";
-import { effectiveNodePolicy, resolveNodePolicy } from "./policy-decision-guard.js";
+import {
+  computePlanHash,
+  decisionPath,
+  loadBoundDecision,
+  MAX_ENFORCEMENT_DECISION_AGE_MS,
+  stampDecision,
+} from "./decision-store.js";
+import { effectiveNodePolicy, resolveNodePolicy, validateDecision } from "./policy-decision-guard.js";
 import { executionScopedOutputsDir } from "./output-paths.js";
 import { createHash } from "crypto";
 import { isPreApproved, ledgerPath, loadLedger } from "./approval-ledger.js";
@@ -174,22 +180,56 @@ const deferredJudge: AuditJudge = async () => ({
 // ─── Policy enforcement (security fix C1/C3) ───────────────────────────────────
 
 /**
- * Resolve the PolicyDecision that governs this node: an injected decision wins,
- * then a persisted one (`<decisionsDir>/<exec>.json`), then a fresh evaluation
- * from the loaded policy config. The fallback guarantees enforcement is never
- * silently skipped just because no decision was persisted up front.
+ * Resolve the PolicyDecision that governs this node. Enforcement accepts only
+ * an identity-bound record: execution id, complete plan hash, decision id and
+ * freshness are validated before any execution-side mutation. Missing,
+ * malformed and mismatched records are distinct diagnostic outcomes but all
+ * fail closed; none can fall back to machine policy re-derivation.
  */
 function resolveEnforcementDecision(
   params: ExecuteNodeParams,
-  plan: DAGPlan,
-  cfg: PolicyConfig
+  plan: DAGPlan
 ): PolicyDecision {
-  if (params.decision) return params.decision;
-  if (params.decisionsDir) {
-    const loaded = loadDecision(decisionPath(params.decisionsDir, params.executionId));
-    if (loaded) return loaded;
+  const planHash = computePlanHash(plan);
+  if (planHash === undefined) {
+    throw new Error("execute-node: cannot establish plan identity");
   }
-  return evaluatePolicyWithConfig(plan, cfg, params.patternStore);
+  const binding = {
+    executionId: params.executionId,
+    planHash,
+    maxAgeMs: MAX_ENFORCEMENT_DECISION_AGE_MS,
+    requireDecisionId: true,
+    requiredNodeIds: plan.nodes.map(node => node.id),
+  };
+  let loaded;
+  if (params.decision) {
+    // Validate the complete in-memory shape before stamping. Stamping hashes
+    // nested authoritative fields and must never itself dereference a partial
+    // record before the fail-closed validator can classify it.
+    const structural = validateDecision(
+      { ...params.decision, planHash },
+      { ...binding, requireDecisionId: false }
+    );
+    loaded = structural.ok
+      ? validateDecision(stampDecision(structural.decision, planHash), binding)
+      : structural;
+  } else {
+    loaded = params.decisionsDir
+      ? loadBoundDecision(decisionPath(params.decisionsDir, params.executionId), binding)
+      : { ok: false as const, code: "decision_absent" as const, reason: "no decision source configured" };
+  }
+
+  if (!loaded.ok) {
+    params.auditLog.append("AUDIT_FAIL", params.executionId, {
+      node_id: params.nodeId,
+      audit_layer: "policy_decision",
+      reason: loaded.reason,
+      policy_deny_code: loaded.code,
+      remediation_action: "human_required",
+    });
+    throw new Error(`execute-node: policy decision refused (${loaded.code}): ${loaded.reason}`);
+  }
+  return loaded.decision;
 }
 
 /** Does a scoped-approval record cover this node in this execution? */
@@ -342,13 +382,21 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   //    handed to the bridge so the node spawns with ONLY its approved tools.
   let enforcementDecision: PolicyDecision | undefined = params.decision;
   if (params.enforcePolicy) {
-    enforcementDecision = resolveEnforcementDecision(params, plan, cfg);
+    enforcementDecision = resolveEnforcementDecision(params, plan);
     enforceExecutionGates(node, enforcementDecision, executionId, params.approvalsDir, auditLog);
   } else if (!enforcementDecision && params.decisionsDir) {
-    // Not enforcing gates, but a persisted decision still exists for this
-    // execution — read it (fail-soft) purely so the model resolved below
-    // matches what was actually approved (fix M1).
-    enforcementDecision = loadDecision(decisionPath(params.decisionsDir, executionId)) ?? undefined;
+    // A non-enforcing library caller may use a valid bound decision as a model
+    // hint, but malformed or foreign state is never interpreted.
+    const planHash = computePlanHash(plan);
+    if (planHash !== undefined) {
+      const loaded = loadBoundDecision(decisionPath(params.decisionsDir, executionId), {
+        executionId,
+        planHash,
+        maxAgeMs: MAX_ENFORCEMENT_DECISION_AGE_MS,
+        requiredNodeIds: plan.nodes.map(node => node.id),
+      });
+      if (loaded.ok) enforcementDecision = loaded.decision;
+    }
   }
 
   // 1. Resolve the model. A persisted/injected PolicyDecision's hard `model`

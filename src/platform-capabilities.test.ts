@@ -9,7 +9,7 @@
  * degrade.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, readdirSync, writeFileSync, mkdirSync } from "fs";
+import { mkdtempSync, rmSync, readdirSync, writeFileSync, mkdirSync, realpathSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -50,7 +50,9 @@ describe("§7 capability probe (C20)", () => {
     const record = probeCapabilities(dir);
     expect(record.platform).toBe(process.platform);
     expect(record.nodeVersion).toBe(process.version);
-    expect(record.root).toBe(dir);
+    expect(record.root).toBe(realpathSync(dir));
+    expect(BigInt(record.rootIdentity!.ino)).toBeGreaterThan(0n);
+    expect(record.operationContext).toBe("capability-record");
     expect(Number.isFinite(Date.parse(record.probedAt))).toBe(true);
   });
 
@@ -93,6 +95,8 @@ describe("§7 UNSUPPORTED paths fail closed and NAME the primitive (C14, C19)", 
       platform: process.platform,
       nodeVersion: process.version,
       root: "/injected",
+      rootIdentity: { dev: "1", ino: "1", type: "dir" },
+      operationContext: "test checkpoint",
       probedAt: new Date().toISOString(),
       capabilities: ALL_ROWS.map(n =>
         n === name ? { name: n, supported: false, detail } : { name: n, supported: true }
@@ -130,6 +134,8 @@ describe("§7 UNSUPPORTED paths fail closed and NAME the primitive (C14, C19)", 
       platform: process.platform,
       nodeVersion: process.version,
       root: "/injected",
+      rootIdentity: { dev: "1", ino: "1", type: "dir" },
+      operationContext: "ctx",
       probedAt: new Date().toISOString(),
       capabilities: [],
     };

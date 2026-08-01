@@ -14,6 +14,7 @@ import {
 } from "./replay-engine.js";
 import { AuditLog } from "./audit-log.js";
 import type { AuditEvent } from "./audit-log.js";
+import { EXECUTION_MARKER } from "./output-paths.js";
 
 function makeMockLog(events: AuditEvent[]): AuditLog {
   return {
@@ -434,7 +435,10 @@ describe("replay output paths — execution/node scoping (U021, U022)", () => {
 
   /** Write a real artifact in the scoped layout and log matching evidence. */
   function artifact(log: AuditLog, execId: string, nodeId: string, content: string): string {
-    const nodeDir = join(outputsRoot, execId, nodeId);
+    const executionRoot = join(outputsRoot, execId);
+    mkdirSync(executionRoot, { recursive: true, mode: 0o700 });
+    writeFileSync(join(executionRoot, EXECUTION_MARKER), execId, { mode: 0o600 });
+    const nodeDir = join(executionRoot, nodeId);
     mkdirSync(nodeDir, { recursive: true });
     const p = join(nodeDir, `${nodeId}.txt`);
     writeFileSync(p, content, "utf8");
@@ -561,6 +565,7 @@ describe("replay output paths — execution/node scoping (U021, U022)", () => {
         node_id: "n1",
         output_path: rogue,
         output_sha256: createHash("sha256").update("rogue", "utf8").digest("hex"),
+        output_bytes: Buffer.byteLength("rogue", "utf8"),
       });
 
       const [entry] = new ReplayEngine(log).outputPaths(EXEC, outputsRoot);

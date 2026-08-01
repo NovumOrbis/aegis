@@ -18,6 +18,7 @@ import {
   symlinkSync,
   existsSync,
   readdirSync,
+  renameSync,
 } from "fs";
 import { tmpdir, homedir } from "os";
 import { join, resolve, parse } from "path";
@@ -201,6 +202,14 @@ describe("stepwise protected cleanup (Security work D)", () => {
       const r = protectedCleanup(workspace, ownership());
       expect(r.status).toBe("removed");
     });
+
+    it("retains safely when no ownership identity was recorded", () => {
+      populate();
+      const r = protectedCleanup(workspace, ownership({ expectedTargetIdentity: undefined }));
+      expect(r.status).toBe("retained");
+      expect(existsSync(join(workspace, "top.txt"))).toBe(true);
+      if (r.status === "retained") expect(r.reason).toMatch(/no recorded ownership identity/);
+    });
   });
 
   // ── symlink handling ─────────────────────────────────────────────────────
@@ -251,6 +260,67 @@ describe("stepwise protected cleanup (Security work D)", () => {
       if (r.status !== "removed") throw new Error("expected removal");
       const link = r.evidence.removed.find(e => e.path.endsWith("a-link"));
       expect(link?.type).toBe("symlink");
+    });
+  });
+
+  describe("post-traversal substitution (P0-B2-003 reviewer probe)", () => {
+    it("stops when an ancestor becomes a symlink back to the same physical tree", () => {
+      populate();
+      const capturedRoot = `${approvedRoot}-captured`;
+      let substituted = false;
+      const r = protectedCleanup(workspace, ownership(), {
+        beforeMutation: () => {
+          if (substituted) return;
+          substituted = true;
+          renameSync(approvedRoot, capturedRoot);
+          symlinkSync(capturedRoot, approvedRoot);
+        },
+      });
+
+      expect(r.status).toBe("retained");
+      expect(readFileSync(join(capturedRoot, EXEC, "top.txt"), "utf8")).toBe("a");
+      if (r.status === "retained") expect(r.evidence.removed).toEqual([]);
+    });
+
+    it("stops before deleting through a directory replaced by a symlink", () => {
+      populate();
+      mkdirSync(join(outside, "deep"), { recursive: true });
+      writeFileSync(join(outside, "deep", "leaf.txt"), "VICTIM");
+      writeFileSync(join(outside, "mid.txt"), "VICTIM-MID");
+      let substituted = false;
+
+      const r = protectedCleanup(workspace, ownership(), {
+        beforeMutation: () => {
+          if (substituted) return;
+          substituted = true;
+          rmSync(join(workspace, "src"), { recursive: true, force: true });
+          symlinkSync(outside, join(workspace, "src"));
+        },
+      });
+
+      expect(r.status).toBe("retained");
+      expect(readFileSync(join(outside, "deep", "leaf.txt"), "utf8")).toBe("VICTIM");
+      expect(readFileSync(join(outside, "mid.txt"), "utf8")).toBe("VICTIM-MID");
+      if (r.status === "retained") {
+        expect(r.evidence.removed).toEqual([]);
+        expect(r.evidence.removed.every(entry => entry.path.startsWith(phys(workspace) + "/"))).toBe(true);
+      }
+    });
+
+    it("stops when the exact enumerated leaf identity changes", () => {
+      populate();
+      let replaced = false;
+      const r = protectedCleanup(workspace, ownership(), {
+        beforeMutation: (entry) => {
+          if (replaced) return;
+          replaced = true;
+          rmSync(entry, { recursive: true, force: true });
+          symlinkSync(join(outside, "do-not-delete.txt"), entry);
+        },
+      });
+      expect(r.status).toBe("retained");
+      expect(readFileSync(join(outside, "do-not-delete.txt"), "utf8")).toBe("PRECIOUS");
+      if (r.status === "retained") expect(r.evidence.removed).toEqual([]);
     });
   });
 

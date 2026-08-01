@@ -25,7 +25,7 @@ import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -59,6 +59,7 @@ async function loadEngine() {
       import("../dist/run-store.js"),
       import("../dist/plan-graph.js"),
       import("../dist/execution-id.js"),
+      import("../dist/platform-capabilities.js"),
     ]);
     return {
       ...executionIdMod,
@@ -70,7 +71,7 @@ async function loadEngine() {
       ...autonomy, ...autonomyConfig, ...approvalLedger, ...batchApproval,
       ...specState, ...specTrigger, ...specAgent, ...decisionStore,
       ...memoryStore, ...memoryAgent, ...memoryContext,
-      ...orchestrationRuntime, ...runStore, ...planGraph,
+      ...orchestrationRuntime, ...runStore, ...planGraph, ...platformCapabilities,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -177,11 +178,12 @@ async function cmdSchedule(engine, args, ctx) {
       const decision = engine.evaluatePolicy(plan, patternStore, policyPath);
       if (schedExecId) decision.executionId = schedExecId;
       const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
-      engine.saveDecision(engine.decisionPath(decisionsDir, decision.executionId), decision);
+      const planHash = engine.computePlanHash(plan);
+      if (!planHash) throw new Error("cannot establish plan identity");
+      engine.saveDecision(engine.decisionPath(decisionsDir, decision.executionId), decision, { planHash });
       decisionPersisted = true;
-    } catch {
-      // Persisting is best-effort: execute-node re-evaluates the policy when no
-      // decision file is found, so enforcement is never skipped on a write miss.
+    } catch (err) {
+      fail(`failed to persist bound policy decision: ${err?.message ?? String(err)}`);
     }
   }
 
@@ -212,6 +214,16 @@ async function cmdAuditAppend(engine, args, ctx) {
   const log = new engine.AuditLog(logPath);
   const entry = log.append(event, execution_id, fields ?? rest ?? {});
   out({ appended: true, seq: entry.seq, hmac: entry.hmac, entry });
+}
+
+/** capability-record [root] [--json] — real §7 probe bound to this root. */
+async function cmdCapabilityRecord(engine, args, ctx) {
+  const root = args.find((arg) => !arg.startsWith("--")) ?? ctx.root;
+  if (!existsSync(root)) fail(`capability root not found: ${root}`);
+  const record = engine.probeCapabilities(root, "cli-capability-record");
+  engine.assertCapabilityRecordBinding(record, root, "cli-capability-record");
+  if (args.includes("--json")) out(record);
+  else process.stdout.write(engine.formatCapabilityRecord(record) + "\n");
 }
 
 /** pattern-lookup <keywords...> [--risk L2] — find similar past executions. */
@@ -656,7 +668,9 @@ async function cmdPolicyEval(engine, args, ctx) {
   // approved per-node capability grants + approval requirements, keyed by the
   // execution id execute-node will run under.
   const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
-  engine.saveDecision(engine.decisionPath(decisionsDir, decision.executionId), decision);
+  const planHash = engine.computePlanHash(plan);
+  if (!planHash) fail("cannot establish plan identity");
+  engine.saveDecision(engine.decisionPath(decisionsDir, decision.executionId), decision, { planHash });
 
   const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
@@ -1414,6 +1428,32 @@ async function cmdWorkspace(engine, args, ctx) {
     return events.length > 0 ? events[events.length - 1] : undefined;
   }
 
+  function decodeWorkspaceIdentity(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    if (!["file", "dir", "symlink", "other"].includes(value.type)) return undefined;
+    try {
+      const dev = BigInt(value.dev);
+      const ino = BigInt(value.ino);
+      if (dev < 0n || ino <= 0n) return undefined;
+      if (![value.mode, value.uid, value.gid].every(Number.isSafeInteger)) return undefined;
+      return { dev, ino, type: value.type, mode: value.mode, uid: value.uid, gid: value.gid };
+    } catch {
+      return undefined;
+    }
+  }
+
+  function encodeWorkspaceIdentity(identity) {
+    if (!identity) return undefined;
+    return {
+      dev: String(identity.dev),
+      ino: String(identity.ino),
+      type: identity.type,
+      mode: identity.mode,
+      uid: identity.uid,
+      gid: identity.gid,
+    };
+  }
+
   switch (sub) {
     case "create": {
       const executionId = rest[0];
@@ -1442,6 +1482,9 @@ async function cmdWorkspace(engine, args, ctx) {
         workspace_authority_root: wctx.workspaceAuthorityRoot,
         checkout_root: wctx.checkoutRoot,
         is_git_worktree: wctx.isGitWorktree,
+        authority_root_identity: encodeWorkspaceIdentity(wctx.authorityRootIdentity),
+        authority_parent_identity: encodeWorkspaceIdentity(wctx.authorityParentIdentity),
+        platform_capability_record: wctx.platformCapabilityRecord,
         status: wctx.status,
         ...(wctx.contradiction ? { contradiction: wctx.contradiction } : {}),
         ...(wctx.baseBranch ? { base_branch: wctx.baseBranch } : {}),
@@ -1481,6 +1524,10 @@ async function cmdWorkspace(engine, args, ctx) {
         fail("refusing to remove a workspace without --force (it may hold the deliverable)");
       }
       const log = new engine.AuditLog(logPath);
+      const chain = log.verify();
+      if (!chain.valid) {
+        fail(`refusing workspace cleanup from an unverified audit chain: ${chain.reason ?? "unknown contradiction"}`);
+      }
       const ev = latestWorkspace(executionId, log);
       if (!ev) fail(`no workspace found for execution ${executionId}`);
       const targetIdx = rest.indexOf("--target");
@@ -1496,6 +1543,9 @@ async function cmdWorkspace(engine, args, ctx) {
           checkoutRoot: ev.checkout_root ?? `${ev.workspace_authority_root}/checkout`,
           isGitWorktree: !!ev.is_git_worktree,
           status: "ready",
+          authorityRootIdentity: decodeWorkspaceIdentity(ev.authority_root_identity),
+          authorityParentIdentity: decodeWorkspaceIdentity(ev.authority_parent_identity),
+          approvedRoot: ctx.workspacesDir,
           ...(ev.base_branch ? { baseBranch: ev.base_branch } : {}),
         },
         { targetDir, approvedRoot: ctx.workspacesDir }
@@ -1659,6 +1709,7 @@ Commands:
   batch-approve <exec_id>         batch-approve paused nodes (--plan, --decision, --scope-type/--scope)
   autonomy-status <exec_id>       show the autonomy level + nodes pending approval
   audit-append <event.json>       append one HMAC-chained event to the audit log
+  capability-record [root]       probe and render the eight-row §7 filesystem record (--json)
   pattern-lookup <keywords>       query the pattern store (--risk L2)
   pattern share <pattern-id>      promote a project pattern into the shared store
   cost-summary <execution_id>     human-readable per-model/harness cost breakdown (--json)
@@ -1724,6 +1775,7 @@ async function main() {
     case "batch-approve": return cmdBatchApprove(engine, args, ctx);
     case "autonomy-status": return cmdAutonomyStatus(engine, args, ctx);
     case "audit-append": return cmdAuditAppend(engine, args, ctx);
+    case "capability-record": return cmdCapabilityRecord(engine, args, ctx);
     case "pattern-lookup": return cmdPatternLookup(engine, args, ctx);
     case "pattern": return cmdPattern(engine, args, ctx);
     case "cost-summary": return cmdCostSummary(engine, args, ctx);

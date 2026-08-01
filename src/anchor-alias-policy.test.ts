@@ -33,10 +33,13 @@ import {
   NO_ANCHOR_ALIASES,
   type AnchorAlias,
 } from "./anchor-alias-policy.js";
-import { OutputScope, OutputAuthorityError, assertContained } from "./output-paths.js";
+import { OutputScope, OutputAuthorityError, assertContained, EXECUTION_MARKER } from "./output-paths.js";
 
 const EXEC = "exec_alias000001";
 const isDarwin = process.platform === "darwin";
+const markExecutionRoot = (root: string): void => {
+  writeFileSync(join(root, EXECUTION_MARKER), EXEC, { mode: 0o600 });
+};
 
 describe("expected-anchor-alias policy — the table (decision 1)", () => {
   it("declares Darwin aliases and nothing for other platforms", () => {
@@ -96,6 +99,7 @@ describe("expected Darwin platform aliases", () => {
     try {
       const root = join(dir, "outputs", EXEC);
       mkdirSync(root, { recursive: true, mode: 0o700 });
+      markExecutionRoot(root);
       const scope = OutputScope.open(root, EXEC);
       expect(scope.capturedAliases.length).toBeGreaterThan(0);
       expect(scope.capturedAliases.some(a => a.path === "/var")).toBe(true);
@@ -286,6 +290,7 @@ describe("physical containment after alias resolution", () => {
     // is refused exactly as it would be without any alias in the chain.
     const root = join(dir, "outputs", EXEC);
     mkdirSync(root, { recursive: true, mode: 0o700 });
+    markExecutionRoot(root);
     const outside = join(dir, "outside");
     mkdirSync(outside, { recursive: true });
 
@@ -300,6 +305,7 @@ describe("physical containment after alias resolution", () => {
   it("the captured root is the physical location, not the aliased one", () => {
     const root = join(dir, "outputs", EXEC);
     mkdirSync(root, { recursive: true, mode: 0o700 });
+    markExecutionRoot(root);
     const scope = OutputScope.open(root, EXEC);
     expect(scope.root).toBe(realpathSync(root));
     expect(lstatSync(scope.root).isDirectory()).toBe(true);
@@ -308,6 +314,7 @@ describe("physical containment after alias resolution", () => {
   it("writes still land inside the physical root", () => {
     const root = join(dir, "outputs", EXEC);
     mkdirSync(root, { recursive: true, mode: 0o700 });
+    markExecutionRoot(root);
     const scope = OutputScope.open(root, EXEC);
     scope.writeLeaf("n1", "data");
     expect(assertContained(scope.root, join(scope.root, "n1.txt"))).toBeUndefined();

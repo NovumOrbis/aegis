@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { existsSync, rmSync, readFileSync, writeFileSync, statSync } from "fs";
+import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync, statSync, mkdtempSync, symlinkSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { AuditLog, newExecutionId } from "../src/audit-log.js";
 import { runStaticAudit } from "../src/static-audit.js";
 
@@ -21,6 +23,21 @@ describe("AuditLog", () => {
     const id = newExecutionId();
     log.append("PLAN_CREATED", id, { goal: "test goal" });
     expect(existsSync(TEST_LOG)).toBe(true);
+  });
+
+  it("refuses a planted symlink log leaf before victim mutation", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aegis-audit-symlink-"));
+    try {
+      const victim = join(dir, "victim.txt");
+      const planted = join(dir, "audit.jsonl");
+      writeFileSync(victim, "ORIGINAL", "utf8");
+      symlinkSync(victim, planted);
+      expect(() => new AuditLog(planted, "audit-symlink-secret"))
+        .toThrow(/symlink|identity|authority/i);
+      expect(readFileSync(victim, "utf8")).toBe("ORIGINAL");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("appends entries as valid JSONL", () => {
@@ -273,6 +290,41 @@ describe("AuditLog HMAC keyfile", () => {
     new AuditLog(KEY_LOG);
     const mode = statSync(KEY_PATH).mode & 0o777;
     expect(mode).toBe(0o600);
+  });
+
+  it("rejects a planted keyfile symlink without changing victim bytes or mode", () => {
+    delete process.env.AEGIS_HMAC_SECRET;
+    const dir = mkdtempSync(join(tmpdir(), "aegis-keyfile-symlink-"));
+    try {
+      const runtime = join(dir, "runtime");
+      const victim = join(dir, "victim.txt");
+      mkdirSync(runtime);
+      writeFileSync(victim, "DO-NOT-CHANGE", { mode: 0o640 });
+      const beforeMode = statSync(victim).mode & 0o777;
+      symlinkSync(victim, join(runtime, "keyfile"));
+      expect(() => new AuditLog(join(runtime, "audit.jsonl")))
+        .toThrow(/symlink|regular|persisted|authority/i);
+      expect(readFileSync(victim, "utf8")).toBe("DO-NOT-CHANGE");
+      expect(statSync(victim).mode & 0o777).toBe(beforeMode);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a symlinked audit-directory ancestor before creating key or log", () => {
+    delete process.env.AEGIS_HMAC_SECRET;
+    const dir = mkdtempSync(join(tmpdir(), "aegis-audit-parent-symlink-"));
+    try {
+      const outside = join(dir, "outside");
+      const linked = join(dir, "linked");
+      mkdirSync(outside);
+      symlinkSync(outside, linked);
+      expect(() => new AuditLog(join(linked, "nested", "audit.jsonl")))
+        .toThrow(/symlink|authority|anchor/i);
+      expect(existsSync(join(outside, "nested"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("never signs with a hardcoded constant — two dirs get different secrets", () => {

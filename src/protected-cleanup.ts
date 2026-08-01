@@ -54,10 +54,18 @@
  * subtree opaquely.
  */
 
-import { lstatSync, readdirSync, realpathSync, rmdirSync, unlinkSync } from "fs";
+import { readdirSync, realpathSync, rmdirSync, unlinkSync } from "fs";
 import { homedir } from "os";
 import { dirname, join, parse, resolve, sep } from "path";
-import { observeIdentity, sameObject, type IdentitySnapshot } from "./output-paths.js";
+import {
+  assertContained,
+  inspectAnchorChain,
+  observeIdentity,
+  sameObject,
+  type AnchorChainInspection,
+  type IdentitySnapshot,
+} from "./output-paths.js";
+import { requireFilesystemCapabilities } from "./platform-capability-enforcement.js";
 
 export class CleanupRefusedError extends Error {
   constructor(message: string, readonly code: CleanupDenyCode, readonly path?: string) {
@@ -104,6 +112,24 @@ export interface CleanupEvidence {
   preserved: { path: string; reason: string }[];
   startedAt: string;
   finishedAt: string;
+}
+
+export interface CleanupHooks {
+  /** Deterministic adversarial scheduling seam; production callers omit it. */
+  beforeMutation?: (path: string, index: number) => void;
+}
+
+interface CapturedCleanupEntry {
+  path: string;
+  leafIdentity: IdentitySnapshot;
+  parentIdentity: IdentitySnapshot;
+}
+
+export interface CleanupAuthoritySnapshot {
+  target: AnchorChainInspection;
+  approvedRoot: AnchorChainInspection;
+  rootIdentity: IdentitySnapshot;
+  parentIdentity: IdentitySnapshot;
 }
 
 export type CleanupOutcome =
@@ -186,36 +212,201 @@ export function resolveCleanupTarget(target: string, approvedRoot: string): stri
   return physicalTarget;
 }
 
+function compareCleanupChain(
+  captured: AnchorChainInspection,
+  current: AnchorChainInspection,
+  label: string
+): void {
+  if (captured.physicalRoot !== current.physicalRoot ||
+      !sameObject(captured.rootIdentity, current.rootIdentity)) {
+    throw new CleanupRefusedError(`${label} root generation changed`, "root_identity_changed", captured.configuredRoot);
+  }
+  for (const [kind, before, now] of [
+    ["lexical", captured.lexicalComponents, current.lexicalComponents],
+    ["physical", captured.physicalComponents, current.physicalComponents],
+  ] as const) {
+    if (before.length !== now.length) {
+      throw new CleanupRefusedError(`${label} ${kind} chain length changed`, "root_identity_changed", captured.configuredRoot);
+    }
+    for (let index = 0; index < before.length; index++) {
+      if (before[index]!.path !== now[index]!.path ||
+          before[index]!.identity.type !== now[index]!.identity.type ||
+          !sameObject(before[index]!.identity, now[index]!.identity)) {
+        throw new CleanupRefusedError(
+          `${label} ${kind} anchor component changed at ${before[index]!.path}`,
+          "root_identity_changed",
+          before[index]!.path
+        );
+      }
+    }
+  }
+}
+
+/** Capture every authority fact needed before cleanup or a destructive Git bridge call. */
+export function captureCleanupAuthority(
+  target: string,
+  ownership: CleanupOwnership
+): CleanupAuthoritySnapshot {
+  const targetInspection = inspectAnchorChain(resolve(target));
+  const approvedInspection = inspectAnchorChain(resolve(ownership.approvedRoot));
+  const physical = resolveCleanupTarget(target, ownership.approvedRoot);
+  if (physical !== targetInspection.physicalRoot) {
+    throw new CleanupRefusedError("cleanup target physical identity is inconsistent", "root_identity_changed", target);
+  }
+  assertContained(approvedInspection.physicalRoot, targetInspection.physicalRoot);
+  const rootIdentity = observeIdentity(targetInspection.physicalRoot);
+  const parentIdentity = observeIdentity(dirname(targetInspection.physicalRoot));
+  if (rootIdentity === null || rootIdentity.type !== "dir" ||
+      parentIdentity === null || parentIdentity.type !== "dir") {
+    throw new CleanupRefusedError("cleanup authority identity is unavailable", "identity_unavailable", target);
+  }
+  if (!ownership.expectedTargetIdentity) {
+    throw new CleanupRefusedError(
+      "workspace root has no recorded ownership identity",
+      "ownership_unverified",
+      target
+    );
+  }
+  if (!sameObject(rootIdentity, ownership.expectedTargetIdentity)) {
+    throw new CleanupRefusedError(
+      "workspace root is not the object recorded for this execution",
+      "ownership_unverified",
+      target
+    );
+  }
+  requireFilesystemCapabilities(approvedInspection.physicalRoot, "protected-cleanup", [
+    "lstat_dev_ino", "symlink_detection", "ownership_permission",
+  ]);
+  const snapshot = {
+    target: targetInspection,
+    approvedRoot: approvedInspection,
+    rootIdentity,
+    parentIdentity,
+  };
+  revalidateCleanupAuthority(snapshot);
+  return snapshot;
+}
+
+/**
+ * Revalidate everything the captured authority still asserts once the target
+ * itself may legitimately be gone.
+ *
+ * `revalidateCleanupAuthority` requires the target root to still exist, so it
+ * cannot be used to reason about a removal. This proves the surrounding
+ * authority instead — the approved-root chain and the exact captured parent
+ * generation — which is what turns "the pathname no longer resolves" into
+ * positive evidence rather than a bare `existsSync` guess. It deliberately
+ * makes no claim about the target.
+ */
+export function revalidateCleanupParentAuthority(snapshot: CleanupAuthoritySnapshot): void {
+  compareCleanupChain(
+    snapshot.approvedRoot,
+    inspectAnchorChain(snapshot.approvedRoot.configuredRoot),
+    "cleanup approved root"
+  );
+  assertContained(snapshot.approvedRoot.physicalRoot, snapshot.target.physicalRoot);
+  const parent = observeIdentity(dirname(snapshot.target.physicalRoot));
+  if (parent === null || parent.type !== "dir" || !sameObject(parent, snapshot.parentIdentity)) {
+    throw new CleanupRefusedError(
+      "cleanup parent generation changed",
+      "root_identity_changed",
+      dirname(snapshot.target.physicalRoot)
+    );
+  }
+}
+
+/** Revalidate complete chains, containment, root ownership and parent generation. */
+export function revalidateCleanupAuthority(snapshot: CleanupAuthoritySnapshot): void {
+  compareCleanupChain(snapshot.target, inspectAnchorChain(snapshot.target.configuredRoot), "cleanup target");
+  compareCleanupChain(
+    snapshot.approvedRoot,
+    inspectAnchorChain(snapshot.approvedRoot.configuredRoot),
+    "cleanup approved root"
+  );
+  assertContained(snapshot.approvedRoot.physicalRoot, snapshot.target.physicalRoot);
+  const root = observeIdentity(snapshot.target.physicalRoot);
+  const parent = observeIdentity(dirname(snapshot.target.physicalRoot));
+  if (root === null || root.type !== "dir" || !sameObject(root, snapshot.rootIdentity) ||
+      parent === null || parent.type !== "dir" || !sameObject(parent, snapshot.parentIdentity)) {
+    throw new CleanupRefusedError(
+      "cleanup root or parent generation changed",
+      "root_identity_changed",
+      snapshot.target.physicalRoot
+    );
+  }
+}
+
 /**
  * Post-order list of every path under `root`, deepest first, WITHOUT following
  * symlinks. A symlinked directory is listed as a single entry to be unlinked,
  * never descended into — descending would take the traversal outside the tree.
  */
-function postOrderEntries(root: string): string[] {
-  const out: string[] = [];
-  const walk = (dir: string): void => {
+function postOrderEntries(root: string, rootIdentity: IdentitySnapshot): CapturedCleanupEntry[] {
+  const out: CapturedCleanupEntry[] = [];
+  const walk = (dir: string, capturedDir: IdentitySnapshot): void => {
+    const before = observeIdentity(dir);
+    if (before === null || before.type !== "dir" || !sameObject(before, capturedDir)) {
+      throw new CleanupRefusedError(
+        `directory ${dir} changed before protected traversal`,
+        "root_identity_changed",
+        dir
+      );
+    }
     let names: string[];
     try {
       names = readdirSync(dir);
-    } catch {
-      return; // unreadable directory: nothing enumerable to remove below it
+    } catch (err) {
+      throw new CleanupRefusedError(
+        `cannot enumerate ${dir}: ${(err as NodeJS.ErrnoException).code ?? String(err)}`,
+        "identity_unavailable",
+        dir
+      );
     }
+    const afterRead = observeIdentity(dir);
+    if (afterRead === null || afterRead.type !== "dir" || !sameObject(afterRead, capturedDir)) {
+      throw new CleanupRefusedError(
+        `directory ${dir} changed during protected traversal`,
+        "root_identity_changed",
+        dir
+      );
+    }
+
     for (const name of names) {
       const child = join(dir, name);
-      let st;
-      try {
-        st = lstatSync(child);
-      } catch {
-        continue;
+      const leaf = observeIdentity(child);
+      if (leaf === null) {
+        throw new CleanupRefusedError(
+          `entry ${child} vanished during protected traversal`,
+          "identity_unavailable",
+          child
+        );
       }
-      // Only a REAL directory is descended into. A symlink to a directory is
-      // an entry to unlink, not a subtree to enter.
-      if (st.isDirectory() && !st.isSymbolicLink()) walk(child);
-      out.push(child);
+      if (leaf.type === "dir") walk(child, leaf);
+
+      const parentNow = observeIdentity(dir);
+      const leafNow = observeIdentity(child);
+      if (parentNow === null || !sameObject(parentNow, capturedDir) ||
+          leafNow === null || leafNow.type !== leaf.type || !sameObject(leafNow, leaf)) {
+        throw new CleanupRefusedError(
+          `entry ${child} or its parent changed during protected traversal`,
+          "root_identity_changed",
+          child
+        );
+      }
+      out.push({ path: child, leafIdentity: leaf, parentIdentity: capturedDir });
     }
   };
-  walk(root);
-  out.push(root);
+
+  const rootParent = observeIdentity(dirname(root));
+  if (rootParent === null || rootParent.type !== "dir") {
+    throw new CleanupRefusedError(
+      `cannot capture containing directory of ${root}`,
+      "identity_unavailable",
+      root
+    );
+  }
+  walk(root, rootIdentity);
+  out.push({ path: root, leafIdentity: rootIdentity, parentIdentity: rootParent });
   return out;
 }
 
@@ -226,10 +417,40 @@ function postOrderEntries(root: string): string[] {
  * Returns the removed entry, or throws when the entry contradicts what was
  * recorded — in which case the caller preserves it and fails closed.
  */
-function removeOneEntry(path: string, expectedParent: IdentitySnapshot | null): RemovedEntry | null {
+function removeOneEntry(
+  entry: CapturedCleanupEntry,
+  root: string,
+  expectedRoot: IdentitySnapshot,
+  authority: CleanupAuthoritySnapshot
+): RemovedEntry {
+  const { path, leafIdentity, parentIdentity } = entry;
   // ── mutation checkpoint ──────────────────────────────────────────────────
+  revalidateCleanupAuthority(authority);
+  // A symlink leaf inside an owned workspace is itself an owned directory
+  // entry and may be unlinked without following it. Validate its containing
+  // directory physically; leaf identity checks below bind the link object.
+  if (path === root) {
+    assertContained(authority.approvedRoot.physicalRoot, path);
+  } else {
+    assertContained(authority.target.physicalRoot, dirname(path));
+  }
   const leaf = observeIdentity(path);
-  if (leaf === null) return null; // already gone: idempotent, nothing to do
+  if (leaf === null || leaf.type !== leafIdentity.type || !sameObject(leaf, leafIdentity)) {
+    throw new CleanupRefusedError(
+      `leaf ${path} was replaced or vanished after traversal`,
+      "root_identity_changed",
+      path
+    );
+  }
+
+  const rootNow = observeIdentity(root);
+  if (rootNow === null || rootNow.type !== "dir" || !sameObject(rootNow, expectedRoot)) {
+    throw new CleanupRefusedError(
+      `workspace root ${root} changed before cleanup mutation`,
+      "root_identity_changed",
+      root
+    );
+  }
 
   const parent = observeIdentity(dirname(path));
   if (parent === null) {
@@ -239,11 +460,11 @@ function removeOneEntry(path: string, expectedParent: IdentitySnapshot | null): 
       path
     );
   }
-  if (expectedParent !== null && !sameObject(parent, expectedParent)) {
+  if (parent.type !== "dir" || !sameObject(parent, parentIdentity)) {
     // Parent-generation change: the directory itself was replaced (§3 def. 8).
     throw new CleanupRefusedError(
       `containing directory of ${path} was replaced mid-cleanup ` +
-        `(captured ino=${expectedParent.ino}, observed ino=${parent.ino})`,
+        `(captured ino=${parentIdentity.ino}, observed ino=${parent.ino})`,
       "root_identity_changed",
       path
     );
@@ -252,9 +473,9 @@ function removeOneEntry(path: string, expectedParent: IdentitySnapshot | null): 
   // ── exactly one mutation ─────────────────────────────────────────────────
   const record: RemovedEntry = {
     path,
-    type: leaf.type,
-    dev: String(leaf.dev),
-    ino: String(leaf.ino),
+    type: leafIdentity.type,
+    dev: String(leafIdentity.dev),
+    ino: String(leafIdentity.ino),
   };
 
   if (leaf.type === "dir") {
@@ -275,7 +496,11 @@ function removeOneEntry(path: string, expectedParent: IdentitySnapshot | null): 
  * approved root, a protected location, or an ancestor of the root — because
  * that is a caller error, not a filesystem race.
  */
-export function protectedCleanup(target: string, ownership: CleanupOwnership): CleanupOutcome {
+export function protectedCleanup(
+  target: string,
+  ownership: CleanupOwnership,
+  hooks: CleanupHooks = {}
+): CleanupOutcome {
   const startedAt = new Date().toISOString();
 
   // Absent target is a no-op (idempotent) — checked before resolution so a
@@ -306,6 +531,35 @@ export function protectedCleanup(target: string, ownership: CleanupOwnership): C
     };
   }
 
+  let authority: CleanupAuthoritySnapshot;
+  try {
+    authority = captureCleanupAuthority(target, ownership);
+  } catch (err) {
+    if (err instanceof CleanupRefusedError &&
+        (err.code === "outside_approved_root" || err.code === "forbidden_target")) {
+      throw err;
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    const now = new Date().toISOString();
+    let evidenceTarget = resolve(target);
+    let evidenceRoot = resolve(ownership.approvedRoot);
+    try { evidenceTarget = realpathSync(evidenceTarget); } catch { /* retain lexical path */ }
+    try { evidenceRoot = realpathSync(evidenceRoot); } catch { /* retain lexical path */ }
+    return {
+      status: "retained",
+      reason: `cleanup authority refused: ${reason}`,
+      evidence: {
+        target: evidenceTarget,
+        approvedRoot: evidenceRoot,
+        executionId: ownership.executionId,
+        removed: [],
+        preserved: [{ path: evidenceTarget, reason }],
+        startedAt,
+        finishedAt: now,
+      },
+    };
+  }
+
   // Throws on an illegitimate target — an untrusted persisted path never
   // reaches a delete.
   const physical = resolveCleanupTarget(target, ownership.approvedRoot);
@@ -327,6 +581,22 @@ export function protectedCleanup(target: string, ownership: CleanupOwnership): C
     return o;
   };
 
+  try {
+    requireFilesystemCapabilities(evidence.approvedRoot, "protected-cleanup", [
+      "lstat_dev_ino",
+      "symlink_detection",
+      "ownership_permission",
+    ]);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    evidence.preserved.push({ path: physical, reason });
+    return finish({
+      status: "retained",
+      reason: `cleanup capability preflight refused: ${reason}`,
+      evidence,
+    });
+  }
+
   // ── ownership: the target must be the exact object we recorded ───────────
   const rootIdentity = observeIdentity(physical);
   if (rootIdentity === null) {
@@ -340,7 +610,15 @@ export function protectedCleanup(target: string, ownership: CleanupOwnership): C
       evidence,
     });
   }
-  if (ownership.expectedTargetIdentity && !sameObject(rootIdentity, ownership.expectedTargetIdentity)) {
+  if (!ownership.expectedTargetIdentity) {
+    evidence.preserved.push({ path: physical, reason: "workspace root ownership identity is unavailable" });
+    return finish({
+      status: "retained",
+      reason: `workspace root ${physical} has no recorded ownership identity; retaining safely`,
+      evidence,
+    });
+  }
+  if (!sameObject(rootIdentity, ownership.expectedTargetIdentity)) {
     evidence.preserved.push({ path: physical, reason: "workspace root identity does not match" });
     return finish({
       status: "retained",
@@ -353,39 +631,40 @@ export function protectedCleanup(target: string, ownership: CleanupOwnership): C
   }
 
   // ── A(i) stepwise removal, deepest first ─────────────────────────────────
-  const entries = postOrderEntries(physical);
-  const parentIdentities = new Map<string, IdentitySnapshot>();
-  for (const entry of entries) {
-    const parentPath = dirname(entry);
-    if (!parentIdentities.has(parentPath)) {
-      const p = observeIdentity(parentPath);
-      if (p !== null) parentIdentities.set(parentPath, p);
-    }
+  let entries: CapturedCleanupEntry[];
+  try {
+    entries = postOrderEntries(physical, rootIdentity);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    evidence.preserved.push({ path: physical, reason });
+    return finish({ status: "retained", reason: `cleanup traversal refused: ${reason}`, evidence });
   }
 
-  for (const entry of entries) {
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]!;
+    hooks.beforeMutation?.(entry.path, index);
     // Every entry must still be inside the target — a re-pointed component
     // could otherwise carry the traversal out of the tree.
-    if (entry !== physical && !resolve(entry).startsWith(physical + sep)) {
-      evidence.preserved.push({ path: entry, reason: "escaped the cleanup target" });
+    if (entry.path !== physical && !resolve(entry.path).startsWith(physical + sep)) {
+      evidence.preserved.push({ path: entry.path, reason: "escaped the cleanup target" });
       return finish({
         status: "retained",
-        reason: `entry ${entry} is no longer inside ${physical}; retaining the remainder`,
+        reason: `entry ${entry.path} is no longer inside ${physical}; retaining the remainder`,
         evidence,
       });
     }
 
     try {
-      const removed = removeOneEntry(entry, parentIdentities.get(dirname(entry)) ?? null);
-      if (removed) evidence.removed.push(removed);
+      const removed = removeOneEntry(entry, physical, rootIdentity, authority);
+      evidence.removed.push(removed);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      evidence.preserved.push({ path: entry, reason });
+      evidence.preserved.push({ path: entry.path, reason });
       // A(ii): stop, preserve what remains, and report truthfully. No
       // successful-cleanup claim is made.
       return finish({
         status: "retained",
-        reason: `cleanup stopped at ${entry}: ${reason}`,
+        reason: `cleanup stopped at ${entry.path}: ${reason}`,
         evidence,
       });
     }

@@ -14,6 +14,9 @@ import {
   readdirSync,
   statSync,
   existsSync,
+  mkdirSync,
+  unlinkSync,
+  symlinkSync,
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -178,6 +181,41 @@ describe("audit repair — truthful, atomic, evidence-preserving (Security work 
     });
   });
 
+  describe("audit-domain no-follow enforcement", () => {
+    it("refuses a symlinked live log and leaves the external target unchanged", () => {
+      const victim = join(dir, "victim.jsonl");
+      const victimLog = new AuditLog(victim, SECRET);
+      victimLog.append("PLAN_CREATED", "exec_victim00001", { goal: "victim" });
+      const before = readFileSync(victim);
+      symlinkSync(victim, logPath);
+
+      expect(() => performRepair(logPath, SECRET, { operator: "op" })).toThrow(/symlink|regular file/i);
+      expect(readFileSync(victim)).toEqual(before);
+    });
+
+    it("refuses a symlinked quarantine destination", () => {
+      healthyLog(2);
+      const external = join(dir, "external-quarantine");
+      mkdirSync(external);
+      symlinkSync(external, quarantineDirFor(logPath));
+
+      expect(() => performRepair(logPath, SECRET, { operator: "op" })).toThrow(/quarantine|symlink/i);
+      expect(readdirSync(external)).toEqual([]);
+    });
+
+    it("refuses a symlinked provenance destination before publication", () => {
+      healthyLog(2);
+      const victim = join(dir, "provenance-victim.txt");
+      writeFileSync(victim, "ORIGINAL", "utf8");
+      symlinkSync(victim, provenancePathFor(logPath));
+      const before = readFileSync(logPath);
+
+      expect(() => performRepair(logPath, SECRET, { operator: "op" })).toThrow(/provenance|regular file/i);
+      expect(readFileSync(victim, "utf8")).toBe("ORIGINAL");
+      expect(readFileSync(logPath)).toEqual(before);
+    });
+  });
+
   // ── atomicity ────────────────────────────────────────────────────────────
 
   describe("repair atomicity", () => {
@@ -271,6 +309,38 @@ describe("audit repair — truthful, atomic, evidence-preserving (Security work 
       expect(new AuditLog(logPath, SECRET).verifyWithProvenance().provenanceSignaturesValid).toBe(
         false
       );
+    });
+
+    it("an emptied provenance sidecar remains a disclosed repair contradiction", () => {
+      healthyLog(2);
+      new AuditLog(logPath, SECRET).repair({ operator: "op" });
+      writeFileSync(provenancePathFor(logPath), "");
+
+      const result = new AuditLog(logPath, SECRET).verifyWithProvenance();
+      expect(result).toMatchObject({
+        valid: true,
+        repaired: true,
+        provenanceSignaturesValid: false,
+        provenanceContradiction:
+          "repair provenance sidecar exists but contains no complete trustworthy record",
+      });
+    });
+
+    it("a deleted provenance sidecar cannot make retained repair evidence disappear", () => {
+      healthyLog(2);
+      new AuditLog(logPath, SECRET).repair({ operator: "op" });
+      unlinkSync(provenancePathFor(logPath));
+
+      const result = new AuditLog(logPath, SECRET).verifyWithProvenance();
+      expect(result).toMatchObject({
+        valid: true,
+        repaired: true,
+        provenanceSignaturesValid: false,
+        provenanceContradiction:
+          "retained audit quarantine proves a repair occurred but its provenance sidecar is absent",
+      });
+      expect(result.quarantinedOriginals).toHaveLength(1);
+      expect(existsSync(result.quarantinedOriginals[0]!)).toBe(true);
     });
 
     it("accumulates one provenance record per repair", () => {

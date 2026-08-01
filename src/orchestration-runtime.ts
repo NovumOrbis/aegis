@@ -31,8 +31,10 @@ import { readFileSync } from "fs";
 import { AuditLog, newExecutionId, type AuditEvent } from "./audit-log.js";
 import { CostLedger } from "./cost-ledger.js";
 import {
+  computePlanHash,
   decisionPath,
-  loadDecision,
+  loadBoundDecision,
+  MAX_ENFORCEMENT_DECISION_AGE_MS,
   saveDecision,
 } from "./decision-store.js";
 import { dagFromPlanGraph, planGraphFromDAG, blankNodeExecutionState, type HumanGate, type NodeExecutionState, type PlanGraph } from "./plan-graph.js";
@@ -220,7 +222,9 @@ async function decomposeAndPolicy(
 
   const decision = evaluatePolicy(dag, undefined, options.policyConfigPath);
   decision.executionId = executionId;
-  saveDecision(decisionPath(ctx.decisionsDir, executionId), decision);
+  const planHash = computePlanHash(dag);
+  if (planHash === undefined) throw new Error("orchestration runtime could not establish plan identity");
+  saveDecision(decisionPath(ctx.decisionsDir, executionId), decision, { planHash });
   log.append("POLICY_DECISION", executionId, {
     risk_level: decision.riskLevel,
     auto_execute: decision.autoExecute,
@@ -423,9 +427,41 @@ async function runWaves(
   }
 
   const dag = dagFromPlanGraph(graph);
-  const decision = loadDecision(decisionPath(ctx.decisionsDir, executionId));
+  const planHash = computePlanHash(dag);
+  if (planHash === undefined) {
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: "*",
+      audit_layer: "policy_decision",
+      reason: "cannot establish plan identity",
+      remediation_action: "human_required",
+    });
+    log.append("ABORTED", executionId, { reason: "policy decision refused: cannot establish plan identity" });
+    rebuildRun(ctx, run.id);
+    return;
+  }
+  const loadedDecision = loadBoundDecision(decisionPath(ctx.decisionsDir, executionId), {
+    executionId,
+    planHash,
+    maxAgeMs: MAX_ENFORCEMENT_DECISION_AGE_MS,
+    requiredNodeIds: dag.nodes.map(node => node.id),
+  });
+  if (!loadedDecision.ok) {
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: "*",
+      audit_layer: "policy_decision",
+      reason: loadedDecision.reason,
+      policy_deny_code: loadedDecision.code,
+      remediation_action: "human_required",
+    });
+    log.append("ABORTED", executionId, {
+      reason: `policy decision refused (${loadedDecision.code}): ${loadedDecision.reason}`,
+    });
+    rebuildRun(ctx, run.id);
+    return;
+  }
+  const decision = loadedDecision.decision;
   const schedNodes = dag.nodes.map(n => ({ id: n.id, depends_on: n.depends_on }));
-  const sched = new Scheduler(schedNodes, decision !== null ? { maxConcurrency: decision.maxConcurrency } : {});
+  const sched = new Scheduler(schedNodes, { maxConcurrency: decision.maxConcurrency });
   const ledger = new CostLedger(ctx.costLedgerPath);
   const startedAtMs = Date.now();
   // Per-node provenance captured as nodes complete, so the post-wave audit
@@ -709,4 +745,3 @@ export function createOrchestrationRuntime(
     resolveGate: (resolution: GateResolution) => resolveGate(ctx, resolution, options),
   };
 }
-

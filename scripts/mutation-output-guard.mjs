@@ -7,8 +7,9 @@
  * guard makes the focused tests FAIL. A suite that passes both with and
  * without the guard proves nothing.
  *
- * For each mutation this harness:
- *   1. patches `src/output-paths.ts` on disk,
+ * The outer process first creates a no-hardlink disposable scratch clone. For
+ * each mutation the inner process:
+ *   1. patches only the scratch clone's `src/output-paths.ts`,
  *   2. runs ONLY the focused suite `src/output-containment.test.ts`,
  *   3. asserts the run fails (the mutant is "killed"),
  *   4. restores the original file — always, including on error.
@@ -20,16 +21,90 @@
  * Usage: node scripts/mutation-output-guard.mjs [--json]
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..");
 const GUARD = join(repoRoot, "src", "output-paths.ts");
 const SUITE = "src/output-containment.test.ts";
+
+const sha256File = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+
+// The author/frozen/reviewer checkout is never a mutation subject. A normal
+// invocation delegates to an inner invocation in a disposable scratch clone.
+if (process.env.AEGIS_MUTATION_SCRATCH !== "1") {
+  const authorBefore = sha256File(GUARD);
+  const scratchParent = mkdtempSync(join(tmpdir(), "aegis-mutation-"));
+  const scratchRepo = join(scratchParent, "repo");
+  let child = null;
+  let cleaned = false;
+  const cleanup = () => {
+    if (!cleaned) {
+      rmSync(scratchParent, { recursive: true, force: true });
+      cleaned = true;
+    }
+  };
+  const stop = signal => {
+    try { child?.kill(signal); } catch { /* already gone */ }
+    const authorAfter = sha256File(GUARD);
+    console.error(`[mutation-isolation] signal=${signal} author_before=${authorBefore} author_after=${authorAfter}`);
+    cleanup();
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  process.once("SIGINT", () => stop("SIGINT"));
+  process.once("SIGTERM", () => stop("SIGTERM"));
+  process.once("SIGHUP", () => stop("SIGHUP"));
+
+  try {
+    const clone = spawnSync(
+      "git",
+      ["clone", "--quiet", "--local", "--no-hardlinks", repoRoot, scratchRepo],
+      { encoding: "utf8", timeout: 120_000 }
+    );
+    if (clone.status !== 0) {
+      throw new Error(`scratch clone failed: ${clone.stderr || clone.error?.message || `exit ${clone.status}`}`);
+    }
+    const authorModules = join(repoRoot, "node_modules");
+    if (!existsSync(authorModules)) throw new Error("node_modules is absent; run npm ci before mutation qualification");
+    symlinkSync(authorModules, join(scratchRepo, "node_modules"), "dir");
+
+    child = spawn(
+      process.execPath,
+      [join(scratchRepo, "scripts", "mutation-output-guard.mjs"), ...process.argv.slice(2)],
+      {
+        cwd: scratchRepo,
+        env: {
+          ...process.env,
+          AEGIS_MUTATION_SCRATCH: "1",
+          AEGIS_MUTATION_AUTHOR_SHA256: authorBefore,
+        },
+        stdio: "inherit",
+      }
+    );
+    const exitCode = await new Promise((resolveExit, reject) => {
+      child.once("error", reject);
+      child.once("close", code => resolveExit(code ?? 1));
+    });
+    const authorAfter = sha256File(GUARD);
+    console.error(
+      `[mutation-isolation] mode=scratch-clone author_before=${authorBefore} ` +
+      `author_after=${authorAfter} unchanged=${authorBefore === authorAfter}`
+    );
+    cleanup();
+    process.exit(authorBefore === authorAfter ? exitCode : 3);
+  } catch (err) {
+    const authorAfter = sha256File(GUARD);
+    console.error(`[mutation-isolation] error=${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[mutation-isolation] author_before=${authorBefore} author_after=${authorAfter}`);
+    cleanup();
+    process.exit(2);
+  }
+}
 
 /**
  * Each mutation names one guarantee and removes exactly it. `find` must match
@@ -72,9 +147,9 @@ const MUTATIONS = [
   {
     id: "M6-disable-execution-binding",
     guarantee: "an execution-exclusive root refuses a foreign execution (C4)",
-    find: "  private bindExecution(): void {",
+    find: "  private bindExecution(createdRoot: boolean): void {",
     replace:
-      "  private bindExecution(): void {\n    if (this.executionId) return; // MUTANT: execution binding disabled",
+      "  private bindExecution(createdRoot: boolean): void {\n    if (this.executionId || createdRoot) return; // MUTANT: execution binding disabled",
   },
   {
     id: "M7-disable-node-id-validation",
@@ -118,8 +193,8 @@ const MUTATIONS = [
   {
     id: "M14-execution-binding-stripped",
     guarantee: "STRIPPED EXECUTION BINDING: the exclusivity marker is never written or checked",
-    find: "    if (exclusive) scope.bindExecution();",
-    replace: "    if (false) scope.bindExecution(); // MUTANT: execution binding stripped",
+    find: "    scope.bindExecution(createdRoot);",
+    replace: "    if (false) scope.bindExecution(createdRoot); // MUTANT: execution binding stripped",
   },
   {
     id: "M15-node-scope-collapsed",
@@ -132,25 +207,9 @@ const MUTATIONS = [
     guarantee: "reading refuses to follow a symlinked leaf",
     find: '    if (identity.type === "symlink") {\n      throw new OutputAuthorityError(\n        `refusing to read output through a symlink at ${physical}`,',
     replace: '    if (false) { // MUTANT: symlinked leaf accepted on read\n      throw new OutputAuthorityError(\n        `refusing to read output through a symlink at ${physical}`,',
-    // DECLARED EQUIVALENT MUTANT — expected to survive, with proof.
-    //
-    // For a leaf that EXISTS, `physicalLeafPath` -> `assertContained` already
-    // scans every component below the root, the leaf included, and rejects a
-    // symlink there. So this branch cannot be reached by any deterministic
-    // test: the earlier check fires first, and removing this one changes
-    // nothing observable.
-    //
-    // It is nonetheless kept, and is NOT dead code. `assertContained` breaks
-    // its scan at the first ABSENT component, so a leaf that does not exist at
-    // scan time is never link-checked there. If the leaf is then created as a
-    // symlink before this read, only this branch catches it. That is a real
-    // later checkpoint (C13) covering a race window, and a race is by
-    // definition not deterministically reproducible in a unit test.
-    //
-    // Recording it as a declared equivalent mutant is the honest outcome:
-    // claiming it "killed" would be false, and deleting the check to make the
-    // harness green would remove a real check to flatter a metric.
-    expectedSurvivor: true,
+    // Historical result: SURVIVED, NOT EQUIVALENT. The focused suite now
+    // schedules a regular-leaf -> symlink substitution after containment and
+    // before this observation, so removing the branch must fail that test.
   },
 ];
 
@@ -168,6 +227,8 @@ function restore() {
 
 process.on("exit", restore);
 process.on("SIGINT", () => { restore(); process.exit(130); });
+process.on("SIGTERM", () => { restore(); process.exit(143); });
+process.on("SIGHUP", () => { restore(); process.exit(129); });
 
 try {
   // Baseline: the suite must PASS unmutated, or nothing below means anything.
@@ -175,6 +236,7 @@ try {
     cwd: repoRoot,
     encoding: "utf8",
     stdio: "pipe",
+    timeout: 120_000,
   });
   if (baseline.status !== 0) {
     console.error("BASELINE FAILED — the focused suite must pass before mutating.");
@@ -199,8 +261,20 @@ try {
       cwd: repoRoot,
       encoding: "utf8",
       stdio: "pipe",
+      timeout: 120_000,
     });
     restore();
+
+    if (run.error) {
+      results.push({
+        id: m.id,
+        guarantee: m.guarantee,
+        outcome: "ERROR",
+        detail: `mutation test process failed: ${run.error.message}`,
+        exitCode: run.status,
+      });
+      continue;
+    }
 
     const out = `${run.stdout ?? ""}${run.stderr ?? ""}`;
     const failedMatch = out.match(/Tests\s+(\d+) failed/);
@@ -237,6 +311,8 @@ const report = {
   targetSha256Before: originalSha,
   targetSha256After: after,
   targetRestored: after === originalSha,
+  isolationMode: "scratch-clone",
+  authorTargetSha256Before: process.env.AEGIS_MUTATION_AUTHOR_SHA256 ?? null,
   total: results.length,
   killed: results.filter(r => r.outcome === "KILLED").length,
   declaredEquivalent: equivalent.length,

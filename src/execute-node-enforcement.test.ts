@@ -10,12 +10,12 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, mkdirSync } from "fs";
+import { mkdtempSync, rmSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { executeNode } from "./execute-node.js";
 import { AuditLog, type AuditEvent } from "./audit-log.js";
-import { saveDecision, decisionPath } from "./decision-store.js";
+import { computePlanHash, saveDecision, decisionPath } from "./decision-store.js";
 import {
   emptyLedger, recordApproval, saveLedger, ledgerPath,
 } from "./approval-ledger.js";
@@ -82,6 +82,27 @@ function grantOnce(nodeId: string): void {
   saveLedger(ledgerPath(approvalsDir, EXEC), ledger);
 }
 
+function persist(executionPlan: DAGPlan, value: PolicyDecision): void {
+  saveDecision(decisionPath(decisionsDir, EXEC), value, {
+    planHash: computePlanHash(executionPlan)!,
+  });
+}
+
+async function runPersisted(executionPlan: DAGPlan, calls: Call[] = []): Promise<void> {
+  await executeNode({
+    plan: executionPlan,
+    nodeId: "n2",
+    executionId: EXEC,
+    auditLog,
+    outputsDir,
+    executor: stubExecutor(calls),
+    omnigentActive: false,
+    enforcePolicy: true,
+    decisionsDir,
+    approvalsDir,
+  });
+}
+
 // ─── C1: capability grants reach the spawned sub-agent ─────────────────────────
 
 describe("C1 — capability enforcement", () => {
@@ -136,9 +157,14 @@ describe("C1 — capability enforcement", () => {
 
   it("loads the persisted decision from decisionsDir and applies its grants", async () => {
     const calls: Call[] = [];
-    saveDecision(decisionPath(decisionsDir, EXEC), decision(nodePolicy({ allowShell: false, allowFileWrite: false })));
+    const executionPlan = plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1");
+    saveDecision(
+      decisionPath(decisionsDir, EXEC),
+      decision(nodePolicy({ allowShell: false, allowFileWrite: false })),
+      { planHash: computePlanHash(executionPlan)! }
+    );
     await executeNode({
-      plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
+      plan: executionPlan,
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
       executor: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true, decisionsDir,
@@ -211,14 +237,14 @@ describe("C1 — requireHumanApproval gate", () => {
 describe("C3 — hard floor at the execution path", () => {
   it("blocks a production_deploy node even with no autonomy block + no approval", async () => {
     const calls: Call[] = [];
+    const executionPlan = plan(node({ name: "Ship it", description: "deploy to production", risk_level: "L2" }));
+    persist(executionPlan, decision(nodePolicy()));
     await expect(
       executeNode({
-        // No decision, no decisionsDir → re-evaluated from an empty policy config
-        // (no autonomy). The hard floor must STILL fire.
-        plan: plan(node({ name: "Ship it", description: "deploy to production", risk_level: "L2" })),
+        plan: executionPlan,
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
         executor: stubExecutor(calls), omnigentActive: false,
-        enforcePolicy: true, approvalsDir,
+        enforcePolicy: true, approvalsDir, decisionsDir,
       })
     ).rejects.toThrow(/hard-floor operations detected: production_deploy/);
     expect(calls).toHaveLength(0);
@@ -227,12 +253,14 @@ describe("C3 — hard floor at the execution path", () => {
   });
 
   it("blocks a credential_access node without approval", async () => {
+    const executionPlan = plan(node({ name: "Read secret", description: "load the api key from .env", risk_level: "L2" }));
+    persist(executionPlan, decision(nodePolicy()));
     await expect(
       executeNode({
-        plan: plan(node({ name: "Read secret", description: "load the api key from .env", risk_level: "L2" })),
+        plan: executionPlan,
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
         executor: stubExecutor([]), omnigentActive: false,
-        enforcePolicy: true, approvalsDir,
+        enforcePolicy: true, approvalsDir, decisionsDir,
       })
     ).rejects.toThrow(/credential_access/);
   });
@@ -240,11 +268,13 @@ describe("C3 — hard floor at the execution path", () => {
   it("allows a hard-floor node once an explicit approval record exists", async () => {
     const calls: Call[] = [];
     grantOnce("n2");
+    const executionPlan = plan(node({ name: "Ship it", description: "deploy to production", risk_level: "L2", model_hint: "haiku" }));
+    persist(executionPlan, decision(nodePolicy()));
     const r = await executeNode({
-      plan: plan(node({ name: "Ship it", description: "deploy to production", risk_level: "L2", model_hint: "haiku" })),
+      plan: executionPlan,
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
       executor: stubExecutor(calls), omnigentActive: false,
-      enforcePolicy: true, approvalsDir,
+      enforcePolicy: true, approvalsDir, decisionsDir,
     });
     expect(r.status).toBe("completed");
     expect(calls).toHaveLength(1);
@@ -281,7 +311,7 @@ describe("Security work B — omission cannot widen authority", () => {
     };
   }
 
-  it("hard-fails a node absent from an otherwise valid decision", async () => {
+  it("hard-fails a partial decision before node execution", async () => {
     const calls: Call[] = [];
     await expect(
       executeNode({
@@ -291,11 +321,11 @@ describe("Security work B — omission cannot widen authority", () => {
         enforcePolicy: true, approvalsDir,
         decision: decisionWithoutN2(),
       })
-    ).rejects.toThrow(/not covered by the approved decision/);
+    ).rejects.toThrow(/decision_malformed/);
     expect(calls).toHaveLength(0); // never spawned
   });
 
-  it("records the deny code so the fail-closed reason is auditable", async () => {
+  it("records the partial-decision refusal so the fail-closed reason is auditable", async () => {
     await expect(
       executeNode({
         plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
@@ -306,9 +336,9 @@ describe("Security work B — omission cannot widen authority", () => {
       })
     ).rejects.toThrow();
 
-    const failed = events().find((e) => e.event === "NODE_FAILED");
-    expect(failed?.["reason"]).toBe("approval_required");
-    expect(failed?.["policy_deny_code"]).toBe("node_absent");
+    const failed = events().find((e) => e.event === "AUDIT_FAIL");
+    expect(failed?.["audit_layer"]).toBe("policy_decision");
+    expect(failed?.["policy_deny_code"]).toBe("decision_malformed");
     expect(events().find((e) => e.event === "NODE_STARTED")).toBeUndefined();
     expect(auditLog.verify().valid).toBe(true);
   });
@@ -331,28 +361,143 @@ describe("Security work B — omission cannot widen authority", () => {
         enforcePolicy: true, approvalsDir,
         decision: malformed,
       })
-    ).rejects.toThrow(/not covered by the approved decision/);
+    ).rejects.toThrow(/decision_malformed/);
     expect(calls).toHaveLength(0);
   });
 
-  it("an explicit approval does NOT resurrect capabilities for an uncovered node", async () => {
+  it("an explicit approval does NOT resurrect a partial decision", async () => {
     const calls: Call[] = [];
     grantOnce("n2");
 
-    // The approval satisfies the approval gate, but the node is still not
-    // covered by the decision, so it must not receive write/shell tools.
-    const r = await executeNode({
+    await expect(executeNode({
       plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
       executor: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true, approvalsDir,
       decision: decisionWithoutN2(),
-    });
+    })).rejects.toThrow(/decision_malformed/);
 
-    expect(r.status).toBe("completed");
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.tools).not.toContain("Write");
-    expect(calls[0]!.tools).not.toContain("Edit");
-    expect(calls[0]!.tools).not.toContain("Bash");
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("P0-B2-001/P0-B2-002 — bound production decision loading", () => {
+  const executionPlan = () => plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1");
+
+  function expectRefusedWithoutExecution(calls: Call[], code: string): void {
+    expect(calls).toHaveLength(0);
+    expect(events().find(event => event.event === "NODE_STARTED")).toBeUndefined();
+    expect(events().find(event =>
+      event.event === "AUDIT_FAIL" && event["policy_deny_code"] === code
+    )).toBeDefined();
+  }
+
+  it("refuses a foreign execution decision through executeNode", async () => {
+    const p = executionPlan();
+    const calls: Call[] = [];
+    persist(p, { ...decision(nodePolicy()), executionId: "exec_foreign" });
+    await expect(runPersisted(p, calls)).rejects.toThrow(/execution_mismatch/);
+    expectRefusedWithoutExecution(calls, "execution_mismatch");
+  });
+
+  it("refuses a truncated existing decision without policy re-derivation", async () => {
+    const p = executionPlan();
+    const calls: Call[] = [];
+    mkdirSync(decisionsDir, { recursive: true });
+    writeFileSync(decisionPath(decisionsDir, EXEC), '{"executionId":"exec_enf","nodes":', "utf8");
+    await expect(runPersisted(p, calls)).rejects.toThrow(/decision_unreadable/);
+    expectRefusedWithoutExecution(calls, "decision_unreadable");
+  });
+
+  it("refuses a persisted authority decision reached through a symlink", async () => {
+    const p = executionPlan();
+    const calls: Call[] = [];
+    mkdirSync(decisionsDir, { recursive: true });
+    const outside = join(dir, "foreign-decision.json");
+    saveDecision(outside, decision(nodePolicy()), { planHash: computePlanHash(p)! });
+    symlinkSync(outside, decisionPath(decisionsDir, EXEC));
+    // Third cycle RC-2: a symlinked authority leaf is reported as its own
+    // contradiction, never as absence and never as an unreadable body.
+    await expect(runPersisted(p, calls)).rejects.toThrow(/decision_contradiction/);
+    expectRefusedWithoutExecution(calls, "decision_contradiction");
+  });
+
+  it("refuses an absent decision instead of deriving replacement authority", async () => {
+    const calls: Call[] = [];
+    await expect(runPersisted(executionPlan(), calls)).rejects.toThrow(/decision_absent/);
+    expectRefusedWithoutExecution(calls, "decision_absent");
+  });
+
+  it("refuses stale and future-dated decisions", async () => {
+    for (const decidedAt of ["1999-01-01T00:00:00.000Z", "2999-01-01T00:00:00.000Z"]) {
+      const p = executionPlan();
+      const calls: Call[] = [];
+      persist(p, { ...decision(nodePolicy()), decidedAt });
+      await expect(runPersisted(p, calls)).rejects.toThrow(/decision_stale/);
+      expectRefusedWithoutExecution(calls, "decision_stale");
+      rmSync(decisionPath(decisionsDir, EXEC));
+    }
+  });
+
+  it("refuses a decision bound to a different plan", async () => {
+    const p = executionPlan();
+    const calls: Call[] = [];
+    const foreignPlan = plan(node({ name: "different approved work" }), "L1");
+    saveDecision(decisionPath(decisionsDir, EXEC), decision(nodePolicy()), {
+      planHash: computePlanHash(foreignPlan)!,
+    });
+    await expect(runPersisted(p, calls)).rejects.toThrow(/plan_mismatch/);
+    expectRefusedWithoutExecution(calls, "plan_mismatch");
+  });
+
+  it("refuses a partial decision even when an approval exists", async () => {
+    const p = executionPlan();
+    const calls: Call[] = [];
+    grantOnce("n2");
+    persist(p, { ...decision(nodePolicy()), nodes: {} });
+    await expect(runPersisted(p, calls)).rejects.toThrow(/decision_malformed/);
+    expectRefusedWithoutExecution(calls, "decision_malformed");
+  });
+
+  it("refuses authoritative-content mutation when decisionId is unchanged", async () => {
+    const p = executionPlan();
+    const calls: Call[] = [];
+    persist(p, decision(nodePolicy({ allowShell: false })));
+    const path = decisionPath(decisionsDir, EXEC);
+    const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    ((raw.nodes as Record<string, Record<string, unknown>>).n2!).allowShell = true;
+    writeFileSync(path, JSON.stringify(raw), "utf8");
+    await expect(runPersisted(p, calls)).rejects.toThrow(/decision_identity_mismatch/);
+    expectRefusedWithoutExecution(calls, "decision_identity_mismatch");
+  });
+
+  it("refuses a changed hard model override when decisionId is unchanged", async () => {
+    const p = executionPlan();
+    const calls: Call[] = [];
+    persist(p, decision(nodePolicy({ model: "sonnet" })));
+    const path = decisionPath(decisionsDir, EXEC);
+    const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    ((raw.nodes as Record<string, Record<string, unknown>>).n2!).model = "haiku";
+    writeFileSync(path, JSON.stringify(raw), "utf8");
+    await expect(runPersisted(p, calls)).rejects.toThrow(/decision_identity_mismatch/);
+    expectRefusedWithoutExecution(calls, "decision_identity_mismatch");
+  });
+
+  it("does not honor an approval ledger reached through a symlink", async () => {
+    const p = executionPlan();
+    const calls: Call[] = [];
+    persist(p, decision(nodePolicy({ requireHumanApproval: true })));
+    mkdirSync(approvalsDir, { recursive: true });
+    const outside = join(dir, "foreign-approval.json");
+    let ledger = emptyLedger();
+    ledger = recordApproval(ledger, {
+      executionId: EXEC, nodeId: "n2", scope: "once", grantedAt: new Date().toISOString(),
+    });
+    saveLedger(outside, ledger);
+    symlinkSync(outside, ledgerPath(approvalsDir, EXEC));
+
+    await expect(runPersisted(p, calls)).rejects.toThrow(/requires human approval/);
+    expect(calls).toHaveLength(0);
+    expect(events().find(event => event.event === "NODE_STARTED")).toBeUndefined();
   });
 });

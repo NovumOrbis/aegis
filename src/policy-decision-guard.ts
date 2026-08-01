@@ -57,7 +57,8 @@ export type DenyCode =
   | "execution_mismatch"
   | "plan_mismatch"
   | "decision_stale"
-  | "decision_unreadable";
+  | "decision_unreadable"
+  | "decision_identity_mismatch";
 
 export type NodePolicyResolution =
   | { status: "granted"; policy: NodePolicy }
@@ -85,10 +86,29 @@ export function denyAllPolicy(nodeId: string, nodeType: string, effectiveRisk: R
 }
 
 /** Tools that must never reappear through omission. */
-export const CAPABILITY_GATED_TOOLS = ["Write", "Edit", "Bash", "WebSearch"] as const;
+export const CAPABILITY_GATED_TOOLS = [
+  "Write", "Edit", "NotebookEdit", "Bash", "WebSearch", "WebFetch",
+] as const;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+const RISK_LEVELS = new Set(["L1", "L2", "L3", "L4"]);
+const MODEL_TIERS = new Set(["haiku", "sonnet", "opus"]);
+const EXECUTORS = new Set(["claude", "omnigent", "auto"]);
+const PROVENANCE_KEYS = new Set([
+  "fileWrite", "shell", "network", "gitOps", "approval", "modelTier",
+]);
+const PROVENANCE_VALUES = new Set([
+  "risk_baseline", "policy_file", "failure_history", "node_type", "plan_hint",
+]);
+
+function isWellFormedProvenance(v: unknown): boolean {
+  if (!isRecord(v)) return false;
+  return Object.entries(v).every(([key, value]) =>
+    PROVENANCE_KEYS.has(key) && typeof value === "string" && PROVENANCE_VALUES.has(value)
+  );
 }
 
 /**
@@ -107,11 +127,22 @@ export function isWellFormedNodePolicy(v: unknown): v is NodePolicy {
   ]) {
     if (typeof v[k] !== "boolean") return false;
   }
-  return typeof v.nodeId === "string";
+  if (typeof v.nodeId !== "string" || v.nodeId.length === 0) return false;
+  if (typeof v.nodeType !== "string" || v.nodeType.length === 0) return false;
+  if (typeof v.effectiveRisk !== "string" || !RISK_LEVELS.has(v.effectiveRisk)) return false;
+  if (typeof v.modelTier !== "string" || !MODEL_TIERS.has(v.modelTier)) return false;
+  if (v.model !== undefined && (typeof v.model !== "string" || !MODEL_TIERS.has(v.model))) {
+    return false;
+  }
+  if (v.harness !== undefined && (typeof v.harness !== "string" || v.harness.length === 0)) {
+    return false;
+  }
+  return isWellFormedProvenance(v.provenance);
 }
 
 /** Stable identity of a decision's authoritative content. */
 export function computeDecisionId(decision: PolicyDecision): string {
+  const record = decision as PolicyDecision & { planHash?: unknown };
   const material = {
     executionId: decision.executionId,
     riskLevel: decision.riskLevel,
@@ -119,18 +150,26 @@ export function computeDecisionId(decision: PolicyDecision): string {
     requireExecutionApproval: decision.requireExecutionApproval,
     maxConcurrency: decision.maxConcurrency,
     executor: decision.executor,
+    decidedAt: decision.decidedAt,
+    planHash: record.planHash,
     nodes: Object.keys(decision.nodes)
       .sort()
       .map(id => {
         const n = decision.nodes[id]!;
         return [
           id,
+          n.nodeId,
+          n.nodeType,
+          n.effectiveRisk,
           n.allowFileWrite,
           n.allowShell,
           n.allowNetwork,
           n.allowGitOps,
           n.requireHumanApproval,
           n.modelTier,
+          n.model ?? null,
+          n.harness ?? null,
+          Object.fromEntries(Object.entries(n.provenance).sort(([a], [b]) => a.localeCompare(b))),
         ];
       }),
   };
@@ -152,6 +191,10 @@ export interface DecisionBinding {
   futureSkewMs?: number;
   /** Injectable clock for tests. */
   now?: number;
+  /** Require the persisted decisionId to match all authoritative content. */
+  requireDecisionId?: boolean;
+  /** Exact node inventory the decision must cover when enforcing a plan. */
+  requiredNodeIds?: readonly string[];
 }
 
 export type DecisionValidation =
@@ -174,6 +217,19 @@ export function validateDecision(raw: unknown, binding: DecisionBinding): Decisi
   if (typeof raw.executionId !== "string" || raw.executionId.length === 0) {
     return { ok: false, code: "decision_malformed", reason: "decision has no executionId" };
   }
+  if (typeof raw.riskLevel !== "string" || !RISK_LEVELS.has(raw.riskLevel) ||
+      typeof raw.autoExecute !== "boolean" ||
+      typeof raw.requireExecutionApproval !== "boolean" ||
+      typeof raw.maxConcurrency !== "number" || !Number.isInteger(raw.maxConcurrency) ||
+      raw.maxConcurrency < 1 ||
+      typeof raw.executor !== "string" || !EXECUTORS.has(raw.executor) ||
+      typeof raw.rationale !== "string") {
+    return {
+      ok: false,
+      code: "decision_malformed",
+      reason: "decision execution-level authority fields are incomplete or malformed",
+    };
+  }
 
   // ── identity binding ────────────────────────────────────────────────────
   if (raw.executionId !== binding.executionId) {
@@ -184,6 +240,27 @@ export function validateDecision(raw: unknown, binding: DecisionBinding): Decisi
         `decision belongs to execution ${raw.executionId}, ` +
         `not ${binding.executionId}`,
     };
+  }
+
+  for (const [nodeId, policy] of Object.entries(raw.nodes)) {
+    if (!isWellFormedNodePolicy(policy) || policy.nodeId !== nodeId) {
+      return {
+        ok: false,
+        code: "decision_malformed",
+        reason: `decision contains a malformed policy for node ${nodeId}`,
+      };
+    }
+  }
+  if (binding.requiredNodeIds !== undefined) {
+    const expected = [...binding.requiredNodeIds].sort();
+    const actual = Object.keys(raw.nodes).sort();
+    if (expected.length !== actual.length || expected.some((id, index) => id !== actual[index])) {
+      return {
+        ok: false,
+        code: "decision_malformed",
+        reason: `decision node inventory does not match the bound plan`,
+      };
+    }
   }
 
   if (binding.planHash !== undefined) {
@@ -231,7 +308,16 @@ export function validateDecision(raw: unknown, binding: DecisionBinding): Decisi
   }
 
   const decision = raw as unknown as PolicyDecision;
-  return { ok: true, decision, decisionId: computeDecisionId(decision) };
+  const computedDecisionId = computeDecisionId(decision);
+  if (binding.requireDecisionId &&
+      (typeof raw.decisionId !== "string" || raw.decisionId !== computedDecisionId)) {
+    return {
+      ok: false,
+      code: "decision_identity_mismatch",
+      reason: "decisionId is absent or does not match the authoritative decision content",
+    };
+  }
+  return { ok: true, decision, decisionId: computedDecisionId };
 }
 
 /**
@@ -304,9 +390,10 @@ export function filterToolsByResolution(
   if (resolution.status === "unenforced") return allowlist;
   const policy = resolution.policy;
   return allowlist.filter(tool => {
-    if ((tool === "Write" || tool === "Edit") && !policy.allowFileWrite) return false;
+    if ((tool === "Write" || tool === "Edit" || tool === "NotebookEdit") &&
+        !policy.allowFileWrite) return false;
     if (tool === "Bash" && !grantsShell(policy)) return false;
-    if (tool === "WebSearch" && !policy.allowNetwork) return false;
+    if ((tool === "WebSearch" || tool === "WebFetch") && !policy.allowNetwork) return false;
     return true;
   });
 }

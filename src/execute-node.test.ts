@@ -11,6 +11,7 @@ import { executeNode, finalizeCost } from "./execute-node.js";
 import { AuditLog, type AuditEvent } from "./audit-log.js";
 import type { AgentExecutor, ExecutorResult } from "./subagent-bridge.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
+import { EXECUTION_MARKER } from "./output-paths.js";
 
 const EXEC = "exec_pr2test";
 let dir: string;
@@ -219,6 +220,7 @@ describe("executeNode — workspace isolation", () => {
 describe("executeNode — dependency context flow", () => {
   it("reads dependency outputs into the spawned prompt", async () => {
     mkdirSync(join(outputsDir, EXEC, "n1"), { recursive: true });
+    writeFileSync(join(outputsDir, EXEC, EXECUTION_MARKER), EXEC, { mode: 0o600 });
     writeFileSync(join(outputsDir, EXEC, "n1", "n1.txt"), "JWT is the recommended approach.", "utf8");
     const calls: Call[] = [];
     const n1 = node({ id: "n1", name: "Research", description: "research", type: "research" });
@@ -588,6 +590,7 @@ describe("executeNode — execution isolation (U019, U042, U043)", () => {
   it("dependency context never reads another execution's output", async () => {
     // Execution B has an output for n1; execution A does not.
     mkdirSync(join(outputsDir, EXEC_B, "n1"), { recursive: true });
+    writeFileSync(join(outputsDir, EXEC_B, EXECUTION_MARKER), EXEC_B, { mode: 0o600 });
     writeFileSync(join(outputsDir, EXEC_B, "n1", "n1.txt"), "B's SECRET RESEARCH", "utf8");
 
     const calls: Call[] = [];
@@ -605,6 +608,7 @@ describe("executeNode — execution isolation (U019, U042, U043)", () => {
 
   it("dependency context DOES read this execution's own output", async () => {
     mkdirSync(join(outputsDir, EXEC_A, "n1"), { recursive: true });
+    writeFileSync(join(outputsDir, EXEC_A, EXECUTION_MARKER), EXEC_A, { mode: 0o600 });
     writeFileSync(join(outputsDir, EXEC_A, "n1", "n1.txt"), "A's OWN RESEARCH", "utf8");
 
     const calls: Call[] = [];

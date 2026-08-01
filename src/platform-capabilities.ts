@@ -22,14 +22,15 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
+  realpathSync,
   renameSync,
-  rmSync,
-  statSync,
+  rmdirSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "fs";
-import { join } from "path";
+import { resolve, join } from "path";
 import { randomBytes } from "crypto";
 
 /** The §7 matrix rows, as machine-checkable names. */
@@ -55,9 +56,14 @@ export interface CapabilityRecord {
   nodeVersion: string;
   /** The root the probe ran against — capabilities are per-filesystem. */
   root: string;
+  /** Exact filesystem object to which this record is bound. */
+  rootIdentity: { dev: string; ino: string; type: "dir" } | null;
+  /** Protected operation class for which the record was established. */
+  operationContext: string;
   probedAt: string;
   capabilities: CapabilityProbe[];
 }
+
 
 /** Raised when a required §7 primitive or observable is unavailable (C14). */
 export class MissingCapabilityError extends Error {
@@ -78,9 +84,72 @@ export class MissingCapabilityError extends Error {
  * capabilities are properties of the FILESYSTEM, not of the platform: the same
  * Node build sees different answers on different mounts.
  */
-export function probeCapabilities(root: string): CapabilityRecord {
-  const scratch = join(root, `.aegis-capability-probe-${randomBytes(6).toString("hex")}`);
+export function probeCapabilities(root: string, operationContext = "capability-record"): CapabilityRecord {
+  const physicalRoot = realpathSync(resolve(root));
+  const initialRoot = lstatSync(physicalRoot, { bigint: true });
+  if (!initialRoot.isDirectory()) {
+    throw new Error(`Aegis: capability root ${physicalRoot} is not a directory`);
+  }
+  const rootIdentity = initialRoot.ino === 0n
+    ? null
+    : { dev: String(initialRoot.dev), ino: String(initialRoot.ino), type: "dir" as const };
+  const scratch = join(physicalRoot, `.aegis-capability-probe-${randomBytes(12).toString("hex")}`);
   const capabilities: CapabilityProbe[] = [];
+  type ProbeIdentity = { dev: bigint; ino: bigint; type: "file" | "dir" | "symlink" | "other" };
+  const tracked = new Map<string, ProbeIdentity>();
+  let scratchIdentity: ProbeIdentity | null = null;
+
+  const identity = (path: string): ProbeIdentity => {
+    const st = lstatSync(path, { bigint: true });
+    if (st.ino === 0n) throw new Error(`unusable inode 0 at ${path}`);
+    return {
+      dev: st.dev,
+      ino: st.ino,
+      type: st.isSymbolicLink() ? "symlink" : st.isDirectory() ? "dir" : st.isFile() ? "file" : "other",
+    };
+  };
+  const same = (left: ProbeIdentity, right: ProbeIdentity): boolean =>
+    left.ino !== 0n && right.ino !== 0n && left.dev === right.dev && left.ino === right.ino &&
+    left.type === right.type;
+  const checkpointRoot = (): void => {
+    const now = identity(physicalRoot);
+    if (!now.type || now.type !== "dir" || rootIdentity === null ||
+        String(now.dev) !== rootIdentity.dev || String(now.ino) !== rootIdentity.ino) {
+      throw new Error(`capability root ${physicalRoot} changed during probe mutation`);
+    }
+  };
+  const checkpointScratch = (): void => {
+    checkpointRoot();
+    if (scratchIdentity === null || !same(identity(scratch), scratchIdentity)) {
+      throw new Error(`capability scratch ${scratch} changed during probing`);
+    }
+  };
+  const track = (path: string): void => { tracked.set(path, identity(path)); };
+  const unlinkTracked = (path: string): void => {
+    checkpointScratch();
+    const expected = tracked.get(path);
+    if (!expected || !same(identity(path), expected)) {
+      throw new Error(`capability probe object ${path} changed before unlink`);
+    }
+    unlinkSync(path);
+    tracked.delete(path);
+  };
+  const renameTracked = (from: string, to: string): void => {
+    checkpointScratch();
+    const expected = tracked.get(from);
+    if (!expected || !same(identity(from), expected)) {
+      throw new Error(`capability probe object ${from} changed before rename`);
+    }
+    try {
+      lstatSync(to);
+      throw new Error(`capability rename destination ${to} unexpectedly exists`);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    renameSync(from, to);
+    tracked.delete(from);
+    track(to);
+  };
 
   const record = (name: CapabilityName, fn: () => string | null): void => {
     try {
@@ -96,9 +165,13 @@ export function probeCapabilities(root: string): CapabilityRecord {
   };
 
   try {
-    mkdirSync(scratch, { recursive: true, mode: 0o700 });
+    checkpointRoot();
+    mkdirSync(scratch, { recursive: false, mode: 0o700 });
+    scratchIdentity = identity(scratch);
     const file = join(scratch, "probe");
-    writeFileSync(file, "x", { encoding: "utf8", mode: 0o600 });
+    checkpointScratch();
+    writeFileSync(file, "x", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    track(file);
 
     record("lstat_dev_ino", () => {
       const st = lstatSync(file, { bigint: true });
@@ -111,12 +184,14 @@ export function probeCapabilities(root: string): CapabilityRecord {
     record("symlink_detection", () => {
       const link = join(scratch, "link");
       try {
+        checkpointScratch();
         symlinkSync(file, link);
+        track(link);
       } catch (err) {
         return `symlink creation unavailable: ${(err as Error).message}`;
       }
       const st = lstatSync(link);
-      unlinkSync(link);
+      unlinkTracked(link);
       return st.isSymbolicLink() ? null : "lstat does not report link status";
     });
 
@@ -140,8 +215,10 @@ export function probeCapabilities(root: string): CapabilityRecord {
 
     record("o_excl", () => {
       const p = join(scratch, "excl");
+      checkpointScratch();
       const fd = openSync(p, "wx", 0o600);
       closeSync(fd);
+      track(p);
       try {
         const again = openSync(p, "wx", 0o600);
         closeSync(again);
@@ -154,15 +231,19 @@ export function probeCapabilities(root: string): CapabilityRecord {
     record("atomic_same_dir_rename", () => {
       const from = join(scratch, "from");
       const to = join(scratch, "to");
-      writeFileSync(from, "y", { encoding: "utf8", mode: 0o600 });
-      renameSync(from, to);
-      return statSync(to).isFile() ? null : "same-directory rename did not publish";
+      checkpointScratch();
+      writeFileSync(from, "y", { encoding: "utf8", mode: 0o600, flag: "wx" });
+      track(from);
+      renameTracked(from, to);
+      return identity(to).type === "file" ? null : "same-directory rename did not publish";
     });
 
     record("cooperative_lockfile", () => {
       const p = join(scratch, "lock");
+      checkpointScratch();
       const fd = openSync(p, "wx", 0o600);
       closeSync(fd);
+      track(p);
       try {
         const again = openSync(p, "wx", 0o600);
         closeSync(again);
@@ -180,16 +261,65 @@ export function probeCapabilities(root: string): CapabilityRecord {
       return null;
     });
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    // The probe is itself a production mutation. Remove only exact objects we
+    // created, with an identity checkpoint before every unlink; never run an
+    // opaque recursive cleanup over a possibly substituted scratch path.
+    if (scratchIdentity !== null) {
+      for (const path of [...tracked.keys()].reverse()) unlinkTracked(path);
+      checkpointScratch();
+      if (readdirSync(scratch).length !== 0) {
+        throw new Error(`capability scratch ${scratch} contains an unowned object; retaining it`);
+      }
+      rmdirSync(scratch);
+      scratchIdentity = null;
+    }
+  }
+
+  const finalRoot = lstatSync(physicalRoot, { bigint: true });
+  if (!finalRoot.isDirectory() || finalRoot.ino === 0n || rootIdentity === null ||
+      String(finalRoot.dev) !== rootIdentity.dev || String(finalRoot.ino) !== rootIdentity.ino) {
+    throw new Error(`Aegis: capability root ${physicalRoot} changed during probing`);
   }
 
   return {
     platform: process.platform,
     nodeVersion: process.version,
-    root,
+    root: physicalRoot,
+    rootIdentity,
+    operationContext,
     probedAt: new Date().toISOString(),
     capabilities,
   };
+}
+
+/**
+ * Prove that a record still describes this platform, operation class and exact
+ * filesystem root. A record is evidence, not ambient authority: it cannot be
+ * replayed for a different mount or operation.
+ */
+export function assertCapabilityRecordBinding(
+  record: CapabilityRecord,
+  root: string,
+  operationContext: string
+): void {
+  const physicalRoot = realpathSync(resolve(root));
+  if (record.platform !== process.platform || record.root !== physicalRoot ||
+      record.operationContext !== operationContext || record.rootIdentity === null) {
+    throw new MissingCapabilityError(
+      "lstat_dev_ino",
+      operationContext,
+      "capability record is foreign, unbound, or lacks a stable root identity"
+    );
+  }
+  const now = lstatSync(physicalRoot, { bigint: true });
+  if (!now.isDirectory() || now.ino === 0n || String(now.dev) !== record.rootIdentity.dev ||
+      String(now.ino) !== record.rootIdentity.ino) {
+    throw new MissingCapabilityError(
+      "lstat_dev_ino",
+      operationContext,
+      "capability root identity changed or is unusable"
+    );
+  }
 }
 
 /** Look one capability up in a record. */
@@ -230,6 +360,8 @@ export function formatCapabilityRecord(record: CapabilityRecord): string {
     `- platform: \`${record.platform}\``,
     `- node: \`${record.nodeVersion}\``,
     `- root: \`${record.root}\``,
+    `- root identity: \`dev=${record.rootIdentity?.dev ?? "unavailable"} ino=${record.rootIdentity?.ino ?? "unavailable"}\``,
+    `- operation context: \`${record.operationContext}\``,
     `- probed: ${record.probedAt}`,
     ``,
     `| Primitive / observable | Status | Detail |`,

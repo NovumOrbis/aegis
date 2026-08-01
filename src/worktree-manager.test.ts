@@ -5,7 +5,9 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync } from "fs";
+import {
+  mkdtempSync, rmSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync,
+} from "fs";
 import { tmpdir } from "os";
 import { join, resolve } from "path";
 import {
@@ -158,6 +160,20 @@ describe("createWorktree", () => {
     expect(() => createWorktree("exec_dup", "n1", { workspacesRoot, runner: fakeGitRunner({ inGit: false }) }))
       .toThrow(/already exists/);
   });
+
+  it("refuses a symlinked workspace parent before creating anything through it", () => {
+    const outside = join(dir, "outside");
+    const redirect = join(dir, "redirect");
+    mkdirSync(outside);
+    symlinkSync(outside, redirect);
+
+    expect(() => createWorktree("exec_parentlink", "n1", {
+      workspacesRoot: join(redirect, "workspaces"),
+      targetDir: dir,
+      runner: fakeGitRunner({ inGit: false }),
+    })).toThrow(/symlink|platform alias/);
+    expect(existsSync(join(outside, "workspaces"))).toBe(false);
+  });
 });
 
 // ─── createWorktree — targetPath (--target) ────────────────────────────────────
@@ -206,19 +222,36 @@ describe("cleanupWorktree", () => {
 
   it("runs `git worktree remove --force` and deletes the branch for a git worktree", () => {
     const calls: RunCall[] = [];
-    const ctx: WorktreeContext = {
-      executionId: "exec_gitrm", nodeId: "n1", status: "ready" as const,
-      workspaceAuthorityRoot: join(workspacesRoot, "exec_gitrm", "n1"),
-      checkoutRoot: join(workspacesRoot, "exec_gitrm", "n1", "checkout"),
-      isGitWorktree: true, baseBranch: "main",
-    };
-    cleanupWorktree(ctx, { targetDir: dir, runner: fakeGitRunner({ inGit: true, calls }) });
+    const runner = fakeGitRunner({ inGit: true, head: "main", calls });
+    const ctx = createWorktree("exec_gitrm", "n1", {
+      workspacesRoot, targetDir: dir, runner,
+    });
+    cleanupWorktree(ctx, { targetDir: dir, runner });
     const remove = calls.find((c) => c.args.includes("worktree") && c.args.includes("remove"));
     expect(remove).toBeDefined();
     expect(remove!.args).toContain("--force");
     const branchDel = calls.find((c) => c.args.includes("branch") && c.args.includes("-D"));
     expect(branchDel).toBeDefined();
     expect(branchDel!.args).toContain("aegis/exec_gitrm-n1");
+  });
+
+  it("invokes no destructive Git command when the recorded root was replaced", () => {
+    const calls: RunCall[] = [];
+    const runner = fakeGitRunner({ inGit: true, head: "main", calls });
+    const ctx = createWorktree("exec_gitforeign", "n1", {
+      workspacesRoot, targetDir: dir, runner,
+    });
+    const callsBeforeCleanup = calls.length;
+    rmSync(ctx.workspaceAuthorityRoot, { recursive: true, force: true });
+    mkdirSync(ctx.checkoutRoot, { recursive: true });
+    writeFileSync(join(ctx.checkoutRoot, "foreign-victim.txt"), "KEEP", "utf8");
+
+    const result = cleanupWorktree(ctx, { targetDir: dir, runner });
+    expect(result.status).toBe("retained");
+    expect(readFileSync(join(ctx.checkoutRoot, "foreign-victim.txt"), "utf8")).toBe("KEEP");
+    expect(calls.slice(callsBeforeCleanup).filter(call =>
+      call.args.includes("worktree") || call.args.includes("branch")
+    )).toEqual([]);
   });
 
   it("is a no-op when the workspace is already gone", () => {

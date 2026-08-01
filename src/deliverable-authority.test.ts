@@ -8,16 +8,18 @@
  * fail; serve/API paths expose only evidence-bound deliverables.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, unlinkSync } from "fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, symlinkSync, unlinkSync } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 import { createHash } from "crypto";
-import type { AuditEvent } from "./audit-log.js";
+import { AuditLog, type AuditEvent } from "./audit-log.js";
 import {
   resolveDeliverable,
   artifactEvidenceFor,
+  loadVerifiedAuditSnapshot,
   verifyArtifact,
 } from "./deliverable-authority.js";
+import { EXECUTION_MARKER } from "./output-paths.js";
 
 const EXEC = "exec_deliver00001";
 const OTHER = "exec_other0000001";
@@ -30,18 +32,23 @@ describe("deliverable authority (Security work E / B2-006)", () => {
   let dir: string;
   let outputRoot: string;
   let outside: string;
+  let snapshotCounter: number;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "aegis-deliver-"));
-    outputRoot = join(dir, "outputs");
+    outputRoot = join(dir, "outputs", EXEC);
     outside = join(dir, "outside");
     mkdirSync(outputRoot, { recursive: true, mode: 0o700 });
+    writeFileSync(join(outputRoot, EXECUTION_MARKER), EXEC, { mode: 0o600 });
     mkdirSync(outside, { recursive: true, mode: 0o700 });
+    snapshotCounter = 0;
   });
 
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
   });
+
+  const artifactPath = (nodeId: string): string => join(outputRoot, nodeId, `${nodeId}.txt`);
 
   /** Write a real artifact and return the event that attests to it. */
   function artifact(
@@ -51,7 +58,8 @@ describe("deliverable authority (Security work E / B2-006)", () => {
     executionId = EXEC,
     seq = 1
   ): AuditEvent {
-    const path = join(outputRoot, `${nodeId}.txt`);
+    const path = join(outputRoot, nodeId, `${nodeId}.txt`);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     writeFileSync(path, content, "utf8");
     return {
       ts: `2026-08-01T10:0${seq}:00.000Z`,
@@ -68,9 +76,15 @@ describe("deliverable authority (Security work E / B2-006)", () => {
   }
 
   function resolve_(events: AuditEvent[], nodeTypes: Record<string, string> = {}) {
+    const log = new AuditLog(join(dir, `snapshot-${snapshotCounter++}.jsonl`), "deliverable-test-secret");
+    for (const source of events) {
+      const { ts: _ts, event, execution_id, seq: _seq, hmac: _hmac, ...fields } = source;
+      log.append(event, execution_id, fields);
+    }
+    const verified = loadVerifiedAuditSnapshot(log, EXEC);
+    if (verified.status !== "verified") throw new Error(verified.reason);
     return resolveDeliverable({
-      executionId: EXEC,
-      events,
+      snapshot: verified.snapshot,
       outputRoot,
       preferredNodeTypes: ["deliver"],
       nodeTypeOf: (id) => nodeTypes[id] ?? "",
@@ -161,6 +175,12 @@ describe("deliverable authority (Security work E / B2-006)", () => {
       expect(resolve_([e]).status).toBe("unauthenticated");
     });
 
+    it("rejects a NODE_COMPLETED with no exact output byte count", () => {
+      const e = artifact("n1", "x");
+      delete (e as Record<string, unknown>)["output_bytes"];
+      expect(resolve_([e]).status).toBe("unauthenticated");
+    });
+
     it("rejects a malformed digest", () => {
       for (const bad of ["", "nothex", "abc", "A".repeat(64), 12345, null]) {
         const e = artifact("n1", "x", { output_sha256: bad });
@@ -190,7 +210,7 @@ describe("deliverable authority (Security work E / B2-006)", () => {
     it("does not serve a foreign execution's artifact even at the same path", () => {
       const mine = artifact("n1", "MINE", {}, EXEC, 1);
       // Another execution overwrites the same conventional path.
-      writeFileSync(join(outputRoot, "n1.txt"), "THEIRS", "utf8");
+      writeFileSync(artifactPath("n1"), "THEIRS", "utf8");
       const r = resolve_([mine]);
       // The digest no longer matches what my execution recorded.
       expect(r.status).toBe("unauthenticated");
@@ -200,7 +220,7 @@ describe("deliverable authority (Security work E / B2-006)", () => {
 
     it("rejects a stale artifact whose content changed after the event", () => {
       const e = artifact("n1", "ORIGINAL");
-      writeFileSync(join(outputRoot, "n1.txt"), "MODIFIED AFTERWARDS", "utf8");
+      writeFileSync(artifactPath("n1"), "MODIFIED AFTERWARDS", "utf8");
       const r = resolve_([e]);
       expect(r.status).toBe("unauthenticated");
       if (r.status !== "unauthenticated") return;
@@ -209,16 +229,47 @@ describe("deliverable authority (Security work E / B2-006)", () => {
 
     it("rejects a truncated artifact", () => {
       const e = artifact("n1", "the full original content");
-      writeFileSync(join(outputRoot, "n1.txt"), "the full", "utf8");
+      writeFileSync(artifactPath("n1"), "the full", "utf8");
       expect(resolve_([e]).status).toBe("unauthenticated");
+    });
+
+    it("rejects a byte-count mismatch even when a forged digest matches", () => {
+      const e = artifact("n1", "exact bytes", { output_bytes: 999 });
+      const r = resolve_([e]);
+      expect(r.status).toBe("unauthenticated");
+      if (r.status === "unauthenticated") expect(r.code).toBe("bytes_mismatch");
     });
 
     it("rejects an artifact deleted after the event", () => {
       const e = artifact("n1", "gone");
-      unlinkSync(join(outputRoot, "n1.txt"));
+      unlinkSync(artifactPath("n1"));
       const r = resolve_([e]);
       if (r.status !== "unauthenticated") throw new Error("expected refusal");
       expect(r.code).toBe("artifact_absent");
+    });
+  });
+
+  describe("complete-chain authority", () => {
+    it("raw or forged event arrays cannot mint an authoritative snapshot", () => {
+      const event = artifact("n1", "FORGED");
+      const r = resolveDeliverable({
+        snapshot: { executionId: EXEC, events: [event] } as never,
+        outputRoot,
+      });
+      expect(r.status).toBe("unauthenticated");
+      if (r.status === "unauthenticated") expect(r.code).toBe("audit_chain_invalid");
+    });
+
+    it("a chain-invalid NODE_COMPLETED cannot reach the resolver", () => {
+      const event = artifact("n1", "ATTACKER-CHOSEN");
+      const logPath = join(dir, "broken-chain.jsonl");
+      const log = new AuditLog(logPath, "deliverable-test-secret");
+      const { ts: _ts, event: kind, execution_id, seq: _seq, hmac: _hmac, ...fields } = event;
+      log.append(kind, execution_id, fields);
+      writeFileSync(logPath, readFileSync(logPath, "utf8").replace('"node_id":"n1"', '"node_id":"n9"'));
+      const verified = loadVerifiedAuditSnapshot(log, EXEC);
+      expect(verified.status).toBe("invalid");
+      if (verified.status === "invalid") expect(verified.code).toBe("audit_chain_invalid");
     });
   });
 
@@ -248,8 +299,8 @@ describe("deliverable authority (Security work E / B2-006)", () => {
       const e = artifact("n1", "REAL");
       const target = join(outside, "secret.txt");
       writeFileSync(target, "SECRET", "utf8");
-      unlinkSync(join(outputRoot, "n1.txt"));
-      symlinkSync(target, join(outputRoot, "n1.txt"));
+      unlinkSync(artifactPath("n1"));
+      symlinkSync(target, artifactPath("n1"));
 
       const r = resolve_([e]);
       expect(r.status).toBe("unauthenticated");
@@ -259,15 +310,16 @@ describe("deliverable authority (Security work E / B2-006)", () => {
 
     it("rejects a directory standing in for an artifact", () => {
       const e = artifact("n1", "x");
-      unlinkSync(join(outputRoot, "n1.txt"));
-      mkdirSync(join(outputRoot, "n1.txt"));
+      unlinkSync(artifactPath("n1"));
+      mkdirSync(artifactPath("n1"));
       expect(resolve_([e]).status).toBe("unauthenticated");
     });
 
     it("verifyArtifact refuses before reading an uncontained path", () => {
       const v = verifyArtifact(
-        { nodeId: "n1", path: join(outside, "secret.txt"), sha256: sha256("SECRET"), seq: 1, ts: "" },
-        outputRoot
+        { nodeId: "n1", path: join(outside, "secret.txt"), sha256: sha256("SECRET"), bytes: 6, seq: 1, ts: "" },
+        outputRoot,
+        EXEC
       );
       expect(v.ok).toBe(false);
       if (v.ok) return;
@@ -281,8 +333,8 @@ describe("deliverable authority (Security work E / B2-006)", () => {
     it("records every rejected candidate and why", () => {
       const good = artifact("n2", "GOOD", {}, EXEC, 2);
       const bad = artifact("n1", "ORIGINAL", {}, EXEC, 1);
-      writeFileSync(join(outputRoot, "n1.txt"), "TAMPERED", "utf8");
-      unlinkSync(join(outputRoot, "n2.txt")); // make the good one absent too
+      writeFileSync(artifactPath("n1"), "TAMPERED", "utf8");
+      unlinkSync(artifactPath("n2")); // make the good one absent too
 
       const r = resolve_([bad, good]);
       if (r.status !== "unauthenticated") throw new Error("expected refusal");

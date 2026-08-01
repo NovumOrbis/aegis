@@ -32,7 +32,7 @@ import {
   decisionPath,
   computePlanHash,
 } from "./decision-store.js";
-import { UnsafeDestinationError } from "./atomic-file.js";
+import { PersistedStateContradictionError } from "./persisted-append.js";
 
 const EXEC = "exec_policyguard01";
 
@@ -68,7 +68,9 @@ function decision(over: Partial<PolicyDecision> = {}): PolicyDecision {
 }
 
 /** The full allowlist a node would get with no filtering at all. */
-const FULL_ALLOWLIST = ["Read", "Grep", "Write", "Edit", "Bash", "WebSearch"];
+const FULL_ALLOWLIST = [
+  "Read", "Grep", "Write", "Edit", "NotebookEdit", "Bash", "WebSearch", "WebFetch",
+];
 
 describe("PolicyDecision fail-closed resolution (Security work B)", () => {
   // ── fully covered node ───────────────────────────────────────────────────
@@ -243,7 +245,7 @@ describe("PolicyDecision identity binding and staleness (Security work B)", () =
   });
 
   it("accepts a matching plan binding", () => {
-    const d = { ...decision(), planHash: "plan-A" };
+    const d = { ...decision(), planHash: "plan-A", decidedAt: new Date(now - 60_000).toISOString() };
     expect(validateDecision(d, { executionId: EXEC, planHash: "plan-A", now }).ok).toBe(true);
   });
 
@@ -295,6 +297,35 @@ describe("PolicyDecision identity binding and staleness (Security work B)", () =
     });
   }
 
+  it("rejects every omitted execution-level authority field", () => {
+    for (const field of [
+      "riskLevel", "autoExecute", "requireExecutionApproval", "maxConcurrency",
+      "executor", "rationale",
+    ]) {
+      const raw = decision() as unknown as Record<string, unknown>;
+      delete raw[field];
+      expect(validateDecision(raw, { executionId: EXEC, now }), field).toMatchObject({
+        ok: false,
+        code: "decision_malformed",
+      });
+    }
+  });
+
+  it("rejects every omitted node-level authority field", () => {
+    for (const field of [
+      "nodeId", "nodeType", "effectiveRisk", "allowFileWrite", "allowShell",
+      "allowNetwork", "allowGitOps", "requireHumanApproval", "modelTier", "provenance",
+    ]) {
+      const n = { ...nodePolicy("n1") } as unknown as Record<string, unknown>;
+      delete n[field];
+      const raw = decision({ nodes: { n1: n as unknown as NodePolicy } });
+      expect(validateDecision(raw, { executionId: EXEC, now }), field).toMatchObject({
+        ok: false,
+        code: "decision_malformed",
+      });
+    }
+  });
+
   it("computes a stable decision id that changes when a grant changes", () => {
     const a = computeDecisionId(decision());
     const b = computeDecisionId(decision());
@@ -307,6 +338,14 @@ describe("PolicyDecision identity binding and staleness (Security work B)", () =
       nodes: { n1: nodePolicy("n1"), n2: nodePolicy("n2", { allowShell: false }) },
     });
     expect(computeDecisionId(widened)).not.toBe(computeDecisionId(narrowed));
+  });
+
+  it("binds every execution-effective model and harness field into decision identity", () => {
+    const base = decision({ nodes: { n1: nodePolicy("n1", { model: "sonnet", harness: "claude" }) } });
+    const changedModel = decision({ nodes: { n1: nodePolicy("n1", { model: "haiku", harness: "claude" }) } });
+    const changedHarness = decision({ nodes: { n1: nodePolicy("n1", { model: "sonnet", harness: "codex" }) } });
+    expect(computeDecisionId(changedModel)).not.toBe(computeDecisionId(base));
+    expect(computeDecisionId(changedHarness)).not.toBe(computeDecisionId(base));
   });
 });
 
@@ -346,7 +385,7 @@ describe("decision store — bound loading (Security work B)", () => {
 
   it("round-trips a saved decision under the correct binding", () => {
     const p = decisionPath(dir, EXEC);
-    saveDecision(p, decision());
+    saveDecision(p, decision(), { planHash: "plan-test" });
     const r = loadBoundDecision(p, { executionId: EXEC });
     expect(r.ok).toBe(true);
     if (!r.ok) return;
@@ -356,7 +395,7 @@ describe("decision store — bound loading (Security work B)", () => {
 
   it("rejects a saved decision loaded under a different execution", () => {
     const p = decisionPath(dir, EXEC);
-    saveDecision(p, decision());
+    saveDecision(p, decision(), { planHash: "plan-test" });
     expect(loadBoundDecision(p, { executionId: "exec_other00000001" })).toMatchObject({
       ok: false,
       code: "execution_mismatch",
@@ -389,11 +428,11 @@ describe("decision store — bound loading (Security work B)", () => {
   describe("concurrent replacement attempt", () => {
     it("a decision swapped for a foreign one is rejected on the next load", () => {
       const p = decisionPath(dir, EXEC);
-      saveDecision(p, decision());
+      saveDecision(p, decision(), { planHash: "plan-test" });
       expect(loadBoundDecision(p, { executionId: EXEC }).ok).toBe(true);
 
       // Attacker replaces the file with a permissive decision for another execution.
-      saveDecision(p, decision({ executionId: "exec_attacker00001" }));
+      saveDecision(p, decision({ executionId: "exec_attacker00001" }), { planHash: "plan-test" });
       expect(loadBoundDecision(p, { executionId: EXEC })).toMatchObject({
         ok: false,
         code: "execution_mismatch",
@@ -412,17 +451,17 @@ describe("decision store — bound loading (Security work B)", () => {
 
     it("writes are atomic — a reader never sees a partial decision", () => {
       const p = decisionPath(dir, EXEC);
-      saveDecision(p, decision());
+      saveDecision(p, decision(), { planHash: "plan-test" });
       const first = readFileSync(p, "utf8");
       expect(() => JSON.parse(first)).not.toThrow();
 
-      saveDecision(p, decision({ rationale: "second write with a much longer rationale ".repeat(50) }));
+      saveDecision(p, decision({ rationale: "second write with a much longer rationale ".repeat(50) }), { planHash: "plan-test" });
       expect(() => JSON.parse(readFileSync(p, "utf8"))).not.toThrow();
     });
 
     it("leaves no temp files behind", () => {
       const p = decisionPath(dir, EXEC);
-      saveDecision(p, decision());
+      saveDecision(p, decision(), { planHash: "plan-test" });
       expect(readdirSync(dir).filter(f => f.includes(".tmp"))).toEqual([]);
     });
   });
@@ -430,6 +469,20 @@ describe("decision store — bound loading (Security work B)", () => {
   // ── symlink destination ──────────────────────────────────────────────────
 
   describe("symlinked destination", () => {
+    it("refuses to load an authority decision through a symlink", () => {
+      const outside = join(dir, "outside-read.json");
+      saveDecision(outside, decision(), { planHash: "plan-test" });
+      const p = join(dir, `${EXEC}.json`);
+      symlinkSync(outside, p);
+
+      // Third cycle RC-2: a symlinked authority leaf is its own contradiction
+      // code, distinguishable from both absence and an unreadable body.
+      expect(loadBoundDecision(p, { executionId: EXEC })).toMatchObject({
+        ok: false,
+        code: "decision_contradiction",
+      });
+    });
+
     it("refuses to write a decision through a symlink", () => {
       const outside = join(dir, "outside.json");
       writeFileSync(outside, "{}");
@@ -438,7 +491,9 @@ describe("decision store — bound loading (Security work B)", () => {
       const p = join(linked, `${EXEC}.json`);
       symlinkSync(outside, p);
 
-      expect(() => saveDecision(p, decision())).toThrow(UnsafeDestinationError);
+      expect(() => saveDecision(p, decision(), { planHash: "plan-test" })).toThrow(
+        PersistedStateContradictionError
+      );
       // The link target was not written through.
       expect(readFileSync(outside, "utf8")).toBe("{}");
     });

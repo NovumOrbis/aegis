@@ -12,21 +12,18 @@
  */
 
 import {
-  appendFileSync,
   chmodSync,
   closeSync,
+  constants,
   existsSync,
   fstatSync,
-  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
   readSync,
-  renameSync,
   statSync,
   unlinkSync,
   utimesSync,
-  writeFileSync,
   writeSync,
 } from "fs";
 import { createHmac, randomBytes, randomUUID } from "crypto";
@@ -39,13 +36,32 @@ import {
 } from "./audit-canon.js";
 import {
   performRepair,
+  inspectAndVerifyProvenance,
+  inspectRepairQuarantine,
   verifyProvenance,
   type RepairOptions,
   type RepairProvenanceRecord,
   type RepairResult,
 } from "./audit-repair.js";
 import { assertValidExecutionId } from "./execution-id.js";
+import {
+  assertAuditLeaf,
+  assertDescriptorIdentity,
+  AuditAuthorityError,
+  captureAuditDomain,
+  identityFromFd,
+  openNoFollow,
+  physicalAuditLeaf,
+  revalidateAuditDomain,
+  secureAuditAppend,
+  secureAuditSnapshot,
+  type AuditDomainSnapshot,
+} from "./audit-authority.js";
 import { dirname, join } from "path";
+import { requireFilesystemCapabilities } from "./platform-capability-enforcement.js";
+import { ensureProtectedParent, exclusiveCreateFile } from "./atomic-file.js";
+import { securePersistedSnapshot } from "./persisted-append.js";
+import { observeIdentity, sameObject, type IdentitySnapshot } from "./output-paths.js";
 
 // ─── Types ────────────────────────────────────────────────
 
@@ -107,6 +123,14 @@ export interface AuditEvent {
   hmac: string;             // HMAC-SHA256 over the full entry (canonical key-sorted) + prev_hmac
   seq: number;              // monotonic sequence number
   [key: string]: unknown;   // event-specific fields
+}
+
+export interface AuditLogHooks {
+  /** Test-only interposition point; every callback is followed by authority revalidation. */
+  beforeLockMutation?: (
+    phase: "create" | "break-stale" | "heartbeat" | "release",
+    path: string
+  ) => void;
 }
 
 export interface PlanCreatedFields {
@@ -405,9 +429,11 @@ export class AuditLog {
   private readonly secret: string;
   private seq = 0;
   private prevHash = "genesis";
+  private readonly hooks: AuditLogHooks;
 
-  constructor(logPath = ".aegis/audit-log.jsonl", secret?: string) {
+  constructor(logPath = ".aegis/audit-log.jsonl", secret?: string, hooks: AuditLogHooks = {}) {
     this.path = logPath;
+    this.hooks = hooks;
     this.ensureDir();
     this.secret = this.resolveSecret(secret);
     this.loadState();
@@ -442,9 +468,28 @@ export class AuditLog {
     // payload is rejected before any lock, sequence increment, or file
     // mutation happens (pre-I/O enforcement).
     const persistedFields = normalizeAuditFields(fields);
-    this.acquireAppendLock();
+    // The immutable audit-domain snapshot is established BEFORE the capability
+    // preflight. The preflight probe writes real objects inside the root it is
+    // handed, so probing a lexical `dirname(this.path)` would mutate whatever a
+    // substituted audit directory points at before any authority existed to
+    // refuse it. Capturing first means the probe only ever runs against the
+    // physical root this transaction is already bound to.
+    const domain = captureAuditDomain(this.path);
+    // Preflight precedes the append lock: acquiring that O_EXCL lock is itself
+    // a protected filesystem mutation and may not happen under silent
+    // capability degradation.
+    requireFilesystemCapabilities(domain.physicalRoot, "audit-append", [
+      "lstat_dev_ino",
+      "o_nofollow",
+      "o_excl",
+      "symlink_detection",
+      "cooperative_lockfile",
+      "ownership_permission",
+    ]);
+    revalidateAuditDomain(domain);
+    this.acquireAppendLock(domain);
     try {
-      this.reseedFromTail();
+      this.reseedFromTail(domain);
       this.seq += 1;
       const entry: AuditEvent = {
         ...persistedFields,
@@ -460,8 +505,7 @@ export class AuditLog {
       entry.hmac = this.computeHmac(entry, this.prevHash, CANON_VERSION_CURRENT);
       this.prevHash = entry.hmac;
 
-      // mode 0600 applies only when appendFileSync creates the file (SEC-2).
-      appendFileSync(this.path, JSON.stringify(entry) + "\n", { encoding: "utf8", mode: 0o600 });
+      secureAuditAppend(this.path, JSON.stringify(entry) + "\n", domain);
       // If the chain was broken at load, this entry deliberately anchored a
       // fresh chain at "genesis" (see loadState); subsequent appends follow
       // the tail normally so the fresh chain stays self-consistent.
@@ -486,8 +530,9 @@ export class AuditLog {
    * instead of only seeing the stderr log (fix L3).
    */
   readWithWarnings(executionId?: string): { events: AuditEvent[]; warnings: string[] } {
-    if (!existsSync(this.path)) return { events: [], warnings: [] };
-    const lines = readFileSync(this.path, "utf8")
+    const snapshot = secureAuditSnapshot(this.path);
+    if (snapshot.length === 0) return { events: [], warnings: [] };
+    const lines = snapshot.toString("utf8")
       .split("\n")
       .filter(Boolean);
     const events: AuditEvent[] = [];
@@ -521,10 +566,25 @@ export class AuditLog {
    * on-load check and the explicit CLI check use the exact same logic.
    */
   verify(): { valid: boolean; brokenAt?: number; reason?: string } {
-    if (!existsSync(this.path)) return { valid: true };
-    const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
-    if (lines.length === 0) return { valid: true };
-    return this.verifyInternal(lines);
+    const snapshot = this.verifiedRead();
+    if (!snapshot.valid) return snapshot;
+    return { valid: true };
+  }
+
+  /**
+   * Verify and parse the exact same no-follow byte snapshot. This closes the
+   * verify-then-re-read race for consumers such as deliverable authority.
+   */
+  verifiedRead():
+    | { valid: true; events: AuditEvent[] }
+    | { valid: false; brokenAt?: number; reason: string } {
+    const lines = secureAuditSnapshot(this.path).toString("utf8").split("\n").filter(Boolean);
+    if (lines.length === 0) return { valid: true, events: [] };
+    const verdict = this.verifyInternal(lines);
+    if (!verdict.valid) {
+      return { valid: false, ...(verdict.brokenAt ? { brokenAt: verdict.brokenAt } : {}), reason: verdict.reason ?? "audit chain invalid" };
+    }
+    return { valid: true, events: lines.map((line) => JSON.parse(line) as AuditEvent) };
   }
 
   /**
@@ -588,17 +648,22 @@ export class AuditLog {
   repair(options: RepairOptions): RepairResult | null {
     // Same lock as append(): a repair racing a concurrent append would
     // otherwise lose that append (read-lines → rewrite is not atomic).
-    this.acquireAppendLock();
+    const domain = captureAuditDomain(this.path);
+    this.acquireAppendLock(domain);
     try {
       this.touchAppendLock(); // fresh mtime for the transaction
       // Heartbeat the lock while walking a large log: a repair that outlives
       // LOCK_STALE_MS would otherwise have its lock stale-broken by a
       // concurrent appender, which would then lose its own append when the
       // repair published.
+      // The domain captured above (and already proven by the lock acquisition)
+      // is retained across the call. performRepair must not recapture: a
+      // substitution landing at its entry check would otherwise become the
+      // authority the transaction mutates.
       const result = performRepair(this.path, this.secret, {
         ...options,
         onProgress: options.onProgress ?? (() => this.touchAppendLock()),
-      });
+      }, domain);
       if (result === null) return null;
 
       // Re-seed state from the repaired log so the next append chains correctly.
@@ -631,26 +696,36 @@ export class AuditLog {
     resignedUnverified: number;
     provenanceSignaturesValid: boolean;
     quarantinedOriginals: string[];
+    provenanceContradiction?: string;
   } {
     const base = this.verify();
-    const prov = this.repairProvenance();
+    const inspection = inspectAndVerifyProvenance(this.path, this.secret);
+    const quarantine = inspectRepairQuarantine(this.path);
+    const prov = inspection.checked;
+    const contradiction = !inspection.present && quarantine.present
+      ? "retained audit quarantine proves a repair occurred but its provenance sidecar is absent"
+      : inspection.present &&
+          (inspection.nonEmptyLines === 0 || inspection.malformedLines > 0 || prov.length === 0)
+        ? "repair provenance sidecar exists but contains no complete trustworthy record"
+        : undefined;
     return {
       ...base,
-      repaired: prov.length > 0,
+      repaired: inspection.present || quarantine.present,
       resignedUnverified: prov.reduce((n, p) => n + (p.record.resigned_unverified || 0), 0),
-      provenanceSignaturesValid: prov.every(p => p.signatureValid),
-      quarantinedOriginals: prov.map(p => p.record.quarantine_path),
+      provenanceSignaturesValid: !contradiction && prov.every(p => p.signatureValid),
+      quarantinedOriginals: prov.length > 0
+        ? prov.map(p => p.record.quarantine_path)
+        : quarantine.originals,
+      ...(contradiction ? { provenanceContradiction: contradiction } : {}),
     };
   }
 
   // ── Private helpers ─────────────────────────────────────
 
   private ensureDir() {
-    const dir = dirname(this.path);
-    if (!existsSync(dir)) {
-      // 0700: the runtime dir holds the audit log and HMAC keyfile (SEC-2).
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-    }
+    // Component-wise protected creation rejects a linked ancestor before any
+    // audit directory is created through it.
+    ensureProtectedParent(this.path, "audit-domain-parent-create");
   }
 
   /**
@@ -667,8 +742,13 @@ export class AuditLog {
     return this.path + ".lock";
   }
 
-  /** Token identifying THIS holder's lock (pid:random). Null when not held. */
-  private lockToken: string | null = null;
+  /** Immutable authority and identity for the currently held append lock. */
+  private lockContext: {
+    domain: AuditDomainSnapshot;
+    path: string;
+    identity: IdentitySnapshot;
+    token: string;
+  } | null = null;
 
   /**
    * Advisory cross-process lock. Hardened after the adversarial audit found
@@ -680,17 +760,16 @@ export class AuditLog {
    * corrupted the chain on every trial.
    *
    * Scheme now:
-   *   - CREATE atomically WITH content: the holder token (pid:random) is
-   *     written to a private temp file which is linkSync()ed into place —
-   *     the lock is never observable empty. (Filesystems without hardlink
-   *     support fall back to wx-create; see tryCreateLock.)
+   *   - capture the complete audit-domain anchor chain once, before lock
+   *     creation, and carry that immutable generation through the append;
+   *   - create with O_EXCL|O_NOFOLLOW, bind the descriptor and leaf identity,
+   *     then write the holder token (pid:random) through that descriptor;
    *   - Empty or unreadable lock content is NOT evidence of a dead holder;
    *     such locks are only broken by age (> LOCK_STALE_MS).
    *   - A lock is broken only when the recorded pid is provably dead, or the
-   *     lock has exceeded the staleness age. Breaking uses renameSync (atomic,
-   *     single winner among concurrent breakers), then verifies it judged the
-   *     right lock — if a fresh holder replaced the stale lock in the
-   *     read→rename window, the rename is rolled back.
+   *     lock has exceeded the staleness age. The exact lock identity, content,
+   *     mtime, and captured parent generation are revalidated immediately
+   *     before unlink.
    *   - Release only unlinks the lock if it still carries OUR token, so a
    *     holder whose lock was stolen (staleness) cannot unlink the thief's.
    *   - The deadline is checked on EVERY iteration — an unremovable lock
@@ -707,133 +786,190 @@ export class AuditLog {
    * acquire blocks this process's event loop (worst case the full timeout);
    * with exclusion actually held, real contention windows are sub-ms.
    */
-  private acquireAppendLock(): void {
-    const lock = this.lockPath();
+  private acquireAppendLock(domain: AuditDomainSnapshot): void {
+    revalidateAuditDomain(domain);
+    const lock = physicalAuditLeaf(domain, this.lockPath());
     const token = `${process.pid}:${randomBytes(8).toString("hex")}`;
-    const tmp = `${lock}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     const timeoutMs = lockAcquireTimeoutMs();
     const deadline = Date.now() + timeoutMs;
-    try {
-      for (;;) {
-        if (this.tryCreateLock(lock, tmp, token)) {
-          this.lockToken = token;
-          return;
-        }
-        if (Date.now() > deadline) {
-          throw new Error(
-            `audit-log: could not acquire append lock ${lock} within ` +
-            `${timeoutMs}ms — another writer is holding it. ` +
-            `If no aegis process is running, delete the lock file.`
-          );
-        }
-        this.maybeBreakStaleLock(lock);
-        sleepSync(LOCK_RETRY_MS);
+    for (;;) {
+      const identity = this.tryCreateLock(domain, lock, token);
+      if (identity !== null) {
+        this.lockContext = { domain, path: lock, identity, token };
+        return;
       }
-    } finally {
-      try { unlinkSync(tmp); } catch { /* not created or already cleaned */ }
+      if (Date.now() > deadline) {
+        throw new Error(
+          `audit-log: could not acquire append lock ${lock} within ` +
+          `${timeoutMs}ms — another writer is holding it. ` +
+          `If no aegis process is running, delete the lock file.`
+        );
+      }
+      this.maybeBreakStaleLock(domain, lock);
+      sleepSync(LOCK_RETRY_MS);
     }
   }
 
   /**
-   * Attempt to create the lock atomically WITH its content (temp file +
-   * hardlink). Returns true on success, false when the lock already exists.
-   * On filesystems without hardlink support, falls back to the wx-create +
-   * write scheme — that path re-opens the (tiny) empty-lock window, but
-   * empty locks are no longer instantly breakable, so the fallback degrades
-   * to slower stale-recovery, not to lost exclusion.
+   * Attempt to create the lock with exclusive, no-follow descriptor semantics.
+   * Returns its bound identity on success or null when a regular lock exists.
    */
-  private tryCreateLock(lock: string, tmp: string, token: string): boolean {
-    writeFileSync(tmp, token, { encoding: "utf8", mode: 0o600 });
+  private tryCreateLock(
+    domain: AuditDomainSnapshot,
+    lock: string,
+    token: string
+  ): IdentitySnapshot | null {
+    revalidateAuditDomain(domain);
+    const observed = observeIdentity(lock);
+    if (observed !== null) {
+      if (observed.type !== "file") {
+        throw new Error(`audit-log: append lock is not a regular file: ${lock}`);
+      }
+      return null;
+    }
+    this.hooks.beforeLockMutation?.("create", lock);
+    revalidateAuditDomain(domain);
+    const beforeCreate = observeIdentity(lock);
+    if (beforeCreate !== null) {
+      if (beforeCreate.type === "file") return null; // a peer won the create race
+      throw new Error(`audit-log: append lock is not a regular file: ${lock}`);
+    }
+    let fd: number;
     try {
-      linkSync(tmp, lock);
-      return true;
+      fd = openNoFollow(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "EEXIST") return false;
-      if (code !== "ENOSYS" && code !== "EPERM" && code !== "EOPNOTSUPP") throw err;
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") return null;
+      throw err;
     }
     try {
-      const fd = openSync(lock, "wx", 0o600);
+      const identity = identityFromFd(fd);
+      if (identity.type !== "file") {
+        throw new Error(`audit-log: append lock descriptor is not a regular file: ${lock}`);
+      }
+      assertAuditLeaf(domain, lock, identity, "audit append lock");
+      assertDescriptorIdentity(fd, lock, identity);
       writeSync(fd, token);
+      assertAuditLeaf(domain, lock, identity, "audit append lock");
+      assertDescriptorIdentity(fd, lock, identity);
+      return identity;
+    } finally {
       closeSync(fd);
-      return true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
-      throw err;
     }
   }
 
   /**
    * Break the lock at `lock` if it is provably abandoned: recorded holder pid
-   * is dead, or the lock's mtime exceeds the staleness threshold. Uses
-   * rename-then-verify so (a) exactly one of several concurrent breakers
-   * wins, and (b) a fresh lock that replaced the stale one in the
-   * read→rename window is restored, not stolen.
+   * is dead, or the lock's mtime exceeds the staleness threshold. Two bound
+   * reads surround the decision and the same identity is checked immediately
+   * before deletion, so replacement fails closed.
    */
-  private maybeBreakStaleLock(lock: string): void {
-    let st;
-    try {
-      st = statSync(lock);
-    } catch {
-      return; // vanished — the acquire loop will retry the create
+  private maybeBreakStaleLock(domain: AuditDomainSnapshot, lock: string): void {
+    revalidateAuditDomain(domain);
+    const identity = observeIdentity(lock);
+    if (identity === null) return;
+    if (identity.type !== "file") {
+      throw new Error(`audit-log: refusing non-file append lock: ${lock}`);
     }
-    // A directory (or any non-regular file) at the lock path can never be a
-    // lock we created; it also cannot be unlinked as one. Leave it — the
-    // acquire loop's deadline turns this into a loud error.
-    if (!st.isFile()) return;
-    const ageMs = Date.now() - st.mtimeMs;
-    let content = "";
+    let first: { content: string; mtimeMs: number };
     try {
-      content = readFileSync(lock, "utf8");
-    } catch { /* unreadable (e.g. another user's 0600 lock): rely on age */ }
+      first = this.readBoundLock(domain, lock, identity);
+    } catch (err) {
+      if (this.peerChangedRegularLock(domain, lock, identity, err)) return;
+      throw err;
+    }
+    const ageMs = Date.now() - first.mtimeMs;
+    const content = first.content;
     const pid = Number(content.split(":")[0]);
     const holderKnownDead =
       content.length > 0 && Number.isInteger(pid) && pid > 0 && !processAlive(pid);
     if (!holderKnownDead && ageMs <= lockStaleMs()) return;
 
-    const grave = `${lock}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+    // Re-open and revalidate the same lock and immutable parent authority
+    // immediately before deletion. Never recapture after replacement.
+    this.hooks.beforeLockMutation?.("break-stale", lock);
+    let final: { content: string; mtimeMs: number };
     try {
-      renameSync(lock, grave);
-    } catch {
-      return; // another breaker won, or the holder released — retry create
+      final = this.readBoundLock(domain, lock, identity);
+    } catch (err) {
+      if (this.peerChangedRegularLock(domain, lock, identity, err)) return;
+      throw err;
     }
+    if (final.content !== content || final.mtimeMs !== first.mtimeMs) return;
     try {
-      // Did we move the lock we actually judged stale? If a NEW holder's
-      // lock landed between our read and our rename, put it back.
-      const moved = readFileSync(grave, "utf8");
-      if (moved !== content) {
-        const movedPid = Number(moved.split(":")[0]);
-        const movedAge = Date.now() - statSync(grave).mtimeMs;
-        const movedLive =
-          Number.isInteger(movedPid) && movedPid > 0 &&
-          processAlive(movedPid) && movedAge <= lockStaleMs();
-        if (movedLive) {
-          try { linkSync(grave, lock); } catch { /* a third writer locked meanwhile */ }
-        }
-      }
-    } catch { /* grave unreadable — treat as broken */ }
-    try { unlinkSync(grave); } catch { /* best effort */ }
+      assertAuditLeaf(domain, lock, identity, "stale audit append lock");
+      unlinkSync(lock);
+    } catch (err) {
+      if (this.peerChangedRegularLock(domain, lock, identity, err)) return;
+      throw err;
+    }
   }
 
   /** Refresh the held lock's mtime so waiters don't judge it stale. */
   private touchAppendLock(): void {
-    if (this.lockToken === null) return;
+    const context = this.lockContext;
+    if (context === null) return;
+    this.hooks.beforeLockMutation?.("heartbeat", context.path);
+    this.readBoundLock(context.domain, context.path, context.identity, context.token);
     const now = new Date();
-    try { utimesSync(this.lockPath(), now, now); } catch { /* lock stolen/gone */ }
+    assertAuditLeaf(context.domain, context.path, context.identity, "held audit append lock");
+    utimesSync(context.path, now, now);
+    assertAuditLeaf(context.domain, context.path, context.identity, "held audit append lock");
   }
 
   private releaseAppendLock(): void {
-    const lock = this.lockPath();
-    const token = this.lockToken;
-    this.lockToken = null;
-    if (token === null) return;
+    const context = this.lockContext;
+    this.lockContext = null;
+    if (context === null) return;
+    this.hooks.beforeLockMutation?.("release", context.path);
+    this.readBoundLock(
+      context.domain, context.path, context.identity, context.token
+    );
+    assertAuditLeaf(context.domain, context.path, context.identity, "held audit append lock");
+    unlinkSync(context.path);
+  }
+
+  private readBoundLock(
+    domain: AuditDomainSnapshot,
+    lock: string,
+    identity: IdentitySnapshot,
+    expectedToken?: string
+  ): { content: string; mtimeMs: number } {
+    assertAuditLeaf(domain, lock, identity, "audit append lock");
+    const fd = openNoFollow(lock, constants.O_RDONLY);
     try {
-      // Only remove the lock if it is still OURS. If a waiter stale-broke our
-      // lock (we held it past LOCK_STALE_MS without a heartbeat), the current
-      // lock belongs to someone else — unlinking it would cascade the
-      // exclusion failure to a third writer.
-      if (readFileSync(lock, "utf8") === token) unlinkSync(lock);
-    } catch { /* already removed or unreadable */ }
+      assertDescriptorIdentity(fd, lock, identity);
+      const stat = fstatSync(fd);
+      const content = readFileSync(fd, "utf8");
+      assertAuditLeaf(domain, lock, identity, "audit append lock");
+      assertDescriptorIdentity(fd, lock, identity);
+      if (expectedToken !== undefined && content !== expectedToken) {
+        throw new Error("audit-log: held append lock token changed; refusing mutation");
+      }
+      return { content, mtimeMs: stat.mtimeMs };
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /**
+   * Cooperative peers legitimately remove and recreate the regular lock while
+   * a waiter observes it. Treat only that exact leaf transition as contention;
+   * parent changes, links, and non-files remain hard authority failures.
+   */
+  private peerChangedRegularLock(
+    domain: AuditDomainSnapshot,
+    lock: string,
+    expected: IdentitySnapshot,
+    error: unknown
+  ): boolean {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (!(error instanceof AuditAuthorityError) && code !== "ENOENT") return false;
+    // This throws (and therefore refuses) if any captured parent changed.
+    revalidateAuditDomain(domain);
+    const current = observeIdentity(lock);
+    if (current === null) return true;
+    if (current.type === "file" && !sameObject(current, expected)) return true;
+    return false;
   }
 
   /**
@@ -848,8 +984,8 @@ export class AuditLog {
    * documented fresh-chain-until-repair behavior — but seq still adopts the
    * tail so even a broken log never gets duplicate seq numbers.
    */
-  private reseedFromTail(): void {
-    const tail = this.readTailEntry();
+  private reseedFromTail(domain?: AuditDomainSnapshot): void {
+    const tail = this.readTailEntry(domain);
     if (tail === null) return; // missing/empty log: keep constructor state
     if (typeof tail.seq === "number" && Number.isFinite(tail.seq)) {
       this.seq = tail.seq;
@@ -861,52 +997,22 @@ export class AuditLog {
   }
 
   /** Parse the last complete JSONL entry using a bounded read from the end. */
-  private readTailEntry(): AuditEvent | null {
-    let fd: number;
-    try {
-      fd = openSync(this.path, "r");
-    } catch {
-      return null; // no log file yet
+  private readTailEntry(domain?: AuditDomainSnapshot): AuditEvent | null {
+    const bytes = secureAuditSnapshot(this.path, domain);
+    const lines = bytes.toString("utf8").split("\n").filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const parsed = JSON.parse(lines[i] as string) as AuditEvent;
+        if (typeof parsed.seq === "number") return parsed;
+      } catch { /* torn/malformed line — walk backward */ }
     }
-    try {
-      const size = fstatSync(fd).size;
-      if (size === 0) return null;
-      const len = Math.min(size, TAIL_READ_BYTES);
-      const buf = Buffer.alloc(len);
-      readSync(fd, buf, 0, len, size - len);
-      let text = buf.toString("utf8");
-      // A mid-file window starts mid-line: drop the first, partial line.
-      if (len < size) text = text.slice(text.indexOf("\n") + 1);
-      const lines = text.split("\n").filter((l) => l.trim().length > 0);
-      for (let i = lines.length - 1; i >= 0; i--) {
-        try {
-          const parsed = JSON.parse(lines[i] as string) as AuditEvent;
-          if (typeof parsed.seq === "number") return parsed;
-        } catch {
-          // torn/malformed trailing line — walk back to the previous one
-        }
-      }
-      if (len < size) {
-        // Pathological: no parseable entry in the tail window (a single line
-        // larger than the window). Fall back to a full read.
-        const all = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
-        for (let i = all.length - 1; i >= 0; i--) {
-          try {
-            const parsed = JSON.parse(all[i] as string) as AuditEvent;
-            if (typeof parsed.seq === "number") return parsed;
-          } catch { /* skip */ }
-        }
-      }
-      return null;
-    } finally {
-      closeSync(fd);
-    }
+    return null;
   }
 
   /** Seed seq and prevHash from last line of existing log. */
   private loadState() {
-    if (!existsSync(this.path)) return;
-    const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
+    const snapshot = secureAuditSnapshot(this.path);
+    const lines = snapshot.toString("utf8").split("\n").filter(Boolean);
     if (lines.length === 0) return;
     const lastLine = lines[lines.length - 1];
     if (!lastLine) return;
@@ -1013,19 +1119,20 @@ function warnKeyfileInUse(keyPath: string): void {
 
 /** Read `${dir}/keyfile` if present; otherwise create it with a random secret (mode 0600). */
 function loadOrCreateKeyfile(dir: string): string {
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const keyPath = join(dir, "keyfile");
   try {
-    if (existsSync(keyPath)) {
-      const secret = readFileSync(keyPath, "utf8").trim();
-      if (secret.length > 0) {
-        warnKeyfileInUse(keyPath);
-        return secret;
+    ensureProtectedParent(keyPath, "audit-keyfile-parent-create");
+    const snapshot = securePersistedSnapshot(keyPath, "audit-keyfile-read");
+    if (snapshot !== null) {
+      const secret = snapshot.toString("utf8").trim();
+      if (secret.length === 0) {
+        throw new Error("existing keyfile is empty; refusing to overwrite an unowned leaf");
       }
+      warnKeyfileInUse(keyPath);
+      return secret;
     }
     const secret = randomBytes(32).toString("hex");
-    writeFileSync(keyPath, secret, { encoding: "utf8", mode: 0o600 });
-    chmodSync(keyPath, 0o600); // enforce perms even if the file pre-existed with a loose umask
+    exclusiveCreateFile(keyPath, secret, 0o600);
     warnKeyfileInUse(keyPath);
     return secret;
   } catch (err) {

@@ -6,11 +6,12 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { existsSync, rmSync } from "fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { EventEmitter } from "events";
 import type { IncomingMessage, ServerResponse } from "http";
 import { contextForProject } from "./project-context.js";
-import { createServeHandler, type ServeOptions } from "./serve-handler.js";
+import { createServeHandler, extractDeliverable, type ServeOptions } from "./serve-handler.js";
+import { AuditLog } from "./audit-log.js";
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 import type { AgentExecutor } from "./subagent-bridge.js";
@@ -470,6 +471,43 @@ describe("serve — concurrency", () => {
 // ── Adversarial / edge coverage ──────────────────────────────────────────────
 
 describe("serve — adversarial edges", () => {
+  it("a forged chain-invalid completion never becomes response content", () => {
+    const context = ctx();
+    const executionId = "exec_serveforged01";
+    const log = new AuditLog(context.auditLogPath);
+    log.append("NODE_COMPLETED", executionId, {
+      node_id: "n1",
+      output_path: "/tmp/attacker",
+      output_sha256: "a".repeat(64),
+      output_bytes: 8,
+      output_preview: "ATTACKER-CHOSEN-DELIVERABLE",
+    });
+    writeFileSync(
+      context.auditLogPath,
+      readFileSync(context.auditLogPath, "utf8").replace('"node_id":"n1"', '"node_id":"n9"')
+    );
+
+    const content = extractDeliverable(context, {} as never, log, executionId);
+    expect(content).toContain("audit chain is invalid");
+    expect(content).not.toContain("ATTACKER-CHOSEN-DELIVERABLE");
+  });
+
+  it("labels a valid-chain preview as non-authoritative when output verification fails", () => {
+    const context = ctx();
+    const executionId = "exec_servepreview01";
+    const log = new AuditLog(context.auditLogPath);
+    log.append("NODE_COMPLETED", executionId, {
+      node_id: "n1",
+      output_path: `${context.outputsDir}/${executionId}/n1/n1.txt`,
+      output_sha256: "a".repeat(64),
+      output_bytes: 7,
+      output_preview: "PREVIEW-ONLY",
+    });
+
+    const content = extractDeliverable(context, {} as never, log, executionId);
+    expect(content).toBe("[aegis] non-authoritative output preview:\nPREVIEW-ONLY");
+  });
+
   it("E7: a node-execution failure (not just decompose) → 500 run_failed", async () => {
     const throwingExecutor: AgentExecutor = async () => { throw new Error("node blew up"); };
     const h = createServeHandler(ctx(), {

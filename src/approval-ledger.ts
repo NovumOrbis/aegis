@@ -20,10 +20,15 @@
  * no grant is meant to survive a process restart.
  */
 
-import { existsSync, mkdirSync, readFileSync } from "fs";
+import { existsSync } from "fs";
 import { atomicWriteFile } from "./atomic-file.js";
 import { assertValidExecutionId } from "./execution-id.js";
-import { dirname, join } from "path";
+import { join } from "path";
+import {
+  inspectPersistedLeaf,
+  PersistedStateContradictionError,
+  securePersistedSnapshot,
+} from "./persisted-append.js";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -110,7 +115,9 @@ export function ledgerPath(approvalsDir: string, executionId: string): string {
 export function loadLedger(path: string): ApprovalLedger {
   if (!existsSync(path)) return emptyLedger();
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    const snapshot = securePersistedSnapshot(path, "approval-ledger-read");
+    if (snapshot === null) return emptyLedger();
+    const parsed: unknown = JSON.parse(snapshot.toString("utf8"));
     if (parsed && typeof parsed === "object" && Array.isArray((parsed as ApprovalLedger).approvals)) {
       // Keep only well-formed entries (fail-closed: a bad row never widens coverage).
       const approvals = (parsed as ApprovalLedger).approvals.filter(
@@ -129,9 +136,18 @@ export function loadLedger(path: string): ApprovalLedger {
 
 /** Persist a ledger (creates the parent dir, mode 0700). */
 export function saveLedger(path: string, ledger: ApprovalLedger): void {
-  const dir = dirname(path);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   // Atomic (C10) + no-follow (C2): the ledger records human approvals, so a
   // torn write or a redirected destination would corrupt authority state.
-  atomicWriteFile(path, JSON.stringify(ledger, null, 2), 0o600);
+  // Publication also requires a captured prior identity (C9): the ledger is
+  // replaced wholesale, so the object being superseded must be named.
+  const leaf = inspectPersistedLeaf(path);
+  if (leaf.kind === "contradiction") {
+    throw new PersistedStateContradictionError(`approval ledger at ${path}: ${leaf.reason}`, path);
+  }
+  atomicWriteFile(path, JSON.stringify(ledger, null, 2), 0o600, {
+    priorState:
+      leaf.kind === "absent"
+        ? { kind: "absent" }
+        : { kind: "replace", identity: leaf.identity },
+  });
 }

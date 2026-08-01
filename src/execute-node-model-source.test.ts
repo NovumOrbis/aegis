@@ -15,7 +15,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { executeNode } from "./execute-node.js";
 import { AuditLog, type AuditEvent } from "./audit-log.js";
-import { saveDecision, decisionPath } from "./decision-store.js";
+import { computePlanHash, saveDecision, decisionPath } from "./decision-store.js";
 import type { AgentExecutor, ExecutorResult } from "./subagent-bridge.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
@@ -75,9 +75,14 @@ describe("M1 — model resolved from PolicyDecision, not re-derived", () => {
   });
 
   it("uses the decision's hard model override when loaded from decisionsDir", async () => {
-    saveDecision(decisionPath(decisionsDir, EXEC), decision(nodePolicy({ model: "opus" })));
+    const executionPlan = plan(node());
+    saveDecision(
+      decisionPath(decisionsDir, EXEC),
+      decision(nodePolicy({ model: "opus" })),
+      { planHash: computePlanHash(executionPlan)! }
+    );
     const r = await executeNode({
-      plan: plan(node()), nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
+      plan: executionPlan, nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
       executor: stubExecutor(), omnigentActive: false,
       decisionsDir,
     });

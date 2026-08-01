@@ -44,10 +44,10 @@
  */
 
 import { createHash } from "crypto";
-import { readFileSync } from "fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "fs";
 import { resolve } from "path";
-import type { AuditEvent } from "./audit-log.js";
-import { assertContained, observeIdentity, OutputAuthorityError } from "./output-paths.js";
+import { AuditLog, type AuditEvent } from "./audit-log.js";
+import { OutputScope, observeIdentity, sameObject } from "./output-paths.js";
 
 export type DeliverableDenyCode =
   | "no_completed_nodes"
@@ -55,7 +55,10 @@ export type DeliverableDenyCode =
   | "path_not_contained"
   | "artifact_absent"
   | "digest_mismatch"
-  | "artifact_unreadable";
+  | "bytes_mismatch"
+  | "artifact_unreadable"
+  | "audit_chain_invalid"
+  | "execution_binding_invalid";
 
 export interface AuthoritativeDeliverable {
   status: "authoritative";
@@ -80,7 +83,7 @@ export interface ArtifactEvidence {
   nodeId: string;
   path: string;
   sha256: string;
-  bytes?: number;
+  bytes: number;
   seq: number;
   ts: string;
 }
@@ -93,7 +96,7 @@ export interface ArtifactEvidence {
  * state-only (C18) and is deliberately dropped here rather than downgraded to
  * a weaker form of evidence.
  */
-export function artifactEvidenceFor(events: AuditEvent[], executionId: string): ArtifactEvidence[] {
+export function artifactEvidenceFor(events: readonly AuditEvent[], executionId: string): ArtifactEvidence[] {
   const out: ArtifactEvidence[] = [];
   for (const e of events) {
     if (e.event !== "NODE_COMPLETED") continue;
@@ -101,14 +104,16 @@ export function artifactEvidenceFor(events: AuditEvent[], executionId: string): 
     const path = e["output_path"];
     const sha256 = e["output_sha256"];
     const nodeId = e["node_id"];
+    const bytes = e["output_bytes"];
     if (typeof path !== "string" || path.length === 0) continue;
     if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) continue;
     if (typeof nodeId !== "string" || nodeId.length === 0) continue;
+    if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0) continue;
     out.push({
       nodeId,
       path,
       sha256,
-      ...(typeof e["output_bytes"] === "number" ? { bytes: e["output_bytes"] } : {}),
+      bytes,
       seq: typeof e.seq === "number" ? e.seq : 0,
       ts: typeof e.ts === "string" ? e.ts : "",
     });
@@ -116,11 +121,44 @@ export function artifactEvidenceFor(events: AuditEvent[], executionId: string): 
   return out;
 }
 
+const verifiedSnapshots = new WeakSet<object>();
+
+/** Runtime-minted authority: raw event arrays cannot impersonate this. */
+export interface VerifiedAuditSnapshot {
+  readonly executionId: string;
+  readonly events: readonly AuditEvent[];
+}
+
+class VerifiedAuditSnapshotImpl implements VerifiedAuditSnapshot {
+  constructor(readonly executionId: string, readonly events: readonly AuditEvent[]) {}
+}
+
+export type VerifiedAuditSnapshotResult =
+  | { status: "verified"; snapshot: VerifiedAuditSnapshot }
+  | { status: "invalid"; code: "audit_chain_invalid"; reason: string };
+
+export function loadVerifiedAuditSnapshot(log: AuditLog, executionId: string): VerifiedAuditSnapshotResult {
+  const read = log.verifiedRead();
+  if (!read.valid) {
+    return {
+      status: "invalid",
+      code: "audit_chain_invalid",
+      reason: `audit chain is invalid${read.brokenAt ? ` at line ${read.brokenAt}` : ""}: ${read.reason}`,
+    };
+  }
+  const events = Object.freeze(
+    read.events
+      .filter((event) => event.execution_id === executionId)
+      .map((event) => Object.freeze({ ...event }))
+  );
+  const snapshot = new VerifiedAuditSnapshotImpl(executionId, events);
+  verifiedSnapshots.add(snapshot);
+  return { status: "verified", snapshot };
+}
+
 export interface ResolveDeliverableOptions {
-  /** The execution whose deliverable is wanted. */
-  executionId: string;
-  /** That execution's audit events. */
-  events: AuditEvent[];
+  /** Complete-chain-verified events for exactly one execution. */
+  snapshot: VerifiedAuditSnapshot;
   /** The output root every artifact must be physically contained in. */
   outputRoot: string;
   /** Node types preferred as the deliverable, most preferred first. */
@@ -138,7 +176,16 @@ export interface ResolveDeliverableOptions {
  * none passes, the result is `unauthenticated` — never a guessed file.
  */
 export function resolveDeliverable(options: ResolveDeliverableOptions): DeliverableResolution {
-  const { executionId, events, outputRoot } = options;
+  if (!verifiedSnapshots.has(options.snapshot)) {
+    return {
+      status: "unauthenticated",
+      code: "audit_chain_invalid",
+      reason: "deliverable resolution requires a runtime-verified audit snapshot",
+      rejected: [],
+    };
+  }
+  const { executionId, events } = options.snapshot;
+  const { outputRoot } = options;
   const preferred = options.preferredNodeTypes ?? ["deliver"];
   const typeOf = options.nodeTypeOf ?? (() => "");
 
@@ -177,7 +224,7 @@ export function resolveDeliverable(options: ResolveDeliverableOptions): Delivera
   });
 
   for (const candidate of ranked) {
-    const verdict = verifyArtifact(candidate, outputRoot);
+    const verdict = verifyArtifact(candidate, outputRoot, executionId);
     if (verdict.ok) {
       return {
         status: "authoritative",
@@ -208,20 +255,38 @@ type ArtifactVerdict =
  * Verify one artifact against its recorded evidence: containment, link status,
  * presence, and exact digest.
  */
-export function verifyArtifact(evidence: ArtifactEvidence, outputRoot: string): ArtifactVerdict {
+export function verifyArtifact(
+  evidence: ArtifactEvidence,
+  outputRoot: string,
+  executionId: string
+): ArtifactVerdict {
   const abs = resolve(evidence.path);
 
-  // Containment first — never read a path before proving where it is.
+  let scope: OutputScope;
   try {
-    assertContained(resolve(outputRoot), abs);
+    scope = OutputScope.open(outputRoot, executionId);
+    scope.revalidate();
+  } catch (err) {
+    return {
+      ok: false,
+      code: "execution_binding_invalid",
+      reason: `execution ownership could not be established: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  try {
+    const expected = resolve(scope.leafPath(evidence.nodeId));
+    if (abs !== expected) {
+      return {
+        ok: false,
+        code: "path_not_contained",
+        reason: `artifact path ${abs} is not the execution/node-bound path ${expected}`,
+      };
+    }
   } catch (err) {
     return {
       ok: false,
       code: "path_not_contained",
-      reason:
-        err instanceof OutputAuthorityError
-          ? err.message
-          : `path ${abs} failed containment: ${String(err)}`,
+      reason: `artifact path failed execution/node containment: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 
@@ -237,9 +302,27 @@ export function verifyArtifact(evidence: ArtifactEvidence, outputRoot: string): 
     };
   }
 
-  let content: string;
+  if (typeof constants.O_NOFOLLOW !== "number") {
+    return { ok: false, code: "artifact_unreadable", reason: "O_NOFOLLOW unavailable for deliverable read" };
+  }
+  let bytes: Buffer;
   try {
-    content = readFileSync(abs, "utf8");
+    const fd = openSync(abs, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (!opened.isFile() || opened.ino === 0n || opened.dev !== identity.dev || opened.ino !== identity.ino) {
+        return { ok: false, code: "artifact_unreadable", reason: `artifact ${abs} changed while opening` };
+      }
+      scope.revalidate();
+      bytes = readFileSync(fd);
+      const after = observeIdentity(abs);
+      if (after === null || after.type !== "file" || !sameObject(after, identity)) {
+        return { ok: false, code: "artifact_unreadable", reason: `artifact ${abs} changed while reading` };
+      }
+      scope.revalidate();
+    } finally {
+      closeSync(fd);
+    }
   } catch (err) {
     return {
       ok: false,
@@ -248,7 +331,7 @@ export function verifyArtifact(evidence: ArtifactEvidence, outputRoot: string): 
     };
   }
 
-  const actual = createHash("sha256").update(content, "utf8").digest("hex");
+  const actual = createHash("sha256").update(bytes).digest("hex");
   if (actual !== evidence.sha256) {
     return {
       ok: false,
@@ -260,5 +343,13 @@ export function verifyArtifact(evidence: ArtifactEvidence, outputRoot: string): 
     };
   }
 
-  return { ok: true, content };
+  if (bytes.length !== evidence.bytes) {
+    return {
+      ok: false,
+      code: "bytes_mismatch",
+      reason: `artifact ${abs} has ${bytes.length} bytes, not the recorded ${evidence.bytes}`,
+    };
+  }
+
+  return { ok: true, content: bytes.toString("utf8") };
 }

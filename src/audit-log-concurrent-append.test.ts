@@ -17,12 +17,17 @@ import {
   readFileSync,
   writeFileSync,
   appendFileSync,
+  renameSync,
+  symlinkSync,
+  unlinkSync,
   utimesSync,
 } from "fs";
+import { randomUUID } from "crypto";
 import { spawn } from "child_process";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 import { AuditLog } from "./audit-log.js";
+import { captureAuditDomain } from "./audit-authority.js";
 
 const SECRET = "f5-concurrent-test-secret";
 let dir: string;
@@ -209,33 +214,64 @@ describe("AuditLog.append — tail re-seed across instances (F5)", () => {
     expect(waited).toBeLessThan(3000);          // …but did not time out
   });
 
-  it("an unremovable lock path (a directory) fails LOUDLY at the acquire deadline instead of spinning forever", () => {
-    process.env["AEGIS_LOCK_TIMEOUT_MS"] = "800";
+  it("a non-file lock path fails closed immediately instead of spinning or mutating it", () => {
     const path = logPath();
     mkdirSync(path + ".lock");
     const t0 = Date.now();
     expect(() => new AuditLog(path).append("PLAN_CREATED", "exec_dir", {}))
-      .toThrow(/could not acquire append lock/);
+      .toThrow(/append lock is not a regular file/);
     const waited = Date.now() - t0;
-    expect(waited).toBeGreaterThanOrEqual(750);
-    expect(waited).toBeLessThan(5000); // pre-fix: infinite tight loop
+    expect(waited).toBeLessThan(5000);
   });
 
   it("a holder whose lock was stale-broken does NOT unlink the thief's lock on release (token-checked release)", () => {
     process.env["AEGIS_LOCK_STALE_MS"] = "300";
     const path = logPath();
-    type Lockable = { [k: string]: () => void };
+    type Lockable = { [k: string]: (domain?: ReturnType<typeof captureAuditDomain>) => void };
     const a = new AuditLog(path) as unknown as Lockable;
-    a["acquireAppendLock"]!();
+    a["acquireAppendLock"]!(captureAuditDomain(path));
     const old = new Date(Date.now() - 1000);
     utimesSync(path + ".lock", old, old); // A held past staleness
     const b = new AuditLog(path) as unknown as Lockable;
-    b["acquireAppendLock"]!();            // B legitimately breaks A's stale lock
+    b["acquireAppendLock"]!(captureAuditDomain(path)); // B legitimately breaks A's stale lock
     const thiefToken = readFileSync(path + ".lock", "utf8");
-    a["releaseAppendLock"]!();            // must be a no-op for B's lock
+    expect(() => a["releaseAppendLock"]!()).toThrow(/identity changed|token changed/);
     expect(readFileSync(path + ".lock", "utf8")).toBe(thiefToken);
     b["releaseAppendLock"]!();
     expect(existsSync(path + ".lock")).toBe(false);
+  });
+
+  it("a planted symlink append lock fails before the external target changes", () => {
+    const path = logPath();
+    const victim = join(dir, "lock-victim.txt");
+    writeFileSync(victim, "UNCHANGED", "utf8");
+    symlinkSync(victim, path + ".lock");
+    expect(() => new AuditLog(path).append("PLAN_CREATED", "exec_locklink", {}))
+      .toThrow(/append lock is not a regular file|symlink/i);
+    expect(readFileSync(victim, "utf8")).toBe("UNCHANGED");
+  });
+
+  it("revalidates the audit parent after deterministic pre-lock substitution", () => {
+    const path = logPath();
+    const original = dirname(path);
+    const replacement = join(tmpdir(), `aegis-lock-parent-replacement-${randomUUID()}`);
+    mkdirSync(replacement);
+    const log = new AuditLog(path, undefined, {
+      beforeLockMutation: phase => {
+        if (phase !== "create") return;
+        renameSync(original, original + ".old");
+        symlinkSync(replacement, original);
+      },
+    });
+    try {
+      expect(() => log.append("PLAN_CREATED", "exec_parent_swap", {}))
+        .toThrow(/anchor|root generation|symlink|changed/i);
+      expect(existsSync(join(replacement, "audit-log.jsonl.lock"))).toBe(false);
+    } finally {
+      unlinkSync(original);
+      renameSync(original + ".old", original);
+      rmSync(replacement, { recursive: true, force: true });
+    }
   });
 
   it("cross-process: TEN concurrent writer processes produce a valid chain with unique seqs (pre-hardening: failed every trial)", async () => {

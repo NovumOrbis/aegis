@@ -9,8 +9,8 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { join, resolve } from "path";
-import { OutputScope } from "./output-paths.js";
+import { basename, join, resolve } from "path";
+import { OutputScope, executionScopedOutputsDir } from "./output-paths.js";
 import { assertValidExecutionId } from "./execution-id.js";
 import { execFile, spawn } from "child_process";
 import { createHash } from "crypto";
@@ -570,7 +570,13 @@ export class SubAgentBridge {
     // U028: reuse the central validator rather than a local regex, so this
     // boundary cannot drift from every other execution-id boundary.
     assertValidExecutionId(executionId, "SubAgentBridge constructor");
-    this.outputDir = options.outputDir ?? join(".aegis", "outputs", executionId);
+    const configuredOutputs = options.outputDir ?? join(".aegis", "outputs");
+    // A caller may provide either the outputs domain or the already-scoped
+    // execution directory. Both forms produce the one supported layout; no
+    // public option can restore shared-root authority.
+    this.outputDir = basename(resolve(configuredOutputs)) === executionId
+      ? configuredOutputs
+      : executionScopedOutputsDir(configuredOutputs, executionId);
     this.model = options.model ?? "claude-sonnet-4-6";
     this.executor = options.executor ?? claudeCliExecutor;
     this.auditLog = options.auditLog;

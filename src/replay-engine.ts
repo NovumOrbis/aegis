@@ -9,7 +9,7 @@
 import type { AuditEvent, AuditLog } from "./audit-log.js";
 import { join, resolve } from "path";
 import { assertContained, executionScopedOutputsDir, observeIdentity } from "./output-paths.js";
-import { artifactEvidenceFor, verifyArtifact } from "./deliverable-authority.js";
+import { artifactEvidenceFor, loadVerifiedAuditSnapshot, verifyArtifact } from "./deliverable-authority.js";
 import { isValidExecutionId, isValidNodeId } from "./execution-id.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -133,8 +133,9 @@ export class ReplayEngine {
    * timeline and node states — they simply expose no authoritative artifact.
    */
   outputPaths(executionId: string, outputsRoot: string): ReplayOutputPath[] {
-    const events = this.auditLog.read(executionId);
-    const evidence = artifactEvidenceFor(events, executionId);
+    const snapshot = loadVerifiedAuditSnapshot(this.auditLog, executionId);
+    if (snapshot.status === "invalid") return [];
+    const evidence = artifactEvidenceFor(snapshot.snapshot.events, executionId);
     const executionRoot = executionScopedOutputsDir(outputsRoot, executionId);
 
     return evidence.map(e => {
@@ -146,7 +147,7 @@ export class ReplayEngine {
           reason: `path is not the execution/node-scoped artifact for ${executionId}/${e.nodeId}`,
         };
       }
-      const verdict = verifyArtifact(e, executionRoot);
+      const verdict = verifyArtifact(e, executionRoot, executionId);
       return verdict.ok
         ? { nodeId: e.nodeId, recordedPath: e.path, verified: true }
         : { nodeId: e.nodeId, recordedPath: e.path, verified: false, reason: verdict.reason };

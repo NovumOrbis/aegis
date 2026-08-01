@@ -26,14 +26,25 @@ import { dirname, isAbsolute, join, resolve } from "path";
 import { safePath } from "./delivery-adapters.js";
 import type { DAGNode, DAGPlan } from "./decomposer.js";
 import {
+  anchorChainContradiction,
   assertContained,
   inspectAnchorChain,
   observeIdentity,
   sameObject,
+  type AnchorChainInspection,
   type IdentitySnapshot,
 } from "./output-paths.js";
-import { protectedCleanup, type CleanupOutcome } from "./protected-cleanup.js";
+import {
+  captureCleanupAuthority,
+  protectedCleanup,
+  revalidateCleanupAuthority,
+  revalidateCleanupParentAuthority,
+  type CleanupAuthoritySnapshot,
+  type CleanupOutcome,
+} from "./protected-cleanup.js";
 import { assertValidExecutionId, assertValidNodeId } from "./execution-id.js";
+import { type CapabilityRecord } from "./platform-capabilities.js";
+import { requireFilesystemCapabilities } from "./platform-capability-enforcement.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -76,6 +87,8 @@ export interface WorktreeContext {
   approvedRoot?: string;
   /** Cooperative lock held for this workspace (C12). */
   lockPath?: string;
+  /** Eight-row §7 record bound to the authority parent and this operation. */
+  platformCapabilityRecord?: CapabilityRecord;
   /**
    * Truthful outcome state. `partial_retained` means Git failed or the
    * post-invocation checkpoint contradicted, the tree was RETAINED, and no
@@ -217,6 +230,34 @@ export function checkoutRootFor(workspaceAuthorityRoot: string): string {
 /** Fixed child directory name Git is pointed at. Never Aegis-created. */
 export const CHECKOUT_DIR_NAME = "checkout";
 
+/** Create missing workspace-domain parents without traversing an unchecked link. */
+function ensureWorkspaceParentChain(path: string): void {
+  const missing: string[] = [];
+  let current = resolve(path);
+  while (!existsSync(current)) {
+    missing.unshift(current);
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  let inspection = inspectAnchorChain(current);
+  for (const next of missing) {
+    requireFilesystemCapabilities(inspection.physicalRoot, "workspace-domain-create", [
+      "lstat_dev_ino", "o_excl", "symlink_detection", "ownership_permission",
+    ]);
+    const before = observeIdentity(inspection.physicalRoot);
+    if (before === null || before.type !== "dir" || !sameObject(before, inspection.rootIdentity)) {
+      throw new Error(`createWorktree: workspace parent ${inspection.physicalRoot} changed before creation`);
+    }
+    try {
+      mkdirSync(next, { recursive: false, mode: 0o700 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    inspection = inspectAnchorChain(next);
+  }
+}
+
 // ─── Git-repo detection ────────────────────────────────────────────────────────
 
 /** True when `cwd` is inside a git working tree. Never throws (returns false). */
@@ -277,7 +318,19 @@ export function createWorktree(
   // ── 2. exclusively create the EMPTY authority root ──────────────────────
   // Parents may pre-exist; the leaf must not. `recursive: false` gives EEXIST
   // on an existing object instead of silently adopting a foreign directory.
-  mkdirSync(dirname(authorityRoot), { recursive: true, mode: 0o700 });
+  ensureWorkspaceParentChain(dirname(authorityRoot));
+  const platformCapabilityRecord = requireFilesystemCapabilities(
+    dirname(authorityRoot),
+    "workspace-create",
+    [
+      "lstat_dev_ino",
+      "o_nofollow",
+      "o_excl",
+      "symlink_detection",
+      "cooperative_lockfile",
+      "ownership_permission",
+    ]
+  );
   try {
     mkdirSync(authorityRoot, { recursive: false, mode: 0o700 });
   } catch (err) {
@@ -292,7 +345,6 @@ export function createWorktree(
 
   // ── 3. capture the full authority set ───────────────────────────────────
   const inspection = inspectAnchorChain(authorityRoot);
-  assertContained(inspection.physicalRoot, inspection.physicalRoot);
   const authorityRootIdentity = observeIdentity(authorityRoot);
   const authorityParentIdentity = observeIdentity(dirname(authorityRoot));
   if (authorityRootIdentity === null || authorityParentIdentity === null) {
@@ -315,6 +367,7 @@ export function createWorktree(
     authorityRootIdentity,
     authorityParentIdentity,
     lockPath,
+    platformCapabilityRecord,
     status: "ready",
   };
 
@@ -350,8 +403,17 @@ export function createWorktree(
   }
 
   // ── 7. post-invocation checkpoint, before ANY trust ─────────────────────
+  // The chain captured at step 3 is carried across the Git boundary and
+  // compared. It is load-bearing: without it a replaced higher ancestor is
+  // simply re-inspected and re-adopted as authority.
   const contradiction =
-    gitFailed ?? postInvocationContradiction(authorityRoot, authorityRootIdentity, authorityParentIdentity, checkoutRoot);
+    gitFailed ?? postInvocationContradiction(
+      authorityRoot,
+      authorityRootIdentity,
+      authorityParentIdentity,
+      inspection,
+      checkoutRoot
+    );
 
   if (contradiction !== null) {
     // ── 8. retain by default; no recursive cleanup; truthful report ───────
@@ -405,6 +467,7 @@ function postInvocationContradiction(
   authorityRoot: string,
   capturedRoot: IdentitySnapshot,
   capturedParent: IdentitySnapshot,
+  capturedChain: AnchorChainInspection,
   checkoutRoot: string
 ): string | null {
   const rootNow = observeIdentity(authorityRoot);
@@ -420,10 +483,19 @@ function postInvocationContradiction(
     return `parent generation of ${authorityRoot} changed during the Git sub-operation`;
   }
 
+  // The complete chain must still be the chain that was captured. Re-inspecting
+  // and accepting whatever comes back would re-adopt a substituted grandparent
+  // (or any higher ancestor) as authority: the root and its immediate parent
+  // can both be untouched while an ancestor above them has been replaced.
+  let chainNow: AnchorChainInspection;
   try {
-    inspectAnchorChain(authorityRoot);
+    chainNow = inspectAnchorChain(authorityRoot);
   } catch (err) {
     return `anchor chain contradiction: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  const chainContradiction = anchorChainContradiction(capturedChain, chainNow);
+  if (chainContradiction !== null) {
+    return `anchor chain contradiction: ${chainContradiction} during the Git sub-operation`;
   }
 
   const checkoutNow = observeIdentity(checkoutRoot);
@@ -442,6 +514,55 @@ function postInvocationContradiction(
     return `checkout containment contradiction: ${err instanceof Error ? err.message : String(err)}`;
   }
   return null;
+}
+
+/**
+ * Decide, from observation alone, what the captured authority still supports
+ * after the Git sub-operation exited.
+ *
+ * `removed: true` is POSITIVE evidence and never a bare pathname absence: the
+ * approved-root chain and the captured parent generation must still hold, and
+ * only then does the captured root object's disappearance from its captured
+ * pathname prove removal. Anything else is a contradiction, and a contradiction
+ * forbids every further destructive step.
+ */
+function postGitCleanupState(
+  authority: CleanupAuthoritySnapshot,
+  authorityRoot: string
+): { contradiction: string | null; removed: boolean } {
+  try {
+    revalidateCleanupParentAuthority(authority);
+  } catch (err) {
+    return {
+      contradiction: err instanceof Error ? err.message : String(err),
+      removed: false,
+    };
+  }
+
+  let rootNow: IdentitySnapshot | null;
+  try {
+    rootNow = observeIdentity(authority.target.physicalRoot);
+  } catch (err) {
+    return {
+      contradiction: `cannot observe ${authorityRoot} after the Git sub-operation: ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+      removed: false,
+    };
+  }
+  if (rootNow === null) return { contradiction: null, removed: true };
+  if (rootNow.type !== "dir") {
+    return {
+      contradiction: `workspace authority root ${authorityRoot} is a ${rootNow.type}, not a directory`,
+      removed: false,
+    };
+  }
+  if (!sameObject(rootNow, authority.rootIdentity)) {
+    return {
+      contradiction: `workspace authority root ${authorityRoot} was replaced during the Git sub-operation`,
+      removed: false,
+    };
+  }
+  return { contradiction: null, removed: false };
 }
 
 /** Cooperative per-workspace lock (C12). Hygiene, never a security boundary. */
@@ -494,8 +615,58 @@ export function cleanupWorktree(
     ...(ctx.authorityRootIdentity ? { expectedTargetIdentity: ctx.authorityRootIdentity } : {}),
   };
 
+  // The audit boundary must carry the exact authority-root identity. Without
+  // it, even invoking Git's removal path could mutate a replacement workspace,
+  // so retain before any external or Aegis-controlled mutation.
+  if (!ctx.authorityRootIdentity) {
+    return protectedCleanup(ctx.workspaceAuthorityRoot, ownership);
+  }
+
   if (ctx.isGitWorktree) {
     const targetDir = opts.targetDir ?? process.cwd();
+    // Git is destructive at this boundary. Prove the recorded authority root,
+    // parent generation, complete anchor chain, containment, and fixed checkout
+    // bridge identity BEFORE invoking it; a post-Git check cannot undo foreign
+    // data already removed by `git worktree remove --force`.
+    let authority: CleanupAuthoritySnapshot;
+    try {
+      authority = captureCleanupAuthority(ctx.workspaceAuthorityRoot, ownership);
+      revalidateCleanupAuthority(authority);
+      const expectedCheckout = join(authority.target.physicalRoot, CHECKOUT_DIR_NAME);
+      if (resolve(ctx.checkoutRoot) !== resolve(join(ctx.workspaceAuthorityRoot, CHECKOUT_DIR_NAME))) {
+        throw new Error("workspace checkout path is not the fixed authority-root child");
+      }
+      assertContained(authority.target.physicalRoot, expectedCheckout);
+      const checkoutIdentity = observeIdentity(expectedCheckout);
+      if (checkoutIdentity === null || checkoutIdentity.type !== "dir") {
+        throw new Error("workspace checkout bridge identity is unavailable or not a directory");
+      }
+      requireFilesystemCapabilities(authority.target.physicalRoot, "workspace-git-cleanup", [
+        "lstat_dev_ino", "o_nofollow", "symlink_detection", "ownership_permission",
+      ]);
+      revalidateCleanupAuthority(authority);
+      const checkoutNow = observeIdentity(expectedCheckout);
+      if (checkoutNow === null || checkoutNow.type !== "dir" ||
+          !sameObject(checkoutNow, checkoutIdentity)) {
+        throw new Error("workspace checkout bridge identity changed before Git removal");
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      const now = new Date().toISOString();
+      return {
+        status: "retained",
+        reason: `workspace Git cleanup authority refused: ${reason}`,
+        evidence: {
+          target: resolve(ctx.workspaceAuthorityRoot),
+          approvedRoot: resolve(approvedRoot),
+          executionId: ctx.executionId,
+          removed: [],
+          preserved: [{ path: resolve(ctx.workspaceAuthorityRoot), reason }],
+          startedAt: now,
+          finishedAt: now,
+        },
+      };
+    }
     let gitRemoved = false;
     try {
       // Bounded external tool sub-operation (ADR-004 §3 def. 14). Git's own
@@ -509,17 +680,42 @@ export function cleanupWorktree(
       gitRemoved = false;
     }
 
-    // Best-effort branch delete — never fatal (branch may be checked out / gone).
+    // Post-invocation checkpoint (B2-007 A.4), BEFORE any further destructive
+    // work. `git branch -D` is additional destructive Git work: running it here
+    // on a contradictory postcondition destroyed a branch whose workspace had
+    // already been replaced underneath the operation. Nothing else may run
+    // until this checkpoint passes.
+    const postGit = postGitCleanupState(authority, ctx.workspaceAuthorityRoot);
+    if (postGit.contradiction !== null) {
+      const now = new Date().toISOString();
+      return {
+        status: "retained",
+        reason: `workspace Git cleanup postcondition contradicted: ${postGit.contradiction}`,
+        evidence: {
+          target: resolve(ctx.workspaceAuthorityRoot),
+          approvedRoot: resolve(approvedRoot),
+          executionId: ctx.executionId,
+          removed: [],
+          preserved: [{ path: resolve(ctx.workspaceAuthorityRoot), reason: postGit.contradiction }],
+          startedAt: now,
+          finishedAt: now,
+        },
+      };
+    }
+
+    // Only now, with every post-Git authority checkpoint passed, is further
+    // destructive Git work permitted. Best-effort branch delete — never fatal
+    // (branch may be checked out / gone).
     try {
       runner("git", ["-C", targetDir, "branch", "-D", worktreeBranch(ctx.executionId, ctx.nodeId, branchPrefix)]);
     } catch {
       /* ignore */
     }
 
-    // Post-invocation checkpoint (B2-007 A.4): command success is not proof of
-    // removal, so the filesystem is what is believed. Anything Git left behind
-    // is cleaned stepwise, never force-removed.
-    if (!existsSync(ctx.workspaceAuthorityRoot)) {
+    if (postGit.removed) {
+      // Positive evidence, not a bare `existsSync`: the approved-root chain and
+      // the exact captured parent generation still hold, and the captured root
+      // object is no longer present at its captured pathname.
       return { status: "absent", target: resolve(ctx.workspaceAuthorityRoot) };
     }
     if (gitRemoved) {

@@ -4,7 +4,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from "fs";
+import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync, readdirSync, symlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { decisionPath, saveDecision, loadDecision } from "./decision-store.js";
@@ -41,7 +41,7 @@ describe("decision-store", () => {
 
   it("round-trips a saved decision", () => {
     const p = decisionPath(dir, "exec_dec");
-    saveDecision(p, decision());
+    saveDecision(p, decision(), { planHash: "plan-test" });
     const loaded = loadDecision(p);
     expect(loaded?.nodes.n1?.allowShell).toBe(false);
     expect(loaded?.executionId).toBe("exec_dec");
@@ -50,23 +50,36 @@ describe("decision-store", () => {
   it("creates the parent decisions dir on save", () => {
     const p = decisionPath(join(dir, "decisions"), "exec_dec");
     expect(existsSync(join(dir, "decisions"))).toBe(false);
-    saveDecision(p, decision());
+    saveDecision(p, decision(), { planHash: "plan-test" });
     expect(existsSync(p)).toBe(true);
+  });
+
+  it("creates no authority file through a symlinked decisions parent", () => {
+    const outside = join(dir, "outside-decisions");
+    mkdirSync(outside);
+    const linked = join(dir, "linked-decisions");
+    symlinkSync(outside, linked);
+    expect(() => saveDecision(decisionPath(linked, "exec_dec"), decision(), { planHash: "plan-test" }))
+      .toThrow(/symlink|platform alias/);
+    expect(readdirSync(outside)).toEqual([]);
   });
 
   it("returns null for an absent file (fail-soft)", () => {
     expect(loadDecision(decisionPath(dir, "missing"))).toBeNull();
   });
 
-  it("returns null for a corrupt file rather than a permissive empty grant", () => {
+  // Third cycle RC-2: a corrupt authority record is a CONTRADICTION, not a
+  // permissive empty grant and not absence. Collapsing it to null is what let
+  // a writer then overwrite a record it had no claim to.
+  it("raises a contradiction for a corrupt file rather than reporting absence", () => {
     const p = decisionPath(dir, "bad");
     writeFileSync(p, "{not json", "utf8");
-    expect(loadDecision(p)).toBeNull();
+    expect(() => loadDecision(p)).toThrow(/is malformed/);
   });
 
-  it("returns null for a JSON object that lacks a nodes map", () => {
+  it("raises a contradiction for a JSON object that lacks a nodes map", () => {
     const p = decisionPath(dir, "shapeless");
     writeFileSync(p, JSON.stringify({ executionId: "x" }), "utf8");
-    expect(loadDecision(p)).toBeNull();
+    expect(() => loadDecision(p)).toThrow(/carries no node capability map/);
   });
 });

@@ -23,8 +23,7 @@
  * authorize work. Writes are atomic and refuse to follow a symlink.
  */
 
-import { existsSync, mkdirSync, readFileSync } from "fs";
-import { dirname, join } from "path";
+import { join } from "path";
 import { createHash } from "crypto";
 import type { PolicyDecision } from "./policy-gate.js";
 import { atomicWriteFile } from "./atomic-file.js";
@@ -35,6 +34,11 @@ import {
   type DecisionBinding,
   type DenyCode,
 } from "./policy-decision-guard.js";
+import {
+  inspectPersistedLeaf,
+  PersistedStateContradictionError,
+  securePersistedSnapshot,
+} from "./persisted-append.js";
 
 /** Path of an execution's persisted PolicyDecision. */
 export function decisionPath(decisionsDir: string, executionId: string): string {
@@ -43,11 +47,41 @@ export function decisionPath(decisionsDir: string, executionId: string): string 
 }
 
 /** Stable identity of the plan a decision was made against. */
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, entry]) => [key, canonicalize(entry)])
+    );
+  }
+  return value;
+}
+
 export function computePlanHash(plan: { nodes: { id: string }[] } | undefined): string | undefined {
   if (!plan) return undefined;
+  const normalized = {
+    ...plan,
+    nodes: [...plan.nodes].sort((a, b) => a.id.localeCompare(b.id)),
+  };
   return createHash("sha256")
-    .update(JSON.stringify(plan.nodes.map(n => n.id).sort()))
+    .update(JSON.stringify(canonicalize(normalized)))
     .digest("hex");
+}
+
+export type PersistedPolicyDecision = PolicyDecision & {
+  planHash: string;
+  decisionId: string;
+};
+
+/** Maximum lifetime of an execution authority record. */
+export const MAX_ENFORCEMENT_DECISION_AGE_MS = 24 * 60 * 60 * 1000;
+
+/** Stamp all identity fields before a decision crosses an authority boundary. */
+export function stampDecision(decision: PolicyDecision, planHash: string): PersistedPolicyDecision {
+  const withPlan = { ...decision, planHash };
+  return { ...withPlan, decisionId: computeDecisionId(withPlan) };
 }
 
 /**
@@ -60,16 +94,21 @@ export function computePlanHash(plan: { nodes: { id: string }[] } | undefined): 
 export function saveDecision(
   path: string,
   decision: PolicyDecision,
-  opts: { planHash?: string } = {}
+  opts: { planHash: string }
 ): void {
-  const dir = dirname(path);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const stamped: PolicyDecision & { planHash?: string; decisionId: string } = {
-    ...decision,
-    ...(opts.planHash !== undefined ? { planHash: opts.planHash } : {}),
-    decisionId: computeDecisionId(decision),
-  };
-  atomicWriteFile(path, JSON.stringify(stamped, null, 2), 0o600);
+  const stamped = stampDecision(decision, opts.planHash);
+  // Zero-overwrite authority: an authority record already at this path must be
+  // accounted for before it can be replaced.
+  const leaf = inspectPersistedLeaf(path);
+  if (leaf.kind === "contradiction") {
+    throw new PersistedStateContradictionError(`decision at ${path}: ${leaf.reason}`, path);
+  }
+  atomicWriteFile(path, JSON.stringify(stamped, null, 2), 0o600, {
+    priorState:
+      leaf.kind === "absent"
+        ? { kind: "absent" }
+        : { kind: "replace", identity: leaf.identity },
+  });
 }
 
 /**
@@ -84,26 +123,49 @@ export function saveDecision(
  * rejected rather than obeyed.
  */
 export function loadDecision(path: string): PolicyDecision | null {
-  if (!existsSync(path)) return null;
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      typeof (parsed as PolicyDecision).nodes === "object" &&
-      (parsed as PolicyDecision).nodes !== null
-    ) {
-      return parsed as PolicyDecision;
-    }
-  } catch {
-    // fall through to null
+  const leaf = inspectPersistedLeaf(path);
+  if (leaf.kind === "absent") return null;
+  if (leaf.kind === "contradiction") {
+    throw new PersistedStateContradictionError(`decision at ${path}: ${leaf.reason}`, path);
   }
-  return null;
+  const snapshot = securePersistedSnapshot(path, "decision-read");
+  if (snapshot === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(snapshot.toString("utf8"));
+  } catch (err) {
+    throw new PersistedStateContradictionError(
+      `decision at ${path} is malformed: ${err instanceof Error ? err.message : String(err)}`,
+      path
+    );
+  }
+  if (
+    parsed &&
+    typeof parsed === "object" &&
+    typeof (parsed as PolicyDecision).nodes === "object" &&
+    (parsed as PolicyDecision).nodes !== null
+  ) {
+    return parsed as PolicyDecision;
+  }
+  throw new PersistedStateContradictionError(
+    `decision at ${path} carries no node capability map`,
+    path
+  );
 }
 
 export type LoadDecisionResult =
   | { ok: true; decision: PolicyDecision; decisionId: string }
-  | { ok: false; code: DenyCode | "decision_absent"; reason: string };
+  | {
+      ok: false;
+      /**
+       * `decision_absent` means nothing is there. `decision_contradiction`
+       * means something IS there that contradicts what a decision must be — a
+       * symlink, a dangling leaf, or an unreadable object. The two must never
+       * be reported with the same code.
+       */
+      code: DenyCode | "decision_absent" | "decision_contradiction";
+      reason: string;
+    };
 
 /**
  * Load and validate a decision against the identity it must be bound to.
@@ -113,12 +175,27 @@ export type LoadDecisionResult =
  * reach an executor.
  */
 export function loadBoundDecision(path: string, binding: DecisionBinding): LoadDecisionResult {
-  if (!existsSync(path)) {
+  // A dangling symlink at the decision leaf used to read as ordinary absence,
+  // because `existsSync` follows links. A hostile leaf substitution was
+  // therefore indistinguishable from "nothing here". It is now its own code.
+  const leaf = inspectPersistedLeaf(path);
+  if (leaf.kind === "absent") {
     return { ok: false, code: "decision_absent", reason: `no decision at ${path}` };
+  }
+  if (leaf.kind === "contradiction") {
+    return {
+      ok: false,
+      code: "decision_contradiction",
+      reason: `decision at ${path} contradicts an authority record: ${leaf.reason}`,
+    };
   }
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
+    const snapshot = securePersistedSnapshot(path, "bound-decision-read");
+    if (snapshot === null) {
+      return { ok: false, code: "decision_absent", reason: `no decision at ${path}` };
+    }
+    raw = JSON.parse(snapshot.toString("utf8"));
   } catch (err) {
     return {
       ok: false,
@@ -126,7 +203,7 @@ export function loadBoundDecision(path: string, binding: DecisionBinding): LoadD
       reason: `decision at ${path} is unreadable: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
-  const validated = validateDecision(raw, binding);
+  const validated = validateDecision(raw, { ...binding, requireDecisionId: true });
   if (!validated.ok) return validated;
   return { ok: true, decision: validated.decision, decisionId: validated.decisionId };
 }

@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync, existsSync, writeFileSync } from "fs";
+import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -66,6 +66,15 @@ describe("aegis CLI: workspace create/list/clean", () => {
     const verify = runCli(["verify-chain"], env);
     expect(verify.code).toBe(0);
     expect(JSON.parse(verify.stdout).valid).toBe(true);
+    const event = readFileSync(logPath, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map(line => JSON.parse(line))
+      .find(entry => entry.event === "WORKSPACE_CREATED");
+    expect(event.authority_root_identity).toMatchObject({ type: "dir" });
+    expect(BigInt(event.authority_root_identity.ino)).toBeGreaterThan(0n);
+    expect(event.platform_capability_record.operationContext).toBe("workspace-create");
+    expect(event.platform_capability_record.capabilities).toHaveLength(8);
   });
 
   it("list reports the created workspace path", () => {
@@ -99,6 +108,40 @@ describe("aegis CLI: workspace create/list/clean", () => {
     const r = runCli(["workspace", "clean", "exec_ws5"], env);
     expect(r.code).not.toBe(0);
     expect(r.stderr).toContain("--force");
+  });
+
+  it("clean retains a replacement workspace whose audit-recorded identity differs", () => {
+    const created = JSON.parse(runCli(["workspace", "create", "exec_wsforeign", "--target", target], env).stdout);
+    rmSync(created.workspace_authority_root, { recursive: true, force: true });
+    mkdirSync(created.workspace_authority_root, { recursive: true });
+    writeFileSync(join(created.workspace_authority_root, "someone-elses-data.txt"), "FOREIGN");
+
+    const r = runCli(["workspace", "clean", "exec_wsforeign", "--force", "--target", target], env);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ cleaned: false, outcome: "retained" });
+    expect(readFileSync(join(created.workspace_authority_root, "someone-elses-data.txt"), "utf8")).toBe("FOREIGN");
+  });
+
+  it("clean retains when the latest signed workspace record lacks identity", () => {
+    const executionId = "exec_wslegacy";
+    const created = JSON.parse(runCli(["workspace", "create", executionId, "--target", target], env).stdout);
+    const legacy = {
+      event: "WORKSPACE_CREATED",
+      execution_id: executionId,
+      fields: {
+        node_id: "_execution",
+        workspace_authority_root: created.workspace_authority_root,
+        checkout_root: created.checkout_root,
+        is_git_worktree: false,
+        status: "ready",
+      },
+    };
+    expect(runCli(["audit-append", JSON.stringify(legacy)], env).code).toBe(0);
+
+    const r = runCli(["workspace", "clean", executionId, "--force", "--target", target], env);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ cleaned: false, outcome: "retained" });
+    expect(existsSync(created.workspace_authority_root)).toBe(true);
   });
 
   it("create --in-place does not create a workspace", () => {

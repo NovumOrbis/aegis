@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -125,6 +125,26 @@ describe("ledger persistence", () => {
   it("loading a malformed ledger file fails closed to empty", () => {
     const file = ledgerPath(dir, "exec_bad");
     writeFileSync(file, "{ not json", "utf8");
+    expect(loadLedger(file)).toEqual(emptyLedger());
+  });
+
+  it("creates no approval file through a symlinked ledger parent", () => {
+    const outside = join(dir, "outside-approvals");
+    mkdirSync(outside);
+    const linked = join(dir, "linked-approvals");
+    symlinkSync(outside, linked);
+    expect(() => saveLedger(ledgerPath(linked, "exec_1"), emptyLedger()))
+      .toThrow(/symlink|platform alias/);
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it("loading a ledger through a planted symlink fails closed to empty", () => {
+    const outside = join(dir, "outside-ledger.json");
+    writeFileSync(outside, JSON.stringify({
+      approvals: [approval({ scope: "execution", nodeType: "implement" })],
+    }));
+    const file = ledgerPath(dir, "exec_linked");
+    symlinkSync(outside, file);
     expect(loadLedger(file)).toEqual(emptyLedger());
   });
 

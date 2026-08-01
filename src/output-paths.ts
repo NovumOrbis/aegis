@@ -63,18 +63,21 @@ import {
   existsSync,
   openSync,
   closeSync,
+  constants,
+  fstatSync,
   writeSync,
   fsyncSync,
 } from "fs";
-import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "path";
+import { basename, dirname, join, parse, resolve, sep } from "path";
 import { atomicWriteFile } from "./atomic-file.js";
-import { assertValidExecutionId } from "./execution-id.js";
+import { assertValidExecutionId, assertValidNodeId } from "./execution-id.js";
 import {
   captureAlias,
   classifyAnchorSymlink,
   revalidateAlias,
   type CapturedAlias,
 } from "./anchor-alias-policy.js";
+import { requireFilesystemCapabilities } from "./platform-capability-enforcement.js";
 
 /** Refusal to accept or exercise output authority. Always fail-closed. */
 export class OutputAuthorityError extends Error {
@@ -124,6 +127,13 @@ export function observeIdentity(path: string): IdentitySnapshot | null {
         : st.isFile()
           ? "file"
           : "other";
+    if (st.ino === 0n) {
+      throw new OutputAuthorityError(
+        `cannot establish identity of ${path}: filesystem reports unusable inode 0`,
+        "identity_unavailable",
+        path
+      );
+    }
     return {
       dev: st.dev,
       ino: st.ino,
@@ -143,9 +153,23 @@ export function observeIdentity(path: string): IdentitySnapshot | null {
   }
 }
 
-/** Two snapshots name the same filesystem object. */
+/**
+ * Two snapshots name the same filesystem object AND agree on every ownership
+ * and permission observation that identity is required to carry.
+ *
+ * Device and inode alone are not the identity ADR-004 mandates. `IdentitySnapshot`
+ * records mode, UID and GID precisely because they are observed and recorded at
+ * every checkpoint — but this predicate discarded them, so changing the mode,
+ * owner or group of an authority root, parent, leaf, cleanup target, audit
+ * domain or persisted-state destination WITHOUT replacing the object left every
+ * revalidation in the system reporting "same object" and authorizing the
+ * operation. Every caller inherits the widened comparison.
+ */
 export function sameObject(a: IdentitySnapshot, b: IdentitySnapshot): boolean {
-  return a.dev === b.dev && a.ino === b.ino;
+  // Defensive even for snapshots supplied by a caller: an inode of zero is
+  // explicitly unusable under ADR-004 §7 and must never make (0,0) look equal.
+  return a.ino !== 0n && b.ino !== 0n && a.dev === b.dev && a.ino === b.ino &&
+    a.mode === b.mode && a.uid === b.uid && a.gid === b.gid;
 }
 
 /** Every path component from the filesystem root down to `path`, inclusive. */
@@ -175,6 +199,37 @@ export interface AnchorChainInspection {
   aliases: CapturedAlias[];
   /** Identity of the physical root itself. */
   rootIdentity: IdentitySnapshot;
+}
+
+/**
+ * Compare a RETAINED anchor-chain inspection against a fresh one, component by
+ * component over both the lexical and the physical chain.
+ *
+ * Exported because retention is the point: a caller that re-inspects and then
+ * validates only the root and its immediate parent will re-adopt a substituted
+ * higher ancestor as authority. The captured value must be carried across the
+ * boundary and compared, never recaptured.
+ */
+export function anchorChainContradiction(
+  captured: AnchorChainInspection,
+  current: AnchorChainInspection
+): string | null {
+  if (captured.physicalRoot !== current.physicalRoot ||
+      !sameObject(captured.rootIdentity, current.rootIdentity)) return "domain root changed";
+  for (const [label, before, now] of [
+    ["lexical", captured.lexicalComponents, current.lexicalComponents],
+    ["physical", captured.physicalComponents, current.physicalComponents],
+  ] as const) {
+    if (before.length !== now.length) return `${label} anchor chain length changed`;
+    for (let index = 0; index < before.length; index++) {
+      if (before[index]!.path !== now[index]!.path ||
+          before[index]!.identity.type !== now[index]!.identity.type ||
+          !sameObject(before[index]!.identity, now[index]!.identity)) {
+        return `${label} anchor component changed: ${before[index]!.path}`;
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -331,17 +386,9 @@ export function assertContained(root: string, leaf: string): void {
  * (T16). Rejected before any path is built.
  */
 export function assertSafeNodeId(nodeId: string): void {
-  if (
-    typeof nodeId !== "string" ||
-    nodeId.length === 0 ||
-    nodeId.length > 128 ||
-    nodeId.includes("/") ||
-    nodeId.includes("\\") ||
-    nodeId.includes("\0") ||
-    nodeId === "." ||
-    nodeId === ".." ||
-    isAbsolute(nodeId)
-  ) {
+  try {
+    assertValidNodeId(nodeId, "output node id");
+  } catch {
     throw new OutputAuthorityError(
       `refusing output authority: unsafe node id ${JSON.stringify(nodeId)}`,
       "invalid_node_id"
@@ -364,6 +411,51 @@ export function executionScopedOutputsDir(outputsRoot: string, executionId: stri
 /** Marker naming the execution that owns an output root (C4). */
 export const EXECUTION_MARKER = ".aegis-execution";
 
+export interface OutputReadHooks {
+  /** Deterministic C19 seam between containment and the read observation. */
+  afterContainment?: (path: string) => void;
+  /**
+   * Deterministic C19 seam between the read observation and the open, i.e.
+   * exactly the window a pathname-based read leaves open. The existing
+   * `afterContainment` seam fires BEFORE the observation and so cannot reach
+   * this window at all.
+   */
+  beforeOpen?: (path: string) => void;
+}
+
+/** Create missing output-domain ancestors one component at a time. */
+function ensureOutputDomain(path: string): void {
+  const abs = resolve(path);
+  const missing: string[] = [];
+  let current = abs;
+  while (!existsSync(current)) {
+    missing.unshift(current);
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  let parentInspection = inspectAnchorChain(current);
+  for (const next of missing) {
+    requireFilesystemCapabilities(parentInspection.physicalRoot, "output-domain-create", [
+      "lstat_dev_ino", "o_excl", "symlink_detection", "ownership_permission",
+    ]);
+    const before = observeIdentity(parentInspection.physicalRoot);
+    if (before === null || before.type !== "dir" || !sameObject(before, parentInspection.rootIdentity)) {
+      throw new OutputAuthorityError(
+        `refusing output authority: parent ${parentInspection.physicalRoot} changed before creating ${next}`,
+        "root_identity_changed",
+        parentInspection.physicalRoot
+      );
+    }
+    try {
+      mkdirSync(next, { recursive: false, mode: 0o700 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    parentInspection = inspectAnchorChain(next);
+  }
+}
+
 /**
  * An execution's validated output domain.
  *
@@ -372,12 +464,14 @@ export const EXECUTION_MARKER = ".aegis-execution";
  * fresh authority (C6) — revalidation fails closed instead.
  */
 export class OutputScope {
+  private markerIdentity: IdentitySnapshot | null = null;
+
   private constructor(
     /** The captured PHYSICAL domain root. */
     readonly root: string,
     readonly executionId: string,
     readonly rootIdentity: IdentitySnapshot,
-    readonly parentIdentity: IdentitySnapshot | null,
+    readonly parentIdentity: IdentitySnapshot,
     /** The root as configured, before resolution — re-resolved at each checkpoint. */
     readonly configuredRoot: string,
     /**
@@ -386,26 +480,9 @@ export class OutputScope {
      * checkpoint so a retarget is a detected substitution (decision 1).
      */
     readonly capturedAliases: CapturedAlias[],
-    /**
-     * Whether this root belongs to exactly one execution.
-     *
-     * When true, an execution marker is created exclusively and a scope opened
-     * for a different execution is refused (C4, T5).
-     *
-     * When false — a project-level outputs directory shared by every execution
-     * — the marker would be meaningless, because the root legitimately serves
-     * many executions concurrently. Cross-execution artifact binding for a
-     * shared root is enforced at the audit-evidence layer instead: a
-     * deliverable is authoritative only when a NODE_COMPLETED event in THIS
-     * execution's chain names it. See `deliverable-authority.ts`.
-     *
-     * KNOWN RESIDUAL: with a shared root, output filenames are keyed by node
-     * id alone, so two concurrent executions that share a node id overwrite
-     * each other's output file. That is a pre-existing layout property, not
-     * something this scope introduces or claims to fix; closing it requires a
-     * per-execution output layout, which is out of scope here.
-     */
-    readonly exclusiveToExecution: boolean
+    readonly capturedAnchorChain: AnchorChainInspection,
+    /** Shared output authority is not representable. */
+    readonly exclusiveToExecution: true
   ) {}
 
   /**
@@ -419,33 +496,71 @@ export class OutputScope {
   static open(
     configuredRoot: string,
     executionId: string,
-    options: { exclusiveToExecution?: boolean } = {}
+    options: { exclusiveToExecution?: true } = {}
   ): OutputScope {
     if (typeof executionId !== "string" || executionId.length === 0) {
+      throw new OutputAuthorityError("refusing output authority: empty execution id", "cross_execution");
+    }
+    assertValidExecutionId(executionId, "OutputScope.open");
+    const abs = resolve(configuredRoot);
+    if (basename(abs) !== executionId || (options as { exclusiveToExecution?: boolean }).exclusiveToExecution === false) {
       throw new OutputAuthorityError(
-        "refusing output authority: empty execution id",
-        "cross_execution"
+        `refusing output authority: only execution-scoped roots ending in ${executionId} are supported`,
+        "cross_execution",
+        abs
       );
     }
-    const abs = resolve(configuredRoot);
 
-    // Create the domain root privately (0700 — hygiene per C11, explicitly not
-    // a boundary against a same-UID actor).
-    if (!existsSync(abs)) mkdirSync(abs, { recursive: true, mode: 0o700 });
+    let createdRoot = false;
+    if (!existsSync(abs)) {
+      const parent = dirname(abs);
+      ensureOutputDomain(parent);
+      const parentInspection = inspectAnchorChain(parent);
+      requireFilesystemCapabilities(parentInspection.physicalRoot, "output-execution-root-create", [
+        "lstat_dev_ino", "o_nofollow", "o_excl", "symlink_detection", "ownership_permission",
+      ]);
+      const parentNow = observeIdentity(parentInspection.physicalRoot);
+      if (parentNow === null || !sameObject(parentNow, parentInspection.rootIdentity)) {
+        throw new OutputAuthorityError(
+          `refusing output authority: parent of ${abs} changed before creation`,
+          "root_identity_changed",
+          parent
+        );
+      }
+      try {
+        mkdirSync(abs, { recursive: false, mode: 0o700 });
+        createdRoot = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        // A concurrent creator is foreign until its marker proves otherwise.
+      }
+    }
 
     const inspection = inspectAnchorChain(abs);
     const parentIdentity = observeIdentity(dirname(inspection.physicalRoot));
+    if (parentIdentity === null || parentIdentity.type !== "dir") {
+      throw new OutputAuthorityError(
+        `refusing output authority: cannot bind parent generation of ${inspection.physicalRoot}`,
+        "identity_unavailable",
+        dirname(inspection.physicalRoot)
+      );
+    }
+    requireFilesystemCapabilities(inspection.physicalRoot, "output-scope", [
+      "lstat_dev_ino", "o_nofollow", "o_excl", "symlink_detection", "ownership_permission",
+    ]);
+    const afterProbe = inspectAnchorChain(abs);
+    const probeContradiction = anchorChainContradiction(inspection, afterProbe);
+    if (probeContradiction !== null) {
+      throw new OutputAuthorityError(
+        `refusing output authority: ${probeContradiction} during capability preflight`,
+        "root_identity_changed",
+        abs
+      );
+    }
 
     // The scope's root is the PHYSICAL root: every containment and identity
     // claim is made against where the configured root actually lands, not
     // against the string that was configured.
-    // Is this root exclusive to one execution? The bridge's own default
-    // (`.aegis/outputs/<execId>`) is; a shared project-level outputs directory
-    // is not. Auto-detected from the root's own name unless stated explicitly,
-    // so neither existing convention has to change its layout.
-    const exclusive =
-      options.exclusiveToExecution ?? basename(inspection.physicalRoot) === executionId;
-
     const scope = new OutputScope(
       inspection.physicalRoot,
       executionId,
@@ -453,9 +568,10 @@ export class OutputScope {
       parentIdentity,
       abs,
       inspection.aliases,
-      exclusive
+      inspection,
+      true
     );
-    if (exclusive) scope.bindExecution();
+    scope.bindExecution(createdRoot);
     return scope;
   }
 
@@ -464,11 +580,19 @@ export class OutputScope {
    * execution is refused — cross-execution output reuse is not silently
    * shared (C4, T5).
    */
-  private bindExecution(): void {
+  private bindExecution(createdRoot: boolean): void {
     const markerPath = join(this.root, EXECUTION_MARKER);
     const identity = observeIdentity(markerPath);
 
     if (identity === null) {
+      if (!createdRoot) {
+        throw new OutputAuthorityError(
+          `refusing output authority: existing root ${this.root} has no execution marker`,
+          "cross_execution",
+          this.root
+        );
+      }
+      this.revalidate();
       const fd = openSync(markerPath, "wx", 0o600); // O_EXCL (C9)
       try {
         writeSync(fd, Buffer.from(this.executionId, "utf8"));
@@ -476,7 +600,20 @@ export class OutputScope {
       } finally {
         closeSync(fd);
       }
+      const created = observeIdentity(markerPath);
+      if (created === null || created.type !== "file") {
+        throw new OutputAuthorityError("execution marker creation was not observable", "identity_unavailable", markerPath);
+      }
+      this.markerIdentity = created;
+      this.revalidate();
       return;
+    }
+    if (createdRoot) {
+      throw new OutputAuthorityError(
+        `refusing output authority: execution marker appeared in newly created root ${this.root}`,
+        "cross_execution",
+        markerPath
+      );
     }
     if (identity.type === "symlink") {
       throw new OutputAuthorityError(
@@ -485,7 +622,24 @@ export class OutputScope {
         markerPath
       );
     }
-    const owner = readFileSync(markerPath, "utf8").trim();
+    if (identity.type !== "file" || typeof constants.O_NOFOLLOW !== "number") {
+      throw new OutputAuthorityError(
+        `refusing output authority: execution marker ${markerPath} is not a no-follow readable file`,
+        "identity_unavailable",
+        markerPath
+      );
+    }
+    const fd = openSync(markerPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    let owner: string;
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (!opened.isFile() || opened.ino === 0n || opened.dev !== identity.dev || opened.ino !== identity.ino) {
+        throw new OutputAuthorityError("execution marker changed while opening", "root_identity_changed", markerPath);
+      }
+      owner = readFileSync(fd, "utf8").trim();
+    } finally {
+      closeSync(fd);
+    }
     if (owner !== this.executionId) {
       throw new OutputAuthorityError(
         `refusing output authority: output root ${this.root} belongs to execution ` +
@@ -494,6 +648,8 @@ export class OutputScope {
         this.root
       );
     }
+    this.markerIdentity = identity;
+    this.revalidate();
   }
 
   /**
@@ -503,6 +659,24 @@ export class OutputScope {
    * The replacement is never re-captured as the new authority (C6).
    */
   revalidate(): void {
+    let chainNow: AnchorChainInspection;
+    try {
+      chainNow = inspectAnchorChain(this.configuredRoot);
+    } catch (err) {
+      throw new OutputAuthorityError(
+        `output anchor chain cannot be revalidated: ${err instanceof Error ? err.message : String(err)}`,
+        "root_identity_changed",
+        this.configuredRoot
+      );
+    }
+    const chainContradiction = anchorChainContradiction(this.capturedAnchorChain, chainNow);
+    if (chainContradiction !== null) {
+      throw new OutputAuthorityError(
+        `output root was replaced mid-operation: ${chainContradiction}`,
+        "root_identity_changed",
+        this.configuredRoot
+      );
+    }
     // Every expected alias this root's chain traverses must still be the same
     // link, pointing at the same target, under the same parent. A retarget
     // between checkpoints is a substitution and fails closed (decision 1).
@@ -564,6 +738,42 @@ export class OutputScope {
         this.root
       );
     }
+    const parentNow = observeIdentity(dirname(this.root));
+    if (parentNow === null || parentNow.type !== "dir" || !sameObject(parentNow, this.parentIdentity)) {
+      throw new OutputAuthorityError(
+        `parent generation of output root ${this.root} changed mid-operation`,
+        "root_identity_changed",
+        dirname(this.root)
+      );
+    }
+    if (this.markerIdentity !== null) {
+      const markerPath = join(this.root, EXECUTION_MARKER);
+      const markerNow = observeIdentity(markerPath);
+      if (markerNow === null || markerNow.type !== "file" || !sameObject(markerNow, this.markerIdentity)) {
+        throw new OutputAuthorityError(
+          `execution marker for ${this.root} changed mid-operation`,
+          "cross_execution",
+          markerPath
+        );
+      }
+      if (typeof constants.O_NOFOLLOW !== "number") {
+        throw new OutputAuthorityError("O_NOFOLLOW unavailable for execution marker", "identity_unavailable", markerPath);
+      }
+      const fd = openSync(markerPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        const opened = fstatSync(fd, { bigint: true });
+        if (!opened.isFile() || opened.ino === 0n || opened.dev !== markerNow.dev || opened.ino !== markerNow.ino ||
+            readFileSync(fd, "utf8").trim() !== this.executionId) {
+          throw new OutputAuthorityError(
+            `execution marker for ${this.root} no longer names ${this.executionId}`,
+            "cross_execution",
+            markerPath
+          );
+        }
+      } finally {
+        closeSync(fd);
+      }
+    }
   }
 
   /**
@@ -623,13 +833,30 @@ export class OutputScope {
     const dir = dirname(physical);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: false, mode: 0o700 });
     assertContained(this.root, dir);
-    atomicWriteFile(physical, data, 0o600);
+    // Publication requires a captured prior identity (C9): a node output is
+    // replaced in place, so the object being superseded must be named rather
+    // than whatever happens to be at the pathname.
+    const before = observeIdentity(physical);
+    atomicWriteFile(physical, data, 0o600, {
+      priorState: before === null ? { kind: "absent" } : { kind: "replace", identity: before },
+    });
     return join(this.configuredRoot, nodeId, `${nodeId}.txt`);
   }
 
-  /** Read a node's output, refusing to read through a link. */
-  readLeaf(nodeId: string): string | null {
+  /**
+   * Read a node's output, descriptor-bound and no-follow.
+   *
+   * The read previously observed identity on the pathname and then called
+   * `readFileSync(physical)`, which RE-RESOLVES that pathname at open time: a
+   * leaf replaced with a symlink between the two operations was followed, and
+   * the external target read. Pathname re-resolution is not authoritative after
+   * validation, so the open is O_NOFOLLOW, the descriptor is proven to be the
+   * exact object that was observed, the bytes come from the descriptor, and the
+   * identity is re-proven afterwards.
+   */
+  readLeaf(nodeId: string, hooks: OutputReadHooks = {}): string | null {
     const physical = this.physicalLeafPath(nodeId);
+    hooks.afterContainment?.(physical);
     const identity = observeIdentity(physical);
     if (identity === null) return null;
     if (identity.type === "symlink") {
@@ -639,7 +866,88 @@ export class OutputScope {
         physical
       );
     }
-    return readFileSync(physical, "utf8");
+    if (identity.type !== "file") {
+      throw new OutputAuthorityError(
+        `refusing to read output from a ${identity.type} at ${physical}`,
+        "identity_unavailable",
+        physical
+      );
+    }
+    if (typeof constants.O_NOFOLLOW !== "number" || constants.O_NOFOLLOW === 0) {
+      throw new OutputAuthorityError(
+        `O_NOFOLLOW is unavailable for the output read at ${physical}`,
+        "identity_unavailable",
+        physical
+      );
+    }
+    hooks.beforeOpen?.(physical);
+    let fd: number;
+    try {
+      fd = openSync(physical, constants.O_RDONLY | constants.O_NOFOLLOW);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        throw new OutputAuthorityError(
+          `output leaf ${physical} disappeared between observation and open`,
+          "identity_unavailable",
+          physical
+        );
+      }
+      // ELOOP is the kernel refusing a symlink at the final component.
+      throw new OutputAuthorityError(
+        `refusing to open output leaf ${physical}: ${code ?? String(err)}`,
+        "symlink_component",
+        physical
+      );
+    }
+    try {
+      const opened = this.descriptorIdentity(fd, physical);
+      if (opened.type !== "file" || !sameObject(opened, identity)) {
+        throw new OutputAuthorityError(
+          `output read opened a different object at ${physical}`,
+          "root_identity_changed",
+          physical
+        );
+      }
+      const bytes = readFileSync(fd);
+      const after = observeIdentity(physical);
+      if (after === null || after.type !== "file" || !sameObject(after, opened)) {
+        throw new OutputAuthorityError(
+          `output leaf ${physical} changed during the read`,
+          "root_identity_changed",
+          physical
+        );
+      }
+      return bytes.toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /** Identity of an open descriptor — what the read is actually bound to. */
+  private descriptorIdentity(fd: number, path: string): IdentitySnapshot {
+    const st = fstatSync(fd, { bigint: true });
+    if (st.ino === 0n) {
+      throw new OutputAuthorityError(
+        `output descriptor for ${path} reports unusable inode 0`,
+        "identity_unavailable",
+        path
+      );
+    }
+    return {
+      dev: st.dev,
+      ino: st.ino,
+      type: st.isSymbolicLink()
+        ? "symlink"
+        : st.isDirectory()
+          ? "dir"
+          : st.isFile()
+            ? "file"
+            : "other",
+      mode: Number(st.mode) & 0o7777,
+      uid: Number(st.uid),
+      gid: Number(st.gid),
+    };
   }
 
   /** Node ids with an output present in this scope, symlinks excluded. */
