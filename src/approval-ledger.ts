@@ -20,7 +20,9 @@
  * no grant is meant to survive a process restart.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync } from "fs";
+import { atomicWriteFile } from "./atomic-file.js";
+import { assertValidExecutionId } from "./execution-id.js";
 import { dirname, join } from "path";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
@@ -98,6 +100,9 @@ export function clearExecutionApprovals(ledger: ApprovalLedger, executionId: str
 
 /** Ledger file path under a project's approvals dir. */
 export function ledgerPath(approvalsDir: string, executionId: string): string {
+  // Validate BEFORE path construction (U002): a rejected id must not produce a
+  // path at all, so no caller can accidentally create or read one.
+  assertValidExecutionId(executionId, "approval-ledger path");
   return join(approvalsDir, `${executionId}.ledger.json`);
 }
 
@@ -126,5 +131,7 @@ export function loadLedger(path: string): ApprovalLedger {
 export function saveLedger(path: string, ledger: ApprovalLedger): void {
   const dir = dirname(path);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify(ledger, null, 2), { encoding: "utf8", mode: 0o600 });
+  // Atomic (C10) + no-follow (C2): the ledger records human approvals, so a
+  // torn write or a redirected destination would corrupt authority state.
+  atomicWriteFile(path, JSON.stringify(ledger, null, 2), 0o600);
 }

@@ -1,0 +1,487 @@
+/**
+ * PolicyDecision fail-closed suite (Security work B).
+ *
+ * Governing requirement: a persisted decision that is present but stale,
+ * partial, malformed or missing a node must NEVER grant broader authority than
+ * a valid complete decision.
+ *
+ * Required scenarios covered here: fully covered node; node absent from an
+ * otherwise valid decision; stale plan; stale execution; malformed decision;
+ * capability escalation attempt; approval bypass attempt; decision store
+ * absent or unreadable; concurrent replacement attempt.
+ */
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, symlinkSync, mkdirSync, readdirSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import type { NodePolicy, PolicyDecision } from "./policy-gate.js";
+import {
+  resolveNodePolicy,
+  validateDecision,
+  effectiveNodePolicy,
+  filterToolsByResolution,
+  denyAllPolicy,
+  computeDecisionId,
+  isWellFormedNodePolicy,
+  grantsShell,
+  CAPABILITY_GATED_TOOLS,
+} from "./policy-decision-guard.js";
+import {
+  saveDecision,
+  loadBoundDecision,
+  decisionPath,
+  computePlanHash,
+} from "./decision-store.js";
+import { UnsafeDestinationError } from "./atomic-file.js";
+
+const EXEC = "exec_policyguard01";
+
+function nodePolicy(id: string, over: Partial<NodePolicy> = {}): NodePolicy {
+  return {
+    nodeId: id,
+    nodeType: "implement",
+    effectiveRisk: "L2",
+    allowFileWrite: true,
+    allowShell: true,
+    allowNetwork: true,
+    allowGitOps: true,
+    requireHumanApproval: false,
+    modelTier: "sonnet",
+    provenance: {},
+    ...over,
+  };
+}
+
+function decision(over: Partial<PolicyDecision> = {}): PolicyDecision {
+  return {
+    executionId: EXEC,
+    riskLevel: "L2",
+    autoExecute: true,
+    maxConcurrency: 3,
+    nodes: { n1: nodePolicy("n1"), n2: nodePolicy("n2") },
+    requireExecutionApproval: false,
+    executor: "auto",
+    rationale: "test",
+    decidedAt: new Date().toISOString(),
+    ...over,
+  };
+}
+
+/** The full allowlist a node would get with no filtering at all. */
+const FULL_ALLOWLIST = ["Read", "Grep", "Write", "Edit", "Bash", "WebSearch"];
+
+describe("PolicyDecision fail-closed resolution (Security work B)", () => {
+  // ── fully covered node ───────────────────────────────────────────────────
+
+  describe("fully covered node", () => {
+    it("grants exactly the approved capabilities", () => {
+      const r = resolveNodePolicy(decision(), "n1", "implement");
+      expect(r.status).toBe("granted");
+      expect(filterToolsByResolution(FULL_ALLOWLIST, r)).toEqual(FULL_ALLOWLIST);
+    });
+
+    it("narrows tools when the approved policy denies capabilities", () => {
+      const d = decision({
+        nodes: { n1: nodePolicy("n1", { allowFileWrite: false, allowShell: false, allowNetwork: false }) },
+      });
+      const r = resolveNodePolicy(d, "n1", "implement");
+      expect(r.status).toBe("granted");
+      expect(filterToolsByResolution(FULL_ALLOWLIST, r)).toEqual(["Read", "Grep"]);
+    });
+  });
+
+  // ── node absent from an otherwise valid decision ─────────────────────────
+
+  describe("node absent from an otherwise valid decision", () => {
+    it("denies rather than granting the full allowlist", () => {
+      const r = resolveNodePolicy(decision(), "n_missing", "implement");
+      expect(r.status).toBe("denied");
+      if (r.status !== "denied") return;
+      expect(r.code).toBe("node_absent");
+    });
+
+    it("removes EVERY capability-gated tool — Write/Edit/Bash cannot reappear", () => {
+      const r = resolveNodePolicy(decision(), "n_missing", "implement");
+      const tools = filterToolsByResolution(FULL_ALLOWLIST, r);
+      for (const gated of CAPABILITY_GATED_TOOLS) {
+        expect(tools).not.toContain(gated);
+      }
+      expect(tools).toEqual(["Read", "Grep"]);
+    });
+
+    it("requires human approval, closing the bypass-by-omission path", () => {
+      const r = resolveNodePolicy(decision(), "n_missing", "implement");
+      expect(effectiveNodePolicy(r)!.requireHumanApproval).toBe(true);
+    });
+
+    /**
+     * The core inversion this work removes: an INCOMPLETE decision must never
+     * be more permissive than a COMPLETE one.
+     */
+    it("never grants more than a valid complete decision would", () => {
+      const complete = resolveNodePolicy(decision(), "n1", "implement");
+      const incomplete = resolveNodePolicy(decision({ nodes: {} }), "n1", "implement");
+
+      const completeTools = filterToolsByResolution(FULL_ALLOWLIST, complete);
+      const incompleteTools = filterToolsByResolution(FULL_ALLOWLIST, incomplete);
+
+      expect(incompleteTools.length).toBeLessThanOrEqual(completeTools.length);
+      for (const t of incompleteTools) expect(completeTools).toContain(t);
+    });
+
+    it("an empty nodes map grants nothing", () => {
+      const r = resolveNodePolicy(decision({ nodes: {} }), "n1", "implement");
+      expect(r.status).toBe("denied");
+      expect(filterToolsByResolution(FULL_ALLOWLIST, r)).toEqual(["Read", "Grep"]);
+    });
+  });
+
+  // ── malformed node entries ───────────────────────────────────────────────
+
+  describe("malformed node entry", () => {
+    const malformed: [string, unknown][] = [
+      ["null", null],
+      ["a string", "granted"],
+      ["an array", []],
+      ["missing allowShell", { nodeId: "n1", allowFileWrite: true, allowNetwork: true, allowGitOps: true, requireHumanApproval: false }],
+      ["non-boolean allowFileWrite", { nodeId: "n1", allowFileWrite: "yes", allowShell: true, allowNetwork: true, allowGitOps: true, requireHumanApproval: false }],
+      ["missing requireHumanApproval", { nodeId: "n1", allowFileWrite: true, allowShell: true, allowNetwork: true, allowGitOps: true }],
+      ["empty object", {}],
+    ];
+
+    for (const [label, entry] of malformed) {
+      it(`denies when the entry is ${label}`, () => {
+        const d = decision({ nodes: { n1: entry as NodePolicy } });
+        const r = resolveNodePolicy(d, "n1", "implement");
+        expect(r.status).toBe("denied");
+        expect(filterToolsByResolution(FULL_ALLOWLIST, r)).toEqual(["Read", "Grep"]);
+        expect(effectiveNodePolicy(r)!.requireHumanApproval).toBe(true);
+      });
+    }
+
+    it("isWellFormedNodePolicy accepts a complete entry", () => {
+      expect(isWellFormedNodePolicy(nodePolicy("n1"))).toBe(true);
+    });
+  });
+
+  // ── capability escalation attempts ───────────────────────────────────────
+
+  describe("capability escalation attempts", () => {
+    it("a decision claiming a node it does not define cannot widen tools", () => {
+      // Attacker adds a permissive-looking top-level flag but no node entry.
+      const d = decision({ nodes: {} }) as PolicyDecision & Record<string, unknown>;
+      d.allowFileWrite = true;
+      d.allowShell = true;
+      const r = resolveNodePolicy(d, "n1", "implement");
+      expect(filterToolsByResolution(FULL_ALLOWLIST, r)).toEqual(["Read", "Grep"]);
+    });
+
+    it("prototype-pollution style keys do not satisfy node lookup", () => {
+      const r = resolveNodePolicy(decision({ nodes: {} }), "constructor", "implement");
+      expect(r.status).toBe("denied");
+      const r2 = resolveNodePolicy(decision({ nodes: {} }), "__proto__", "implement");
+      expect(r2.status).toBe("denied");
+    });
+
+    it("DENY_ALL is strictly narrower than any grant", () => {
+      const deny = denyAllPolicy("n", "implement");
+      expect(deny.allowFileWrite).toBe(false);
+      expect(deny.allowShell).toBe(false);
+      expect(deny.allowNetwork).toBe(false);
+      expect(deny.allowGitOps).toBe(false);
+      expect(deny.requireHumanApproval).toBe(true);
+    });
+  });
+
+  // ── unenforced is a distinct, named outcome ──────────────────────────────
+
+  describe("no decision configured", () => {
+    it("reports unenforced rather than silently granting or denying", () => {
+      expect(resolveNodePolicy(undefined, "n1", "implement").status).toBe("unenforced");
+      expect(resolveNodePolicy(null, "n1", "implement").status).toBe("unenforced");
+    });
+
+    it("effectiveNodePolicy distinguishes unenforced from denied", () => {
+      expect(effectiveNodePolicy(resolveNodePolicy(undefined, "n1", "t"))).toBeUndefined();
+      expect(effectiveNodePolicy(resolveNodePolicy(decision({ nodes: {} }), "n1", "t"))).toBeDefined();
+    });
+  });
+});
+
+describe("PolicyDecision identity binding and staleness (Security work B)", () => {
+  const now = Date.parse("2026-08-01T12:00:00.000Z");
+
+  it("accepts a decision bound to the running execution", () => {
+    const v = validateDecision(decision({ decidedAt: "2026-08-01T11:59:00.000Z" }), {
+      executionId: EXEC,
+      now,
+    });
+    expect(v.ok).toBe(true);
+  });
+
+  // ── stale execution ──────────────────────────────────────────────────────
+
+  it("rejects a decision belonging to a different execution", () => {
+    const v = validateDecision(decision({ executionId: "exec_someoneelse1" }), {
+      executionId: EXEC,
+      now,
+    });
+    expect(v).toMatchObject({ ok: false, code: "execution_mismatch" });
+  });
+
+  // ── stale plan ───────────────────────────────────────────────────────────
+
+  it("rejects a decision made against a different plan", () => {
+    const d = { ...decision(), planHash: "plan-A" };
+    const v = validateDecision(d, { executionId: EXEC, planHash: "plan-B", now });
+    expect(v).toMatchObject({ ok: false, code: "plan_mismatch" });
+  });
+
+  it("rejects an unbound decision when the caller requires a plan binding", () => {
+    const v = validateDecision(decision(), { executionId: EXEC, planHash: "plan-B", now });
+    expect(v).toMatchObject({ ok: false, code: "plan_mismatch" });
+  });
+
+  it("accepts a matching plan binding", () => {
+    const d = { ...decision(), planHash: "plan-A" };
+    expect(validateDecision(d, { executionId: EXEC, planHash: "plan-A", now }).ok).toBe(true);
+  });
+
+  // ── staleness ────────────────────────────────────────────────────────────
+
+  it("rejects a decision older than the allowed age", () => {
+    const v = validateDecision(decision({ decidedAt: "2026-07-01T00:00:00.000Z" }), {
+      executionId: EXEC,
+      maxAgeMs: 60 * 60 * 1000,
+      now,
+    });
+    expect(v).toMatchObject({ ok: false, code: "decision_stale" });
+  });
+
+  it("rejects a decision dated in the future beyond clock skew", () => {
+    const v = validateDecision(decision({ decidedAt: "2026-08-02T12:00:00.000Z" }), {
+      executionId: EXEC,
+      now,
+    });
+    expect(v).toMatchObject({ ok: false, code: "decision_stale" });
+  });
+
+  it("tolerates small clock skew", () => {
+    const v = validateDecision(decision({ decidedAt: "2026-08-01T12:00:30.000Z" }), {
+      executionId: EXEC,
+      now,
+    });
+    expect(v.ok).toBe(true);
+  });
+
+  // ── malformed decisions ──────────────────────────────────────────────────
+
+  const malformedDecisions: [string, unknown][] = [
+    ["not an object", "decision"],
+    ["null", null],
+    ["an array", []],
+    ["no nodes map", { executionId: EXEC, decidedAt: "2026-08-01T00:00:00.000Z" }],
+    ["nodes is a string", { executionId: EXEC, nodes: "all", decidedAt: "2026-08-01T00:00:00.000Z" }],
+    ["no executionId", { nodes: {}, decidedAt: "2026-08-01T00:00:00.000Z" }],
+    ["empty executionId", { executionId: "", nodes: {}, decidedAt: "2026-08-01T00:00:00.000Z" }],
+    ["no decidedAt", { executionId: EXEC, nodes: {} }],
+    ["unparseable decidedAt", { executionId: EXEC, nodes: {}, decidedAt: "not-a-date" }],
+  ];
+
+  for (const [label, raw] of malformedDecisions) {
+    it(`rejects a decision that is ${label}`, () => {
+      const v = validateDecision(raw, { executionId: EXEC, now });
+      expect(v.ok).toBe(false);
+    });
+  }
+
+  it("computes a stable decision id that changes when a grant changes", () => {
+    const a = computeDecisionId(decision());
+    const b = computeDecisionId(decision());
+    expect(a).toBe(b);
+
+    const widened = decision({
+      nodes: { n1: nodePolicy("n1"), n2: nodePolicy("n2", { allowShell: true, allowFileWrite: true }) },
+    });
+    const narrowed = decision({
+      nodes: { n1: nodePolicy("n1"), n2: nodePolicy("n2", { allowShell: false }) },
+    });
+    expect(computeDecisionId(widened)).not.toBe(computeDecisionId(narrowed));
+  });
+});
+
+describe("decision store — bound loading (Security work B)", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "aegis-decisions-"));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ── absent / unreadable store ────────────────────────────────────────────
+
+  it("reports an absent decision explicitly", () => {
+    const r = loadBoundDecision(decisionPath(dir, EXEC), { executionId: EXEC });
+    expect(r).toMatchObject({ ok: false, code: "decision_absent" });
+  });
+
+  it("reports an unreadable decision explicitly rather than as an empty grant", () => {
+    const p = decisionPath(dir, EXEC);
+    writeFileSync(p, "{ this is not json");
+    const r = loadBoundDecision(p, { executionId: EXEC });
+    expect(r).toMatchObject({ ok: false, code: "decision_unreadable" });
+  });
+
+  it("a truncated decision file is rejected, not partially obeyed", () => {
+    const p = decisionPath(dir, EXEC);
+    const full = JSON.stringify(decision(), null, 2);
+    writeFileSync(p, full.slice(0, Math.floor(full.length / 2)));
+    expect(loadBoundDecision(p, { executionId: EXEC }).ok).toBe(false);
+  });
+
+  // ── round trip ───────────────────────────────────────────────────────────
+
+  it("round-trips a saved decision under the correct binding", () => {
+    const p = decisionPath(dir, EXEC);
+    saveDecision(p, decision());
+    const r = loadBoundDecision(p, { executionId: EXEC });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(Object.keys(r.decision.nodes).sort()).toEqual(["n1", "n2"]);
+    expect(r.decisionId).toHaveLength(64);
+  });
+
+  it("rejects a saved decision loaded under a different execution", () => {
+    const p = decisionPath(dir, EXEC);
+    saveDecision(p, decision());
+    expect(loadBoundDecision(p, { executionId: "exec_other00000001" })).toMatchObject({
+      ok: false,
+      code: "execution_mismatch",
+    });
+  });
+
+  it("binds the plan when saved with one", () => {
+    const p = decisionPath(dir, EXEC);
+    const planHash = computePlanHash({ nodes: [{ id: "n1" }, { id: "n2" }] })!;
+    saveDecision(p, decision(), { planHash });
+
+    expect(loadBoundDecision(p, { executionId: EXEC, planHash }).ok).toBe(true);
+    expect(loadBoundDecision(p, { executionId: EXEC, planHash: "other" })).toMatchObject({
+      ok: false,
+      code: "plan_mismatch",
+    });
+  });
+
+  it("computePlanHash is order-independent but content-sensitive", () => {
+    expect(computePlanHash({ nodes: [{ id: "a" }, { id: "b" }] })).toBe(
+      computePlanHash({ nodes: [{ id: "b" }, { id: "a" }] })
+    );
+    expect(computePlanHash({ nodes: [{ id: "a" }] })).not.toBe(
+      computePlanHash({ nodes: [{ id: "a" }, { id: "b" }] })
+    );
+  });
+
+  // ── concurrent replacement ───────────────────────────────────────────────
+
+  describe("concurrent replacement attempt", () => {
+    it("a decision swapped for a foreign one is rejected on the next load", () => {
+      const p = decisionPath(dir, EXEC);
+      saveDecision(p, decision());
+      expect(loadBoundDecision(p, { executionId: EXEC }).ok).toBe(true);
+
+      // Attacker replaces the file with a permissive decision for another execution.
+      saveDecision(p, decision({ executionId: "exec_attacker00001" }));
+      expect(loadBoundDecision(p, { executionId: EXEC })).toMatchObject({
+        ok: false,
+        code: "execution_mismatch",
+      });
+    });
+
+    it("a decision swapped for a plan-mismatched one is rejected", () => {
+      const p = decisionPath(dir, EXEC);
+      saveDecision(p, decision(), { planHash: "plan-A" });
+      saveDecision(p, decision(), { planHash: "plan-EVIL" });
+      expect(loadBoundDecision(p, { executionId: EXEC, planHash: "plan-A" })).toMatchObject({
+        ok: false,
+        code: "plan_mismatch",
+      });
+    });
+
+    it("writes are atomic — a reader never sees a partial decision", () => {
+      const p = decisionPath(dir, EXEC);
+      saveDecision(p, decision());
+      const first = readFileSync(p, "utf8");
+      expect(() => JSON.parse(first)).not.toThrow();
+
+      saveDecision(p, decision({ rationale: "second write with a much longer rationale ".repeat(50) }));
+      expect(() => JSON.parse(readFileSync(p, "utf8"))).not.toThrow();
+    });
+
+    it("leaves no temp files behind", () => {
+      const p = decisionPath(dir, EXEC);
+      saveDecision(p, decision());
+      expect(readdirSync(dir).filter(f => f.includes(".tmp"))).toEqual([]);
+    });
+  });
+
+  // ── symlink destination ──────────────────────────────────────────────────
+
+  describe("symlinked destination", () => {
+    it("refuses to write a decision through a symlink", () => {
+      const outside = join(dir, "outside.json");
+      writeFileSync(outside, "{}");
+      const linked = join(dir, "decisions");
+      mkdirSync(linked, { recursive: true, mode: 0o700 });
+      const p = join(linked, `${EXEC}.json`);
+      symlinkSync(outside, p);
+
+      expect(() => saveDecision(p, decision())).toThrow(UnsafeDestinationError);
+      // The link target was not written through.
+      expect(readFileSync(outside, "utf8")).toBe("{}");
+    });
+  });
+});
+
+// ─── U026 / U030: transitive Bash closure ───────────────────────────────────
+
+describe("transitive capability closure for Bash (ADR-003 U026)", () => {
+  const CAPS = ["allowShell", "allowFileWrite", "allowNetwork", "allowGitOps"] as const;
+
+  /** Full cross-product over the four capabilities that a shell subsumes. */
+  it("grants Bash only when ALL four capabilities are granted", () => {
+    for (let mask = 0; mask < 16; mask++) {
+      const over: Partial<NodePolicy> = {};
+      CAPS.forEach((c, i) => { (over as Record<string, boolean>)[c] = Boolean(mask & (1 << i)); });
+      const d = decision({ nodes: { n1: nodePolicy("n1", over) } });
+      const tools = filterToolsByResolution(FULL_ALLOWLIST, resolveNodePolicy(d, "n1", "implement"));
+      const expected = mask === 0b1111;
+      expect(tools.includes("Bash"), `mask ${mask.toString(2).padStart(4, "0")}`).toBe(expected);
+    }
+  });
+
+  it("grantsShell is the single source of that rule", () => {
+    expect(grantsShell(nodePolicy("n1"))).toBe(true);
+    for (const c of CAPS) {
+      expect(grantsShell(nodePolicy("n1", { [c]: false })), `${c} denied`).toBe(false);
+    }
+  });
+
+  it("a shell-granted, write-denied node cannot write via Bash", () => {
+    // The concrete bypass: Write/Edit stripped, Bash retained, shell writes files.
+    const d = decision({
+      nodes: { n1: nodePolicy("n1", { allowShell: true, allowFileWrite: false }) },
+    });
+    const tools = filterToolsByResolution(FULL_ALLOWLIST, resolveNodePolicy(d, "n1", "implement"));
+    expect(tools).not.toContain("Write");
+    expect(tools).not.toContain("Edit");
+    expect(tools).not.toContain("Bash");
+  });
+
+  it("denied nodes never receive Bash regardless of the allowlist", () => {
+    const r = resolveNodePolicy(decision({ nodes: {} }), "n1", "implement");
+    expect(filterToolsByResolution(["Bash"], r)).toEqual([]);
+  });
+});

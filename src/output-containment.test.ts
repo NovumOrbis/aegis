@@ -1,0 +1,433 @@
+/**
+ * Physical output containment suite (Security work C — the U044 guard).
+ *
+ * This is the FOCUSED suite the mutation harness
+ * (`scripts/mutation-output-guard.mjs`) runs against deliberately broken
+ * copies of `output-paths.ts`. Every test here must fail when the guard is
+ * disabled, deleted, or inverted — that is the evidence the tests actually
+ * bind the guard rather than merely exercising it.
+ *
+ * Required scenarios: containment established before authority is accepted;
+ * escaped absolute and relative paths; symlinked ancestors and leaves;
+ * cross-execution output reuse; output path and execution identity bound.
+ */
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+  symlinkSync,
+  existsSync,
+  statSync,
+  readdirSync,
+  unlinkSync,
+} from "fs";
+import { tmpdir } from "os";
+import { join, resolve } from "path";
+import {
+  OutputScope,
+  OutputAuthorityError,
+  assertContained,
+  assertSafeNodeId,
+  inspectAnchorChain,
+  observeIdentity,
+  sameObject,
+  EXECUTION_MARKER,
+} from "./output-paths.js";
+
+const EXEC = "exec_containment01";
+
+describe("output containment guard (Security work C / U044)", () => {
+  let dir: string;
+  let root: string;
+  let outside: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "aegis-contain-"));
+    root = join(dir, "outputs", EXEC);
+    outside = join(dir, "outside");
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    mkdirSync(outside, { recursive: true, mode: 0o700 });
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // ── containment established before authority is accepted ─────────────────
+
+  describe("authority is established before it is accepted", () => {
+    it("refuses a root that does not exist", () => {
+      expect(() => OutputScope.open(join(dir, "nope", "deeper"), EXEC)).not.toThrow();
+      // (open creates it) — but inspecting a non-existent root directly fails:
+      expect(() => inspectAnchorChain(join(dir, "definitely-absent"))).toThrow(
+        OutputAuthorityError
+      );
+    });
+
+    it("refuses a root that is a regular file, not a directory", () => {
+      const filePath = join(dir, "a-file");
+      writeFileSync(filePath, "x");
+      expect(() => inspectAnchorChain(filePath)).toThrow(/not a directory/);
+    });
+
+    it("captures the root identity at open", () => {
+      const scope = OutputScope.open(root, EXEC);
+      const observed = observeIdentity(scope.root)!;
+      expect(sameObject(scope.rootIdentity, observed)).toBe(true);
+    });
+
+    it("creates the root privately (0700)", () => {
+      const fresh = join(dir, "fresh-root", EXEC);
+      OutputScope.open(fresh, EXEC);
+      expect(statSync(fresh).mode & 0o777).toBe(0o700);
+    });
+  });
+
+  // ── escaped absolute and relative paths ──────────────────────────────────
+
+  describe("escaped paths fail", () => {
+    it("rejects a relative traversal in the node id", () => {
+      const scope = OutputScope.open(root, EXEC);
+      expect(() => scope.leafPath("../escaped")).toThrow(OutputAuthorityError);
+      expect(() => scope.leafPath("../../escaped")).toThrow(OutputAuthorityError);
+      expect(() => scope.leafPath("a/../../b")).toThrow(OutputAuthorityError);
+    });
+
+    it("rejects an absolute node id", () => {
+      const scope = OutputScope.open(root, EXEC);
+      expect(() => scope.leafPath("/etc/passwd")).toThrow(OutputAuthorityError);
+    });
+
+    it("rejects node ids containing separators", () => {
+      const scope = OutputScope.open(root, EXEC);
+      expect(() => scope.leafPath("sub/dir")).toThrow(OutputAuthorityError);
+      expect(() => scope.leafPath("sub\\dir")).toThrow(OutputAuthorityError);
+    });
+
+    it("rejects a NUL byte in the node id", () => {
+      const scope = OutputScope.open(root, EXEC);
+      expect(() => scope.leafPath("a\0b")).toThrow(OutputAuthorityError);
+    });
+
+    it("rejects empty, dot and dot-dot node ids", () => {
+      for (const bad of ["", ".", ".."]) {
+        expect(() => assertSafeNodeId(bad)).toThrow(OutputAuthorityError);
+      }
+    });
+
+    it("assertContained rejects a leaf outside the root", () => {
+      expect(() => assertContained(root, join(outside, "x.txt"))).toThrow(/outside the output root/);
+    });
+
+    it("assertContained rejects a sibling-prefix path (root-prefix confusion)", () => {
+      // `<root>-evil` shares a string prefix with `<root>` but is NOT inside it.
+      const sibling = `${root}-evil`;
+      mkdirSync(sibling, { recursive: true });
+      expect(() => assertContained(root, join(sibling, "x.txt"))).toThrow(/outside the output root/);
+    });
+
+    it("accepts a legitimate leaf inside the root", () => {
+      expect(() => assertContained(root, join(root, "n1.txt"))).not.toThrow();
+    });
+  });
+
+  // ── symlinked leaves ─────────────────────────────────────────────────────
+
+  describe("symlinked leaves fail", () => {
+    it("refuses to write through a symlinked leaf", () => {
+      const target = join(outside, "captured.txt");
+      writeFileSync(target, "ORIGINAL");
+      symlinkSync(target, join(root, "n1.txt"));
+
+      const scope = OutputScope.open(root, EXEC);
+      expect(() => scope.writeLeaf("n1", "ATTACKER PAYLOAD")).toThrow(OutputAuthorityError);
+      // The link target was not written through.
+      expect(readFileSync(target, "utf8")).toBe("ORIGINAL");
+    });
+
+    it("refuses to read through a symlinked leaf", () => {
+      const target = join(outside, "secret.txt");
+      writeFileSync(target, "SECRET");
+      symlinkSync(target, join(root, "n1.txt"));
+
+      const scope = OutputScope.open(root, EXEC);
+      expect(() => scope.readLeaf("n1")).toThrow(OutputAuthorityError);
+    });
+
+    it("refuses a symlinked intermediate directory inside the root", () => {
+      symlinkSync(outside, join(root, "sub"));
+      expect(() => assertContained(root, join(root, "sub", "x.txt"))).toThrow(
+        /is a symlink inside the output root/
+      );
+    });
+
+    it("refuses a dangling symlinked leaf", () => {
+      symlinkSync(join(outside, "does-not-exist"), join(root, "n1.txt"));
+      const scope = OutputScope.open(root, EXEC);
+      expect(() => scope.writeLeaf("n1", "x")).toThrow(OutputAuthorityError);
+    });
+
+    it("excludes symlinks from the node listing", () => {
+      const scope = OutputScope.open(root, EXEC);
+      scope.writeLeaf("real", "data");
+      symlinkSync(join(outside, "elsewhere.txt"), join(root, "fake.txt"));
+      expect(scope.listNodeIds()).toEqual(["real"]);
+    });
+  });
+
+  // ── substituted / re-pointed ancestors ───────────────────────────────────
+
+  describe("ancestor substitution fails", () => {
+    /**
+     * A pre-existing platform symlink in an ancestor (e.g. macOS /var) is fine
+     * — what must fail is an ancestor being RE-POINTED after authority was
+     * captured, which silently moves where the root physically lands.
+     */
+    it("detects an ancestor symlink re-pointed after capture", () => {
+      const realA = join(dir, "realA");
+      const realB = join(dir, "realB");
+      mkdirSync(join(realA, EXEC), { recursive: true, mode: 0o700 });
+      mkdirSync(join(realB, EXEC), { recursive: true, mode: 0o700 });
+
+      const link = join(dir, "link");
+      symlinkSync(realA, link);
+
+      const scope = OutputScope.open(join(link, EXEC), EXEC);
+      expect(() => scope.revalidate()).not.toThrow();
+
+      // Re-point the ancestor at a different tree.
+      unlinkSync(link);
+      symlinkSync(realB, link);
+
+      expect(() => scope.revalidate()).toThrow(/no longer|now resolves to/);
+      expect(() => scope.writeLeaf("n1", "x")).toThrow(OutputAuthorityError);
+    });
+
+    it("detects the root being replaced by a different directory", () => {
+      const scope = OutputScope.open(root, EXEC);
+      const captured = scope.rootIdentity;
+
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root, { recursive: true, mode: 0o700 });
+
+      const now = observeIdentity(root)!;
+      expect(sameObject(captured, now)).toBe(false);
+      expect(() => scope.revalidate()).toThrow(/was replaced mid-operation/);
+    });
+
+    it("detects the root being replaced by a symlink", () => {
+      const scope = OutputScope.open(root, EXEC);
+      rmSync(root, { recursive: true, force: true });
+      symlinkSync(outside, root);
+      expect(() => scope.revalidate()).toThrow(OutputAuthorityError);
+    });
+
+    it("detects the root disappearing mid-operation", () => {
+      const scope = OutputScope.open(root, EXEC);
+      rmSync(root, { recursive: true, force: true });
+      expect(() => scope.revalidate()).toThrow(OutputAuthorityError);
+    });
+
+    it("does NOT re-capture a replacement root as fresh authority (C6)", () => {
+      const scope = OutputScope.open(root, EXEC);
+      const captured = scope.rootIdentity;
+
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root, { recursive: true, mode: 0o700 });
+
+      expect(() => scope.revalidate()).toThrow();
+      // The captured identity is unchanged — the replacement was never adopted.
+      expect(scope.rootIdentity).toBe(captured);
+      expect(() => scope.revalidate()).toThrow(); // still fails on a retry
+    });
+  });
+
+  // ── cross-execution output reuse ─────────────────────────────────────────
+
+  describe("cross-execution reuse fails on an execution-exclusive root", () => {
+    it("writes an execution marker when the root is exclusive", () => {
+      OutputScope.open(root, EXEC);
+      expect(existsSync(join(root, EXECUTION_MARKER))).toBe(true);
+      expect(readFileSync(join(root, EXECUTION_MARKER), "utf8")).toBe(EXEC);
+    });
+
+    it("refuses a second execution opening the same exclusive root", () => {
+      OutputScope.open(root, EXEC);
+      expect(() => OutputScope.open(root, "exec_intruder00001", { exclusiveToExecution: true }))
+        .toThrow(/belongs to execution/);
+    });
+
+    it("allows the SAME execution to reopen its root", () => {
+      OutputScope.open(root, EXEC);
+      expect(() => OutputScope.open(root, EXEC)).not.toThrow();
+    });
+
+    it("refuses a symlinked execution marker", () => {
+      const target = join(outside, "marker");
+      writeFileSync(target, "exec_intruder00001");
+      symlinkSync(target, join(root, EXECUTION_MARKER));
+      expect(() => OutputScope.open(root, EXEC, { exclusiveToExecution: true })).toThrow(
+        OutputAuthorityError
+      );
+    });
+
+    it("binds the scope to its execution id", () => {
+      const scope = OutputScope.open(root, EXEC);
+      expect(scope.executionId).toBe(EXEC);
+      expect(scope.exclusiveToExecution).toBe(true);
+    });
+
+    it("rejects an empty execution id", () => {
+      expect(() => OutputScope.open(root, "")).toThrow(OutputAuthorityError);
+    });
+  });
+
+  // ── shared root: exclusivity is NOT silently assumed ─────────────────────
+
+  describe("shared project root", () => {
+    it("does not claim exclusivity for a root that is not per-execution", () => {
+      const shared = join(dir, "project-outputs");
+      mkdirSync(shared, { recursive: true, mode: 0o700 });
+      const scope = OutputScope.open(shared, EXEC);
+      expect(scope.exclusiveToExecution).toBe(false);
+      expect(existsSync(join(shared, EXECUTION_MARKER))).toBe(false);
+    });
+
+    it("permits concurrent executions on a shared root", () => {
+      const shared = join(dir, "project-outputs2");
+      mkdirSync(shared, { recursive: true, mode: 0o700 });
+      expect(() => OutputScope.open(shared, "exec_a000000000001")).not.toThrow();
+      expect(() => OutputScope.open(shared, "exec_b000000000001")).not.toThrow();
+    });
+
+    it("still enforces containment on a shared root", () => {
+      const shared = join(dir, "project-outputs3");
+      mkdirSync(shared, { recursive: true, mode: 0o700 });
+      const scope = OutputScope.open(shared, EXEC);
+      expect(() => scope.leafPath("../escape")).toThrow(OutputAuthorityError);
+    });
+  });
+
+  // ── happy path stays intact ──────────────────────────────────────────────
+
+  describe("legitimate writes still work", () => {
+    it("round-trips an output", () => {
+      const scope = OutputScope.open(root, EXEC);
+      const p = scope.writeLeaf("n1", "hello output");
+      expect(readFileSync(p, "utf8")).toBe("hello output");
+      expect(scope.readLeaf("n1")).toBe("hello output");
+    });
+
+    it("returns the path in configured terms", () => {
+      const scope = OutputScope.open(root, EXEC);
+      expect(scope.writeLeaf("n1", "x")).toBe(join(resolve(root), "n1.txt"));
+    });
+
+    it("writes leaves 0600 and leaves no temp files", () => {
+      const scope = OutputScope.open(root, EXEC);
+      scope.writeLeaf("n1", "x");
+      expect(statSync(join(scope.root, "n1.txt")).mode & 0o777).toBe(0o600);
+      expect(readdirSync(scope.root).filter(f => f.includes(".tmp"))).toEqual([]);
+    });
+
+    it("returns null for an absent output rather than throwing", () => {
+      const scope = OutputScope.open(root, EXEC);
+      expect(scope.readLeaf("never-written")).toBeNull();
+    });
+
+    it("overwrites its own output atomically", () => {
+      const scope = OutputScope.open(root, EXEC);
+      scope.writeLeaf("n1", "first");
+      scope.writeLeaf("n1", "second");
+      expect(scope.readLeaf("n1")).toBe("second");
+    });
+  });
+});
+
+// ─── Security work G: enforcement happens BEFORE I/O ────────────────────────
+
+describe("pre-I/O enforcement ordering (Security work G)", () => {
+  let dir: string;
+  let root: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "aegis-preio-"));
+    root = join(dir, "outputs", "exec_preio00000001");
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  /**
+   * The property: an output-authority failure must stop the run BEFORE the
+   * sub-agent process is spawned. Previously containment was only checked in
+   * saveOutput, so a node that could never write its output still burned a
+   * full model invocation and whatever side effects it had.
+   */
+  it("does not spawn the executor when output authority is refused", async () => {
+    const { SubAgentBridge } = await import("./subagent-bridge.js");
+    let spawned = 0;
+    const bridge = new SubAgentBridge("exec_preio00000001", {
+      outputDir: root,
+      executor: async () => {
+        spawned++;
+        return "should never run";
+      },
+    });
+
+    // Replace the captured root so authority revalidation fails.
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+
+    await expect(
+      bridge.execute(
+        { nodeId: "n1", nodeName: "N", nodeType: "implement", description: "x" },
+        "exec_preio00000001"
+      )
+    ).rejects.toThrow(OutputAuthorityError);
+
+    expect(spawned).toBe(0);
+  });
+
+  it("does not spawn the executor for an unsafe node id", async () => {
+    const { SubAgentBridge } = await import("./subagent-bridge.js");
+    let spawned = 0;
+    const bridge = new SubAgentBridge("exec_preio00000001", {
+      outputDir: root,
+      executor: async () => {
+        spawned++;
+        return "should never run";
+      },
+    });
+
+    await expect(
+      bridge.execute(
+        { nodeId: "../escape", nodeName: "N", nodeType: "implement", description: "x" },
+        "exec_preio00000001"
+      )
+    ).rejects.toThrow(OutputAuthorityError);
+
+    expect(spawned).toBe(0);
+  });
+
+  it("spawns normally when authority holds", async () => {
+    const { SubAgentBridge } = await import("./subagent-bridge.js");
+    let spawned = 0;
+    const bridge = new SubAgentBridge("exec_preio00000001", {
+      outputDir: root,
+      executor: async () => {
+        spawned++;
+        return "real output";
+      },
+    });
+
+    const r = await bridge.execute(
+      { nodeId: "n1", nodeName: "N", nodeType: "implement", description: "x" },
+      "exec_preio00000001"
+    );
+    expect(spawned).toBe(1);
+    expect(r.output).toBe("real output");
+  });
+});

@@ -30,6 +30,21 @@ import {
   writeSync,
 } from "fs";
 import { createHmac, randomBytes, randomUUID } from "crypto";
+import {
+  CANON_VERSION_CURRENT,
+  CANON_VERSION_FIELD,
+  canonicalizeForVersion,
+  normalizeAuditFields,
+  resolveCanonVersion,
+} from "./audit-canon.js";
+import {
+  performRepair,
+  verifyProvenance,
+  type RepairOptions,
+  type RepairProvenanceRecord,
+  type RepairResult,
+} from "./audit-repair.js";
+import { assertValidExecutionId } from "./execution-id.js";
 import { dirname, join } from "path";
 
 // ─── Types ────────────────────────────────────────────────
@@ -418,19 +433,31 @@ export class AuditLog {
    *     redundant there but harmless.
    */
   append(event: EventType, executionId: string, fields: Record<string, unknown>): AuditEvent {
+    // U005: reject an unsafe execution id at the append boundary, BEFORE the
+    // lock, the sequence increment, or any byte reaches disk. An invalid id
+    // therefore writes zero bytes and acquires no lock.
+    assertValidExecutionId(executionId, "audit append");
+    // Normalize caller data BEFORE acquiring the append lock, so the HMAC
+    // covers exactly what JSON persistence will retain and an unpersistable
+    // payload is rejected before any lock, sequence increment, or file
+    // mutation happens (pre-I/O enforcement).
+    const persistedFields = normalizeAuditFields(fields);
     this.acquireAppendLock();
     try {
       this.reseedFromTail();
       this.seq += 1;
       const entry: AuditEvent = {
-        ...fields,
+        ...persistedFields,
         ts: new Date().toISOString(),
         event,
         execution_id: executionId,
         seq: this.seq,
+        // Written inside the entry so the version selector is itself covered
+        // by this entry's HMAC and cannot be downgraded without detection.
+        [CANON_VERSION_FIELD]: CANON_VERSION_CURRENT,
         hmac: "",
       };
-      entry.hmac = this.computeHmac(entry, this.prevHash);
+      entry.hmac = this.computeHmac(entry, this.prevHash, CANON_VERSION_CURRENT);
       this.prevHash = entry.hmac;
 
       // mode 0600 applies only when appendFileSync creates the file (SEC-2).
@@ -516,7 +543,21 @@ export class AuditLog {
         return { valid: false, brokenAt: i + 1, reason: "malformed JSON" };
       }
       const storedHmac = entry.hmac;
-      const expected = this.computeHmac(entry, prev);
+      let expected: string;
+      try {
+        // Version resolution and canonicalization fail closed (C14): an
+        // unknown or malformed `canon_v`, or a value the canonicalizer
+        // refuses, is a verification failure — never a silent fallback to a
+        // different canonicalization.
+        expected = this.computeHmac(entry, prev);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        return {
+          valid: false,
+          brokenAt: i + 1,
+          reason: `canonicalization failed at seq ${String(entry.seq)}: ${reason}`,
+        };
+      }
       if (storedHmac !== expected) {
         return { valid: false, brokenAt: i + 1, reason: `HMAC mismatch at seq ${entry.seq}` };
       }
@@ -544,49 +585,62 @@ export class AuditLog {
    * `CHAIN_REPAIRED` audit event with the authorizing operator (see
    * bin/aegis.js cmdVerifyChain). Do not call this from automated paths.
    */
-  repair(): number {
+  repair(options: RepairOptions): RepairResult | null {
     // Same lock as append(): a repair racing a concurrent append would
     // otherwise lose that append (read-lines → rewrite is not atomic).
     this.acquireAppendLock();
     try {
-      if (!existsSync(this.path)) return 0;
-      const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
-      if (lines.length === 0) return 0;
-
-      const repaired: string[] = [];
-      let prev = "genesis";
-      let count = 0;
-
-      for (const raw of lines) {
-        // Heartbeat: a repair over a very large log can exceed LOCK_STALE_MS;
-        // refreshing the lock mtime tells waiters the holder is live so the
-        // staleness escape doesn't steal the lock mid-rewrite.
-        if (count > 0 && count % LOCK_HEARTBEAT_EVERY_ENTRIES === 0) {
-          this.touchAppendLock();
-        }
-        let entry: AuditEvent;
-        try {
-          entry = JSON.parse(raw) as AuditEvent;
-        } catch {
-          repaired.push(raw); // preserve malformed lines as-is
-          continue;
-        }
-        entry.hmac = this.computeHmac(entry, prev);
-        prev = entry.hmac;
-        repaired.push(JSON.stringify(entry));
-        count++;
-      }
-      this.touchAppendLock(); // fresh mtime for the rewrite itself
-
-      writeFileSync(this.path, repaired.join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
+      this.touchAppendLock(); // fresh mtime for the transaction
+      // Heartbeat the lock while walking a large log: a repair that outlives
+      // LOCK_STALE_MS would otherwise have its lock stale-broken by a
+      // concurrent appender, which would then lose its own append when the
+      // repair published.
+      const result = performRepair(this.path, this.secret, {
+        ...options,
+        onProgress: options.onProgress ?? (() => this.touchAppendLock()),
+      });
+      if (result === null) return null;
 
       // Re-seed state from the repaired log so the next append chains correctly.
       this._chainBroken = false;
       this.loadState();
-      return count;
+      return result;
     } finally {
       this.releaseAppendLock();
     }
+  }
+
+  /** Every repair transaction recorded for this log, with its signature checked. */
+  repairProvenance(): { record: RepairProvenanceRecord; signatureValid: boolean }[] {
+    return verifyProvenance(this.path, this.secret);
+  }
+
+  /**
+   * Chain verification that also reports repair provenance.
+   *
+   * A repaired chain verifies cleanly by construction — that is what repair
+   * does. Reporting only `valid: true` would therefore hide the fact that some
+   * entries were re-signed without ever having verified. This surfaces that
+   * history so a caller cannot mistake a laundered chain for an untouched one.
+   */
+  verifyWithProvenance(): {
+    valid: boolean;
+    brokenAt?: number;
+    reason?: string;
+    repaired: boolean;
+    resignedUnverified: number;
+    provenanceSignaturesValid: boolean;
+    quarantinedOriginals: string[];
+  } {
+    const base = this.verify();
+    const prov = this.repairProvenance();
+    return {
+      ...base,
+      repaired: prov.length > 0,
+      resignedUnverified: prov.reduce((n, p) => n + (p.record.resigned_unverified || 0), 0),
+      provenanceSignaturesValid: prov.every(p => p.signatureValid),
+      quarantinedOriginals: prov.map(p => p.record.quarantine_path),
+    };
   }
 
   // ── Private helpers ─────────────────────────────────────
@@ -900,10 +954,17 @@ export class AuditLog {
    * previous entry's hash. Editing any field — goal, output_preview, tokens,
    * error, etc. — breaks the chain and is caught by verify(). Keys are sorted
    * recursively so the serialization is independent of insertion order.
+   *
+   * The canonicalization is versioned (see `audit-canon.ts`). Verification
+   * uses the version the entry declares in `canon_v`; entries with no such
+   * field are V1 entries from before the contract existed and are verified
+   * with the frozen V1 canonicalizer, so base-written history keeps
+   * verifying. New writes always use `CANON_VERSION_CURRENT`.
    */
-  private computeHmac(entry: AuditEvent, prev: string): string {
+  private computeHmac(entry: AuditEvent, prev: string, version?: number): string {
     const { hmac: _omit, ...rest } = entry;
-    const payload = stableStringify({ ...rest, _prev: prev });
+    const v = version ?? resolveCanonVersion(rest);
+    const payload = canonicalizeForVersion(rest, prev, v);
     return createHmac("sha256", this.secret).update(payload).digest("hex");
   }
 }
@@ -973,28 +1034,10 @@ function loadOrCreateKeyfile(dir: string): string {
   }
 }
 
-/** Hard cap on stableStringify recursion (fix L2 — truncate, don't throw). */
-const STABLE_STRINGIFY_MAX_DEPTH = 15;
-
-/**
- * Deterministic JSON: object keys sorted recursively so HMAC input is stable.
- *
- * Payloads like SPEC_CONFIRMED embed a full RefinedSpec, which can legitimately
- * nest deeper than a fixed-but-low depth limit. Throwing there would crash
- * audit append for a perfectly valid event, so beyond the cap we truncate the
- * value to a marker string instead of failing closed on depth alone (fix L2).
- * Cycles are still bounded — they just stringify as repeated "[truncated]".
- */
-function stableStringify(value: unknown, depth = 0): string {
-  if (depth > STABLE_STRINGIFY_MAX_DEPTH) return JSON.stringify("[truncated]");
-  if (value === undefined) return "null";
-  if (value instanceof Date) return JSON.stringify(value.toISOString());
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return "[" + value.map(v => stableStringify(v, depth + 1)).join(",") + "]";
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).filter(k => obj[k] !== undefined).sort();
-  return "{" + keys.map(k => JSON.stringify(k) + ":" + stableStringify(obj[k], depth + 1)).join(",") + "}";
-}
+// Canonicalization lives in `audit-canon.ts`, where each version's bytes are
+// frozen. It is deliberately not defined here: an in-place edit to the
+// canonicalizer is exactly the change that turns valid history into false
+// tamper alarms.
 
 // ─── Convenience factory ──────────────────────────────────
 

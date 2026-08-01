@@ -26,6 +26,7 @@ import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { AuditLog, newExecutionId, type AuditEvent } from "./audit-log.js";
 import { computeCostSummary } from "./cost-summary.js";
+import { resolveDeliverable } from "./deliverable-authority.js";
 import { scoreExecution } from "./quality-scorer.js";
 import {
   getRunState,
@@ -202,39 +203,41 @@ function countingFetcher(base: typeof fetch, counter: { tokens: number }): typeo
 // ─── Deliverable extraction ───────────────────────────────────────────────────
 
 /**
- * The deliverable text for a terminal run (EXECUTION_PLAN W2.1 req 4):
- * the last completed "deliver"-type node's output file under ctx.outputsDir
- * (the same `<outputsDir>/<nodeId>.txt` convention executeNode's bridge
- * writes and the runtime's post-wave audit reads); falling back to the last
- * completed node of any type; falling back to concatenating NODE_COMPLETED
- * output_preview fields in seq order.
+ * The deliverable text for a terminal run (EXECUTION_PLAN W2.1 req 4).
  *
- * AUDIT NOTE (pre-existing, not introduced here): the runtime passes the
- * project-shared ctx.outputsDir to executeNode, so two concurrent executions
- * in one project write `n1.txt` to the same directory and can overwrite each
- * other's node outputs. serve inherits that wart; it reads immediately after
- * its own run reaches terminal, which is the same exposure the runtime's own
- * audit pipeline has.
+ * Authority comes from THIS execution's audit evidence, never from a filename
+ * convention. Previously this joined `<outputsDir>/<nodeId>.txt` and served
+ * whatever existed there — so a stale artifact from an earlier run, a file a
+ * concurrent execution wrote to the same shared directory, or a planted object
+ * was served as the run's deliverable (ADR-004 B2-006, which has no residual
+ * component and must be corrected in full).
+ *
+ * A file now qualifies only when a NODE_COMPLETED event in this execution's
+ * chain names it AND carries a matching digest, the path is physically
+ * contained in the output root, and the bytes hash to exactly what was
+ * recorded. The node is chosen from the plan graph, not from the filename.
+ *
+ * When nothing authenticates, the `output_preview` concatenation is used as an
+ * explicitly-labelled, non-authoritative summary. That fallback reads only
+ * from the audit chain — it never touches the filesystem — so it cannot
+ * re-introduce filename inference.
  */
 function extractDeliverable(ctx: ProjectContext, state: RunState, events: AuditEvent[]): string {
-  const completed = Object.entries(state.nodes)
-    .filter(([, n]) => n.status === "completed" && n.completedAt !== null)
-    .sort((a, b) => String(a[1].completedAt).localeCompare(String(b[1].completedAt)));
-  const typeOf = (nodeId: string): string =>
-    state.graph?.nodes.find((n) => n.id === nodeId)?.type ?? "";
+  const executionId = events.find((e) => typeof e.execution_id === "string")?.execution_id ?? "";
+  const resolution = resolveDeliverable({
+    executionId,
+    events,
+    outputRoot: ctx.outputsDir,
+    preferredNodeTypes: ["deliver"],
+    nodeTypeOf: (nodeId: string) => state.graph?.nodes.find((n) => n.id === nodeId)?.type ?? "",
+  });
 
-  const deliverNodes = completed.filter(([id]) => typeOf(id) === "deliver");
-  const candidates = deliverNodes.length > 0 ? deliverNodes : completed;
-  for (let i = candidates.length - 1; i >= 0; i--) {
-    const entry = candidates[i];
-    if (!entry) continue;
-    const path = join(ctx.outputsDir, `${entry[0]}.txt`);
-    try {
-      if (existsSync(path)) return readFileSync(path, "utf8");
-    } catch {
-      /* unreadable output file — fall through to the preview fallback */
-    }
-  }
+  if (resolution.status === "authoritative") return resolution.content;
+
+  process.stderr.write(
+    `[aegis] serve: no authoritative deliverable for execution ${executionId}: ` +
+      `${resolution.reason}\n`
+  );
   return events
     .filter((e) => e.event === "NODE_COMPLETED" && typeof e["output_preview"] === "string")
     .map((e) => e["output_preview"] as string)

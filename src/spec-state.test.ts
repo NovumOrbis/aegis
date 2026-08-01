@@ -2,7 +2,7 @@
  * Spec state model + persistence + convergence verdict (v4.3 §4).
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -193,5 +193,61 @@ describe("spec-state", () => {
     const { specHash: _drop, ...withoutHash } = confirmed;
     const rehash = hashSpec(withoutHash);
     expect(rehash).toBe(confirmed.specHash);
+  });
+});
+
+// ─── Security work F: identity binding and atomic persistence ───────────────
+
+describe("spec-state — identity binding and atomicity (Security work F)", () => {
+  let dir: string;
+  let ctx: ProjectContext;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "aegis-spec-bind-"));
+    ctx = ctxFor(dir);
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("refuses state whose executionId does not match the one requested", () => {
+    // A file placed at exec_a's path but claiming to be exec_b was previously
+    // returned wholesale, adopting the foreign identity.
+    const s = newSpecState("exec_b", "someone else's goal");
+    const p = specPath(ctx, "exec_a");
+    mkdirSync(join(dir, "specs"), { recursive: true });
+    writeFileSync(p, JSON.stringify(s, null, 2));
+
+    expect(loadSpecState(ctx, "exec_a")).toBeNull();
+  });
+
+  it("still loads state whose executionId matches", () => {
+    saveSpecState(ctx, newSpecState("exec_a", "my goal"));
+    expect(loadSpecState(ctx, "exec_a")?.executionId).toBe("exec_a");
+  });
+
+  it("returns null for unparseable state rather than a defaulted object", () => {
+    mkdirSync(join(dir, "specs"), { recursive: true });
+    writeFileSync(specPath(ctx, "exec_a"), "{ truncated");
+    expect(loadSpecState(ctx, "exec_a")).toBeNull();
+  });
+
+  it("returns null for a truncated confirmed spec", () => {
+    saveSpecState(ctx, newSpecState("exec_a", "my goal"));
+    const p = specPath(ctx, "exec_a");
+    const full = readFileSync(p, "utf8");
+    writeFileSync(p, full.slice(0, Math.floor(full.length / 2)));
+    expect(loadSpecState(ctx, "exec_a")).toBeNull();
+  });
+
+  it("writes atomically, leaving no temp files", () => {
+    saveSpecState(ctx, newSpecState("exec_a", "my goal"));
+    expect(readdirSync(join(dir, "specs")).filter(f => f.includes(".tmp"))).toEqual([]);
+  });
+
+  it("a reader always sees complete JSON across rewrites", () => {
+    for (let i = 0; i < 20; i++) {
+      const s = newSpecState("exec_a", "g".repeat(i * 30));
+      saveSpecState(ctx, s);
+      expect(() => JSON.parse(readFileSync(specPath(ctx, "exec_a"), "utf8"))).not.toThrow();
+    }
   });
 });

@@ -21,10 +21,13 @@
  */
 
 import { execFileSync } from "child_process";
-import { existsSync, mkdirSync, rmSync } from "fs";
+import { existsSync, mkdirSync } from "fs";
 import { dirname, isAbsolute, join, resolve } from "path";
 import { safePath } from "./delivery-adapters.js";
 import type { DAGNode, DAGPlan } from "./decomposer.js";
+import { observeIdentity, type IdentitySnapshot } from "./output-paths.js";
+import { protectedCleanup, type CleanupOutcome } from "./protected-cleanup.js";
+import { assertValidExecutionId } from "./execution-id.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -36,6 +39,24 @@ export interface WorktreeContext {
   isGitWorktree: boolean;
   /** The branch HEAD pointed at when the worktree was created (git only). */
   baseBranch?: string;
+  /**
+   * The workspace root's identity, captured at creation (ADR-004 B2-007 A.1).
+   * Cleanup refuses to delete anything that is not this exact object, so a
+   * replaced or foreign directory is never removed on the strength of a
+   * persisted path alone.
+   *
+   * NOTE on B2-007 A.1: the ADR asks Aegis to exclusively create the empty
+   * workspace root BEFORE invoking Git. `git worktree add <path>` refuses a
+   * path that already exists, so for the git-backed path Aegis cannot
+   * pre-create the root. The identity is therefore captured at the earliest
+   * moment the tool permits — immediately after `git worktree add` returns and
+   * before any registration, trust, or audit-authority claim (B2-007 A.4
+   * post-invocation checkpoint). This is recorded as a known deviation rather
+   * than presented as satisfying A.1.
+   */
+  rootIdentity?: IdentitySnapshot;
+  /** The approved workspaces root every cleanup target must stay inside. */
+  approvedRoot?: string;
 }
 
 /** Synchronous shell runner: returns trimmed stdout, throws on non-zero exit. */
@@ -65,6 +86,12 @@ export interface CleanupWorktreeOptions {
   targetDir?: string;
   branchPrefix?: string;
   runner?: ShellRunner;
+  /**
+   * The approved workspaces root. Cleanup is constrained to this subtree.
+   * Falls back to `ctx.approvedRoot`, then to the workspace's own parent — a
+   * target outside it is refused rather than deleted.
+   */
+  approvedRoot?: string;
 }
 
 // ─── Node-type heuristics (mirrors PolicyGate FILEWRITE_TYPES) ────────────────
@@ -165,9 +192,10 @@ export function isInsideGitRepo(cwd: string, runner: ShellRunner = defaultRunner
  * The workspace lives at `<workspacesRoot>/<executionId>` in both cases.
  */
 export function createWorktree(executionId: string, opts: CreateWorktreeOptions): WorktreeContext {
-  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(executionId)) {
-    throw new Error(`createWorktree: invalid executionId "${executionId}"`);
-  }
+  // U031: central validation for BOTH the branch name and the workspace path.
+  // A leading '-' is rejected there because such a value reaches `git` as bare
+  // argv and would be parsed as an option flag.
+  assertValidExecutionId(executionId, "createWorktree");
   const runner = opts.runner ?? defaultRunner;
   const targetDir = opts.targetDir ?? process.cwd();
   const branchPrefix = opts.branchPrefix ?? "aegis/";
@@ -187,45 +215,109 @@ export function createWorktree(executionId: string, opts: CreateWorktreeOptions)
     // git worktree add needs the parent to exist but the leaf to NOT exist.
     if (!existsSync(dirname(worktreePath))) mkdirSync(dirname(worktreePath), { recursive: true, mode: 0o700 });
     runner("git", ["-C", targetDir, "worktree", "add", worktreePath, "-b", worktreeBranch(executionId, branchPrefix)]);
+    // Post-invocation checkpoint (B2-007 A.4): capture the exact root identity
+    // before anything registers, trusts, or claims authority over this tree.
+    const gitRootIdentity = observeIdentity(worktreePath);
     return {
       executionId,
       worktreePath,
       isGitWorktree: true,
+      approvedRoot: resolve(opts.workspacesRoot),
+      ...(gitRootIdentity ? { rootIdentity: gitRootIdentity } : {}),
       ...(baseBranch ? { baseBranch } : {}),
     };
   }
 
+  // Aegis exclusively creates this root, so the identity is captured at the
+  // moment of creation (B2-007 A.1 satisfied on the non-git path).
   mkdirSync(worktreePath, { recursive: true, mode: 0o700 });
-  return { executionId, worktreePath, isGitWorktree: false };
+  const rootIdentity = observeIdentity(worktreePath);
+  return {
+    executionId,
+    worktreePath,
+    isGitWorktree: false,
+    approvedRoot: resolve(opts.workspacesRoot),
+    ...(rootIdentity ? { rootIdentity } : {}),
+  };
 }
 
 /**
- * Remove a workspace. For a git worktree this runs `git worktree remove --force`
- * and deletes the `aegis/<id>` branch (best-effort); for a plain directory it
- * recursively removes the path. Idempotent — a missing workspace is a no-op.
+ * Remove a workspace, reporting truthfully what actually happened.
+ *
+ * Cleanup is STEPWISE and PROTECTED (ADR-004 B2-003 A(i)): the target is
+ * canonicalized and constrained to the approved workspaces root, its identity
+ * is matched against the one captured at creation, and each entry is removed
+ * by its own single syscall preceded by its own mutation checkpoint. On any
+ * contradiction the remaining state is RETAINED and reported (A(ii)) rather
+ * than force-deleted.
+ *
+ * The previous implementation called `rmSync(path, { recursive: true, force:
+ * true })` on a path read from persisted context. That is an opaque recursive
+ * deletion, which B2-003 declares unsupported here because the per-entry
+ * mutations happen inside one call with no interposed revalidation — and it
+ * obeyed an untrusted persisted path with no ownership check at all.
+ *
+ * Idempotent: a missing workspace reports `absent`.
  */
-export function cleanupWorktree(ctx: WorktreeContext, opts: CleanupWorktreeOptions = {}): void {
+export function cleanupWorktree(
+  ctx: WorktreeContext,
+  opts: CleanupWorktreeOptions = {}
+): CleanupOutcome {
   const runner = opts.runner ?? defaultRunner;
   const branchPrefix = opts.branchPrefix ?? "aegis/";
+  // The approved root bounds every destructive step. Falling back to the
+  // workspace's own parent keeps callers that never set one constrained to a
+  // single directory instead of unbounded.
+  const approvedRoot =
+    opts.approvedRoot ?? ctx.approvedRoot ?? dirname(resolve(ctx.worktreePath));
+
+  const ownership = {
+    approvedRoot,
+    executionId: ctx.executionId,
+    ...(ctx.rootIdentity ? { expectedTargetIdentity: ctx.rootIdentity } : {}),
+  };
 
   if (ctx.isGitWorktree) {
     const targetDir = opts.targetDir ?? process.cwd();
+    let gitRemoved = false;
     try {
+      // Bounded external tool sub-operation (ADR-004 §3 def. 14). Git's own
+      // internal mutations are not Aegis-controlled mutations and receive no
+      // invented checkpoint coverage; its exit status is not filesystem
+      // authority, which is why the post-invocation check below is what
+      // decides the reported outcome.
       runner("git", ["-C", targetDir, "worktree", "remove", "--force", ctx.worktreePath]);
+      gitRemoved = true;
     } catch {
-      // Fall back to a plain rm so a half-registered worktree still gets cleaned.
-      if (existsSync(ctx.worktreePath)) rmSync(ctx.worktreePath, { recursive: true, force: true });
+      gitRemoved = false;
     }
+
     // Best-effort branch delete — never fatal (branch may be checked out / gone).
     try {
       runner("git", ["-C", targetDir, "branch", "-D", worktreeBranch(ctx.executionId, branchPrefix)]);
     } catch {
       /* ignore */
     }
-    return;
+
+    // Post-invocation checkpoint (B2-007 A.4): command success is not proof of
+    // removal, so the filesystem is what is believed. Anything Git left behind
+    // is cleaned stepwise, never force-removed.
+    if (!existsSync(ctx.worktreePath)) {
+      return { status: "absent", target: resolve(ctx.worktreePath) };
+    }
+    if (gitRemoved) {
+      // Git reported success but the tree is still present — a contradictory
+      // postcondition. Fall through to protected cleanup rather than trusting
+      // either signal.
+      process.stderr.write(
+        `[aegis] worktree-manager: git reported removal of ${ctx.worktreePath} but it still exists; ` +
+          `falling back to stepwise protected cleanup\n`
+      );
+    }
+    return protectedCleanup(ctx.worktreePath, ownership);
   }
 
-  if (existsSync(ctx.worktreePath)) rmSync(ctx.worktreePath, { recursive: true, force: true });
+  return protectedCleanup(ctx.worktreePath, ownership);
 }
 
 // ─── Path safety ──────────────────────────────────────────────────────────────

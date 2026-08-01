@@ -505,31 +505,60 @@ async function cmdVerifyChain(engine, args, ctx) {
     if (!args.includes("--confirm-repair")) {
       fail(
         "verify-chain --repair re-signs the ENTIRE audit log with the current " +
-        "key. This restores a broken chain but also erases evidence of any " +
-        "tampering, so it requires explicit confirmation. Re-run with " +
+        "key. Entries that did not verify beforehand will come out reading as " +
+        "valid, so it requires explicit confirmation. The pre-repair log is " +
+        "preserved in .aegis/quarantine/ and a signed provenance record names " +
+        "exactly how many entries were re-signed unverified. Re-run with " +
         "`verify-chain --repair --confirm-repair` if you intend to do this."
       );
     }
 
     const before = log.verify();
-    const count = log.repair();
 
     const os = await import("os");
     let osUser = "unknown";
     try { osUser = os.userInfo().username || "unknown"; } catch { /* container without passwd entry */ }
     const operator = process.env.AEGIS_OPERATOR ?? osUser;
 
-    // Stamp the destructive maintenance action into the (now re-signed) chain.
+    // --confirm-repair is the explicit authorization to re-sign entries that
+    // did not verify. Without it the transaction refuses and mutates nothing.
+    let result;
+    try {
+      result = log.repair({ operator, allowUnverified: true });
+    } catch (err) {
+      fail(err && err.message ? err.message : String(err));
+    }
+
+    if (result === null) {
+      out({ repaired: false, reason: "audit log is absent or empty", path: logPath });
+      return;
+    }
+
+    // Stamp the maintenance action into the (now re-signed) chain, including
+    // the forensic identities needed to reconstruct what was replaced.
     const execId = mostRecentExecutionId(log) ?? "chain_maintenance";
     const entry = log.append("CHAIN_REPAIRED", execId, {
-      entries_resigned: count,
+      entries_resigned: result.entriesResigned,
+      verified_before: result.verifiedBefore,
+      resigned_unverified: result.resignedUnverified,
+      first_unverified_seq: result.firstUnverifiedSeq,
+      malformed_lines: result.malformedLines,
+      original_sha256: result.originalSha256,
+      quarantine_path: result.quarantinePath,
       operator,
       was_broken: !before.valid,
     });
 
     out({
       repaired: true,
-      entries_resigned: count,
+      entries_resigned: result.entriesResigned,
+      verified_before: result.verifiedBefore,
+      // Above zero means this repair converted unverified history into a chain
+      // that now reads valid. The quarantined original is the evidence.
+      resigned_unverified: result.resignedUnverified,
+      first_unverified_seq: result.firstUnverifiedSeq,
+      original_sha256: result.originalSha256,
+      quarantine_path: result.quarantinePath,
       was_broken: !before.valid,
       operator,
       chain_repaired_seq: entry.seq,

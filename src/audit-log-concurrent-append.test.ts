@@ -137,8 +137,18 @@ describe("AuditLog.append — tail re-seed across instances (F5)", () => {
     // launder a tampered chain.
     expect(new AuditLog(path).verify().valid).toBe(false);
     const repairer = new AuditLog(path);
-    repairer.repair();
+    // This chain really was tampered with, so repairing it launders unverified
+    // history — which now requires explicit authorization and an accountable
+    // operator, and leaves a signed provenance trail behind.
+    const result = repairer.repair({ operator: "test-operator", allowUnverified: true });
+    expect(result?.resignedUnverified).toBeGreaterThan(0);
     expect(new AuditLog(path).verify()).toEqual({ valid: true });
+    // ...and the laundering stays visible after the fact.
+    expect(new AuditLog(path).verifyWithProvenance()).toMatchObject({
+      valid: true,
+      repaired: true,
+      provenanceSignaturesValid: true,
+    });
   });
 
   it("append after repair() chains correctly", () => {
@@ -146,7 +156,8 @@ describe("AuditLog.append — tail re-seed across instances (F5)", () => {
     const log = new AuditLog(path);
     log.append("PLAN_CREATED", "exec_rep", {});
     log.append("NODE_STARTED", "exec_rep", { node_id: "n1" });
-    log.repair();
+    // Healthy chain: no unverified entries, so no laundering authorization needed.
+    log.repair({ operator: "test-operator" });
     log.append("NODE_COMPLETED", "exec_rep", { node_id: "n1" });
     expect(new AuditLog(path).verify()).toEqual({ valid: true });
     expect(rawSeqs(path)).toEqual([1, 2, 3]);
@@ -280,7 +291,7 @@ for (let i = 0; i < 40; i++) log.append("AUDIT_PASS", "exec_ten", { tag, i });
       repairer,
       `
 import { AuditLog } from ${JSON.stringify(distAuditLog)};
-new AuditLog(process.argv[2]).repair();
+new AuditLog(process.argv[2]).repair({ operator: "test-repairer", allowUnverified: true });
 `,
       "utf8"
     );

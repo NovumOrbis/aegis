@@ -13,8 +13,9 @@ import {
   readFileSync,
   readdirSync,
   unlinkSync,
-  writeFileSync,
 } from "fs";
+import { atomicWriteFile } from "./atomic-file.js";
+import { assertValidExecutionId, assertValidNodeId } from "./execution-id.js";
 import { join } from "path";
 import type { IntraNodeStrategy, SubAgentRole, SubTaskSpec } from "./node-execution-plan.js";
 
@@ -68,26 +69,47 @@ export class CheckpointStore {
 
   /** Path the checkpoint for `nodeId`/`executionId` is (or would be) stored at. */
   pathFor(executionId: string, nodeId: string): string {
+    // U010: validate both components before any path is built, so an invalid
+    // id can neither create nor list anything outside the checkpoint root.
+    assertValidExecutionId(executionId, "checkpoint path");
+    assertValidNodeId(nodeId, "checkpoint path");
     return join(this.baseDir, executionId, `${nodeId}.json`);
   }
 
+  /**
+   * Persist a node checkpoint atomically (C10), refusing to follow a symlink
+   * at the destination (C2). A budget-exhaustion checkpoint is resume state:
+   * a torn write would silently lose completed rounds.
+   */
   saveCheckpoint(checkpoint: NodeCheckpoint): void {
     const dir = join(this.baseDir, checkpoint.executionId);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const path = this.pathFor(checkpoint.executionId, checkpoint.nodeId);
-    writeFileSync(path, JSON.stringify(checkpoint, null, 2), { encoding: "utf8", mode: 0o600 });
+    atomicWriteFile(path, JSON.stringify(checkpoint, null, 2), 0o600);
   }
 
   /** Returns null when no checkpoint exists. Throws on an unsupported schema version (P1). */
   loadCheckpoint(executionId: string, nodeId: string): NodeCheckpoint | null {
     const path = this.pathFor(executionId, nodeId);
     if (!existsSync(path)) return null;
-    const data = JSON.parse(readFileSync(path, "utf8")) as NodeCheckpoint;
+    let data: NodeCheckpoint;
+    try {
+      data = JSON.parse(readFileSync(path, "utf8")) as NodeCheckpoint;
+    } catch {
+      // Malformed state is NOT converted into accepted state: an unparseable
+      // checkpoint means "no resumable checkpoint", never a partial one.
+      return null;
+    }
+    if (data === null || typeof data !== "object") return null;
     if (data.version !== 1) {
       throw new Error(
         `Aegis: checkpoint ${nodeId} (${executionId}) has unsupported version ${String(data.version)} — expected 1`
       );
     }
+    // Identity binding: the checkpoint must name the execution and node it was
+    // loaded for. A checkpoint file moved, copied, or planted under another
+    // node's name is refused rather than resumed under the wrong identity.
+    if (data.executionId !== executionId || data.nodeId !== nodeId) return null;
     return data;
   }
 

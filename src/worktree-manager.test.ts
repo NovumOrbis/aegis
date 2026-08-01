@@ -136,8 +136,18 @@ describe("createWorktree", () => {
   });
 
   it("rejects an invalid execution id", () => {
-    expect(() => createWorktree("../escape", { workspacesRoot, runner: fakeGitRunner({ inGit: false }) }))
-      .toThrow(/invalid executionId/);
+    // U031/U032: the central validator refuses before any path or branch is
+    // built, and the runner must record ZERO mutating commands.
+    const seen: string[][] = [];
+    const recordingRunner = (cmd: string, args: string[]): string => {
+      seen.push([cmd, ...args]);
+      return "";
+    };
+    for (const bad of ["../escape", "a/b", "a\\b", "", "-flag", "x".repeat(65), "a b", "a.b"]) {
+      expect(() => createWorktree(bad, { workspacesRoot, runner: recordingRunner }))
+        .toThrow(/invalid execution id/);
+    }
+    expect(seen.filter(c => c.includes("worktree") || c.includes("branch"))).toEqual([]);
   });
 
   it("refuses to clobber an existing workspace", () => {

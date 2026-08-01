@@ -19,7 +19,9 @@
  */
 
 import { createHash } from "crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "fs";
+import { atomicWriteFile } from "./atomic-file.js";
+import { assertValidExecutionId } from "./execution-id.js";
 import { dirname, join } from "path";
 import type { ProjectContext } from "./project-context.js";
 
@@ -91,11 +93,13 @@ export function specsDir(ctx: ProjectContext): string {
 
 /** Path of an execution's spec-state JSON. */
 export function specPath(ctx: ProjectContext, executionId: string): string {
+  assertValidExecutionId(executionId, "spec-state path"); // U024: before path use
   return join(specsDir(ctx), `${executionId}.json`);
 }
 
 /** Path of an execution's append-only transcript (one JSON entry per line). */
 export function transcriptPath(ctx: ProjectContext, executionId: string): string {
+  assertValidExecutionId(executionId, "spec transcript path"); // U024
   return join(specsDir(ctx), `${executionId}.transcript.jsonl`);
 }
 
@@ -166,11 +170,18 @@ function ensureDir(path: string): void {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
-/** Persist the full spec-state JSON (creates specs/ as needed). */
+/**
+ * Persist the full spec-state JSON (creates specs/ as needed).
+ *
+ * The write is atomic (C10) and refuses to follow a symlink at the
+ * destination (C2): a crash mid-write previously left a truncated JSON file
+ * that the next load would reject as malformed, silently discarding a
+ * confirmed spec.
+ */
 export function saveSpecState(ctx: ProjectContext, state: SpecState): void {
   const path = specPath(ctx, state.executionId);
   ensureDir(path);
-  writeFileSync(path, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 0o600 });
+  atomicWriteFile(path, JSON.stringify(state, null, 2), 0o600);
 }
 
 /** Load spec-state from disk; returns null when no spec exists for this id. */
@@ -180,6 +191,10 @@ export function loadSpecState(ctx: ProjectContext, executionId: string): SpecSta
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<SpecState>;
     if (!parsed || typeof parsed.executionId !== "string") return null;
+    // Identity binding: the state must belong to the execution being asked
+    // for. Previously whatever executionId the file claimed was returned, so a
+    // file placed at this path carrying a different id was adopted wholesale.
+    if (parsed.executionId !== executionId) return null;
     return {
       executionId: parsed.executionId,
       phase: (parsed.phase ?? "asking") as SpecPhase,

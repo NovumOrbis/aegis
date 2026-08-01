@@ -105,9 +105,33 @@ describe("C1 — capability enforcement", () => {
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
       executor: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true,
-      decision: decision(nodePolicy({ allowShell: true, allowFileWrite: true })),
+      // U026: Bash requires the FULL transitive set, because a shell can do
+      // file-write, network and git regardless of how those are flagged.
+      decision: decision(nodePolicy({
+        allowShell: true, allowFileWrite: true, allowNetwork: true, allowGitOps: true,
+      })),
     });
     expect(calls[0]!.tools).toEqual(["Read", "Write", "Edit", "Bash"]);
+  });
+
+  it("withholds Bash when shell is granted but a transitive capability is denied (U026)", async () => {
+    // Granting shell while denying file-write is incoherent: the node would
+    // have Write/Edit stripped but could write through the shell anyway.
+    for (const denied of ["allowFileWrite", "allowNetwork", "allowGitOps"] as const) {
+      const calls: Call[] = [];
+      await executeNode({
+        plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
+        nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+        executor: stubExecutor(calls), omnigentActive: false,
+        enforcePolicy: true,
+        decision: decision(nodePolicy({
+          allowShell: true, allowFileWrite: true, allowNetwork: true, allowGitOps: true,
+          [denied]: false,
+        })),
+      });
+      expect(calls[0]!.tools, `Bash must be withheld when ${denied} is denied`)
+        .not.toContain("Bash");
+    }
   });
 
   it("loads the persisted decision from decisionsDir and applies its grants", async () => {
@@ -235,5 +259,100 @@ describe("C3 — hard floor at the execution path", () => {
       // enforcePolicy unset → today's (pre-fix) behavior, for backward compat.
     });
     expect(r.status).toBe("completed");
+  });
+});
+
+// ─── Security work B: approval and capability bypass through omission ────────
+//
+// The gate previously read `decision.nodes[node.id]?.requireHumanApproval &&
+// !approved`. For a node the decision did not cover, the left operand is
+// `undefined`, so the whole condition was false and the node ran unattended
+// with its FULL tool allowlist. Omission granted more authority than any real
+// decision could. These tests pin the corrected behavior.
+
+describe("Security work B — omission cannot widen authority", () => {
+  /** A valid, complete decision that simply says nothing about node n2. */
+  function decisionWithoutN2(): PolicyDecision {
+    return {
+      executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
+      nodes: { someOtherNode: nodePolicy({ nodeId: "someOtherNode" }) },
+      requireExecutionApproval: false, executor: "auto",
+      rationale: "test", decidedAt: new Date().toISOString(),
+    };
+  }
+
+  it("hard-fails a node absent from an otherwise valid decision", async () => {
+    const calls: Call[] = [];
+    await expect(
+      executeNode({
+        plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
+        nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+        executor: stubExecutor(calls), omnigentActive: false,
+        enforcePolicy: true, approvalsDir,
+        decision: decisionWithoutN2(),
+      })
+    ).rejects.toThrow(/not covered by the approved decision/);
+    expect(calls).toHaveLength(0); // never spawned
+  });
+
+  it("records the deny code so the fail-closed reason is auditable", async () => {
+    await expect(
+      executeNode({
+        plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
+        nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+        executor: stubExecutor([]), omnigentActive: false,
+        enforcePolicy: true, approvalsDir,
+        decision: decisionWithoutN2(),
+      })
+    ).rejects.toThrow();
+
+    const failed = events().find((e) => e.event === "NODE_FAILED");
+    expect(failed?.["reason"]).toBe("approval_required");
+    expect(failed?.["policy_deny_code"]).toBe("node_absent");
+    expect(events().find((e) => e.event === "NODE_STARTED")).toBeUndefined();
+    expect(auditLog.verify().valid).toBe(true);
+  });
+
+  it("hard-fails a node whose policy entry is malformed", async () => {
+    const calls: Call[] = [];
+    const malformed: PolicyDecision = {
+      executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
+      // allowShell / requireHumanApproval missing — a half-written entry.
+      nodes: { n2: { nodeId: "n2", allowFileWrite: true } as unknown as NodePolicy },
+      requireExecutionApproval: false, executor: "auto",
+      rationale: "test", decidedAt: new Date().toISOString(),
+    };
+
+    await expect(
+      executeNode({
+        plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
+        nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+        executor: stubExecutor(calls), omnigentActive: false,
+        enforcePolicy: true, approvalsDir,
+        decision: malformed,
+      })
+    ).rejects.toThrow(/not covered by the approved decision/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("an explicit approval does NOT resurrect capabilities for an uncovered node", async () => {
+    const calls: Call[] = [];
+    grantOnce("n2");
+
+    // The approval satisfies the approval gate, but the node is still not
+    // covered by the decision, so it must not receive write/shell tools.
+    const r = await executeNode({
+      plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
+      nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+      executor: stubExecutor(calls), omnigentActive: false,
+      enforcePolicy: true, approvalsDir,
+      decision: decisionWithoutN2(),
+    });
+
+    expect(r.status).toBe("completed");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.tools).not.toContain("Write");
+    expect(calls[0]!.tools).not.toContain("Edit");
+    expect(calls[0]!.tools).not.toContain("Bash");
   });
 });

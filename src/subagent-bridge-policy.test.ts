@@ -138,3 +138,109 @@ describe("SubAgentBridge — policy-driven model resolution", () => {
     expect(usedTools).toEqual(["Read", "Write", "Edit", "Bash"]);
   });
 });
+
+// ─── Security work B: fail-closed enforcement at the bridge boundary ────────
+//
+// These assert the END-TO-END property at the real seam the executor sees:
+// the tool list handed to the agent. A node the decision does not cover must
+// not receive Write, Edit or Bash — previously it received the full allowlist
+// because `filterTools` passed the allowlist through whenever the node policy
+// was absent.
+
+describe("SubAgentBridge — fail-closed on incomplete decisions (Security work B)", () => {
+  /** Capture the exact tool list the bridge hands to the executor. */
+  function capturingExecutor(): { executor: AgentExecutor; tools: string[][] } {
+    const tools: string[][] = [];
+    const executor: AgentExecutor = async (_prompt, allowedTools) => {
+      tools.push([...allowedTools]);
+      return "done";
+    };
+    return { executor, tools };
+  }
+
+  const spec = {
+    nodeId: "n_uncovered",
+    nodeName: "Uncovered",
+    nodeType: "implement" as const,
+    description: "do work",
+  };
+
+  it("denies Write/Edit/Bash to a node absent from an otherwise valid decision", async () => {
+    const log = new AuditLog(LOG_PATH);
+    const { executor, tools } = capturingExecutor();
+    // The decision is valid and complete for n1 — but says nothing about n_uncovered.
+    const decision = decisionWith({ n1: nodePolicy() });
+    const bridge = new SubAgentBridge(EXEC_ID, { executor, auditLog: log, decision });
+
+    await bridge.execute(spec, EXEC_ID);
+
+    expect(tools).toHaveLength(1);
+    expect(tools[0]).not.toContain("Write");
+    expect(tools[0]).not.toContain("Edit");
+    expect(tools[0]).not.toContain("Bash");
+    expect(tools[0]).not.toContain("WebSearch");
+  });
+
+  it("grants the covered node its approved tools in the same run", async () => {
+    const log = new AuditLog(LOG_PATH);
+    const { executor, tools } = capturingExecutor();
+    const decision = decisionWith({ n1: nodePolicy({ allowFileWrite: true, allowShell: true }) });
+    const bridge = new SubAgentBridge(EXEC_ID, { executor, auditLog: log, decision });
+
+    await bridge.execute(
+      { nodeId: "n1", nodeName: "Covered", nodeType: "implement", description: "x" },
+      EXEC_ID
+    );
+
+    expect(tools[0]).toContain("Write");
+  });
+
+  it("an incomplete decision is never more permissive than a complete one", async () => {
+    const log = new AuditLog(LOG_PATH);
+
+    const complete = capturingExecutor();
+    await new SubAgentBridge(EXEC_ID, {
+      executor: complete.executor,
+      auditLog: log,
+      decision: decisionWith({ [spec.nodeId]: nodePolicy({ nodeId: spec.nodeId }) }),
+    }).execute(spec, EXEC_ID);
+
+    const incomplete = capturingExecutor();
+    await new SubAgentBridge(EXEC_ID, {
+      executor: incomplete.executor,
+      auditLog: log,
+      decision: decisionWith({}),
+    }).execute(spec, EXEC_ID);
+
+    const grantedTools = complete.tools[0]!;
+    const deniedTools = incomplete.tools[0]!;
+    expect(deniedTools.length).toBeLessThanOrEqual(grantedTools.length);
+    for (const t of deniedTools) expect(grantedTools).toContain(t);
+  });
+
+  it("a malformed node entry is denied, not obeyed", async () => {
+    const log = new AuditLog(LOG_PATH);
+    const { executor, tools } = capturingExecutor();
+    const decision = decisionWith({
+      [spec.nodeId]: { nodeId: spec.nodeId, allowFileWrite: true } as unknown as NodePolicy,
+    });
+    const bridge = new SubAgentBridge(EXEC_ID, { executor, auditLog: log, decision });
+
+    await bridge.execute(spec, EXEC_ID);
+
+    expect(tools[0]).not.toContain("Write");
+    expect(tools[0]).not.toContain("Bash");
+  });
+
+  it("with no decision configured at all, the documented library path still applies", async () => {
+    const log = new AuditLog(LOG_PATH);
+    const { executor, tools } = capturingExecutor();
+    const bridge = new SubAgentBridge(EXEC_ID, { executor, auditLog: log });
+
+    await bridge.execute(spec, EXEC_ID);
+
+    // Unenforced is a distinct outcome from denied: no decision means no gate
+    // was configured, which the bridge reports rather than infers.
+    expect(tools[0]!.length).toBeGreaterThan(0);
+  });
+});

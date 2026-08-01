@@ -45,6 +45,7 @@ import { computeCostSummary } from "./cost-summary.js";
 import { evaluatePolicyWithConfig, type PolicyConfig, type PolicyDecision, type NodePolicy } from "./policy-gate.js";
 import { deriveOperations, HARD_FLOOR_OPS } from "./autonomy.js";
 import { decisionPath, loadDecision } from "./decision-store.js";
+import { effectiveNodePolicy, resolveNodePolicy } from "./policy-decision-guard.js";
 import { isPreApproved, ledgerPath, loadLedger } from "./approval-ledger.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
 import type { AuditLog, CostSummaryFields } from "./audit-log.js";
@@ -295,14 +296,27 @@ function enforceExecutionGates(
   }
 
   // C1: a node PolicyGate marked requireHumanApproval cannot run unattended.
-  const np = decision.nodes[node.id];
+  //
+  // Resolution fails closed: the previous `decision.nodes[node.id]?.
+  // requireHumanApproval && !approved` evaluated to `undefined && ...` — i.e.
+  // false — for a node the decision did not cover, so omission skipped the
+  // approval gate entirely. A node absent from, or malformed in, an otherwise
+  // valid decision now resolves to the DENY_ALL floor, whose
+  // requireHumanApproval is true.
+  const resolution = resolveNodePolicy(decision, node.id, node.type);
+  const np = effectiveNodePolicy(resolution);
   if (np?.requireHumanApproval && !approved) {
-    const error = `Node ${node.id} requires human approval before execution.`;
+    const error =
+      resolution.status === "denied"
+        ? `Node ${node.id} is not covered by the approved decision ` +
+          `(${resolution.code}) and requires human approval before execution.`
+        : `Node ${node.id} requires human approval before execution.`;
     auditLog.append("NODE_FAILED", executionId, {
       node_id: node.id,
       node_name: node.name,
       error,
       reason: "approval_required",
+      ...(resolution.status === "denied" ? { policy_deny_code: resolution.code } : {}),
     });
     throw new Error(`execute-node: node ${node.id} failed: ${error}`);
   }

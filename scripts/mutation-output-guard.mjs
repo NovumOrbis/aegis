@@ -1,0 +1,232 @@
+#!/usr/bin/env node
+/**
+ * Mutation harness for the output containment guard (Security work C).
+ *
+ * The authorization requires "mutation or equivalent negative evidence proving
+ * the tests bind the guard" — i.e. that disabling, deleting or inverting the
+ * guard makes the focused tests FAIL. A suite that passes both with and
+ * without the guard proves nothing.
+ *
+ * For each mutation this harness:
+ *   1. patches `src/output-paths.ts` on disk,
+ *   2. runs ONLY the focused suite `src/output-containment.test.ts`,
+ *   3. asserts the run fails (the mutant is "killed"),
+ *   4. restores the original file — always, including on error.
+ *
+ * A surviving mutant means the guard can be removed without any test
+ * noticing, which is a blocking defect. Exit code is non-zero if any mutant
+ * survives.
+ *
+ * Usage: node scripts/mutation-output-guard.mjs [--json]
+ */
+
+import { readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = join(here, "..");
+const GUARD = join(repoRoot, "src", "output-paths.ts");
+const SUITE = "src/output-containment.test.ts";
+
+/**
+ * Each mutation names one guarantee and removes exactly it. `find` must match
+ * the current source verbatim; a mutation that no longer applies is reported
+ * as an error rather than silently skipped, so the harness cannot rot into a
+ * no-op after a refactor.
+ */
+const MUTATIONS = [
+  {
+    id: "M1-disable-containment",
+    guarantee: "assertContained rejects paths outside the captured root",
+    find: "export function assertContained(root: string, leaf: string): void {",
+    replace:
+      "export function assertContained(root: string, leaf: string): void {\n  if (root || leaf) return; // MUTANT: containment disabled",
+  },
+  {
+    id: "M2-invert-containment",
+    guarantee: "the lexical containment comparison is the right way round",
+    find: "  if (absLeaf !== absRoot && !absLeaf.startsWith(absRoot + sep)) {",
+    replace: "  if (absLeaf === absRoot || absLeaf.startsWith(absRoot + sep)) { // MUTANT: inverted",
+  },
+  {
+    id: "M3-blind-to-symlinks",
+    guarantee: "observeIdentity reports symlink status (no-follow, C2)",
+    find: '    const type = st.isSymbolicLink()\n      ? "symlink"',
+    replace: '    const type = false // MUTANT: symlink detection removed\n      ? "symlink"',
+  },
+  {
+    id: "M4-skip-descendant-symlink-scan",
+    guarantee: "no symlink may appear below the captured root",
+    find: "  const below = absLeaf.slice(absRoot.length).split(sep).filter(Boolean);",
+    replace: "  const below = []; // MUTANT: descendant symlink scan skipped",
+  },
+  {
+    id: "M5-disable-revalidation",
+    guarantee: "the captured root is revalidated at each mutation checkpoint (C13)",
+    find: "  revalidate(): void {",
+    replace: "  revalidate(): void {\n    if (this.root) return; // MUTANT: revalidation disabled",
+  },
+  {
+    id: "M6-disable-execution-binding",
+    guarantee: "an execution-exclusive root refuses a foreign execution (C4)",
+    find: "  private bindExecution(): void {",
+    replace:
+      "  private bindExecution(): void {\n    if (this.executionId) return; // MUTANT: execution binding disabled",
+  },
+  {
+    id: "M7-disable-node-id-validation",
+    guarantee: "node ids carrying path structure are rejected (T16)",
+    find: "export function assertSafeNodeId(nodeId: string): void {",
+    replace:
+      "export function assertSafeNodeId(nodeId: string): void {\n  if (nodeId !== undefined) return; // MUTANT: node id validation disabled",
+  },
+  {
+    id: "M8-identity-always-matches",
+    guarantee: "root identity comparison detects a replaced object",
+    find: "export function sameObject(a: IdentitySnapshot, b: IdentitySnapshot): boolean {",
+    replace:
+      "export function sameObject(a: IdentitySnapshot, b: IdentitySnapshot): boolean {\n  if (a && b) return true; // MUTANT: identity always matches",
+  },
+  {
+    id: "M9-accept-symlinked-leaf-on-read",
+    guarantee: "reading refuses to follow a symlinked leaf",
+    find: '    if (identity.type === "symlink") {\n      throw new OutputAuthorityError(\n        `refusing to read output through a symlink at ${physical}`,',
+    replace: '    if (false) { // MUTANT: symlinked leaf accepted on read\n      throw new OutputAuthorityError(\n        `refusing to read output through a symlink at ${physical}`,',
+    // DECLARED EQUIVALENT MUTANT — expected to survive, with proof.
+    //
+    // For a leaf that EXISTS, `physicalLeafPath` -> `assertContained` already
+    // scans every component below the root, the leaf included, and rejects a
+    // symlink there. So this branch cannot be reached by any deterministic
+    // test: the earlier check fires first, and removing this one changes
+    // nothing observable.
+    //
+    // It is nonetheless kept, and is NOT dead code. `assertContained` breaks
+    // its scan at the first ABSENT component, so a leaf that does not exist at
+    // scan time is never link-checked there. If the leaf is then created as a
+    // symlink before this read, only this branch catches it. That is a real
+    // later checkpoint (C13) covering a race window, and a race is by
+    // definition not deterministically reproducible in a unit test.
+    //
+    // Recording it as a declared equivalent mutant is the honest outcome:
+    // claiming it "killed" would be false, and deleting the check to make the
+    // harness green would remove a real check to flatter a metric.
+    expectedSurvivor: true,
+  },
+];
+
+const original = readFileSync(GUARD, "utf8");
+const originalSha = createHash("sha256").update(original).digest("hex");
+const results = [];
+let restored = false;
+
+function restore() {
+  if (!restored) {
+    writeFileSync(GUARD, original, "utf8");
+    restored = true;
+  }
+}
+
+process.on("exit", restore);
+process.on("SIGINT", () => { restore(); process.exit(130); });
+
+try {
+  // Baseline: the suite must PASS unmutated, or nothing below means anything.
+  const baseline = spawnSync("npx", ["vitest", "run", "--no-file-parallelism", SUITE], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    stdio: "pipe",
+  });
+  if (baseline.status !== 0) {
+    console.error("BASELINE FAILED — the focused suite must pass before mutating.");
+    console.error(baseline.stdout?.slice(-3000) ?? "");
+    process.exit(2);
+  }
+
+  for (const m of MUTATIONS) {
+    restored = false;
+    if (!original.includes(m.find)) {
+      results.push({ ...m, outcome: "ERROR", detail: "anchor text not found — mutation is stale" });
+      continue;
+    }
+    const mutated = original.replace(m.find, m.replace);
+    if (mutated === original) {
+      results.push({ ...m, outcome: "ERROR", detail: "replacement produced identical source" });
+      continue;
+    }
+
+    writeFileSync(GUARD, mutated, "utf8");
+    const run = spawnSync("npx", ["vitest", "run", "--no-file-parallelism", SUITE], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+    restore();
+
+    const out = `${run.stdout ?? ""}${run.stderr ?? ""}`;
+    const failedMatch = out.match(/Tests\s+(\d+) failed/);
+    const survivedRun = run.status === 0;
+    results.push({
+      id: m.id,
+      guarantee: m.guarantee,
+      outcome: survivedRun
+        ? (m.expectedSurvivor ? "EQUIVALENT" : "SURVIVED")
+        : "KILLED",
+      expectedSurvivor: Boolean(m.expectedSurvivor),
+      testsFailed: failedMatch ? Number(failedMatch[1]) : null,
+      exitCode: run.status,
+    });
+    // A declared-equivalent mutant that gets KILLED is also notable: the
+    // equivalence claim was wrong and should be withdrawn.
+    if (m.expectedSurvivor && !survivedRun) {
+      results[results.length - 1].detail =
+        "declared equivalent but was killed — withdraw the equivalence claim";
+    }
+  }
+} finally {
+  restore();
+}
+
+const after = createHash("sha256").update(readFileSync(GUARD, "utf8")).digest("hex");
+const survived = results.filter(r => r.outcome === "SURVIVED" || r.outcome === "ERROR");
+const equivalent = results.filter(r => r.outcome === "EQUIVALENT");
+
+const report = {
+  tool: "mutation-output-guard",
+  target: "src/output-paths.ts",
+  suite: SUITE,
+  targetSha256Before: originalSha,
+  targetSha256After: after,
+  targetRestored: after === originalSha,
+  total: results.length,
+  killed: results.filter(r => r.outcome === "KILLED").length,
+  declaredEquivalent: equivalent.length,
+  unexpectedSurvivors: survived.length,
+  results,
+};
+
+if (process.argv.includes("--json")) {
+  console.log(JSON.stringify(report, null, 2));
+} else {
+  console.log(`\nMutation harness — ${report.target}`);
+  console.log(`suite: ${SUITE}`);
+  console.log(`target restored: ${report.targetRestored ? "yes" : "NO — INVESTIGATE"} (${after === originalSha ? originalSha.slice(0, 16) : "MISMATCH"})\n`);
+  for (const r of results) {
+    const mark =
+      r.outcome === "KILLED" ? "KILLED    "
+      : r.outcome === "EQUIVALENT" ? "EQUIVALENT"
+      : r.outcome === "SURVIVED" ? "SURVIVED  "
+      : "ERROR     ";
+    const detail = r.testsFailed != null ? ` (${r.testsFailed} tests failed)` : r.detail ? ` — ${r.detail}` : "";
+    console.log(`  ${mark} ${r.id.padEnd(34)} ${r.guarantee}${detail}`);
+  }
+  console.log(`\n${report.killed}/${report.total} killed, ${report.declaredEquivalent} declared-equivalent, ${report.unexpectedSurvivors} unexpected survivors.`);
+}
+
+if (!report.targetRestored) {
+  console.error("\nFATAL: the guard source was not restored to its original bytes.");
+  process.exit(3);
+}
+process.exit(survived.length === 0 ? 0 : 1);

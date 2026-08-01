@@ -10,7 +10,10 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
+import { OutputScope } from "./output-paths.js";
+import { assertValidExecutionId } from "./execution-id.js";
 import { execFile, spawn } from "child_process";
+import { createHash } from "crypto";
 import { promisify } from "util";
 import { AuditLog } from "./audit-log.js";
 import { runStaticAudit, type StaticAuditResult } from "./static-audit.js";
@@ -29,6 +32,12 @@ import { scoreAlignment } from "./alignment-scorer.js";
 import { adaptStrategy, applyAdaptedStrategy, type AdaptedStrategy } from "./strategy-adapter.js";
 import type { NodeType, DAGPlan, DAGNode } from "./decomposer.js";
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
+import {
+  effectiveNodePolicy,
+  filterToolsByResolution,
+  resolveNodePolicy,
+  type NodePolicyResolution,
+} from "./policy-decision-guard.js";
 import { resolveModel } from "./model-selection.js";
 import {
   type NodeExecutionPlan,
@@ -262,19 +271,12 @@ function resolveAllowlist(nodeType: NodeType): string[] {
   return [];
 }
 
-/**
- * Apply PolicyGate grants to the node's tool allowlist. When `policy` is
- * absent, the full allowlist passes through unchanged (today's behavior).
- */
-function filterTools(allowlist: string[], policy: NodePolicy | undefined): string[] {
-  if (!policy) return allowlist;
-  return allowlist.filter(tool => {
-    if ((tool === "Write" || tool === "Edit") && !policy.allowFileWrite) return false;
-    if (tool === "Bash" && !policy.allowShell) return false;
-    if (tool === "WebSearch" && !policy.allowNetwork) return false;
-    return true;
-  });
-}
+// Tool filtering now goes through `filterToolsByResolution`
+// (policy-decision-guard.ts). The previous local `filterTools` passed the FULL
+// allowlist through whenever the node's policy was absent, so a node missing
+// from an otherwise valid decision got Write/Edit/Bash back by omission. The
+// resolver distinguishes "no decision configured" from "this decision does not
+// cover this node", and denies all capability-gated tools for the latter.
 
 // ─── Default executor (real `claude -p`) ─────────────────────────────────────
 
@@ -486,6 +488,7 @@ interface SubAgentRunOutput {
 
 export class SubAgentBridge {
   private readonly outputDir: string;
+  private readonly outputScope: OutputScope;
   private readonly model: string;
   private readonly executor: AgentExecutor;
   private readonly auditLog: AuditLog | undefined;
@@ -501,9 +504,9 @@ export class SubAgentBridge {
   private readonly completedOutputs: NodeOutput[] = [];
 
   constructor(executionId: string, options: BridgeOptions = {}) {
-    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(executionId)) {
-      throw new Error(`Invalid executionId: ${executionId}`);
-    }
+    // U028: reuse the central validator rather than a local regex, so this
+    // boundary cannot drift from every other execution-id boundary.
+    assertValidExecutionId(executionId, "SubAgentBridge constructor");
     this.outputDir = options.outputDir ?? join(".aegis", "outputs", executionId);
     this.model = options.model ?? "claude-sonnet-4-6";
     this.executor = options.executor ?? claudeCliExecutor;
@@ -516,14 +519,55 @@ export class SubAgentBridge {
     this.omnigentExecutor = options.omnigentExecutor;
     this.executorMode = options.executorMode ?? "auto";
     this.judge = options.judge ?? this.buildDefaultJudge();
-    this.ensureOutputDir();
+    // Establishes physical containment and binds the root to this execution
+    // BEFORE any output authority is accepted (C1-C5).
+    this.outputScope = OutputScope.open(this.outputDir, executionId);
+  }
+
+  /**
+   * Resolve a node's authority from the configured decision, failing closed.
+   *
+   * A node the decision does not validly cover gets the DENY_ALL floor rather
+   * than the unfiltered allowlist. The denial is surfaced on stderr so a
+   * fail-closed run is never silent — an operator seeing a node lose its tools
+   * needs to know the decision, not the code, is why.
+   */
+  private resolvePolicy(nodeId: string, nodeType: string): NodePolicyResolution {
+    const resolution = resolveNodePolicy(this.decision, nodeId, nodeType);
+    if (resolution.status === "denied") {
+      process.stderr.write(
+        `[aegis] subagent-bridge: ${resolution.reason} [${resolution.code}]\n`
+      );
+    }
+    return resolution;
+  }
+
+  /**
+   * Prove this node may write its output BEFORE any process is spawned
+   * (pre-I/O enforcement).
+   *
+   * Containment used to be checked only inside `saveOutput`, i.e. after the
+   * sub-agent had already run. A node whose output path could never be
+   * authorized still burned a full model invocation, and any side effects that
+   * invocation had were already real by the time the authority check failed.
+   * Failing here costs nothing and fails closed before the spawn.
+   */
+  private assertOutputAuthority(nodeId: string): void {
+    this.outputScope.leafPath(nodeId); // throws OutputAuthorityError on refusal
+    this.outputScope.revalidate();
   }
 
   async execute(spec: SubAgentSpec, executionId: string): Promise<SubAgentResult> {
-    const nodePolicy: NodePolicy | undefined = this.decision?.nodes[spec.nodeId];
-    const tools = filterTools(resolveAllowlist(spec.nodeType), nodePolicy);
+    const resolution = this.resolvePolicy(spec.nodeId, spec.nodeType);
+    const nodePolicy = effectiveNodePolicy(resolution);
+    const tools = filterToolsByResolution(resolveAllowlist(spec.nodeType), resolution);
     const { model, source: modelSource } = resolveModel({ preferredModel: spec.model }, nodePolicy, this.model);
     const executor = this.resolveExecutor(nodePolicy);
+
+    // Authority before I/O: containment and execution binding are proven
+    // before the sub-agent process starts, not after its output exists.
+    this.assertOutputAuthority(spec.nodeId);
+
     const startMs = Date.now();
 
     this.auditLog?.append("NODE_STARTED", executionId, {
@@ -563,6 +607,12 @@ export class SubAgentBridge {
       tokens_estimated: tokensEstimated,
       duration_seconds: Math.round(durationMs / 1000),
       output_preview: output.slice(0, 200),
+      // Artifact evidence (C16, C18). Without these an event is STATE-ONLY and
+      // may never be treated as naming an authoritative artifact. The digest
+      // binds the event to the exact bytes, so a substituted file is detected.
+      output_path: outputPath,
+      output_sha256: createHash("sha256").update(output, "utf8").digest("hex"),
+      output_bytes: Buffer.byteLength(output, "utf8"),
     });
 
     this.ledger?.record({
@@ -618,10 +668,15 @@ export class SubAgentBridge {
 
     // Grant inheritance (§1.6): every sub-agent of this node shares the node's
     // PolicyGate-filtered tools and resolved model — no sub-agent can widen them.
-    const nodePolicy: NodePolicy | undefined = this.decision?.nodes[node.id];
-    const tools = filterTools(resolveAllowlist(node.type), nodePolicy);
+    const resolution = this.resolvePolicy(node.id, node.type);
+    const nodePolicy = effectiveNodePolicy(resolution);
+    const tools = filterToolsByResolution(resolveAllowlist(node.type), resolution);
     const { model } = resolveModel({ preferredModel: spec.model }, nodePolicy, this.model);
     const executor = this.resolveExecutor(nodePolicy);
+
+    // Authority before I/O — same rule as the single-node path, and it matters
+    // more here because a multi-agent node spawns several sub-agents.
+    this.assertOutputAuthority(node.id);
 
     const startMs = Date.now();
 
@@ -664,7 +719,7 @@ export class SubAgentBridge {
       ? resolveAggregatorModel(outputs.map(o => {
           // Look up the proposer model from the subTask's resolved model; fall back to bridge model.
           const subIdx = plan.subTasks.findIndex(s => s.subId === o.subId);
-          const nodePolicy: NodePolicy | undefined = this.decision?.nodes[node.id];
+          const nodePolicy = effectiveNodePolicy(this.resolvePolicy(node.id, node.type));
           return subIdx >= 0
             ? resolveProposerModel(plan.subTasks[subIdx]!, subIdx, nodePolicy, this.model)
             : this.model;
@@ -691,6 +746,10 @@ export class SubAgentBridge {
       output_tokens: outputTokens,
       tokens_estimated: tokensEstimated,
       duration_seconds: Math.round(durationMs / 1000),
+      // Artifact evidence (C16, C18) — see the single-node path above.
+      output_path: outputPath,
+      output_sha256: createHash("sha256").update(merged, "utf8").digest("hex"),
+      output_bytes: Buffer.byteLength(merged, "utf8"),
       output_preview: merged.slice(0, 200),
       strategy: plan.strategy,
       sub_agent_count: outputs.length,
@@ -887,7 +946,7 @@ export class SubAgentBridge {
     executor: AgentExecutor,
     executionId: string
   ): Promise<SubAgentRunOutput[]> {
-    const nodePolicy: NodePolicy | undefined = this.decision?.nodes[node.id];
+    const nodePolicy = effectiveNodePolicy(this.resolvePolicy(node.id, node.type));
     const total = plan.subTasks.length;
 
     // Resolve per-proposer models (deterministic, P2).
@@ -1078,8 +1137,11 @@ export class SubAgentBridge {
       additional_budget: additionalBudget,
     });
 
-    const nodePolicy: NodePolicy | undefined = this.decision?.nodes[nodeId];
-    const tools = filterTools(ALL_TOOLS, nodePolicy);
+    // NodeCheckpoint carries no node type; "unknown" only shapes the DENY_ALL
+    // floor's metadata, never a grant.
+    const resolution = this.resolvePolicy(nodeId, "unknown");
+    const nodePolicy = effectiveNodePolicy(resolution);
+    const tools = filterToolsByResolution(ALL_TOOLS, resolution);
     const { model } = resolveModel({}, nodePolicy, this.model);
     const executor = this.resolveExecutor(nodePolicy);
     const newBudget = checkpoint.tokensBudget + additionalBudget;
@@ -1579,31 +1641,29 @@ export class SubAgentBridge {
       runAdversarialReview(nodeType, taskDescription, output, writerModel);
   }
 
-  /** Read saved output for a node. */
+  /** Read saved output for a node, refusing to read through a symlink. */
   readOutput(nodeId: string): string | null {
-    const p = this.getOutputPath(nodeId);
-    return existsSync(p) ? readFileSync(p, "utf8") : null;
+    return this.outputScope.readLeaf(nodeId);
   }
 
+  /**
+   * The validated path a node's output occupies.
+   *
+   * Delegates to the OutputScope, whose containment check is PHYSICAL. The
+   * previous implementation compared `resolve()`d strings, which normalizes
+   * `..` but does not resolve symlinks — so a symlinked output root or
+   * ancestor passed the check while the write landed outside the tree (U044).
+   */
   getOutputPath(nodeId: string): string {
-    const base = resolve(this.outputDir);
-    const safe = resolve(base, `${nodeId}.txt`);
-    if (!safe.startsWith(base + "/") && safe !== base) {
-      throw new Error(`Invalid nodeId: ${nodeId}`);
-    }
-    return safe;
+    return this.outputScope.leafPath(nodeId);
   }
 
   // ── Private ────────────────────────────────────────────────────────────────
 
-  private ensureOutputDir(): void {
-    if (!existsSync(this.outputDir)) mkdirSync(this.outputDir, { recursive: true });
-  }
-
   private saveOutput(nodeId: string, output: string): string {
-    const path = this.getOutputPath(nodeId);
-    writeFileSync(path, output, "utf8");
-    return path;
+    // Revalidates the captured root at the mutation checkpoint (C13) and
+    // publishes atomically (C10).
+    return this.outputScope.writeLeaf(nodeId, output);
   }
 }
 
