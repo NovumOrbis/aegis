@@ -25,7 +25,7 @@ import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -58,8 +58,10 @@ async function loadEngine() {
       import("../dist/orchestration-runtime.js"),
       import("../dist/run-store.js"),
       import("../dist/plan-graph.js"),
+      import("../dist/execution-id.js"),
     ]);
     return {
+      ...executionIdMod,
       ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay,
       ...qualityScorer, ...strategyAdapter, ...policyGate, ...modelSelection,
       ...checkpointStore, ...subagentBridge, ...omnigentExecutor,
@@ -200,6 +202,11 @@ async function cmdAuditAppend(engine, args, ctx) {
   const payload = readJsonArg(args[0]);
   const { event, execution_id, fields, ...rest } = payload;
   if (!event || !execution_id) fail('event JSON must include "event" and "execution_id"');
+  // U065: reject at the CLI boundary with an actionable message. AuditLog.append
+  // validates again at the sink (U005), so this is fail-fast, not the only gate.
+  if (!engine.isValidExecutionId(execution_id)) {
+    fail(`invalid execution_id ${JSON.stringify(String(execution_id))}`);
+  }
 
   const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
@@ -589,7 +596,14 @@ async function cmdReplay(engine, args, ctx) {
 
   const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
-  const snapshot = new engine.ReplayEngine(log).replay(executionId);
+  const replayEngine = new engine.ReplayEngine(log);
+  const snapshot = replayEngine.replay(executionId);
+  // U066: artifact paths come from the audit evidence and are verified for
+  // execution/node scoping and digest before being surfaced. An unverified
+  // path is reported as such, never printed as an authoritative artifact.
+  const outputPaths = new Map(
+    replayEngine.outputPaths(executionId, ctx.outputsDir).map((o) => [o.nodeId, o])
+  );
 
   out({
     execution_id: snapshot.executionId,
@@ -607,6 +621,13 @@ async function cmdReplay(engine, args, ctx) {
       completed_at: s.completedAt,
       tokens_used: s.tokensUsed,
       token_source: s.tokensEstimated ? "estimated" : "measured",
+      // null when this node has no trustworthy execution/node-scoped artifact.
+      output_path: outputPaths.get(s.nodeId)?.verified
+        ? outputPaths.get(s.nodeId).recordedPath
+        : null,
+      ...(outputPaths.get(s.nodeId) && !outputPaths.get(s.nodeId).verified
+        ? { output_unverified_reason: outputPaths.get(s.nodeId).reason }
+        : {}),
     })),
   });
 }
@@ -758,9 +779,14 @@ async function cmdServe(_engine, args, ctx) {
  * On resolve: writes the approval file (O_EXCL, first-writer-wins), prints
  * { decision, source } as JSON, exits 0.
  */
-async function cmdAwaitApproval(_engine, args, ctx) {
+async function cmdAwaitApproval(engine, args, ctx) {
   const executionId = args[0];
   if (!executionId) fail("missing execution_id");
+  // U065: the approval file path is built from this id, so it is validated
+  // before any directory is created or path is joined.
+  if (!engine.isValidExecutionId(executionId)) {
+    fail(`invalid execution_id ${JSON.stringify(String(executionId))}`);
+  }
 
   const { mkdirSync, writeFileSync, readFileSync, existsSync, watch: fsWatch, watchFile } = await import("fs");
   const { join } = await import("path");
@@ -1399,14 +1425,37 @@ async function cmdWorkspace(engine, args, ctx) {
       engine.ensureProjectDirs(ctx);
       const targetIdx = rest.indexOf("--target");
       const targetDir = targetIdx >= 0 ? rest[targetIdx + 1] : process.cwd();
-      const wctx = engine.createWorktree(executionId, { workspacesRoot: ctx.workspacesDir, targetDir });
+      // The workspace layout is <domain>/<execution>/<node>/checkout (B2-007).
+      // An execution-level workspace uses the reserved node id below.
+      const nodeIdx = rest.indexOf("--node");
+      const nodeId = nodeIdx >= 0 ? rest[nodeIdx + 1] : EXECUTION_SCOPED_NODE_ID;
+      const wctx = engine.createWorktree(executionId, nodeId, {
+        workspacesRoot: ctx.workspacesDir,
+        targetDir,
+      });
       const log = new engine.AuditLog(logPath);
       log.append("WORKSPACE_CREATED", executionId, {
-        path: wctx.worktreePath,
+        node_id: wctx.nodeId,
+        // Both roots are recorded explicitly: the authority root is what Aegis
+        // created and owns; the checkout is Git-created and carries no claimed
+        // per-descendant provenance.
+        workspace_authority_root: wctx.workspaceAuthorityRoot,
+        checkout_root: wctx.checkoutRoot,
         is_git_worktree: wctx.isGitWorktree,
+        status: wctx.status,
+        ...(wctx.contradiction ? { contradiction: wctx.contradiction } : {}),
         ...(wctx.baseBranch ? { base_branch: wctx.baseBranch } : {}),
       });
-      out({ created: true, execution_id: executionId, path: wctx.worktreePath, is_git_worktree: wctx.isGitWorktree });
+      out({
+        created: wctx.status === "ready",
+        status: wctx.status,
+        execution_id: executionId,
+        node_id: wctx.nodeId,
+        workspace_authority_root: wctx.workspaceAuthorityRoot,
+        checkout_root: wctx.checkoutRoot,
+        is_git_worktree: wctx.isGitWorktree,
+        ...(wctx.contradiction ? { contradiction: wctx.contradiction } : {}),
+      });
       return;
     }
     case "list": {
@@ -1415,7 +1464,14 @@ async function cmdWorkspace(engine, args, ctx) {
       const log = new engine.AuditLog(logPath);
       const ev = latestWorkspace(executionId, log);
       if (!ev) fail(`no workspace found for execution ${executionId}`);
-      out({ execution_id: executionId, path: ev.path, is_git_worktree: !!ev.is_git_worktree, exists: existsSync(ev.path) });
+      out({
+        execution_id: executionId,
+        node_id: ev.node_id ?? null,
+        workspace_authority_root: ev.workspace_authority_root ?? null,
+        checkout_root: ev.checkout_root ?? null,
+        is_git_worktree: !!ev.is_git_worktree,
+        exists: ev.workspace_authority_root ? existsSync(ev.workspace_authority_root) : false,
+      });
       return;
     }
     case "clean": {
@@ -1429,18 +1485,45 @@ async function cmdWorkspace(engine, args, ctx) {
       if (!ev) fail(`no workspace found for execution ${executionId}`);
       const targetIdx = rest.indexOf("--target");
       const targetDir = targetIdx >= 0 ? rest[targetIdx + 1] : process.cwd();
-      engine.cleanupWorktree(
-        { executionId, worktreePath: ev.path, isGitWorktree: !!ev.is_git_worktree, ...(ev.base_branch ? { baseBranch: ev.base_branch } : {}) },
-        { targetDir }
+      if (!ev.workspace_authority_root) {
+        fail(`workspace record for ${executionId} predates the authority-root layout and cannot be cleaned safely`);
+      }
+      const outcome = engine.cleanupWorktree(
+        {
+          executionId,
+          nodeId: ev.node_id ?? EXECUTION_SCOPED_NODE_ID,
+          workspaceAuthorityRoot: ev.workspace_authority_root,
+          checkoutRoot: ev.checkout_root ?? `${ev.workspace_authority_root}/checkout`,
+          isGitWorktree: !!ev.is_git_worktree,
+          status: "ready",
+          ...(ev.base_branch ? { baseBranch: ev.base_branch } : {}),
+        },
+        { targetDir, approvedRoot: ctx.workspacesDir }
       );
-      log.append("WORKSPACE_CLEANED", executionId, { path: ev.path });
-      out({ cleaned: true, execution_id: executionId, path: ev.path });
+      log.append("WORKSPACE_CLEANED", executionId, {
+        node_id: ev.node_id ?? EXECUTION_SCOPED_NODE_ID,
+        workspace_authority_root: ev.workspace_authority_root,
+        // Truthful outcome: `retained` is NOT a successful-cleanup claim.
+        outcome: outcome.status,
+        ...(outcome.status === "retained" ? { reason: outcome.reason } : {}),
+        ...(outcome.status === "removed" ? { entries_removed: outcome.entriesRemoved } : {}),
+      });
+      out({
+        cleaned: outcome.status === "removed",
+        outcome: outcome.status,
+        execution_id: executionId,
+        workspace_authority_root: ev.workspace_authority_root,
+        ...(outcome.status === "retained" ? { reason: outcome.reason } : {}),
+      });
       return;
     }
     default:
       fail(`unknown workspace subcommand "${sub ?? ""}"\n\nUsage: aegis workspace <create|list|clean> <execution_id>`);
   }
 }
+
+/** Reserved node id for an execution-level (non-node-specific) workspace. */
+const EXECUTION_SCOPED_NODE_ID = "_execution";
 
 /** pattern <share> — pattern store maintenance (v4.0). */
 async function cmdPattern(engine, args, ctx) {

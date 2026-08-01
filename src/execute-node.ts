@@ -46,6 +46,8 @@ import { evaluatePolicyWithConfig, type PolicyConfig, type PolicyDecision, type 
 import { deriveOperations, HARD_FLOOR_OPS } from "./autonomy.js";
 import { decisionPath, loadDecision } from "./decision-store.js";
 import { effectiveNodePolicy, resolveNodePolicy } from "./policy-decision-guard.js";
+import { executionScopedOutputsDir } from "./output-paths.js";
+import { createHash } from "crypto";
 import { isPreApproved, ledgerPath, loadLedger } from "./approval-ledger.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
 import type { AuditLog, CostSummaryFields } from "./audit-log.js";
@@ -403,7 +405,11 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     providerModelSpec?.id ?? DEFAULT_MODEL_IDS[modelTier as keyof typeof DEFAULT_MODEL_IDS] ?? modelTier;
 
   // 3. Build the self-contained cold-start prompt (§B.3).
-  const contextPrompt = buildNodeContext(node, plan, { outputsDir });
+  // U044 / decision 3: every output path is scoped to THIS execution. Node
+  // outputs live at <outputsDir>/<executionId>/<nodeId>/<nodeId>.txt, so two
+  // executions sharing a node id can never name the same physical object.
+  const executionOutputsDir = executionScopedOutputsDir(outputsDir, executionId);
+  const contextPrompt = buildNodeContext(node, plan, { outputsDir: executionOutputsDir });
 
   // 3b. Resolve the workspace cwd for this node: file-writing nodes run inside
   //     the isolated workspace, read-only nodes run in Aegis's own cwd. We only
@@ -457,7 +463,7 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   //    so every spawn (single or multi) runs on the right model.
   const bridge = new SubAgentBridge(executionId, {
     model: concreteModel,
-    outputDir: outputsDir,
+    outputDir: executionOutputsDir,
     judge: deferredJudge,
     ...(enforcementDecision ? { decision: decisionForBridge(enforcementDecision) } : {}),
     ...(executorOverride ? { executor: executorOverride } : {}),
@@ -518,6 +524,12 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     cost_usd: cost,
     duration_seconds: Math.round(result.durationMs / 1000),
     output_preview: result.output.slice(0, 200),
+    // Artifact evidence (C16, C18). Without BOTH of these the event is
+    // state-only and may never name an authoritative artifact — which is what
+    // deliverable-authority and replay enforce on the read side.
+    output_path: result.outputPath,
+    output_sha256: createHash("sha256").update(result.output, "utf8").digest("hex"),
+    output_bytes: Buffer.byteLength(result.output, "utf8"),
     ...(provider !== undefined ? { provider } : {}),
   });
 

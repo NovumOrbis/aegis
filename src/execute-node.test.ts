@@ -163,12 +163,13 @@ describe("executeNode — audit events", () => {
 // ─── Output persistence ───────────────────────────────────────────────────────
 
 describe("executeNode — output persistence", () => {
-  it("saves the node output to outputs/<node_id>.txt", async () => {
+  it("saves the node output to outputs/<execution_id>/<node_id>/<node_id>.txt", async () => {
     const r = await executeNode({
       plan: plan([node({ model_hint: "haiku" })]), nodeId: "n2", executionId: EXEC,
       auditLog, outputsDir, executor: stubExecutor([], 1, 1, "the implemented code"), omnigentActive: false,
     });
-    expect(r.output_path).toBe(join(outputsDir, "n2.txt"));
+    // U044 / decision 3: all three levels bind — domain root, execution, node.
+    expect(r.output_path).toBe(join(outputsDir, EXEC, "n2", "n2.txt"));
     expect(existsSync(r.output_path)).toBe(true);
     expect(readFileSync(r.output_path, "utf8")).toBe("the implemented code");
   });
@@ -217,7 +218,8 @@ describe("executeNode — workspace isolation", () => {
 
 describe("executeNode — dependency context flow", () => {
   it("reads dependency outputs into the spawned prompt", async () => {
-    writeFileSync(join(outputsDir, "n1.txt"), "JWT is the recommended approach.", "utf8");
+    mkdirSync(join(outputsDir, EXEC, "n1"), { recursive: true });
+    writeFileSync(join(outputsDir, EXEC, "n1", "n1.txt"), "JWT is the recommended approach.", "utf8");
     const calls: Call[] = [];
     const n1 = node({ id: "n1", name: "Research", description: "research", type: "research" });
     const n2 = node({ id: "n2", depends_on: ["n1"] });
@@ -525,5 +527,109 @@ describe("executeNode — executor resolution (CLI → API fallback)", () => {
     expect(r.status).toBe("completed");
     const started = events().find(e => e.event === "NODE_STARTED")!;
     expect(started["executor_type"]).toBeDefined();
+  });
+});
+
+// ─── U019 / U042 / U043: cross-execution output and dependency isolation ────
+
+describe("executeNode — execution isolation (U019, U042, U043)", () => {
+  const EXEC_A = "exec_isoa0000001";
+  const EXEC_B = "exec_isob0000001";
+
+  /**
+   * U042: two executions running a node with the SAME id must not write to the
+   * same physical file. Under the old shared layout they did.
+   */
+  it("two executions with the same node id produce distinct output files", async () => {
+    const logA = new AuditLog(join(dir, "a.jsonl"), "s");
+    const logB = new AuditLog(join(dir, "b.jsonl"), "s");
+
+    const rA = await executeNode({
+      plan: plan([node({ model_hint: "haiku" })]), nodeId: "n2", executionId: EXEC_A,
+      auditLog: logA, outputsDir,
+      executor: stubExecutor([], 1, 1, "OUTPUT FROM A"), omnigentActive: false,
+    });
+    const rB = await executeNode({
+      plan: plan([node({ model_hint: "haiku" })]), nodeId: "n2", executionId: EXEC_B,
+      auditLog: logB, outputsDir,
+      executor: stubExecutor([], 1, 1, "OUTPUT FROM B"), omnigentActive: false,
+    });
+
+    expect(rA.output_path).not.toBe(rB.output_path);
+    expect(readFileSync(rA.output_path, "utf8")).toBe("OUTPUT FROM A");
+    expect(readFileSync(rB.output_path, "utf8")).toBe("OUTPUT FROM B");
+    // Each lives under its own execution directory.
+    expect(rA.output_path).toContain(join(outputsDir, EXEC_A));
+    expect(rB.output_path).toContain(join(outputsDir, EXEC_B));
+  });
+
+  it("the second execution does not overwrite the first", async () => {
+    const logA = new AuditLog(join(dir, "a2.jsonl"), "s");
+    const logB = new AuditLog(join(dir, "b2.jsonl"), "s");
+
+    const rA = await executeNode({
+      plan: plan([node({ model_hint: "haiku" })]), nodeId: "n2", executionId: EXEC_A,
+      auditLog: logA, outputsDir,
+      executor: stubExecutor([], 1, 1, "FIRST"), omnigentActive: false,
+    });
+    await executeNode({
+      plan: plan([node({ model_hint: "haiku" })]), nodeId: "n2", executionId: EXEC_B,
+      auditLog: logB, outputsDir,
+      executor: stubExecutor([], 1, 1, "SECOND"), omnigentActive: false,
+    });
+
+    expect(readFileSync(rA.output_path, "utf8")).toBe("FIRST");
+  });
+
+  /**
+   * U043: a dependency read must not reach another execution's output, even
+   * when both executions use the same node ids.
+   */
+  it("dependency context never reads another execution's output", async () => {
+    // Execution B has an output for n1; execution A does not.
+    mkdirSync(join(outputsDir, EXEC_B, "n1"), { recursive: true });
+    writeFileSync(join(outputsDir, EXEC_B, "n1", "n1.txt"), "B's SECRET RESEARCH", "utf8");
+
+    const calls: Call[] = [];
+    const n1 = node({ id: "n1", name: "Research", description: "research", type: "research" });
+    const n2 = node({ id: "n2", depends_on: ["n1"] });
+    const logA = new AuditLog(join(dir, "a3.jsonl"), "s");
+
+    await executeNode({
+      plan: plan([n1, n2]), nodeId: "n2", executionId: EXEC_A,
+      auditLog: logA, outputsDir, executor: stubExecutor(calls), omnigentActive: false,
+    });
+
+    expect(calls[0]!.prompt).not.toContain("B's SECRET RESEARCH");
+  });
+
+  it("dependency context DOES read this execution's own output", async () => {
+    mkdirSync(join(outputsDir, EXEC_A, "n1"), { recursive: true });
+    writeFileSync(join(outputsDir, EXEC_A, "n1", "n1.txt"), "A's OWN RESEARCH", "utf8");
+
+    const calls: Call[] = [];
+    const n1 = node({ id: "n1", name: "Research", description: "research", type: "research" });
+    const n2 = node({ id: "n2", depends_on: ["n1"] });
+    const logA = new AuditLog(join(dir, "a4.jsonl"), "s");
+
+    await executeNode({
+      plan: plan([n1, n2]), nodeId: "n2", executionId: EXEC_A,
+      auditLog: logA, outputsDir, executor: stubExecutor(calls), omnigentActive: false,
+    });
+
+    expect(calls[0]!.prompt).toContain("A's OWN RESEARCH");
+  });
+
+  it("records execution-scoped output_path evidence on NODE_COMPLETED", async () => {
+    const logA = new AuditLog(join(dir, "a5.jsonl"), "s");
+    const r = await executeNode({
+      plan: plan([node({ model_hint: "haiku" })]), nodeId: "n2", executionId: EXEC_A,
+      auditLog: logA, outputsDir,
+      executor: stubExecutor([], 1, 1, "evidence"), omnigentActive: false,
+    });
+
+    const completed = logA.read(EXEC_A).find(e => e.event === "NODE_COMPLETED");
+    expect(completed?.["output_path"]).toBe(r.output_path);
+    expect(completed?.["output_sha256"]).toMatch(/^[0-9a-f]{64}$/);
   });
 });

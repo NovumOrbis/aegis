@@ -165,8 +165,43 @@ const rawArgs = process.argv.slice(2);
 const noOpen = rawArgs.includes("--no-open");
 const args = rawArgs.filter((a) => a !== "--no-open");
 const canvasMode = args.includes("--canvas");
+// ─── Execution-identifier validation (U063, U064) ────────────────────────────
+/**
+ * The dashboard runs before `loadEngine()` resolves (argv parsing, route
+ * setup), so it carries its own copy of the canonical allowlist from
+ * `src/execution-id.ts`. `src/bin-dashboard-execution-id.test.ts` asserts the
+ * two agree over a shared corpus, so this copy cannot drift.
+ */
+const DASHBOARD_EXECUTION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function isValidDashboardExecutionId(value) {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 64 &&
+    DASHBOARD_EXECUTION_ID_RE.test(value) &&
+    !value.startsWith("-")
+  );
+}
+
+function assertValidDashboardExecutionId(value, context) {
+  if (!isValidDashboardExecutionId(value)) {
+    throw new Error(
+      `aegis-dashboard: invalid execution id ${JSON.stringify(String(value))} at ${context}`
+    );
+  }
+}
+
 const execIdx = args.indexOf("--exec");
 const executionId = execIdx >= 0 ? args[execIdx + 1] : canvasMode ? undefined : args[0];
+// U063: detail mode builds approval and state paths from this id, so it is
+// validated at the argv boundary before anything is created.
+if (!canvasMode && !isValidDashboardExecutionId(executionId)) {
+  process.stderr.write(
+    `aegis-dashboard: invalid execution id ${JSON.stringify(String(executionId))}\n`
+  );
+  process.exit(2);
+}
 
 if (!canvasMode && !executionId) {
   process.stderr.write(
@@ -194,6 +229,7 @@ async function loadEngine() {
       specStateMod,
       providerSettingsMod,
       keyedMutexMod,
+      executionIdMod,
     ] = await Promise.all([
       import("../dist/dashboard-state.js"),
       import("../dist/audit-log.js"),
@@ -209,6 +245,7 @@ async function loadEngine() {
       import("../dist/spec-state.js"),
       import("../dist/dashboard-provider-settings.js"),
       import("../dist/keyed-mutex.js"),
+      import("../dist/execution-id.js"),
     ]);
     return {
       ...dashState,
@@ -225,6 +262,7 @@ async function loadEngine() {
       ...specStateMod,
       ...providerSettingsMod,
       ...keyedMutexMod,
+      ...executionIdMod,
     };
   } catch (err) {
     process.stderr.write(
@@ -240,6 +278,11 @@ async function loadEngine() {
  * If a decision already exists, returns { accepted: false, record: <existing> }.
  */
 function writeApproval(approvalsDir, execId, decision, source) {
+  // U064: validate at the SINK, before any path is built or any directory is
+  // created. `execId` reaches here straight from an HTTP request body in
+  // canvas mode, so a value like "../../evil" would otherwise write an
+  // approval record outside the approvals directory.
+  assertValidDashboardExecutionId(execId, "writeApproval");
   fs.mkdirSync(approvalsDir, { recursive: true });
   const filePath = path.join(approvalsDir, `${execId}.json`);
   const record = {
@@ -3032,9 +3075,17 @@ async function runCanvasMode(engine) {
 
         const { executionId: reqExecId, decision } = parsed;
 
-        if (typeof reqExecId !== "string" || !reqExecId) {
+        if (typeof reqExecId !== "string" || reqExecId.length === 0) {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "missing_execution_id" }));
+          return;
+        }
+
+        if (!isValidDashboardExecutionId(reqExecId)) {
+          // U063: a route-level rejection distinct from "missing", so a
+          // traversal id never reaches the approval sink or any path build.
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_execution_id" }));
           return;
         }
 

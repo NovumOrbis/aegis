@@ -295,10 +295,10 @@ const CLAUDE_CLI_MAX_BUFFER_BYTES = 1024 * 1024; // mirrors child_process's exec
  */
 function runClaudeCli(
   args: string[],
-  opts: { cwd?: string }
+  opts: { cwd?: string; bin?: string }
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn("claude", args, {
+    const child = spawn(opts.bin ?? "claude", args, {
       stdio: ["ignore", "pipe", "pipe"],
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
     });
@@ -355,21 +355,84 @@ function runClaudeCli(
 }
 
 /**
- * Build a `claude -p` executor, optionally bound to a working directory. The
- * `cwd` seam is what lets execute-node run a file-writing node inside an
- * isolated workspace (worktree-manager) so the spawned worker writes its files
- * there instead of polluting Aegis's own source tree. With no options the
- * behavior is identical to the historical default executor.
+ * Tools whose availability is a capability decision, so their absence must be
+ * stated EXPLICITLY on the command line rather than merely left off the
+ * allowlist (ADR-003 U025).
+ *
+ * An allowlist alone says "make these available". It does not say "and refuse
+ * these", which matters because the CLI can also acquire tools from user
+ * settings and MCP/extension configuration. Naming the denials closes the gap
+ * between "not granted" and "denied".
  */
-export function makeClaudeCliExecutor(opts: { cwd?: string } = {}): AgentExecutor {
+export const CLAUDE_SECURITY_TOOLS = [
+  "Write",
+  "Edit",
+  "NotebookEdit",
+  "Bash",
+  "WebSearch",
+  "WebFetch",
+] as const;
+
+/**
+ * The exact argv for one `claude -p` invocation (U025).
+ *
+ * Three separate surfaces are controlled:
+ *
+ *  1. **Availability** — `--allowedTools` for each granted tool.
+ *  2. **Explicit denies** — `--disallowedTools` for every security-gated tool
+ *     NOT granted, so a denial is stated rather than implied by omission.
+ *  3. **Settings and extension surfaces** — `--settings {}` and
+ *     `--strict-mcp-config`, so user settings files and MCP/extension config
+ *     cannot reintroduce a capability the policy withheld.
+ *
+ * HONEST BOUNDARY: this constrains what Aegis ASKS the third-party CLI to do.
+ * Aegis does not implement that CLI and cannot prove its internal enforcement;
+ * that assumption is documented, not claimed as an Aegis control. See
+ * docs/verification/capability-enforcement.md.
+ */
+export function buildClaudeCliArgs(
+  prompt: string,
+  allowedTools: string[],
+  model: string
+): string[] {
+  const granted = new Set(allowedTools);
+  const allow = allowedTools.flatMap(t => ["--allowedTools", t]);
+  const deny = CLAUDE_SECURITY_TOOLS.filter(t => !granted.has(t)).flatMap(t => [
+    "--disallowedTools",
+    t,
+  ]);
+  return [
+    "-p", prompt,
+    "--model", model,
+    ...allow,
+    ...deny,
+    // Disable the settings and extension surfaces (U025).
+    "--settings", "{}",
+    "--strict-mcp-config",
+    "--output-format", "json",
+  ];
+}
+
+/**
+ * Build a `claude -p` executor, optionally bound to a working directory.
+ *
+ * The `cwd` seam is what lets execute-node run a file-writing node inside an
+ * isolated workspace so the spawned worker writes its files there instead of
+ * polluting Aegis's own source tree.
+ *
+ * The `bin` seam (U027) permits a deterministic spawned executable so tests can
+ * assert the exact argv at the real spawn boundary. It CANNOT widen production
+ * authority: the argv is computed by `buildClaudeCliArgs` before `bin` is
+ * consulted and does not depend on it, so a test binary receives byte-identical
+ * arguments to the real one. That property is asserted directly.
+ */
+export function makeClaudeCliExecutor(opts: { cwd?: string; bin?: string } = {}): AgentExecutor {
   return async (prompt, allowedTools, model): Promise<ExecutorResult> => {
-    const toolArgs = allowedTools.flatMap(t => ["--allowedTools", t]);
-    const { stdout } = await runClaudeCli([
-      "-p", prompt,
-      "--model", model,
-      ...toolArgs,
-      "--output-format", "json",
-    ], { ...(opts.cwd ? { cwd: opts.cwd } : {}) });
+    const args = buildClaudeCliArgs(prompt, allowedTools, model);
+    const { stdout } = await runClaudeCli(args, {
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.bin ? { bin: opts.bin } : {}),
+    });
     try {
       const data = JSON.parse(stdout.trim()) as {
         result?: string;

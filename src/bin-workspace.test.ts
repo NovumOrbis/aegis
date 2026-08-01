@@ -56,8 +56,9 @@ describe("aegis CLI: workspace create/list/clean", () => {
     const parsed = JSON.parse(r.stdout);
     expect(parsed.created).toBe(true);
     expect(parsed.is_git_worktree).toBe(false);
-    expect(existsSync(parsed.path)).toBe(true);
-    expect(parsed.path).toContain(join("workspaces", "exec_ws1"));
+    expect(existsSync(parsed.workspace_authority_root)).toBe(true);
+    expect(parsed.workspace_authority_root).toContain(join("workspaces", "exec_ws1", "_execution"));
+    expect(parsed.checkout_root).toBe(join(parsed.workspace_authority_root, "checkout"));
   });
 
   it("create logs WORKSPACE_CREATED and keeps the HMAC chain intact", () => {
@@ -72,7 +73,7 @@ describe("aegis CLI: workspace create/list/clean", () => {
     const r = runCli(["workspace", "list", "exec_ws3"], env);
     expect(r.code).toBe(0);
     const parsed = JSON.parse(r.stdout);
-    expect(parsed.path).toBe(created.path);
+    expect(parsed.workspace_authority_root).toBe(created.workspace_authority_root);
     expect(parsed.exists).toBe(true);
   });
 
@@ -84,11 +85,11 @@ describe("aegis CLI: workspace create/list/clean", () => {
 
   it("clean --force removes the workspace and logs WORKSPACE_CLEANED", () => {
     const created = JSON.parse(runCli(["workspace", "create", "exec_ws4", "--target", target], env).stdout);
-    writeFileSync(join(created.path, "deliverable.txt"), "code", "utf8");
+    writeFileSync(join(created.workspace_authority_root, "deliverable.txt"), "code", "utf8");
     const r = runCli(["workspace", "clean", "exec_ws4", "--force", "--target", target], env);
     expect(r.code).toBe(0);
     expect(JSON.parse(r.stdout).cleaned).toBe(true);
-    expect(existsSync(created.path)).toBe(false);
+    expect(existsSync(created.workspace_authority_root)).toBe(false);
     const verify = runCli(["verify-chain"], env);
     expect(JSON.parse(verify.stdout).valid).toBe(true);
   });
@@ -123,15 +124,21 @@ describe("aegis CLI: workspace create/list/clean", () => {
     expect(r.code).toBe(0);
     const parsed = JSON.parse(r.stdout);
     expect(parsed.is_git_worktree).toBe(true);
-    expect(existsSync(parsed.path)).toBe(true);
+    expect(existsSync(parsed.workspace_authority_root)).toBe(true);
 
-    // The worktree is registered on the aegis/<id> branch.
-    const branches = execFileSync("git", ["-C", target, "branch", "--list", "aegis/exec_wsgit"], { encoding: "utf8" });
-    expect(branches).toContain("aegis/exec_wsgit");
+    // Git created the CHECKOUT child; Aegis created and owns the authority root.
+    expect(parsed.checkout_root).toBe(join(parsed.workspace_authority_root, "checkout"));
+    expect(existsSync(parsed.checkout_root)).toBe(true);
+    expect(parsed.status).toBe("ready");
+
+    // The worktree is registered on the aegis/<exec>-<node> branch.
+    const branch = "aegis/exec_wsgit-_execution";
+    const branches = execFileSync("git", ["-C", target, "branch", "--list", branch], { encoding: "utf8" });
+    expect(branches).toContain(branch);
 
     // Clean it back up through the CLI so the repo is left tidy.
     const clean = runCli(["workspace", "clean", "exec_wsgit", "--force", "--target", target], env);
     expect(clean.code).toBe(0);
-    expect(existsSync(parsed.path)).toBe(false);
+    expect(existsSync(parsed.workspace_authority_root)).toBe(false);
   });
 });

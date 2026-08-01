@@ -90,6 +90,43 @@ const MUTATIONS = [
     replace:
       "export function sameObject(a: IdentitySnapshot, b: IdentitySnapshot): boolean {\n  if (a && b) return true; // MUTANT: identity always matches",
   },
+  // ── Decision 3: the six required mutation classes for the output guard ──
+  {
+    id: "M10-guard-deleted",
+    guarantee: "DELETED: leafPath performs no validation at all",
+    find: "  leafPath(nodeId: string): string {\n    this.physicalLeafPath(nodeId); // validates; throws on any contradiction",
+    replace: "  leafPath(nodeId: string): string {\n    if (nodeId) return join(this.configuredRoot, nodeId, `${nodeId}.txt`); // MUTANT: guard deleted",
+  },
+  {
+    id: "M11-guard-if-false",
+    guarantee: "REPLACED WITH if(false): containment never rejects",
+    find: "  if (absLeaf !== absRoot && !absLeaf.startsWith(absRoot + sep)) {",
+    replace: "  if (false) { // MUTANT: replaced with if (false)",
+  },
+  {
+    id: "M12-lexical-only-containment",
+    guarantee: "CHANGED TO LEXICAL-ONLY: the physical symlink scan is dropped",
+    find: "  // Physical gate: no symlink may appear anywhere below the root, because a\n  // link there redirects the write regardless of how the string looks.\n  const below = absLeaf.slice(absRoot.length).split(sep).filter(Boolean);",
+    replace: "  // MUTANT: lexical-only containment\n  const below = [];",
+  },
+  {
+    id: "M13-shared-output-root",
+    guarantee: "CHANGED TO THE SHARED ROOT: outputs are no longer execution-scoped",
+    find: "export function executionScopedOutputsDir(outputsRoot: string, executionId: string): string {\n  assertValidExecutionId(executionId, \"execution-scoped outputs dir\");\n  return join(resolve(outputsRoot), executionId);",
+    replace: "export function executionScopedOutputsDir(outputsRoot: string, executionId: string): string {\n  assertValidExecutionId(executionId, \"execution-scoped outputs dir\");\n  return resolve(outputsRoot); // MUTANT: shared output root",
+  },
+  {
+    id: "M14-execution-binding-stripped",
+    guarantee: "STRIPPED EXECUTION BINDING: the exclusivity marker is never written or checked",
+    find: "    if (exclusive) scope.bindExecution();",
+    replace: "    if (false) scope.bindExecution(); // MUTANT: execution binding stripped",
+  },
+  {
+    id: "M15-node-scope-collapsed",
+    guarantee: "COLLAPSED NODE SCOPE: two executions can name the same object again",
+    find: "  nodeDir(nodeId: string): string {\n    assertSafeNodeId(nodeId);\n    const dir = join(this.root, nodeId);",
+    replace: "  nodeDir(nodeId: string): string {\n    assertSafeNodeId(nodeId);\n    const dir = this.root; // MUTANT: node scope collapsed",
+  },
   {
     id: "M9-accept-symlinked-leaf-on-read",
     guarantee: "reading refuses to follow a symlinked leaf",

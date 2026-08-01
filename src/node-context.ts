@@ -11,7 +11,7 @@
  *   · the file scopes the node's sub-tasks own
  *
  * Dependency outputs are read from the same per-project output files the bridge
- * writes (`<outputsDir>/<dep_id>.txt`, via SubAgentBridge.saveOutput).
+ * writes (`<outputsDir>/<dep_id>/<dep_id>.txt`, via SubAgentBridge.saveOutput).
  */
 
 import { existsSync, readFileSync } from "fs";
@@ -30,7 +30,11 @@ export function summarize(text: string, max: number = SUMMARY_MAX_CHARS): string
 }
 
 export interface NodeContextOptions {
-  /** Directory holding `<dep_id>.txt` dependency outputs (project outputsDir). */
+  /**
+   * The EXECUTION-scoped outputs directory
+   * (`<outputs-root>/<execution-id>`). Dependency outputs are read from
+   * `<outputsDir>/<dep_id>/<dep_id>.txt`.
+   */
   outputsDir: string;
   /** Compaction ceiling for each dependency output. */
   maxDepChars?: number;
@@ -42,8 +46,12 @@ export interface NodeContextOptions {
 function defaultReadOutput(outputsDir: string, nodeId: string): string | null {
   // Guard against a nodeId escaping outputsDir (defense in depth; ids are
   // already validated by validateDAG, but this module may be called directly).
+  // U019/U044: dependency outputs are execution-scoped and node-scoped —
+  // <execution-outputs-dir>/<dep-id>/<dep-id>.txt. `outputsDir` here is the
+  // EXECUTION directory, so a dependency read can never cross into another
+  // execution's tree.
   const base = resolve(outputsDir);
-  const target = resolve(base, `${nodeId}.txt`);
+  const target = resolve(base, nodeId, `${nodeId}.txt`);
   if (target !== base && !target.startsWith(base + "/")) return null;
   if (!existsSync(target)) return null;
   try {

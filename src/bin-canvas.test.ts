@@ -317,3 +317,50 @@ describe("aegis-dashboard server — canvas mode", () => {
     expect(json.executions).toEqual([]);
   });
 });
+
+// ─── U063 / U071: canvas approve route rejects traversal ids ────────────────
+
+describe("aegis-dashboard canvas — execution-ID route validation (U063, U071)", () => {
+  let server: ServerHandle | null = null;
+
+  afterEach(() => {
+    if (server) {
+      try { server.child.kill("SIGTERM"); } catch { /* ignore */ }
+      try { rmSync(server.tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      server = null;
+    }
+  });
+
+  const traversals = ["../escape", "../../evil", "a/b", "a\\b", "/etc/passwd", "..", "-flag"];
+
+  for (const bad of traversals) {
+    it(`POST /approve returns 400 invalid_execution_id for ${JSON.stringify(bad)}`, async () => {
+      server = await spawnCanvasServer([]);
+      const resp = await httpRequest(server.url + "/approve", {
+        method: "POST",
+        body: JSON.stringify({ executionId: bad, decision: "go" }),
+      });
+      expect(resp.status).toBe(400);
+      expect((resp.json as Record<string, unknown>).error).toBe("invalid_execution_id");
+    });
+  }
+
+  it("still distinguishes a MISSING id from an invalid one", async () => {
+    server = await spawnCanvasServer([]);
+    const resp = await httpRequest(server.url + "/approve", {
+      method: "POST",
+      body: JSON.stringify({ decision: "go" }),
+    });
+    expect(resp.status).toBe(400);
+    expect((resp.json as Record<string, unknown>).error).toBe("missing_execution_id");
+  });
+
+  it("accepts a well-formed execution id", async () => {
+    server = await spawnCanvasServer([]);
+    const resp = await httpRequest(server.url + "/approve", {
+      method: "POST",
+      body: JSON.stringify({ executionId: "exec_valid000001", decision: "go" }),
+    });
+    expect(resp.status).toBe(200);
+  });
+});

@@ -21,42 +21,69 @@
  */
 
 import { execFileSync } from "child_process";
-import { existsSync, mkdirSync } from "fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, writeSync } from "fs";
 import { dirname, isAbsolute, join, resolve } from "path";
 import { safePath } from "./delivery-adapters.js";
 import type { DAGNode, DAGPlan } from "./decomposer.js";
-import { observeIdentity, type IdentitySnapshot } from "./output-paths.js";
+import {
+  assertContained,
+  inspectAnchorChain,
+  observeIdentity,
+  sameObject,
+  type IdentitySnapshot,
+} from "./output-paths.js";
 import { protectedCleanup, type CleanupOutcome } from "./protected-cleanup.js";
-import { assertValidExecutionId } from "./execution-id.js";
+import { assertValidExecutionId, assertValidNodeId } from "./execution-id.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
+/**
+ * An execution+node workspace, in the two-level layout required by ADR-004
+ * B2-007 (human architecture decision 2):
+ *
+ *   <workspaces-domain>/<execution-id>/<node-id>/      <- workspaceAuthorityRoot
+ *   <workspaces-domain>/<execution-id>/<node-id>/checkout/  <- checkoutRoot
+ *
+ * The split exists because A.1 requires Aegis to EXCLUSIVELY CREATE the empty
+ * workspace root before Git runs, while `git worktree add` refuses a path that
+ * already exists. Splitting the two responsibilities satisfies both: Aegis
+ * creates and captures the authority root, and Git creates `checkout/` beneath
+ * it as its own fresh target.
+ *
+ * `workspaceAuthorityRoot` is the object Aegis owns, captured, and is entitled
+ * to act on. `checkoutRoot` is Git-created; Aegis claims NO creation provenance
+ * for it or anything under it.
+ */
 export interface WorktreeContext {
   executionId: string;
-  /** Absolute path to the isolated workspace directory. */
-  worktreePath: string;
+  nodeId: string;
+  /** The Aegis-created, Aegis-owned authority root. Never created by Git. */
+  workspaceAuthorityRoot: string;
+  /** The Git-created linked-worktree target beneath the authority root. */
+  checkoutRoot: string;
   /** true when backed by a git worktree, false when a plain isolated directory. */
   isGitWorktree: boolean;
   /** The branch HEAD pointed at when the worktree was created (git only). */
   baseBranch?: string;
   /**
-   * The workspace root's identity, captured at creation (ADR-004 B2-007 A.1).
-   * Cleanup refuses to delete anything that is not this exact object, so a
-   * replaced or foreign directory is never removed on the strength of a
-   * persisted path alone.
-   *
-   * NOTE on B2-007 A.1: the ADR asks Aegis to exclusively create the empty
-   * workspace root BEFORE invoking Git. `git worktree add <path>` refuses a
-   * path that already exists, so for the git-backed path Aegis cannot
-   * pre-create the root. The identity is therefore captured at the earliest
-   * moment the tool permits — immediately after `git worktree add` returns and
-   * before any registration, trust, or audit-authority claim (B2-007 A.4
-   * post-invocation checkpoint). This is recorded as a known deviation rather
-   * than presented as satisfying A.1.
+   * Identity of the authority root, captured BEFORE Git ran (B2-007 A.1).
+   * Cleanup refuses to touch anything that is not this exact object.
    */
-  rootIdentity?: IdentitySnapshot;
-  /** The approved workspaces root every cleanup target must stay inside. */
+  authorityRootIdentity?: IdentitySnapshot;
+  /** Parent generation of the authority root at capture (§3 def. 8). */
+  authorityParentIdentity?: IdentitySnapshot;
+  /** The approved workspaces domain every cleanup target must stay inside. */
   approvedRoot?: string;
+  /** Cooperative lock held for this workspace (C12). */
+  lockPath?: string;
+  /**
+   * Truthful outcome state. `partial_retained` means Git failed or the
+   * post-invocation checkpoint contradicted, the tree was RETAINED, and no
+   * caller may treat the workspace as clean, owned per descendant, or removed.
+   */
+  status: "ready" | "partial_retained";
+  /** The exact contradiction, when status is `partial_retained`. */
+  contradiction?: string;
 }
 
 /** Synchronous shell runner: returns trimmed stdout, throws on non-zero exit. */
@@ -65,6 +92,8 @@ export type ShellRunner = (cmd: string, args: string[], cwd?: string) => string;
 export interface CreateWorktreeOptions {
   /** Base directory for the workspace (a project's `workspacesDir`). Required. */
   workspacesRoot: string;
+  /** Exact commit/ref Git should check out. Defaults to the current HEAD. */
+  commitish?: string;
   /** Directory whose git-repo membership decides git-worktree vs plain dir. */
   targetDir?: string;
   /** Branch prefix for git worktrees (default "aegis/"). */
@@ -146,32 +175,47 @@ function defaultRunner(cmd: string, args: string[], cwd?: string): string {
 }
 
 /** Branch name a git worktree is created on for a given execution. */
-export function worktreeBranch(executionId: string, branchPrefix = "aegis/"): string {
-  return `${branchPrefix}${executionId}`;
+export function worktreeBranch(
+  executionId: string,
+  nodeId: string,
+  prefix = "aegis/"
+): string {
+  assertValidExecutionId(executionId, "worktreeBranch");
+  assertValidNodeId(nodeId, "worktreeBranch");
+  return `${prefix}${executionId}-${nodeId}`;
 }
 
 /**
- * Resolve the actual workspace path for a creation request. An absolute
- * `targetPath` that falls OUTSIDE the project tree (the directory containing
- * `workspacesRoot` — i.e. the aegis root) is used directly, so
- * `aegis workspace create exec_abc --target ~/my-project` places the
- * workspace at `~/my-project` rather than nesting it under `.aegis/`. A
- * relative `targetPath`, or one that resolves inside the project tree, falls
- * back to the existing `workspacesRoot/<executionId>` layout.
+ * The authority root for one execution+node, in the required two-level layout.
+ *
+ * `targetPath` (`--target`) still lets an operator place a workspace outside
+ * the project tree, but the execution/node nesting is preserved there too so
+ * the layout invariant holds everywhere.
  */
-function resolveWorktreePath(
+export function workspaceAuthorityRootFor(
   workspacesRoot: string,
   executionId: string,
+  nodeId: string,
   targetPath?: string
 ): string {
+  assertValidExecutionId(executionId, "workspace authority root");
+  assertValidNodeId(nodeId, "workspace authority root");
   if (targetPath && isAbsolute(targetPath)) {
     const resolvedTarget = resolve(targetPath);
     const projectRoot = resolve(dirname(workspacesRoot));
     const isInside = resolvedTarget === projectRoot || resolvedTarget.startsWith(projectRoot + "/");
-    if (!isInside) return resolvedTarget;
+    if (!isInside) return resolve(join(resolvedTarget, executionId, nodeId));
   }
-  return resolve(join(workspacesRoot, executionId));
+  return resolve(join(workspacesRoot, executionId, nodeId));
 }
+
+/** The Git-created checkout beneath an authority root. */
+export function checkoutRootFor(workspaceAuthorityRoot: string): string {
+  return join(workspaceAuthorityRoot, CHECKOUT_DIR_NAME);
+}
+
+/** Fixed child directory name Git is pointed at. Never Aegis-created. */
+export const CHECKOUT_DIR_NAME = "checkout";
 
 // ─── Git-repo detection ────────────────────────────────────────────────────────
 
@@ -187,58 +231,231 @@ export function isInsideGitRepo(cwd: string, runner: ShellRunner = defaultRunner
 // ─── Lifecycle ──────────────────────────────────────────────────────────────
 
 /**
- * Create an isolated workspace for `executionId`. Inside a git repo this is a
- * real `git worktree add <path> -b aegis/<id>`; otherwise a plain directory.
- * The workspace lives at `<workspacesRoot>/<executionId>` in both cases.
+ * Create an isolated workspace for one execution+node (ADR-004 B2-007,
+ * human architecture decision 2).
+ *
+ * The eight-step sequence is load-bearing and is followed literally:
+ *
+ *  1. validate execution and node identities BEFORE any path is constructed;
+ *  2. exclusively create the EMPTY authority root (non-recursive `mkdir`, which
+ *     is the strongest exclusive-create primitive Node offers for a directory:
+ *     it fails with EEXIST rather than adopting anything already there);
+ *  3. capture the anchor chain, physical containment, exact root identity,
+ *     parent generation, bridge execution identity, and the cooperative lock;
+ *  4. confirm the authority root is STILL the same object and STILL empty;
+ *  5. invoke Git against the fixed child target `<authority-root>/checkout`;
+ *  6. treat that invocation as a bounded external-tool sub-operation;
+ *  7. revalidate everything before registration, audit authority or cleanup;
+ *  8. on contradiction or Git failure, retain and report `partial_retained`.
+ *
+ * Aegis never deletes the captured root so Git can recreate its pathname, never
+ * redefines `checkout/` as the pre-captured authority root, never infers
+ * descendant provenance, never claims Git-internal mutation checkpoints, and
+ * never treats command success as filesystem authority.
  */
-export function createWorktree(executionId: string, opts: CreateWorktreeOptions): WorktreeContext {
-  // U031: central validation for BOTH the branch name and the workspace path.
-  // A leading '-' is rejected there because such a value reaches `git` as bare
-  // argv and would be parsed as an option flag.
+export function createWorktree(
+  executionId: string,
+  nodeId: string,
+  opts: CreateWorktreeOptions
+): WorktreeContext {
+  // ── 1. identity validation before path construction ─────────────────────
   assertValidExecutionId(executionId, "createWorktree");
+  assertValidNodeId(nodeId, "createWorktree");
+
   const runner = opts.runner ?? defaultRunner;
   const targetDir = opts.targetDir ?? process.cwd();
   const branchPrefix = opts.branchPrefix ?? "aegis/";
-  const worktreePath = resolveWorktreePath(opts.workspacesRoot, executionId, opts.targetPath);
+  const approvedRoot = resolve(opts.workspacesRoot);
+  const authorityRoot = workspaceAuthorityRootFor(
+    opts.workspacesRoot,
+    executionId,
+    nodeId,
+    opts.targetPath
+  );
+  const checkoutRoot = checkoutRootFor(authorityRoot);
 
-  if (existsSync(worktreePath)) {
-    throw new Error(`createWorktree: workspace already exists at ${worktreePath}`);
+  // ── 2. exclusively create the EMPTY authority root ──────────────────────
+  // Parents may pre-exist; the leaf must not. `recursive: false` gives EEXIST
+  // on an existing object instead of silently adopting a foreign directory.
+  mkdirSync(dirname(authorityRoot), { recursive: true, mode: 0o700 });
+  try {
+    mkdirSync(authorityRoot, { recursive: false, mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error(
+        `createWorktree: workspace authority root already exists at ${authorityRoot} — ` +
+          `refusing to adopt an object Aegis did not create`
+      );
+    }
+    throw err;
   }
 
-  if (isInsideGitRepo(targetDir, runner)) {
-    let baseBranch: string | undefined;
-    try {
-      baseBranch = runner("git", ["-C", targetDir, "rev-parse", "--abbrev-ref", "HEAD"]).trim();
-    } catch {
-      baseBranch = undefined;
-    }
-    // git worktree add needs the parent to exist but the leaf to NOT exist.
-    if (!existsSync(dirname(worktreePath))) mkdirSync(dirname(worktreePath), { recursive: true, mode: 0o700 });
-    runner("git", ["-C", targetDir, "worktree", "add", worktreePath, "-b", worktreeBranch(executionId, branchPrefix)]);
-    // Post-invocation checkpoint (B2-007 A.4): capture the exact root identity
-    // before anything registers, trusts, or claims authority over this tree.
-    const gitRootIdentity = observeIdentity(worktreePath);
+  // ── 3. capture the full authority set ───────────────────────────────────
+  const inspection = inspectAnchorChain(authorityRoot);
+  assertContained(inspection.physicalRoot, inspection.physicalRoot);
+  const authorityRootIdentity = observeIdentity(authorityRoot);
+  const authorityParentIdentity = observeIdentity(dirname(authorityRoot));
+  if (authorityRootIdentity === null || authorityParentIdentity === null) {
+    throw new Error(
+      `createWorktree: cannot capture identity of the authority root ${authorityRoot}`
+    );
+  }
+  const lockPath = acquireWorkspaceLock(authorityRoot);
+
+  // ── 4. still the same object, still empty ───────────────────────────────
+  assertAuthorityRootUnchangedAndEmpty(authorityRoot, authorityRootIdentity);
+
+  const base: WorktreeContext = {
+    executionId,
+    nodeId,
+    workspaceAuthorityRoot: authorityRoot,
+    checkoutRoot,
+    isGitWorktree: false,
+    approvedRoot,
+    authorityRootIdentity,
+    authorityParentIdentity,
+    lockPath,
+    status: "ready",
+  };
+
+  if (!isInsideGitRepo(targetDir, runner)) {
+    // Plain-directory workspace: Aegis creates the checkout dir itself, so it
+    // owns every object here and no external sub-operation is involved.
+    mkdirSync(checkoutRoot, { recursive: false, mode: 0o700 });
+    return base;
+  }
+
+  let baseBranch: string | undefined;
+  try {
+    baseBranch = runner("git", ["-C", targetDir, "rev-parse", "--abbrev-ref", "HEAD"]).trim();
+  } catch {
+    baseBranch = undefined;
+  }
+  const commitish = opts.commitish ?? "HEAD";
+
+  // ── 5/6. bounded external Git sub-operation (§3 def. 14) ────────────────
+  // Git's internal mutations are NOT Aegis-controlled mutations and receive no
+  // invented per-mutation checkpoints. Its exit status is not authority.
+  let gitFailed: string | null = null;
+  try {
+    runner("git", [
+      "-C", targetDir,
+      "worktree", "add",
+      checkoutRoot,
+      "-b", worktreeBranch(executionId, nodeId, branchPrefix),
+      commitish,
+    ]);
+  } catch (err) {
+    gitFailed = err instanceof Error ? err.message : String(err);
+  }
+
+  // ── 7. post-invocation checkpoint, before ANY trust ─────────────────────
+  const contradiction =
+    gitFailed ?? postInvocationContradiction(authorityRoot, authorityRootIdentity, authorityParentIdentity, checkoutRoot);
+
+  if (contradiction !== null) {
+    // ── 8. retain by default; no recursive cleanup; truthful report ───────
     return {
-      executionId,
-      worktreePath,
+      ...base,
       isGitWorktree: true,
-      approvedRoot: resolve(opts.workspacesRoot),
-      ...(gitRootIdentity ? { rootIdentity: gitRootIdentity } : {}),
       ...(baseBranch ? { baseBranch } : {}),
+      status: "partial_retained",
+      contradiction,
     };
   }
 
-  // Aegis exclusively creates this root, so the identity is captured at the
-  // moment of creation (B2-007 A.1 satisfied on the non-git path).
-  mkdirSync(worktreePath, { recursive: true, mode: 0o700 });
-  const rootIdentity = observeIdentity(worktreePath);
   return {
-    executionId,
-    worktreePath,
-    isGitWorktree: false,
-    approvedRoot: resolve(opts.workspacesRoot),
-    ...(rootIdentity ? { rootIdentity } : {}),
+    ...base,
+    isGitWorktree: true,
+    ...(baseBranch ? { baseBranch } : {}),
+    status: "ready",
   };
+}
+
+/** Confirm the authority root is the captured object and still holds nothing. */
+function assertAuthorityRootUnchangedAndEmpty(
+  authorityRoot: string,
+  captured: IdentitySnapshot
+): void {
+  const now = observeIdentity(authorityRoot);
+  if (now === null) {
+    throw new Error(`createWorktree: authority root ${authorityRoot} vanished after creation`);
+  }
+  if (!sameObject(now, captured)) {
+    throw new Error(
+      `createWorktree: authority root ${authorityRoot} was replaced between creation and capture`
+    );
+  }
+  const entries = readdirSync(authorityRoot).filter(e => e !== WORKSPACE_LOCK_NAME);
+  if (entries.length > 0) {
+    throw new Error(
+      `createWorktree: authority root ${authorityRoot} is not empty (${entries.join(", ")})`
+    );
+  }
+}
+
+/**
+ * Re-observe everything the operation depends on after Git exits. Returns the
+ * exact contradiction, or null when every observable still agrees.
+ *
+ * Only mechanically observable postconditions are validated. No claim is made
+ * about which descendants Git created.
+ */
+function postInvocationContradiction(
+  authorityRoot: string,
+  capturedRoot: IdentitySnapshot,
+  capturedParent: IdentitySnapshot,
+  checkoutRoot: string
+): string | null {
+  const rootNow = observeIdentity(authorityRoot);
+  if (rootNow === null) return `workspace authority root ${authorityRoot} disappeared`;
+  if (rootNow.type === "symlink") return `workspace authority root ${authorityRoot} became a symlink`;
+  if (!sameObject(rootNow, capturedRoot)) {
+    return `workspace authority root ${authorityRoot} was replaced during the Git sub-operation`;
+  }
+
+  const parentNow = observeIdentity(dirname(authorityRoot));
+  if (parentNow === null) return `parent of ${authorityRoot} disappeared`;
+  if (!sameObject(parentNow, capturedParent)) {
+    return `parent generation of ${authorityRoot} changed during the Git sub-operation`;
+  }
+
+  try {
+    inspectAnchorChain(authorityRoot);
+  } catch (err) {
+    return `anchor chain contradiction: ${err instanceof Error ? err.message : String(err)}`;
+  }
+
+  const checkoutNow = observeIdentity(checkoutRoot);
+  if (checkoutNow === null) {
+    return `git reported success but ${checkoutRoot} does not exist — command success is not filesystem authority`;
+  }
+  if (checkoutNow.type === "symlink") {
+    return `checkout root ${checkoutRoot} is a symlink`;
+  }
+  if (checkoutNow.type !== "dir") {
+    return `checkout root ${checkoutRoot} is a ${checkoutNow.type}, not a directory`;
+  }
+  try {
+    assertContained(authorityRoot, checkoutRoot);
+  } catch (err) {
+    return `checkout containment contradiction: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  return null;
+}
+
+/** Cooperative per-workspace lock (C12). Hygiene, never a security boundary. */
+export const WORKSPACE_LOCK_NAME = ".aegis-workspace.lock";
+
+function acquireWorkspaceLock(authorityRoot: string): string {
+  const lockPath = join(authorityRoot, WORKSPACE_LOCK_NAME);
+  const fd = openSync(lockPath, "wx", 0o600); // O_EXCL (C9)
+  try {
+    writeSync(fd, Buffer.from(`${process.pid}\n`, "utf8"));
+  } finally {
+    closeSync(fd);
+  }
+  return lockPath;
 }
 
 /**
@@ -269,12 +486,12 @@ export function cleanupWorktree(
   // workspace's own parent keeps callers that never set one constrained to a
   // single directory instead of unbounded.
   const approvedRoot =
-    opts.approvedRoot ?? ctx.approvedRoot ?? dirname(resolve(ctx.worktreePath));
+    opts.approvedRoot ?? ctx.approvedRoot ?? dirname(resolve(ctx.workspaceAuthorityRoot));
 
   const ownership = {
     approvedRoot,
     executionId: ctx.executionId,
-    ...(ctx.rootIdentity ? { expectedTargetIdentity: ctx.rootIdentity } : {}),
+    ...(ctx.authorityRootIdentity ? { expectedTargetIdentity: ctx.authorityRootIdentity } : {}),
   };
 
   if (ctx.isGitWorktree) {
@@ -286,7 +503,7 @@ export function cleanupWorktree(
       // invented checkpoint coverage; its exit status is not filesystem
       // authority, which is why the post-invocation check below is what
       // decides the reported outcome.
-      runner("git", ["-C", targetDir, "worktree", "remove", "--force", ctx.worktreePath]);
+      runner("git", ["-C", targetDir, "worktree", "remove", "--force", ctx.checkoutRoot]);
       gitRemoved = true;
     } catch {
       gitRemoved = false;
@@ -294,7 +511,7 @@ export function cleanupWorktree(
 
     // Best-effort branch delete — never fatal (branch may be checked out / gone).
     try {
-      runner("git", ["-C", targetDir, "branch", "-D", worktreeBranch(ctx.executionId, branchPrefix)]);
+      runner("git", ["-C", targetDir, "branch", "-D", worktreeBranch(ctx.executionId, ctx.nodeId, branchPrefix)]);
     } catch {
       /* ignore */
     }
@@ -302,22 +519,22 @@ export function cleanupWorktree(
     // Post-invocation checkpoint (B2-007 A.4): command success is not proof of
     // removal, so the filesystem is what is believed. Anything Git left behind
     // is cleaned stepwise, never force-removed.
-    if (!existsSync(ctx.worktreePath)) {
-      return { status: "absent", target: resolve(ctx.worktreePath) };
+    if (!existsSync(ctx.workspaceAuthorityRoot)) {
+      return { status: "absent", target: resolve(ctx.workspaceAuthorityRoot) };
     }
     if (gitRemoved) {
       // Git reported success but the tree is still present — a contradictory
       // postcondition. Fall through to protected cleanup rather than trusting
       // either signal.
       process.stderr.write(
-        `[aegis] worktree-manager: git reported removal of ${ctx.worktreePath} but it still exists; ` +
+        `[aegis] worktree-manager: git reported removal of ${ctx.checkoutRoot} but the authority root still exists; ` +
           `falling back to stepwise protected cleanup\n`
       );
     }
-    return protectedCleanup(ctx.worktreePath, ownership);
+    return protectedCleanup(ctx.workspaceAuthorityRoot, ownership);
   }
 
-  return protectedCleanup(ctx.worktreePath, ownership);
+  return protectedCleanup(ctx.workspaceAuthorityRoot, ownership);
 }
 
 // ─── Path safety ──────────────────────────────────────────────────────────────

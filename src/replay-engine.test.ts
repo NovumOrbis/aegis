@@ -1,6 +1,19 @@
-import { describe, it, expect } from "vitest";
-import { ReplayEngine, dryRun, computeParallelGroups, summarizeParallelGroups, type ExecutionSnapshot, type NodeReplayState } from "./replay-engine.js";
-import type { AuditLog, AuditEvent } from "./audit-log.js";
+import { createHash } from "crypto";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync, symlinkSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import {
+  ReplayEngine,
+  dryRun,
+  computeParallelGroups,
+  summarizeParallelGroups,
+  isExecutionScopedOutputPath,
+  type ExecutionSnapshot,
+  type NodeReplayState,
+} from "./replay-engine.js";
+import { AuditLog } from "./audit-log.js";
+import type { AuditEvent } from "./audit-log.js";
 
 function makeMockLog(events: AuditEvent[]): AuditLog {
   return {
@@ -399,5 +412,160 @@ describe("dryRun", () => {
     const result = dryRun(["n1"], deps, tokens);
     // 5000 / 500 = 10, so ~10 seconds
     expect(result.estimatedDurationSeconds).toBeGreaterThanOrEqual(10);
+  });
+});
+
+// ─── U021 / U022: execution-scoped artifact replay ──────────────────────────
+
+describe("replay output paths — execution/node scoping (U021, U022)", () => {
+  let dir: string;
+  let outputsRoot: string;
+  let logPath: string;
+  const EXEC = "exec_replay00001";
+  const OTHER = "exec_other000001";
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "aegis-replay-out-"));
+    outputsRoot = join(dir, "outputs");
+    mkdirSync(outputsRoot, { recursive: true, mode: 0o700 });
+    logPath = join(dir, "audit.jsonl");
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  /** Write a real artifact in the scoped layout and log matching evidence. */
+  function artifact(log: AuditLog, execId: string, nodeId: string, content: string): string {
+    const nodeDir = join(outputsRoot, execId, nodeId);
+    mkdirSync(nodeDir, { recursive: true });
+    const p = join(nodeDir, `${nodeId}.txt`);
+    writeFileSync(p, content, "utf8");
+    log.append("NODE_COMPLETED", execId, {
+      node_id: nodeId,
+      output_path: p,
+      output_sha256: createHash("sha256").update(content, "utf8").digest("hex"),
+      output_bytes: Buffer.byteLength(content, "utf8"),
+    });
+    return p;
+  }
+
+  // ── the predicate ────────────────────────────────────────────────────────
+
+  describe("isExecutionScopedOutputPath", () => {
+    it("accepts the exact execution/node-scoped artifact", () => {
+      const log = new AuditLog(logPath, "s");
+      const p = artifact(log, EXEC, "n1", "x");
+      expect(isExecutionScopedOutputPath(p, EXEC, "n1", outputsRoot)).toBe(true);
+    });
+
+    it("rejects another execution's artifact", () => {
+      const log = new AuditLog(logPath, "s");
+      const p = artifact(log, OTHER, "n1", "x");
+      expect(isExecutionScopedOutputPath(p, EXEC, "n1", outputsRoot)).toBe(false);
+    });
+
+    it("rejects another node's artifact", () => {
+      const log = new AuditLog(logPath, "s");
+      const p = artifact(log, EXEC, "n2", "x");
+      expect(isExecutionScopedOutputPath(p, EXEC, "n1", outputsRoot)).toBe(false);
+    });
+
+    it("rejects a plausible but unscoped filename", () => {
+      writeFileSync(join(outputsRoot, "n1.txt"), "x", "utf8");
+      expect(isExecutionScopedOutputPath(join(outputsRoot, "n1.txt"), EXEC, "n1", outputsRoot))
+        .toBe(false);
+    });
+
+    it("rejects a traversal", () => {
+      expect(
+        isExecutionScopedOutputPath(
+          join(outputsRoot, EXEC, "n1", "..", "..", OTHER, "n1", "n1.txt"),
+          EXEC, "n1", outputsRoot
+        )
+      ).toBe(false);
+    });
+
+    it("rejects an invalid execution or node id", () => {
+      expect(isExecutionScopedOutputPath("/x", "../bad", "n1", outputsRoot)).toBe(false);
+      expect(isExecutionScopedOutputPath("/x", EXEC, "../bad", outputsRoot)).toBe(false);
+    });
+
+    it("rejects an absent artifact", () => {
+      const p = join(outputsRoot, EXEC, "n1", "n1.txt");
+      expect(isExecutionScopedOutputPath(p, EXEC, "n1", outputsRoot)).toBe(false);
+    });
+
+    it("rejects a symlink-substituted artifact", () => {
+      const log = new AuditLog(logPath, "s");
+      const p = artifact(log, EXEC, "n1", "real");
+      const outside = join(dir, "outside.txt");
+      writeFileSync(outside, "planted", "utf8");
+      unlinkSync(p);
+      symlinkSync(outside, p);
+      expect(isExecutionScopedOutputPath(p, EXEC, "n1", outputsRoot)).toBe(false);
+    });
+  });
+
+  // ── the engine ───────────────────────────────────────────────────────────
+
+  describe("ReplayEngine.outputPaths", () => {
+    it("verifies artifacts named by this execution's evidence", () => {
+      const log = new AuditLog(logPath, "s");
+      artifact(log, EXEC, "n1", "alpha");
+      artifact(log, EXEC, "n2", "beta");
+
+      const paths = new ReplayEngine(log).outputPaths(EXEC, outputsRoot);
+      expect(paths).toHaveLength(2);
+      expect(paths.every(p => p.verified)).toBe(true);
+      expect(paths.map(p => p.nodeId).sort()).toEqual(["n1", "n2"]);
+    });
+
+    it("ignores another execution's evidence entirely", () => {
+      const log = new AuditLog(logPath, "s");
+      artifact(log, OTHER, "n1", "theirs");
+      expect(new ReplayEngine(log).outputPaths(EXEC, outputsRoot)).toEqual([]);
+    });
+
+    it("reports a tampered artifact as unverified rather than replaying it", () => {
+      const log = new AuditLog(logPath, "s");
+      const p = artifact(log, EXEC, "n1", "original");
+      writeFileSync(p, "TAMPERED", "utf8");
+
+      const [entry] = new ReplayEngine(log).outputPaths(EXEC, outputsRoot);
+      expect(entry!.verified).toBe(false);
+      expect(entry!.reason).toMatch(/does not match the digest/);
+    });
+
+    it("reports a deleted artifact as unverified", () => {
+      const log = new AuditLog(logPath, "s");
+      const p = artifact(log, EXEC, "n1", "gone");
+      unlinkSync(p);
+      const [entry] = new ReplayEngine(log).outputPaths(EXEC, outputsRoot);
+      expect(entry!.verified).toBe(false);
+    });
+
+    it("exposes no artifact for a state-only NODE_COMPLETED (historical record)", () => {
+      const log = new AuditLog(logPath, "s");
+      // Status/replay information without trustworthy output evidence.
+      log.append("NODE_COMPLETED", EXEC, { node_id: "n1", tokens_used: 10 });
+
+      expect(new ReplayEngine(log).outputPaths(EXEC, outputsRoot)).toEqual([]);
+      // ...but the node still replays as state.
+      const snap = new ReplayEngine(log).replay(EXEC);
+      expect(snap.nodeStates.get("n1")?.state).toBe("COMPLETED");
+    });
+
+    it("reports an out-of-layout recorded path as unverified", () => {
+      const log = new AuditLog(logPath, "s");
+      const rogue = join(dir, "rogue.txt");
+      writeFileSync(rogue, "rogue", "utf8");
+      log.append("NODE_COMPLETED", EXEC, {
+        node_id: "n1",
+        output_path: rogue,
+        output_sha256: createHash("sha256").update("rogue", "utf8").digest("hex"),
+      });
+
+      const [entry] = new ReplayEngine(log).outputPaths(EXEC, outputsRoot);
+      expect(entry!.verified).toBe(false);
+      expect(entry!.reason).toMatch(/not the execution\/node-scoped artifact/);
+    });
   });
 });

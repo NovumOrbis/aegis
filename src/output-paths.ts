@@ -68,6 +68,13 @@ import {
 } from "fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "path";
 import { atomicWriteFile } from "./atomic-file.js";
+import { assertValidExecutionId } from "./execution-id.js";
+import {
+  captureAlias,
+  classifyAnchorSymlink,
+  revalidateAlias,
+  type CapturedAlias,
+} from "./anchor-alias-policy.js";
 
 /** Refusal to accept or exercise output authority. Always fail-closed. */
 export class OutputAuthorityError extends Error {
@@ -158,44 +165,33 @@ export function anchorChainComponents(path: string): string[] {
 export interface AnchorChainInspection {
   /** The configured root, as given (lexical). */
   configuredRoot: string;
-  /**
-   * Where the configured root physically lands after full resolution. This is
-   * the "exact captured domain root" every containment claim is made against.
-   */
+  /** Where the configured root physically lands after alias resolution. */
   physicalRoot: string;
+  /** Identity of each component of the LEXICAL chain, anchor first. */
+  lexicalComponents: { path: string; identity: IdentitySnapshot }[];
   /** Identity of each component of the PHYSICAL chain, anchor first. */
-  components: { path: string; identity: IdentitySnapshot }[];
+  physicalComponents: { path: string; identity: IdentitySnapshot }[];
+  /** Every expected platform alias traversed, with its full identity set. */
+  aliases: CapturedAlias[];
   /** Identity of the physical root itself. */
   rootIdentity: IdentitySnapshot;
 }
 
 /**
  * Inspect the complete chain from the trusted anchor through the configured
- * domain root (C1, C2, ADR-004 §6.3).
+ * domain root (C1, C2, ADR-004 §6.3), over BOTH the lexical and the resolved
+ * physical chain.
  *
- * ## Why ancestor symlinks are resolved rather than refused outright
+ * A symlink in the anchor chain is accepted only when the
+ * expected-anchor-alias policy names its exact lexical path and exact target
+ * (`anchor-alias-policy.ts`). Everything else — an undeclared link, a declared
+ * alias pointing somewhere unexpected, or any link at or below the domain root
+ * — fails closed.
  *
- * §6.3 requires rejecting every **unexpected** symlink/reparse component, and
- * requires inspecting each anchor-chain component "both as a lexical component
- * and as a resolved physical component reached during resolution".
- *
- * Refusing *any* ancestor symlink is not that rule, and it is not
- * implementable: on macOS `/var` is a symlink to `/private/var`, so
- * `os.tmpdir()` — and any deployment rooted under a symlinked path — would be
- * permanently refused. A blanket refusal would make the guard unusable rather
- * than strict.
- *
- * What actually matters is that resolution is **captured and stable**. So this
- * resolves the configured root to its physical location, records that as the
- * captured domain root, and inspects the *physical* chain (which contains no
- * links by construction). A pre-existing platform symlink is therefore fine;
- * an ancestor symlink that is later **re-pointed** moves the physical root,
- * which `OutputScope.revalidate` detects as a root-identity contradiction and
- * fails closed on. That is the substitution the control exists to catch.
- *
- * Anchor-chain components are ancestors of the domain root and are therefore
- * not required to be contained inside it (§6.3). Containment applies to
- * descendants, in `assertContained`, where a symlink IS refused outright.
+ * Expected platform alias acceptance is NOT general symlink trust: the table
+ * is closed and per-platform, nothing is learned at runtime, every accepted
+ * alias has its link, target and parent identities captured for revalidation,
+ * and every physical descendant below an alias is still inspected normally.
  */
 export function inspectAnchorChain(configuredRoot: string): AnchorChainInspection {
   const abs = resolve(configuredRoot);
@@ -208,9 +204,44 @@ export function inspectAnchorChain(configuredRoot: string): AnchorChainInspectio
       abs
     );
   }
+  // A symlink AT the domain root is prohibited outright — the alias policy
+  // only ever applies strictly above it.
+  if (lexicalIdentity.type === "symlink") {
+    throw new OutputAuthorityError(
+      `refusing output authority: domain root ${abs} is itself a symlink`,
+      "symlink_component",
+      abs
+    );
+  }
 
-  // Resolve to the physical location. This is the exact root all later
-  // containment and identity claims are made against.
+  // ── lexical chain, classifying every symlink component ───────────────────
+  const lexicalComponents: { path: string; identity: IdentitySnapshot }[] = [];
+  const aliases: CapturedAlias[] = [];
+
+  for (const component of anchorChainComponents(abs)) {
+    const identity = observeIdentity(component);
+    if (identity === null) {
+      throw new OutputAuthorityError(
+        `refusing output authority: anchor component ${component} vanished during inspection`,
+        "identity_unavailable",
+        component
+      );
+    }
+    if (identity.type === "symlink") {
+      const verdict = classifyAnchorSymlink(component, abs);
+      if (!verdict.accepted) {
+        throw new OutputAuthorityError(
+          `refusing output authority: ${verdict.reason}`,
+          "symlink_component",
+          component
+        );
+      }
+      aliases.push(captureAlias(component, verdict.observedTarget));
+    }
+    lexicalComponents.push({ path: component, identity });
+  }
+
+  // ── physical chain ───────────────────────────────────────────────────────
   let physicalRoot: string;
   try {
     physicalRoot = realpathSync(abs);
@@ -223,7 +254,7 @@ export function inspectAnchorChain(configuredRoot: string): AnchorChainInspectio
     );
   }
 
-  const components: { path: string; identity: IdentitySnapshot }[] = [];
+  const physicalComponents: { path: string; identity: IdentitySnapshot }[] = [];
   for (const component of anchorChainComponents(physicalRoot)) {
     const identity = observeIdentity(component);
     if (identity === null) {
@@ -234,18 +265,18 @@ export function inspectAnchorChain(configuredRoot: string): AnchorChainInspectio
       );
     }
     if (identity.type === "symlink") {
-      // A physical (realpath'd) chain contains no links. Observing one here
-      // means the chain changed under us mid-inspection — fail closed (C13).
+      // A realpath'd chain contains no links; observing one means the chain
+      // changed under us mid-inspection — fail closed (C13).
       throw new OutputAuthorityError(
         `refusing output authority: resolved ancestor ${component} became a symlink mid-inspection`,
         "symlink_component",
         component
       );
     }
-    components.push({ path: component, identity });
+    physicalComponents.push({ path: component, identity });
   }
 
-  const rootIdentity = components[components.length - 1]!.identity;
+  const rootIdentity = physicalComponents[physicalComponents.length - 1]!.identity;
   if (rootIdentity.type !== "dir") {
     throw new OutputAuthorityError(
       `refusing output authority: output root ${physicalRoot} is not a directory (${rootIdentity.type})`,
@@ -254,7 +285,7 @@ export function inspectAnchorChain(configuredRoot: string): AnchorChainInspectio
     );
   }
 
-  return { configuredRoot: abs, physicalRoot, components, rootIdentity };
+  return { configuredRoot: abs, physicalRoot, lexicalComponents, physicalComponents, aliases, rootIdentity };
 }
 
 /**
@@ -318,6 +349,18 @@ export function assertSafeNodeId(nodeId: string): void {
   }
 }
 
+/**
+ * The execution-scoped outputs directory: `<outputs-root>/<execution-id>`.
+ *
+ * This is the root an OutputScope is opened at. Because it embeds the
+ * execution id, the scope's exclusivity marker is meaningful and two
+ * executions never share an output tree (U044, decision 3).
+ */
+export function executionScopedOutputsDir(outputsRoot: string, executionId: string): string {
+  assertValidExecutionId(executionId, "execution-scoped outputs dir");
+  return join(resolve(outputsRoot), executionId);
+}
+
 /** Marker naming the execution that owns an output root (C4). */
 export const EXECUTION_MARKER = ".aegis-execution";
 
@@ -337,6 +380,12 @@ export class OutputScope {
     readonly parentIdentity: IdentitySnapshot | null,
     /** The root as configured, before resolution — re-resolved at each checkpoint. */
     readonly configuredRoot: string,
+    /**
+     * Expected platform aliases this root's anchor chain traverses, with their
+     * link, target and parent identities captured. Revalidated at every
+     * checkpoint so a retarget is a detected substitution (decision 1).
+     */
+    readonly capturedAliases: CapturedAlias[],
     /**
      * Whether this root belongs to exactly one execution.
      *
@@ -403,6 +452,7 @@ export class OutputScope {
       inspection.rootIdentity,
       parentIdentity,
       abs,
+      inspection.aliases,
       exclusive
     );
     if (exclusive) scope.bindExecution();
@@ -453,6 +503,20 @@ export class OutputScope {
    * The replacement is never re-captured as the new authority (C6).
    */
   revalidate(): void {
+    // Every expected alias this root's chain traverses must still be the same
+    // link, pointing at the same target, under the same parent. A retarget
+    // between checkpoints is a substitution and fails closed (decision 1).
+    for (const alias of this.capturedAliases) {
+      const contradiction = revalidateAlias(alias);
+      if (contradiction !== null) {
+        throw new OutputAuthorityError(
+          `output root authority revoked: ${contradiction}`,
+          "root_identity_changed",
+          alias.path
+        );
+      }
+    }
+
     // Re-resolve the CONFIGURED root first. If an ancestor symlink was
     // re-pointed, the configured path now lands somewhere else and this
     // comparison catches the substitution before any mutation (C6, C13).
@@ -503,25 +567,42 @@ export class OutputScope {
   }
 
   /**
+   * The execution-scoped directory one node's outputs live in:
+   * `<outputs-root>/<execution-id>/<node-id>/`.
+   *
+   * All three levels are bound: the scope root IS the execution directory
+   * (created and marked exclusive to this execution), and the node id is a
+   * validated component beneath it. Two executions therefore cannot name the
+   * same physical output object even when they share a node id — which was the
+   * defect in the previous shared-root layout.
+   */
+  nodeDir(nodeId: string): string {
+    assertSafeNodeId(nodeId);
+    const dir = join(this.root, nodeId);
+    assertContained(this.root, dir);
+    return dir;
+  }
+
+  /**
    * The validated path a node's output occupies, expressed against the
    * CONFIGURED root.
    *
    * Validation happens on the physical path (`physicalLeafPath`), but the
    * returned string stays in the caller's terms: a consumer that built the
-   * output directory as `<dir>/outputs` expects `<dir>/outputs/n1.txt` back,
-   * not the realpath'd equivalent. They name the same object — the physical
-   * form is the one every security check is made against, the configured form
-   * is the one the API speaks.
+   * output directory as `<dir>/outputs/<exec>` expects
+   * `<dir>/outputs/<exec>/n1/n1.txt` back, not the realpath'd equivalent. They
+   * name the same object — the physical form is what every security check is
+   * made against, the configured form is what the API speaks.
    */
   leafPath(nodeId: string): string {
     this.physicalLeafPath(nodeId); // validates; throws on any contradiction
-    return join(this.configuredRoot, `${nodeId}.txt`);
+    return join(this.configuredRoot, nodeId, `${nodeId}.txt`);
   }
 
   /** The validated physical path — what every containment check is made against. */
   physicalLeafPath(nodeId: string): string {
-    assertSafeNodeId(nodeId);
-    const leaf = join(this.root, `${nodeId}.txt`);
+    const dir = this.nodeDir(nodeId);
+    const leaf = join(dir, `${nodeId}.txt`);
     assertContained(this.root, leaf);
     return leaf;
   }
@@ -537,8 +618,13 @@ export class OutputScope {
     const physical = this.physicalLeafPath(nodeId);
     this.revalidate();                    // mutation checkpoint
     assertContained(this.root, physical); // re-prove containment after revalidation
+    // The node directory is created privately and only ever inside the
+    // already-validated execution root.
+    const dir = dirname(physical);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: false, mode: 0o700 });
+    assertContained(this.root, dir);
     atomicWriteFile(physical, data, 0o600);
-    return join(this.configuredRoot, `${nodeId}.txt`);
+    return join(this.configuredRoot, nodeId, `${nodeId}.txt`);
   }
 
   /** Read a node's output, refusing to read through a link. */
@@ -560,8 +646,11 @@ export class OutputScope {
   listNodeIds(): string[] {
     this.revalidate();
     return readdirSync(this.root)
-      .filter(name => name.endsWith(".txt"))
-      .filter(name => observeIdentity(join(this.root, name))?.type === "file")
-      .map(name => name.slice(0, -".txt".length));
+      .filter(name => {
+        const dir = join(this.root, name);
+        if (observeIdentity(dir)?.type !== "dir") return false;
+        return observeIdentity(join(dir, `${name}.txt`))?.type === "file";
+      })
+      .sort();
   }
 }

@@ -35,6 +35,7 @@ import {
   observeIdentity,
   sameObject,
   EXECUTION_MARKER,
+  executionScopedOutputsDir,
 } from "./output-paths.js";
 
 const EXEC = "exec_containment01";
@@ -140,7 +141,8 @@ describe("output containment guard (Security work C / U044)", () => {
     it("refuses to write through a symlinked leaf", () => {
       const target = join(outside, "captured.txt");
       writeFileSync(target, "ORIGINAL");
-      symlinkSync(target, join(root, "n1.txt"));
+      mkdirSync(join(root, "n1"), { recursive: true });
+      symlinkSync(target, join(root, "n1", "n1.txt"));
 
       const scope = OutputScope.open(root, EXEC);
       expect(() => scope.writeLeaf("n1", "ATTACKER PAYLOAD")).toThrow(OutputAuthorityError);
@@ -151,7 +153,8 @@ describe("output containment guard (Security work C / U044)", () => {
     it("refuses to read through a symlinked leaf", () => {
       const target = join(outside, "secret.txt");
       writeFileSync(target, "SECRET");
-      symlinkSync(target, join(root, "n1.txt"));
+      mkdirSync(join(root, "n1"), { recursive: true });
+      symlinkSync(target, join(root, "n1", "n1.txt"));
 
       const scope = OutputScope.open(root, EXEC);
       expect(() => scope.readLeaf("n1")).toThrow(OutputAuthorityError);
@@ -165,7 +168,8 @@ describe("output containment guard (Security work C / U044)", () => {
     });
 
     it("refuses a dangling symlinked leaf", () => {
-      symlinkSync(join(outside, "does-not-exist"), join(root, "n1.txt"));
+      mkdirSync(join(root, "n1"), { recursive: true });
+      symlinkSync(join(outside, "does-not-exist"), join(root, "n1", "n1.txt"));
       const scope = OutputScope.open(root, EXEC);
       expect(() => scope.writeLeaf("n1", "x")).toThrow(OutputAuthorityError);
     });
@@ -173,7 +177,8 @@ describe("output containment guard (Security work C / U044)", () => {
     it("excludes symlinks from the node listing", () => {
       const scope = OutputScope.open(root, EXEC);
       scope.writeLeaf("real", "data");
-      symlinkSync(join(outside, "elsewhere.txt"), join(root, "fake.txt"));
+      mkdirSync(join(root, "fake"), { recursive: true });
+      symlinkSync(join(outside, "elsewhere.txt"), join(root, "fake", "fake.txt"));
       expect(scope.listNodeIds()).toEqual(["real"]);
     });
   });
@@ -186,24 +191,29 @@ describe("output containment guard (Security work C / U044)", () => {
      * — what must fail is an ancestor being RE-POINTED after authority was
      * captured, which silently moves where the root physically lands.
      */
-    it("detects an ancestor symlink re-pointed after capture", () => {
+    it("refuses an UNDECLARED ancestor symlink outright at open", () => {
+      // Decision 1: an ad-hoc symlink ancestor is not an expected platform
+      // alias, so authority is refused when it is established — stronger than
+      // accepting it and only noticing a later retarget.
       const realA = join(dir, "realA");
-      const realB = join(dir, "realB");
       mkdirSync(join(realA, EXEC), { recursive: true, mode: 0o700 });
-      mkdirSync(join(realB, EXEC), { recursive: true, mode: 0o700 });
-
       const link = join(dir, "link");
       symlinkSync(realA, link);
 
-      const scope = OutputScope.open(join(link, EXEC), EXEC);
-      expect(() => scope.revalidate()).not.toThrow();
+      expect(() => OutputScope.open(join(link, EXEC), EXEC)).toThrow(OutputAuthorityError);
+      expect(() => OutputScope.open(join(link, EXEC), EXEC)).toThrow(
+        /not a declared platform alias/
+      );
+    });
 
-      // Re-point the ancestor at a different tree.
-      unlinkSync(link);
-      symlinkSync(realB, link);
-
-      expect(() => scope.revalidate()).toThrow(/no longer|now resolves to/);
-      expect(() => scope.writeLeaf("n1", "x")).toThrow(OutputAuthorityError);
+    it("states that expected-alias acceptance is not general symlink trust", () => {
+      const realA = join(dir, "realA2");
+      mkdirSync(join(realA, EXEC), { recursive: true, mode: 0o700 });
+      const link = join(dir, "link2");
+      symlinkSync(realA, link);
+      expect(() => OutputScope.open(join(link, EXEC), EXEC)).toThrow(
+        /expected-alias acceptance is not general symlink trust/
+      );
     });
 
     it("detects the root being replaced by a different directory", () => {
@@ -323,14 +333,14 @@ describe("output containment guard (Security work C / U044)", () => {
 
     it("returns the path in configured terms", () => {
       const scope = OutputScope.open(root, EXEC);
-      expect(scope.writeLeaf("n1", "x")).toBe(join(resolve(root), "n1.txt"));
+      expect(scope.writeLeaf("n1", "x")).toBe(join(resolve(root), "n1", "n1.txt"));
     });
 
     it("writes leaves 0600 and leaves no temp files", () => {
       const scope = OutputScope.open(root, EXEC);
       scope.writeLeaf("n1", "x");
-      expect(statSync(join(scope.root, "n1.txt")).mode & 0o777).toBe(0o600);
-      expect(readdirSync(scope.root).filter(f => f.includes(".tmp"))).toEqual([]);
+      expect(statSync(join(scope.root, "n1", "n1.txt")).mode & 0o777).toBe(0o600);
+      expect(readdirSync(join(scope.root, "n1")).filter(f => f.includes(".tmp"))).toEqual([]);
     });
 
     it("returns null for an absent output rather than throwing", () => {
@@ -429,5 +439,99 @@ describe("pre-I/O enforcement ordering (Security work G)", () => {
     );
     expect(spawned).toBe(1);
     expect(r.output).toBe("real output");
+  });
+});
+
+// ─── Decision 3: execution- and node-scoped layout ──────────────────────────
+
+describe("execution-scoped output layout (U044, decision 3)", () => {
+  let dir: string;
+  let outputsRoot: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "aegis-scoped-"));
+    outputsRoot = join(dir, "outputs");
+    mkdirSync(outputsRoot, { recursive: true, mode: 0o700 });
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  const A = "exec_aaaa00000001";
+  const B = "exec_bbbb00000001";
+
+  function scopeFor(execId: string): OutputScope {
+    return OutputScope.open(executionScopedOutputsDir(outputsRoot, execId), execId);
+  }
+
+  it("binds all three levels: domain root, execution, node", () => {
+    const scope = scopeFor(A);
+    const p = scope.writeLeaf("n1", "data");
+    expect(p).toBe(join(resolve(outputsRoot), A, "n1", "n1.txt"));
+  });
+
+  /**
+   * The defect this layout closes: with a shared root, two executions running
+   * a node with the same id wrote to the SAME physical file.
+   */
+  it("two executions sharing a node id never name the same physical object", () => {
+    const a = scopeFor(A);
+    const b = scopeFor(B);
+
+    const pa = a.writeLeaf("n1", "OUTPUT FROM A");
+    const pb = b.writeLeaf("n1", "OUTPUT FROM B");
+
+    expect(pa).not.toBe(pb);
+    expect(readFileSync(pa, "utf8")).toBe("OUTPUT FROM A");
+    expect(readFileSync(pb, "utf8")).toBe("OUTPUT FROM B");
+    // Neither can read the other's.
+    expect(a.readLeaf("n1")).toBe("OUTPUT FROM A");
+    expect(b.readLeaf("n1")).toBe("OUTPUT FROM B");
+  });
+
+  it("an execution cannot address another execution's output", () => {
+    scopeFor(B).writeLeaf("n1", "B's SECRET");
+    const a = scopeFor(A);
+    // Any attempt to reach sideways is a traversal and is refused.
+    expect(() => a.leafPath(`../${B}/n1`)).toThrow(OutputAuthorityError);
+    expect(a.readLeaf("n1")).toBeNull();
+  });
+
+  it("each execution root is exclusively marked", () => {
+    scopeFor(A);
+    expect(() =>
+      OutputScope.open(executionScopedOutputsDir(outputsRoot, A), B, {
+        exclusiveToExecution: true,
+      })
+    ).toThrow(/belongs to execution/);
+  });
+
+  it("the execution root is exclusive by construction (basename is the exec id)", () => {
+    expect(scopeFor(A).exclusiveToExecution).toBe(true);
+  });
+
+  it("executionScopedOutputsDir validates the execution id before building a path", () => {
+    expect(() => executionScopedOutputsDir(outputsRoot, "../escape")).toThrow();
+    expect(() => executionScopedOutputsDir(outputsRoot, "-flag")).toThrow();
+  });
+
+  it("node directories are created privately and contained", () => {
+    const scope = scopeFor(A);
+    scope.writeLeaf("n1", "x");
+    expect(statSync(join(scope.root, "n1")).mode & 0o777).toBe(0o700);
+    expect(() => assertContained(scope.root, join(scope.root, "n1"))).not.toThrow();
+  });
+
+  it("lists only node directories holding a real output file", () => {
+    const scope = scopeFor(A);
+    scope.writeLeaf("n1", "a");
+    scope.writeLeaf("n2", "b");
+    mkdirSync(join(scope.root, "n3"), { recursive: true }); // no output file
+    expect(scope.listNodeIds()).toEqual(["n1", "n2"]);
+  });
+
+  it("rejects a node id that would escape the execution root", () => {
+    const scope = scopeFor(A);
+    for (const bad of ["../other", "a/b", "..", "/abs"]) {
+      expect(() => scope.nodeDir(bad)).toThrow(OutputAuthorityError);
+    }
   });
 });

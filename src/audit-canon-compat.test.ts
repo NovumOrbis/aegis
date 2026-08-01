@@ -14,7 +14,7 @@
  * is the only way a frozen contract stays frozen.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { createHmac } from "crypto";
@@ -513,5 +513,83 @@ describe("audit canonicalization — backward compatibility (Security work A)", 
       expect(result.valid).toBe(false);
       expect(result.brokenAt).toBe(1);
     });
+  });
+});
+
+// ─── U009: cycle rejection releases the lock and stays deterministic ─────────
+
+describe("circular payloads and deterministic ordering (ADR-003 U009)", () => {
+  let dir: string;
+  let logPath: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "aegis-u009-"));
+    logPath = join(dir, "audit-log.jsonl");
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("rejects a circular payload BEFORE any partial event is written", () => {
+    const log = new AuditLog(logPath, SECRET);
+    const cyclic: Record<string, unknown> = { a: 1 };
+    cyclic.self = cyclic;
+
+    expect(() => log.append("AUDIT_PASS", "exec_u009000000001", cyclic)).toThrow();
+    // Zero partial event: the log does not exist at all.
+    expect(existsSync(logPath)).toBe(false);
+  });
+
+  it("releases the append lock so a subsequent append succeeds", () => {
+    const log = new AuditLog(logPath, SECRET);
+    const cyclic: Record<string, unknown> = { a: 1 };
+    cyclic.self = cyclic;
+
+    expect(() => log.append("AUDIT_PASS", "exec_u009000000001", cyclic)).toThrow();
+    // No lock file was left behind...
+    expect(readdirSync(dir).filter(f => f.includes("lock"))).toEqual([]);
+    // ...and the next append goes through immediately.
+    const e = log.append("AUDIT_PASS", "exec_u009000000001", { ok: true });
+    expect(e.seq).toBe(1);
+    expect(log.verify()).toEqual({ valid: true });
+  });
+
+  it("a rejected cycle consumes no sequence number", () => {
+    const log = new AuditLog(logPath, SECRET);
+    log.append("AUDIT_PASS", "exec_u009000000001", { first: true });
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic.loop = cyclic;
+    expect(() => log.append("AUDIT_PASS", "exec_u009000000001", cyclic)).toThrow();
+
+    expect(log.append("AUDIT_PASS", "exec_u009000000001", { third: true }).seq).toBe(2);
+    expect(log.verify()).toEqual({ valid: true });
+  });
+
+  it("nested keys canonicalize deterministically regardless of insertion order", () => {
+    const a: Record<string, unknown> = {};
+    a.z = { q: 1, b: { y: 2, a: 3 } };
+    a.a = [1, { m: 1, d: 2 }];
+
+    const b: Record<string, unknown> = {};
+    b.a = [1, { d: 2, m: 1 }];
+    b.z = { b: { a: 3, y: 2 }, q: 1 };
+
+    // Equal canonical bytes ⇒ equal HMAC for the same chain position.
+    expect(canonicalizeForVersion(a, "prev", CANON_V2)).toBe(
+      canonicalizeForVersion(b, "prev", CANON_V2)
+    );
+  });
+
+  it("two appends of reordered-but-equal payloads produce equal canonical bytes", () => {
+    const log = new AuditLog(logPath, SECRET);
+    const e1 = log.append("AUDIT_PASS", "exec_u009000000001", { z: 1, a: { d: 1, c: 2 } });
+    const e2 = log.append("AUDIT_PASS", "exec_u009000000001", { a: { c: 2, d: 1 }, z: 1 });
+
+    const strip = (e: Record<string, unknown>): Record<string, unknown> => {
+      const { hmac: _h, ts: _t, seq: _s, ...rest } = e;
+      return rest;
+    };
+    expect(canonicalizeForVersion(strip(e1), "p", CANON_V2)).toBe(
+      canonicalizeForVersion(strip(e2), "p", CANON_V2)
+    );
   });
 });

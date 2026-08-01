@@ -112,27 +112,30 @@ describe("isInsideGitRepo", () => {
 describe("createWorktree", () => {
   it("creates a git worktree (with branch) when target is inside a git repo", () => {
     const calls: RunCall[] = [];
-    const ctx = createWorktree("exec_git1", {
+    const ctx = createWorktree("exec_git1", "n1", {
       workspacesRoot, targetDir: dir, runner: fakeGitRunner({ inGit: true, head: "develop", calls }),
     });
     expect(ctx.isGitWorktree).toBe(true);
     expect(ctx.baseBranch).toBe("develop");
-    expect(ctx.worktreePath).toBe(resolve(join(workspacesRoot, "exec_git1")));
-    // It issued `git worktree add <path> -b aegis/exec_git1`.
+    expect(ctx.workspaceAuthorityRoot).toBe(resolve(join(workspacesRoot, "exec_git1", "n1")));
+    // It issued `git worktree add <authority-root>/checkout -b aegis/exec_git1-n1 HEAD`.
     const add = calls.find((c) => c.args.includes("worktree") && c.args.includes("add"));
     expect(add).toBeDefined();
     expect(add!.args).toContain("-b");
-    expect(add!.args).toContain("aegis/exec_git1");
+    expect(add!.args).toContain("aegis/exec_git1-n1");
+    // Git is pointed at the CHECKOUT child, never at the authority root.
+    expect(add!.args).toContain(join(ctx.workspaceAuthorityRoot, "checkout"));
+    expect(add!.args).not.toContain(ctx.workspaceAuthorityRoot);
   });
 
   it("creates a plain isolated directory when target is NOT a git repo", () => {
-    const ctx = createWorktree("exec_plain1", {
+    const ctx = createWorktree("exec_plain1", "n1", {
       workspacesRoot, targetDir: dir, runner: fakeGitRunner({ inGit: false }),
     });
     expect(ctx.isGitWorktree).toBe(false);
     expect(ctx.baseBranch).toBeUndefined();
-    expect(existsSync(ctx.worktreePath)).toBe(true);
-    expect(ctx.worktreePath).toBe(resolve(join(workspacesRoot, "exec_plain1")));
+    expect(existsSync(ctx.workspaceAuthorityRoot)).toBe(true);
+    expect(ctx.workspaceAuthorityRoot).toBe(resolve(join(workspacesRoot, "exec_plain1", "n1")));
   });
 
   it("rejects an invalid execution id", () => {
@@ -144,15 +147,15 @@ describe("createWorktree", () => {
       return "";
     };
     for (const bad of ["../escape", "a/b", "a\\b", "", "-flag", "x".repeat(65), "a b", "a.b"]) {
-      expect(() => createWorktree(bad, { workspacesRoot, runner: recordingRunner }))
+      expect(() => createWorktree(bad, "n1", { workspacesRoot, runner: recordingRunner }))
         .toThrow(/invalid execution id/);
     }
     expect(seen.filter(c => c.includes("worktree") || c.includes("branch"))).toEqual([]);
   });
 
   it("refuses to clobber an existing workspace", () => {
-    createWorktree("exec_dup", { workspacesRoot, runner: fakeGitRunner({ inGit: false }) });
-    expect(() => createWorktree("exec_dup", { workspacesRoot, runner: fakeGitRunner({ inGit: false }) }))
+    createWorktree("exec_dup", "n1", { workspacesRoot, runner: fakeGitRunner({ inGit: false }) });
+    expect(() => createWorktree("exec_dup", "n1", { workspacesRoot, runner: fakeGitRunner({ inGit: false }) }))
       .toThrow(/already exists/);
   });
 });
@@ -164,29 +167,29 @@ describe("createWorktree — targetPath", () => {
     const external = mkdtempSync(join(tmpdir(), "aegis-ext-"));
     rmSync(external, { recursive: true, force: true }); // must not exist yet (plain-dir path)
     try {
-      const ctx = createWorktree("exec_ext1", {
+      const ctx = createWorktree("exec_ext1", "n1", {
         workspacesRoot, targetDir: dir, targetPath: external, runner: fakeGitRunner({ inGit: false }),
       });
-      expect(ctx.worktreePath).toBe(resolve(external));
-      expect(ctx.worktreePath).not.toContain(workspacesRoot);
+      expect(ctx.workspaceAuthorityRoot).toBe(resolve(join(external, "exec_ext1", "n1")));
+      expect(ctx.workspaceAuthorityRoot).not.toContain(workspacesRoot);
     } finally {
       rmSync(external, { recursive: true, force: true });
     }
   });
 
   it("still resolves under workspacesRoot for a relative targetPath", () => {
-    const ctx = createWorktree("exec_rel1", {
+    const ctx = createWorktree("exec_rel1", "n1", {
       workspacesRoot, targetDir: dir, targetPath: "some/relative/dir", runner: fakeGitRunner({ inGit: false }),
     });
-    expect(ctx.worktreePath).toBe(resolve(join(workspacesRoot, "exec_rel1")));
+    expect(ctx.workspaceAuthorityRoot).toBe(resolve(join(workspacesRoot, "exec_rel1", "n1")));
   });
 
   it("still resolves under workspacesRoot for an absolute targetPath inside the project tree", () => {
     const internal = join(dir, "somewhere-inside");
-    const ctx = createWorktree("exec_int1", {
+    const ctx = createWorktree("exec_int1", "n1", {
       workspacesRoot, targetDir: dir, targetPath: internal, runner: fakeGitRunner({ inGit: false }),
     });
-    expect(ctx.worktreePath).toBe(resolve(join(workspacesRoot, "exec_int1")));
+    expect(ctx.workspaceAuthorityRoot).toBe(resolve(join(workspacesRoot, "exec_int1", "n1")));
   });
 });
 
@@ -194,17 +197,19 @@ describe("createWorktree — targetPath", () => {
 
 describe("cleanupWorktree", () => {
   it("removes a plain directory workspace from disk", () => {
-    const ctx = createWorktree("exec_rm", { workspacesRoot, runner: fakeGitRunner({ inGit: false }) });
-    writeFileSync(join(ctx.worktreePath, "file.txt"), "x", "utf8");
-    expect(existsSync(ctx.worktreePath)).toBe(true);
+    const ctx = createWorktree("exec_rm", "n1", { workspacesRoot, runner: fakeGitRunner({ inGit: false }) });
+    writeFileSync(join(ctx.workspaceAuthorityRoot, "file.txt"), "x", "utf8");
+    expect(existsSync(ctx.workspaceAuthorityRoot)).toBe(true);
     cleanupWorktree(ctx);
-    expect(existsSync(ctx.worktreePath)).toBe(false);
+    expect(existsSync(ctx.workspaceAuthorityRoot)).toBe(false);
   });
 
   it("runs `git worktree remove --force` and deletes the branch for a git worktree", () => {
     const calls: RunCall[] = [];
     const ctx: WorktreeContext = {
-      executionId: "exec_gitrm", worktreePath: join(workspacesRoot, "exec_gitrm"),
+      executionId: "exec_gitrm", nodeId: "n1", status: "ready" as const,
+      workspaceAuthorityRoot: join(workspacesRoot, "exec_gitrm", "n1"),
+      checkoutRoot: join(workspacesRoot, "exec_gitrm", "n1", "checkout"),
       isGitWorktree: true, baseBranch: "main",
     };
     cleanupWorktree(ctx, { targetDir: dir, runner: fakeGitRunner({ inGit: true, calls }) });
@@ -213,12 +218,14 @@ describe("cleanupWorktree", () => {
     expect(remove!.args).toContain("--force");
     const branchDel = calls.find((c) => c.args.includes("branch") && c.args.includes("-D"));
     expect(branchDel).toBeDefined();
-    expect(branchDel!.args).toContain("aegis/exec_gitrm");
+    expect(branchDel!.args).toContain("aegis/exec_gitrm-n1");
   });
 
   it("is a no-op when the workspace is already gone", () => {
     const ctx: WorktreeContext = {
-      executionId: "exec_missing", worktreePath: join(workspacesRoot, "nope"), isGitWorktree: false,
+      executionId: "exec_missing", nodeId: "n1", status: "ready" as const,
+      workspaceAuthorityRoot: join(workspacesRoot, "nope"),
+      checkoutRoot: join(workspacesRoot, "nope", "checkout"), isGitWorktree: false,
     };
     expect(() => cleanupWorktree(ctx)).not.toThrow();
   });
@@ -243,7 +250,7 @@ describe("safeWorkspacePath", () => {
 
 describe("worktreeBranch", () => {
   it("prefixes the execution id with aegis/ by default", () => {
-    expect(worktreeBranch("exec_abc")).toBe("aegis/exec_abc");
-    expect(worktreeBranch("exec_abc", "wt/")).toBe("wt/exec_abc");
+    expect(worktreeBranch("exec_abc", "n1")).toBe("aegis/exec_abc-n1");
+    expect(worktreeBranch("exec_abc", "n1", "wt/")).toBe("wt/exec_abc-n1");
   });
 });

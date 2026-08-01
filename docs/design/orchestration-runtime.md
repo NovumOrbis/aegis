@@ -573,7 +573,14 @@ directories. Nothing existing moves.
 ├── audit-log.jsonl            # event stream — SOURCE OF TRUTH (P4, R3)
 ├── specs/<exec_id>.json       # RefinedSpec (unchanged, v4.3)
 ├── decisions/<exec_id>.json   # PolicyDecision (unchanged, C1)
-├── outputs/<node>.txt         # node outputs (unchanged)
+├── outputs/<execution_id>/<node_id>/<node_id>.txt
+│                               # node outputs — execution- AND node-scoped
+│                               # (ADR-003 U044). All three levels bind, so two
+│                               # concurrent executions sharing a node id can
+│                               # never name the same physical object. The path
+│                               # is recorded as NODE_COMPLETED.output_path
+│                               # alongside output_sha256; consumers verify
+│                               # both before treating it as authoritative.
 └── …                          # checkpoints/, approvals/, workspaces/ (unchanged)
 ```
 

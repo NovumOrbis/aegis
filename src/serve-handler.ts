@@ -27,6 +27,7 @@ import { join } from "path";
 import { AuditLog, newExecutionId, type AuditEvent } from "./audit-log.js";
 import { computeCostSummary } from "./cost-summary.js";
 import { resolveDeliverable } from "./deliverable-authority.js";
+import { executionScopedOutputsDir } from "./output-paths.js";
 import { scoreExecution } from "./quality-scorer.js";
 import {
   getRunState,
@@ -227,7 +228,7 @@ function extractDeliverable(ctx: ProjectContext, state: RunState, events: AuditE
   const resolution = resolveDeliverable({
     executionId,
     events,
-    outputRoot: ctx.outputsDir,
+    outputRoot: executionScopedOutputsDir(ctx.outputsDir, executionId),
     preferredNodeTypes: ["deliver"],
     nodeTypeOf: (nodeId: string) => state.graph?.nodes.find((n) => n.id === nodeId)?.type ?? "",
   });

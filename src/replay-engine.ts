@@ -7,6 +7,10 @@
  */
 
 import type { AuditEvent, AuditLog } from "./audit-log.js";
+import { join, resolve } from "path";
+import { assertContained, executionScopedOutputsDir, observeIdentity } from "./output-paths.js";
+import { artifactEvidenceFor, verifyArtifact } from "./deliverable-authority.js";
+import { isValidExecutionId, isValidNodeId } from "./execution-id.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -43,6 +47,17 @@ export interface NodeReplayState {
   error: string | null;
 }
 
+/** One artifact a replay is entitled to surface, with its verification verdict. */
+export interface ReplayOutputPath {
+  nodeId: string;
+  /** The path recorded in the audit evidence. */
+  recordedPath: string;
+  /** True only when the path is execution/node-scoped AND its digest matches. */
+  verified: boolean;
+  /** Why an unverified path was refused. */
+  reason?: string;
+}
+
 export interface ExecutionPathDiff {
   commonNodes: string[];
   onlyInA: string[];
@@ -55,6 +70,44 @@ export interface ExecutionPathDiff {
   tokenDifference: number;
 }
 
+/**
+ * Whether `candidate` is the execution- and node-scoped artifact path this
+ * execution is entitled to replay (ADR-003 U021).
+ *
+ * The layout is fixed: `<outputs-root>/<execution-id>/<node-id>/<node-id>.txt`.
+ * Anything else — another execution's tree, another node's directory, a
+ * filename that merely looks right, or a path reached through a symlink — is
+ * refused. Comparison is on the PHYSICAL path, so a substituted link cannot
+ * satisfy it lexically.
+ */
+export function isExecutionScopedOutputPath(
+  candidate: string,
+  executionId: string,
+  nodeId: string,
+  outputsRoot: string
+): boolean {
+  if (!isValidExecutionId(executionId) || !isValidNodeId(nodeId)) return false;
+  let expectedRoot: string;
+  try {
+    expectedRoot = executionScopedOutputsDir(outputsRoot, executionId);
+  } catch {
+    return false;
+  }
+  const expected = join(expectedRoot, nodeId, `${nodeId}.txt`);
+  const abs = resolve(candidate);
+  if (abs !== resolve(expected)) return false;
+
+  // Physical check: refuse a path whose leaf or any component below the
+  // execution root is a link (C2, C3).
+  try {
+    assertContained(resolve(expectedRoot), abs);
+  } catch {
+    return false;
+  }
+  const identity = observeIdentity(abs);
+  return identity !== null && identity.type === "file";
+}
+
 // ─── Replay Engine ───────────────────────────────────────────────────────────
 
 export class ReplayEngine {
@@ -65,6 +118,41 @@ export class ReplayEngine {
   }
 
   /** Rebuild the execution snapshot from audit log for a given execution ID. */
+  /**
+   * The artifact paths this execution is entitled to replay (U021).
+   *
+   * Authority comes from the audit evidence, never from a directory scan: only
+   * a NODE_COMPLETED event belonging to THIS execution and carrying both an
+   * `output_path` and a matching `output_sha256` can name an artifact (C16,
+   * C18). Each candidate is then checked for execution/node scoping and its
+   * bytes verified against the recorded digest, so a foreign, stale,
+   * cross-execution or symlink-substituted object is reported unverified
+   * rather than replayed.
+   *
+   * Historical records with no trustworthy evidence still appear in the
+   * timeline and node states — they simply expose no authoritative artifact.
+   */
+  outputPaths(executionId: string, outputsRoot: string): ReplayOutputPath[] {
+    const events = this.auditLog.read(executionId);
+    const evidence = artifactEvidenceFor(events, executionId);
+    const executionRoot = executionScopedOutputsDir(outputsRoot, executionId);
+
+    return evidence.map(e => {
+      if (!isExecutionScopedOutputPath(e.path, executionId, e.nodeId, outputsRoot)) {
+        return {
+          nodeId: e.nodeId,
+          recordedPath: e.path,
+          verified: false,
+          reason: `path is not the execution/node-scoped artifact for ${executionId}/${e.nodeId}`,
+        };
+      }
+      const verdict = verifyArtifact(e, executionRoot);
+      return verdict.ok
+        ? { nodeId: e.nodeId, recordedPath: e.path, verified: true }
+        : { nodeId: e.nodeId, recordedPath: e.path, verified: false, reason: verdict.reason };
+    });
+  }
+
   replay(executionId: string): ExecutionSnapshot {
     const events = this.auditLog.read(executionId);
 

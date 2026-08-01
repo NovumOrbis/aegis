@@ -362,13 +362,14 @@ COMPLETED are "ready" and run up to `maxConcurrency` (from Step 3.5's
    - resolves the node's **model** (`resolveNodeModel`: user → policy floor →
      plan `model_hint` → node-type default → bridge default) and **harness**
      (registry, with a claude fallback when Omnigent is inactive),
-   - reads the node's **dependency outputs** (`outputs/<dep_id>.txt`) to build a
+   - reads the node's **dependency outputs**
+      (`outputs/<execution_id>/<dep_id>/<dep_id>.txt`) to build a
      self-contained cold-start prompt,
    - **spawns a real sub-agent** (`claude -p --model <resolved> --output-format json`),
    - captures **measured** `input_tokens` / `output_tokens`, computes `cost_usd`,
    - writes `NODE_STARTED` + `NODE_COMPLETED` (with model, harness, rationale,
      tokens, cost) to the HMAC-chained audit log, and saves the output to
-     `outputs/<node_id>.txt`.
+     `outputs/<execution_id>/<node_id>/<node_id>.txt`.
    - For a node with an `executionPlan` (parallel-split / pipeline / debate) it
      fans out internally via `executePlan`; otherwise it runs a single agent.
 3. Read each command's **JSON result** to get `{ status, model, harness,
@@ -423,7 +424,9 @@ node bin/aegis.js audit-append '{"event":"NODE_COMPLETED","execution_id":"<id>",
   "tokens_used":12345,"input_tokens":6000,"output_tokens":6345,
   "tokens_estimated":false,"model":"claude-sonnet-4-6","cost_usd":0.037}}'
 
-// 4. Save output to outputs/<node_id>.txt for downstream dependency context
+// 4. Save output to outputs/<execution_id>/<node_id>/<node_id>.txt for
+//    downstream dependency context. Outputs are execution- AND node-scoped
+//    (ADR-003 U044), so a concurrent run cannot overwrite this node's file.
 ```
 
 The key differences from `execute-node`:
