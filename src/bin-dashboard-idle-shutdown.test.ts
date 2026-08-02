@@ -151,14 +151,15 @@ describe("aegis-dashboard idle-shutdown timer (F2)", () => {
     expect(resp.status).toBe(200);
   });
 
-  it("canvas WITHOUT --no-open: original idle-shutdown behavior is preserved (shuts down after grace with zero clients)", async () => {
-    server = await spawnDashboard(["--canvas"], []);
+  it("canvas WITH --open: original idle-shutdown behavior is preserved (shuts down after grace with zero clients)", async () => {
+    // Auto-open is now opt-in (--open). Pass --open so checkBrowserIdle() arms
+    // the timer, then confirm the idle-shutdown behavior still holds.
+    server = await spawnDashboard(["--canvas", "--open"], []);
     // checkBrowserIdle() only runs off SSE connect/disconnect or log-tail
     // activity — it is never invoked spontaneously. Open-then-close one SSE
     // connection to prime it (mirrors how a real browser tab disconnecting
     // arms the timer), then confirm the *original* behavior still holds:
-    // without --no-open, zero clients past the grace period shuts the server
-    // down.
+    // with --open, zero clients past the grace period shuts the server down.
     const sse = openSse(server.url + "/events");
     await sse.connected;
     sse.close();

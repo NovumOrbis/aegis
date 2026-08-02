@@ -753,6 +753,7 @@ async function cmdDashboard(_engine, args, ctx) {
       ...process.env,
       AEGIS_AUDIT_LOG: process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath,
       AEGIS_APPROVALS_DIR: process.env.AEGIS_APPROVALS_DIR ?? ctx.approvalsDir,
+      AEGIS_DECISIONS_DIR: process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir,
       AEGIS_PROJECT_NAME: ctx.name,
     },
   });

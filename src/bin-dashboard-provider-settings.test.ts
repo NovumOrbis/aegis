@@ -7,6 +7,7 @@ import { join } from "path";
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const STARTUP_TIMEOUT_MS = 8000;
 const HMAC_SECRET = "provider-settings-test-secret";
+const PROVIDER_API_TOKEN = "provider-settings-test-dashboard-token";
 
 interface ServerHandle {
   child: ChildProcess;
@@ -24,6 +25,7 @@ function spawnDashboard(extraEnv: Record<string, string> = {}): Promise<ServerHa
         ...process.env,
         AEGIS_ROOT: aegisRoot,
         AEGIS_HMAC_SECRET: HMAC_SECRET,
+        AEGIS_DASHBOARD_TOKEN: PROVIDER_API_TOKEN,
         PATH: process.env.PATH ?? "",
         ...extraEnv,
       },
@@ -131,6 +133,7 @@ describe("aegis-dashboard provider settings API", () => {
     server = await spawnDashboard({ OPENAI_API_KEY: "raw-key-never-written" });
     const global = await httpRequest(server.url + "/api/settings/providers/openai?scope=global", {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${PROVIDER_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({
         baseUrl: "https://global-openai.example.com",
         selectedModels: { opus: "o3", haiku: "gpt-4o-mini" },
@@ -141,6 +144,7 @@ describe("aegis-dashboard provider settings API", () => {
 
     const project = await httpRequest(server.url + "/api/settings/providers/openai?project=widget", {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${PROVIDER_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ selectedModels: { opus: "gpt-4o" } }),
     });
     expect(project.status).toBe(200);
@@ -164,6 +168,7 @@ describe("aegis-dashboard provider settings API", () => {
     server = await spawnDashboard();
     const resp = await httpRequest(server.url + "/api/settings/providers/openai?project=default", {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${PROVIDER_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ baseUrl: "https://api.openai.com" }),
     });
     expect(resp.status).toBe(200);
@@ -182,6 +187,7 @@ describe("aegis-dashboard provider settings API", () => {
     ]) {
       const resp = await httpRequest(server.url + "/api/settings/providers/openai", {
         method: "PUT",
+        headers: { "Authorization": `Bearer ${PROVIDER_API_TOKEN}`, "X-Aegis-Request": "1" },
         body: JSON.stringify(body),
       });
       expect(resp.status).toBe(400);
@@ -199,12 +205,14 @@ describe("aegis-dashboard provider settings API", () => {
     });
     const invalid = await httpRequest(server.url + "/api/settings/providers/custom", {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${PROVIDER_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ customAuthEnvVar: "bad-name" }),
     });
     expect(invalid.status).toBe(400);
 
     const saved = await httpRequest(server.url + "/api/settings/providers/custom", {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${PROVIDER_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({
         baseUrl: "https://custom.example.com",
         customAuthEnvVar: "AEGIS_CUSTOM_API_KEY",
@@ -225,6 +233,7 @@ describe("aegis-dashboard provider settings API", () => {
     server = await spawnDashboard();
     const blocked = await httpRequest(server.url + "/api/settings/providers/ollama/probe", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${PROVIDER_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ baseUrl: "http://example.com:11434" }),
     });
     expect(blocked.status).toBe(400);
@@ -233,6 +242,7 @@ describe("aegis-dashboard provider settings API", () => {
 
     const secretBearingUrl = await httpRequest(server.url + "/api/settings/providers/openai", {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${PROVIDER_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ baseUrl: "https://api.example.com?api_key=sk-123" }),
     });
     expect(secretBearingUrl.status).toBe(400);
@@ -241,6 +251,7 @@ describe("aegis-dashboard provider settings API", () => {
 
     const probe = await httpRequest(server.url + "/api/settings/providers/ollama/probe", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${PROVIDER_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ baseUrl: "http://localhost:9" }),
     });
     expect(probe.status).toBe(200);

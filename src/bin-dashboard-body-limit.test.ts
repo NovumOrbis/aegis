@@ -14,6 +14,7 @@ const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const TEST_EXEC_ID = "exec_body_limit_test";
 const STARTUP_TIMEOUT_MS = 8000;
 const HMAC_SECRET = "body-limit-test-secret";
+const TEST_DASHBOARD_TOKEN = "test-dashboard-token-body-limit";
 
 interface ServerHandle {
   child: ChildProcess;
@@ -37,6 +38,7 @@ function spawnServer(execId: string): Promise<ServerHandle> {
         AEGIS_AUDIT_LOG: logPath,
         AEGIS_APPROVALS_DIR: join(aegisDir, "approvals"),
         AEGIS_HMAC_SECRET: HMAC_SECRET,
+        AEGIS_DASHBOARD_TOKEN: TEST_DASHBOARD_TOKEN,
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -76,7 +78,7 @@ function spawnCanvas(): Promise<ServerHandle> {
 
     const child = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
       cwd: tmpDir,
-      env: { ...process.env, AEGIS_AUDIT_LOG: logPath, AEGIS_HMAC_SECRET: HMAC_SECRET },
+      env: { ...process.env, AEGIS_AUDIT_LOG: logPath, AEGIS_HMAC_SECRET: HMAC_SECRET, AEGIS_DASHBOARD_TOKEN: TEST_DASHBOARD_TOKEN },
       stdio: ["pipe", "pipe", "pipe"],
     });
     const timer = setTimeout(() => { child.kill(); reject(new Error("canvas startup timed out")); }, STARTUP_TIMEOUT_MS);
@@ -112,7 +114,11 @@ async function httpRequest(
         port: Number(parsed.port),
         path: parsed.pathname + parsed.search,
         method: options.method ?? "GET",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${TEST_DASHBOARD_TOKEN}`,
+          "X-Aegis-Request": "1",
+        },
       },
       (res) => {
         let body = "";

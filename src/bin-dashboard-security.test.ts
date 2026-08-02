@@ -19,6 +19,7 @@ import { AuditLog } from "./audit-log.js";
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const STARTUP_TIMEOUT_MS = 8000;
 const HMAC_SECRET = "security-test-hmac-secret";
+const SECURITY_DASHBOARD_TOKEN = "security-test-dashboard-token";
 
 interface ServerHandle {
   child: ChildProcess;
@@ -41,6 +42,7 @@ function spawnDashboard(extraEnv: Record<string, string> = {}): Promise<ServerHa
         ...process.env,
         AEGIS_ROOT: aegisRoot,
         AEGIS_HMAC_SECRET: HMAC_SECRET,
+        AEGIS_DASHBOARD_TOKEN: SECURITY_DASHBOARD_TOKEN,
         ...extraEnv,
       },
       stdio: ["pipe", "pipe", "pipe"],
@@ -131,6 +133,7 @@ describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
     server = await spawnDashboard();
     const resp = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "task", project: PROJECT, autonomy: "superuser", skipSpec: true }),
     });
     // Clamped → still succeeds
@@ -147,6 +150,7 @@ describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
     server = await spawnDashboard();
     const resp = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "task", project: PROJECT, strategy: "turbo-speed", skipSpec: true }),
     });
     expect(resp.status).toBe(201);
@@ -161,6 +165,7 @@ describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
     server = await spawnDashboard();
     const resp = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "task", project: PROJECT, specMaxRounds: "not-a-number", skipSpec: true }),
     });
     // NaN specMaxRounds is clamped — run creation still succeeds
@@ -182,6 +187,7 @@ describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
     // when ANTHROPIC_API_KEY is absent (decompose fails fast), which is the H3-5 path
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fail fast goal", project: PROJECT, skipSpec: true }),
     });
     expect(create.status).toBe(201);
@@ -207,6 +213,7 @@ describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
     server = await spawnDashboard();
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "clean exit goal", project: PROJECT, skipSpec: true }),
     });
     expect(create.status).toBe(201);
@@ -217,6 +224,7 @@ describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
     // the exit handler fires for SIGTERM-killed children and mismarks them cancelled)
     const cancel = await httpRequest(server.url + `/api/run/${runId}/cancel?project=${PROJECT}`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
       body: "{}",
     });
     expect(cancel.status).toBe(200);
@@ -229,6 +237,7 @@ describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
     server = await spawnDashboard();
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "orphan test", project: PROJECT, skipSpec: true }),
     });
     expect(create.status).toBe(201);
@@ -238,6 +247,7 @@ describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
     // Either way cancel must return 200 and status=cancelled.
     const cancel = await httpRequest(server.url + `/api/run/${runId}/cancel?project=${PROJECT}`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
       body: "{}",
     });
     expect(cancel.status).toBe(200);

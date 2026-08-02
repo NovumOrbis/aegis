@@ -35,8 +35,8 @@ import http from "http";
 import fs from "fs";
 import { fileURLToPath } from "url";
 import path from "path";
-import { exec, spawn } from "child_process";
-import { randomUUID } from "crypto";
+import { execFile, spawn } from "child_process";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "crypto";
 
 // ─── ESM __dirname equivalent ────────────────────────────────────────────────
 const __filename = fileURLToPath(import.meta.url);
@@ -115,7 +115,8 @@ function crossOriginRejection(req) {
   const host = req.headers["host"] ?? "";
   if (!LOOPBACK_HOST_RE.test(host)) return "invalid Host header";
   const origin = req.headers["origin"];
-  if (origin && origin !== "null" && !LOOPBACK_ORIGIN_RE.test(origin)) return "cross-origin request";
+  // "null" is sent by sandboxed iframes and is never a safe loopback origin.
+  if (origin && !LOOPBACK_ORIGIN_RE.test(origin)) return "cross-origin request";
   return null;
 }
 
@@ -131,6 +132,172 @@ function denyIfCrossOrigin(req, res) {
     return true;
   }
   return false;
+}
+
+// ─── Session authentication (CS-05) ──────────────────────────────────────────
+// One shared secret per process lifetime. AEGIS_DASHBOARD_TOKEN supplies it;
+// when absent a random secret is generated and printed once to stderr so the
+// operator can bootstrap. The same value is issued as a SameSite=Strict session
+// cookie when the dashboard HTML is served, allowing browser clients to
+// authenticate without exposing the raw secret in JavaScript.
+const _suppliedDashboardToken = process.env["AEGIS_DASHBOARD_TOKEN"] || undefined;
+const SESSION_TOKEN = _suppliedDashboardToken ?? randomBytes(32).toString("hex");
+if (!_suppliedDashboardToken) {
+  process.stderr.write(
+    `[aegis-dashboard] session token (printed once — set AEGIS_DASHBOARD_TOKEN to avoid): ${SESSION_TOKEN}\n`
+  );
+}
+
+// Fingerprint: a short non-secret identifier recorded in audit events so the
+// operator can trace which session wrote a control event without the log
+// containing the raw secret.
+const SESSION_FINGERPRINT = createHash("sha256").update(SESSION_TOKEN).digest("hex").slice(0, 16);
+
+function _timingSafeStringEqual(a, b) {
+  const ba = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ba.length !== bb.length) return false;
+  return timingSafeEqual(ba, bb);
+}
+
+function bearerMatches(authHeader) {
+  if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) return false;
+  return _timingSafeStringEqual(authHeader.slice(7), SESSION_TOKEN);
+}
+
+function cookieMatches(cookieHeader) {
+  if (typeof cookieHeader !== "string") return false;
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith("aegis_session=")) {
+      return _timingSafeStringEqual(trimmed.slice("aegis_session=".length), SESSION_TOKEN);
+    }
+  }
+  return false;
+}
+
+function isAuthenticated(req) {
+  return bearerMatches(req.headers["authorization"]) || cookieMatches(req.headers["cookie"]);
+}
+
+function denyIfNotAuthenticated(req, res) {
+  if (!isAuthenticated(req)) {
+    res.writeHead(401, { "Content-Type": "application/json", "WWW-Authenticate": "Bearer" });
+    res.end(JSON.stringify({ error: "unauthorized", message: "authentication required" }));
+    return true;
+  }
+  return false;
+}
+
+function denyIfWrongContentType(req, res) {
+  const ct = req.headers["content-type"] ?? "";
+  if (!ct.startsWith("application/json")) {
+    res.writeHead(415, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "unsupported_media_type", message: "Content-Type must be application/json" }));
+    return true;
+  }
+  return false;
+}
+
+function denyIfMissingCustomHeader(req, res) {
+  if (!req.headers["x-aegis-request"]) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "missing_custom_header", message: "X-Aegis-Request header required" }));
+    return true;
+  }
+  return false;
+}
+
+// Centralized mutation boundary: every state-changing browser request must pass
+// all four checks — origin, auth, content-type, custom header — before any
+// execution authority is read or mutated (authorization requirement, CS-05).
+function denyIfMutationBoundaryFails(req, res) {
+  return (
+    denyIfCrossOrigin(req, res) ||
+    denyIfNotAuthenticated(req, res) ||
+    denyIfWrongContentType(req, res) ||
+    denyIfMissingCustomHeader(req, res)
+  );
+}
+
+// ─── Decision binding (CS-07) ─────────────────────────────────────────────────
+const DECISIONS_DIR = process.env["AEGIS_DECISIONS_DIR"] ?? ".aegis/decisions";
+
+/**
+ * Load the persisted PolicyDecision record for an execution. Uses O_NOFOLLOW to
+ * avoid following a symlink planted in the decisions directory. Returns null when
+ * no record exists or the file is unreadable.
+ */
+function loadDecisionRecord(execId) {
+  assertValidDashboardExecutionId(execId, "loadDecisionRecord");
+  const filePath = path.join(DECISIONS_DIR, `${execId}.json`);
+  let fd;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch {
+    return null;
+  }
+  try {
+    return JSON.parse(fs.readFileSync(fd, "utf8"));
+  } catch {
+    return null;
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+// ─── One-time approval challenge (CS-07) ──────────────────────────────────────
+const CHALLENGES_DIR = process.env["AEGIS_CHALLENGES_DIR"] ?? ".aegis/challenges";
+const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+
+function isValidChallengeId(id) {
+  return typeof id === "string" && /^[0-9a-f]{64}$/.test(id);
+}
+
+function issueApprovalChallenge(execId, planHash, decisionId, action) {
+  assertValidDashboardExecutionId(execId, "issueApprovalChallenge");
+  fs.mkdirSync(CHALLENGES_DIR, { recursive: true });
+  const challengeId = randomBytes(32).toString("hex");
+  const record = {
+    challengeId, execId,
+    nodeId: "plan_review_gate",
+    planHash, decisionId,
+    sessionFingerprint: SESSION_FINGERPRINT,
+    action, issuedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(
+    path.join(CHALLENGES_DIR, `${challengeId}.json`),
+    JSON.stringify(record),
+    { flag: "wx" }
+  );
+  return record;
+}
+
+function loadChallenge(challengeId) {
+  if (!isValidChallengeId(challengeId)) return null;
+  const filePath = path.join(CHALLENGES_DIR, `${challengeId}.json`);
+  let fd;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch { return null; }
+  try { return JSON.parse(fs.readFileSync(fd, "utf8")); }
+  catch { return null; }
+  finally { try { fs.closeSync(fd); } catch { /* ignore */ } }
+}
+
+function isChallengeUsed(challengeId) {
+  if (!isValidChallengeId(challengeId)) return true;
+  return fs.existsSync(path.join(CHALLENGES_DIR, `${challengeId}.used`));
+}
+
+function markChallengeUsed(challengeId) {
+  if (!isValidChallengeId(challengeId)) throw new Error("invalid challengeId");
+  fs.mkdirSync(CHALLENGES_DIR, { recursive: true });
+  fs.writeFileSync(
+    path.join(CHALLENGES_DIR, `${challengeId}.used`),
+    "",
+    { flag: "wx" }
+  );
 }
 
 /** Body size cap for POST handlers (fix M5) — rejects oversized requests with 413. */
@@ -162,8 +329,10 @@ function readBodyCapped(req, res, onBody) {
 
 // ─── CLI argument parsing ─────────────────────────────────────────────────────
 const rawArgs = process.argv.slice(2);
-const noOpen = rawArgs.includes("--no-open");
-const args = rawArgs.filter((a) => a !== "--no-open");
+// Auto-open is opt-in: pass --open to open a browser tab. --no-open is kept as
+// a no-op for backward compatibility (the default is now no-open).
+const noOpen = !rawArgs.includes("--open");
+const args = rawArgs.filter((a) => a !== "--no-open" && a !== "--open");
 const canvasMode = args.includes("--canvas");
 // ─── Execution-identifier validation (U063, U064) ────────────────────────────
 /**
@@ -277,7 +446,7 @@ async function loadEngine() {
  * Write an approval record atomically (O_EXCL). Returns { accepted, record }.
  * If a decision already exists, returns { accepted: false, record: <existing> }.
  */
-function writeApproval(approvalsDir, execId, decision, source) {
+function writeApproval(approvalsDir, execId, decision, source, binding = {}) {
   // U064: validate at the SINK, before any path is built or any directory is
   // created. `execId` reaches here straight from an HTTP request body in
   // canvas mode, so a value like "../../evil" would otherwise write an
@@ -289,13 +458,22 @@ function writeApproval(approvalsDir, execId, decision, source) {
     decision,
     source,
     decidedAt: new Date().toISOString(),
+    ...binding,
   };
   try {
     fs.writeFileSync(filePath, JSON.stringify(record), { flag: "wx" }); // O_EXCL
     return { accepted: true, record };
   } catch (err) {
     if (err.code === "EEXIST") {
-      const existing = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      // Re-open with O_NOFOLLOW to avoid following a symlink that may have
+      // been planted between the O_EXCL write attempt and this read.
+      const rfd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      let existing;
+      try {
+        existing = JSON.parse(fs.readFileSync(rfd, "utf8"));
+      } finally {
+        try { fs.closeSync(rfd); } catch { /* ignore */ }
+      }
       return { accepted: false, record: existing };
     }
     throw err;
@@ -459,9 +637,9 @@ function detectReplayMode(filePath, targetExecId) {
 function openBrowser(url) {
   try {
     if (process.platform === "darwin") {
-      exec(`open ${url}`, () => {});
+      execFile("/usr/bin/open", [url], { shell: false }, () => {});
     } else if (process.platform === "linux") {
-      exec(`xdg-open ${url}`, () => {});
+      execFile("/usr/bin/xdg-open", [url], { shell: false }, () => {});
     }
   } catch {
     // Best-effort only; ignore failures.
@@ -514,7 +692,10 @@ function serveHtml(res) {
   }
   try {
     const html = fs.readFileSync(htmlPath, "utf8");
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Set-Cookie": `aegis_session=${SESSION_TOKEN}; SameSite=Strict; Path=/; HttpOnly`,
+    });
     res.end(html);
   } catch (err) {
     res.writeHead(500, { "Content-Type": "text/plain" });
@@ -706,7 +887,7 @@ function createRunApi(engine) {
   }
 
   function handleCreateRun(req, res) {
-    if (denyIfCrossOrigin(req, res)) return;
+    if (denyIfMutationBoundaryFails(req, res)) return;
     readBodyCapped(req, res, (body) => {
       let parsed;
       try {
@@ -800,7 +981,7 @@ function createRunApi(engine) {
   }
 
   function handleCancelRun(req, res, runId, parsedUrl) {
-    if (denyIfCrossOrigin(req, res)) return;
+    if (denyIfMutationBoundaryFails(req, res)) return;
     readBodyCapped(req, res, async () => {
       const resolved = ctxForRequest(parsedUrl, res);
       if (!resolved) return;
@@ -833,7 +1014,7 @@ function createRunApi(engine) {
   }
 
   function handleSpecReply(req, res, runId, parsedUrl) {
-    if (denyIfCrossOrigin(req, res)) return;
+    if (denyIfMutationBoundaryFails(req, res)) return;
     readBodyCapped(req, res, async (body) => {
       let parsed;
       try {
@@ -883,7 +1064,7 @@ function createRunApi(engine) {
   }
 
   function handleSpecConfirm(req, res, runId, parsedUrl) {
-    if (denyIfCrossOrigin(req, res)) return;
+    if (denyIfMutationBoundaryFails(req, res)) return;
     readBodyCapped(req, res, async () => {
       const resolved = ctxForRequest(parsedUrl, res);
       if (!resolved) return;
@@ -1177,7 +1358,7 @@ function createProviderSettingsApi(engine) {
   }
 
   function handlePutProvider(req, res, providerId, parsedUrl) {
-    if (denyIfCrossOrigin(req, res)) return;
+    if (denyIfMutationBoundaryFails(req, res)) return;
     if (!providerIds.has(providerId)) {
       invalidProvider(res, providerId);
       return;
@@ -1226,7 +1407,7 @@ function createProviderSettingsApi(engine) {
   }
 
   function handleProbeProvider(req, res, providerId, parsedUrl) {
-    if (denyIfCrossOrigin(req, res)) return;
+    if (denyIfMutationBoundaryFails(req, res)) return;
     if (!providerIds.has(providerId)) {
       invalidProvider(res, providerId);
       return;
@@ -1391,7 +1572,7 @@ function createGraphApi(engine) {
 
   /** POST /api/graphs/:graphId/validate → validate without saving. */
   function handleValidateGraph(req, res, graphId, parsedUrl) {
-    if (denyIfCrossOrigin(req, res)) return;
+    if (denyIfMutationBoundaryFails(req, res)) return;
     const ctx = resolveGraphProject(parsedUrl, res);
     if (!ctx) return;
     readBodyCapped(req, res, (body) => {
@@ -1433,7 +1614,7 @@ function createGraphApi(engine) {
 
   /** PUT /api/graphs/:graphId → update graph (version CAS + active-run lock + mutex). */
   function handlePutGraph(req, res, graphId, parsedUrl) {
-    if (denyIfCrossOrigin(req, res)) return;
+    if (denyIfMutationBoundaryFails(req, res)) return;
     const ctx = resolveGraphProject(parsedUrl, res);
     if (!ctx) return;
     readBodyCapped(req, res, (body) => {
@@ -1531,7 +1712,7 @@ function createGraphApi(engine) {
    * (`{ fromGraphId }`).
    */
   function handleCreateGraph(req, res, parsedUrl) {
-    if (denyIfCrossOrigin(req, res)) return;
+    if (denyIfMutationBoundaryFails(req, res)) return;
     const ctx = resolveGraphProject(parsedUrl, res);
     if (!ctx) return;
     readBodyCapped(req, res, (body) => {
@@ -1786,6 +1967,7 @@ async function runDetailMode(engine) {
     return log.append(paused ? "NODE_PAUSED" : "NODE_RESUMED", executionId, {
       node_id: nodeId,
       source: "dashboard",
+      operator_fingerprint: SESSION_FINGERPRINT,
     });
   }
 
@@ -1800,6 +1982,35 @@ async function runDetailMode(engine) {
       executionId,
       planVersion: planVersion ?? undefined,
     });
+  }
+
+  // ── CS-07 Final Corrective: positive execution evidence predicate ──
+  // buildDashboardState([], opts) always yields phase="review", and
+  // buildDashboardState([PLAN_CREATED, NODE_STARTED], opts) also yields
+  // phase="review" (executing phase requires opts.approval.decision="go").
+  // The phase check alone therefore cannot guard against empty-log or
+  // post-start scenarios.  This predicate supplies the missing gates:
+  //   1. At least one PLAN_CREATED event must exist for the bound execution.
+  //   2. No NODE_STARTED event may exist (execution has left the review gate).
+  // Canvas mode already applies both checks explicitly (chHasNodeStarted
+  // guard); this helper brings Detail mode to the same bar.
+  function requirePositiveExecutionEvidence() {
+    if (events.length === 0) {
+      return { status: 409, error: "no_execution_evidence" };
+    }
+    const hasPlanCreated = events.some(
+      (e) => e.event === "PLAN_CREATED" && e.execution_id === executionId
+    );
+    if (!hasPlanCreated) {
+      return { status: 409, error: "no_execution_evidence" };
+    }
+    // Mirror Canvas mode's chHasNodeStarted guard: NODE_STARTED means the
+    // execution has advanced past the review gate regardless of phase.
+    const hasNodeStarted = events.some((e) => e.event === "NODE_STARTED");
+    if (hasNodeStarted) {
+      return { status: 409, error: "not_waiting_for_approval" };
+    }
+    return null;
   }
 
   // ── Broadcast a list of SseMessages to all SSE clients ──
@@ -1952,7 +2163,11 @@ async function runDetailMode(engine) {
   // how v4.5's node pause/resume re-reads seq/prevHash from disk so the
   // dashboard-initiated write correctly continues the orchestrator's HMAC chain.
   function handleExecutionCheckpointApi(req, res, method, id, sub) {
-    if (denyIfCrossOrigin(req, res)) return;
+    if (method === "POST") {
+      if (denyIfMutationBoundaryFails(req, res)) return;
+    } else {
+      if (denyIfCrossOrigin(req, res)) return;
+    }
     const decodedId = decodeURIComponent(id);
     if (decodedId !== executionId) {
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -2056,7 +2271,7 @@ async function runDetailMode(engine) {
     }
 
     if (method === "POST" && sub === "validate") {
-      if (denyIfCrossOrigin(req, res)) return;
+      if (denyIfMutationBoundaryFails(req, res)) return;
       readBodyCapped(req, res, (body) => {
         let parsed;
         try {
@@ -2074,7 +2289,7 @@ async function runDetailMode(engine) {
     }
 
     if (method === "POST" && !sub) {
-      if (denyIfCrossOrigin(req, res)) return;
+      if (denyIfMutationBoundaryFails(req, res)) return;
       readBodyCapped(req, res, (body) => {
         let parsed;
         try {
@@ -2259,9 +2474,58 @@ async function runDetailMode(engine) {
       return;
     }
 
-    // ── POST /approve → write approval ──
+    // ── CS-07: POST /challenge → issue one-time approval challenge ──
+    if (method === "POST" && pathname === "/challenge") {
+      if (denyIfMutationBoundaryFails(req, res)) return;
+      readBodyCapped(req, res, (body) => {
+        let parsed;
+        try { parsed = JSON.parse(body); } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_json" }));
+          return;
+        }
+        const { action } = parsed;
+        if (action !== "go" && action !== "abort") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_action", allowed: ["go", "abort"] }));
+          return;
+        }
+        // CS-07 Final Corrective: require positive PLAN_CREATED evidence before
+        // trusting the computed phase — phase defaults to "review" on empty events.
+        const evidenceErrCh = requirePositiveExecutionEvidence();
+        if (evidenceErrCh) {
+          res.writeHead(evidenceErrCh.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: evidenceErrCh.error }));
+          return;
+        }
+        if (state.phase !== "review") {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "not_waiting_for_approval", phase: state.phase }));
+          return;
+        }
+        const decisionRecord = loadDecisionRecord(executionId);
+        if (!decisionRecord) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "decision_record_not_found" }));
+          return;
+        }
+        let challenge;
+        try {
+          challenge = issueApprovalChallenge(executionId, decisionRecord.planHash, decisionRecord.decisionId, action);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_issuance_failed", message: err?.message ?? String(err) }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ challengeId: challenge.challengeId }));
+      });
+      return;
+    }
+
+    // ── POST /approve → write approval (CS-07: requires challenge token) ──
     if (method === "POST" && pathname === "/approve") {
-      if (denyIfCrossOrigin(req, res)) return;
+      if (denyIfMutationBoundaryFails(req, res)) return;
       readBodyCapped(req, res, (body) => {
         let parsed;
         try {
@@ -2272,9 +2536,9 @@ async function runDetailMode(engine) {
           return;
         }
 
-        const { executionId: reqExecId, decision } = parsed;
+        const { executionId: reqExecId, decision, challengeId } = parsed;
 
-        // Validate executionId
+        // Validate executionId: must match the execution this dashboard instance owns.
         if (reqExecId !== executionId) {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "wrong_execution_id", expected: executionId }));
@@ -2288,9 +2552,88 @@ async function runDetailMode(engine) {
           return;
         }
 
+        // CS-07: phase check — only allow approval when execution is awaiting review.
+        // CS-07 Final Corrective: require positive PLAN_CREATED evidence before
+        // trusting the computed phase — phase defaults to "review" on empty events.
+        const evidenceErrAp = requirePositiveExecutionEvidence();
+        if (evidenceErrAp) {
+          res.writeHead(evidenceErrAp.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: evidenceErrAp.error }));
+          return;
+        }
+        if (state.phase !== "review") {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "not_waiting_for_approval", phase: state.phase }));
+          return;
+        }
+
+        // CS-07: require a valid challenge token.
+        if (!isValidChallengeId(challengeId)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "missing_challenge", hint: "obtain a challengeId via POST /challenge first" }));
+          return;
+        }
+
+        const challenge = loadChallenge(challengeId);
+        if (!challenge) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_not_found" }));
+          return;
+        }
+
+        if (challenge.sessionFingerprint !== SESSION_FINGERPRINT) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_session_mismatch" }));
+          return;
+        }
+
+        if (challenge.action !== decision) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_action_mismatch" }));
+          return;
+        }
+
+        if (challenge.execId !== executionId) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_exec_mismatch" }));
+          return;
+        }
+
+        if (Date.now() - new Date(challenge.issuedAt).getTime() > CHALLENGE_TTL_MS) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_expired" }));
+          return;
+        }
+
+        if (isChallengeUsed(challengeId)) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_already_used" }));
+          return;
+        }
+
+        // CS-07: load decision record and verify challenge planHash/decisionId match.
+        const decisionRecord = loadDecisionRecord(executionId);
+        if (!decisionRecord) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "decision_record_not_found" }));
+          return;
+        }
+
+        if (challenge.planHash !== decisionRecord.planHash || challenge.decisionId !== decisionRecord.decisionId) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_stale" }));
+          return;
+        }
+
+        markChallengeUsed(challengeId);
+
         let result;
         try {
-          result = writeApproval(APPROVALS_DIR, executionId, decision, "dashboard");
+          result = writeApproval(APPROVALS_DIR, executionId, decision, "dashboard", {
+            decisionId: decisionRecord.decisionId,
+            planHash: decisionRecord.planHash,
+            operator_fingerprint: SESSION_FINGERPRINT,
+          });
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "write_failed", message: err?.message ?? String(err) }));
@@ -2298,16 +2641,12 @@ async function runDetailMode(engine) {
         }
 
         if (result.accepted) {
-          // Update in-memory approval and rebuild state
           approval = result.record;
           rebuildState();
-          // Broadcast approval event to SSE clients
           broadcastRaw({ type: "approval", approval: result.record });
-
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ accepted: true, decision: result.record.decision, source: result.record.source }));
         } else {
-          // Already decided
           res.writeHead(409, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "already_decided", existing: result.record }));
         }
@@ -2356,7 +2695,7 @@ async function runDetailMode(engine) {
       pathname.startsWith("/api/node/") &&
       (pathname.endsWith("/pause") || pathname.endsWith("/resume"))
     ) {
-      if (denyIfCrossOrigin(req, res)) return;
+      if (denyIfMutationBoundaryFails(req, res)) return;
       const isPause = pathname.endsWith("/pause");
       const suffix = isPause ? "/pause" : "/resume";
       const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -suffix.length));
@@ -2513,6 +2852,7 @@ async function runCanvasMode(engine) {
     return log.append(paused ? "NODE_PAUSED" : "NODE_RESUMED", execId, {
       node_id: nodeId,
       source: "dashboard",
+      operator_fingerprint: SESSION_FINGERPRINT,
     });
   }
 
@@ -2704,7 +3044,11 @@ async function runCanvasMode(engine) {
   // scoped by the :id path segment (canvas mode serves many executions, so
   // there is no implicit ?exec= the way node pause/resume needs one).
   function handleExecutionCheckpointApi(req, res, method, id, sub) {
-    if (denyIfCrossOrigin(req, res)) return;
+    if (method === "POST") {
+      if (denyIfMutationBoundaryFails(req, res)) return;
+    } else {
+      if (denyIfCrossOrigin(req, res)) return;
+    }
     const execId = decodeURIComponent(id);
     const group = executionsMap.get(execId);
     if (!group) {
@@ -2844,7 +3188,7 @@ async function runCanvasMode(engine) {
 
     // ── POST /api/plan/validate → returns { valid, errors } ──
     if (method === "POST" && pathname === "/api/plan/validate") {
-      if (denyIfCrossOrigin(req, res)) return;
+      if (denyIfMutationBoundaryFails(req, res)) return;
       readBodyCapped(req, res, (body) => {
         let parsed;
         try {
@@ -2871,7 +3215,7 @@ async function runCanvasMode(engine) {
 
     // ── POST /api/plan → save plan and return policyDecision ──
     if (method === "POST" && pathname === "/api/plan") {
-      if (denyIfCrossOrigin(req, res)) return;
+      if (denyIfMutationBoundaryFails(req, res)) return;
       readBodyCapped(req, res, (body) => {
         let parsed;
         try {
@@ -3060,9 +3404,65 @@ async function runCanvasMode(engine) {
       return;
     }
 
-    // ── POST /approve → write approval for a given executionId ──
+    // ── CS-07: POST /api/execution/:id/challenge → issue one-time approval challenge ──
+    const challengeRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/challenge$/);
+    if (method === "POST" && challengeRouteMatch) {
+      if (denyIfMutationBoundaryFails(req, res)) return;
+      const execId = challengeRouteMatch[1];
+      if (!isValidDashboardExecutionId(execId)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_execution_id" }));
+        return;
+      }
+      if (!executionsMap.has(execId)) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "execution_not_found", executionId: execId }));
+        return;
+      }
+      const chExecEvents = executionsMap.get(execId) ?? [];
+      const chHasNodeStarted = chExecEvents.some((e) => e.event === "NODE_STARTED");
+      const chDs = detailState.get(execId);
+      if (chHasNodeStarted || !chDs || chDs.phase !== "review") {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not_waiting_for_approval", phase: chDs ? chDs.phase : "unknown" }));
+        return;
+      }
+      readBodyCapped(req, res, (body) => {
+        let parsed;
+        try { parsed = JSON.parse(body); } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_json" }));
+          return;
+        }
+        const { action } = parsed;
+        if (action !== "go" && action !== "abort") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_action", allowed: ["go", "abort"] }));
+          return;
+        }
+        const decisionRecord = loadDecisionRecord(execId);
+        if (!decisionRecord) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "decision_record_not_found", executionId: execId }));
+          return;
+        }
+        let challenge;
+        try {
+          challenge = issueApprovalChallenge(execId, decisionRecord.planHash, decisionRecord.decisionId, action);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_issuance_failed", message: err?.message ?? String(err) }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ challengeId: challenge.challengeId }));
+      });
+      return;
+    }
+
+    // ── POST /approve → write approval for a given executionId (CS-07: requires challenge) ──
     if (method === "POST" && pathname === "/approve") {
-      if (denyIfCrossOrigin(req, res)) return;
+      if (denyIfMutationBoundaryFails(req, res)) return;
       readBodyCapped(req, res, (body) => {
         let parsed;
         try {
@@ -3073,7 +3473,7 @@ async function runCanvasMode(engine) {
           return;
         }
 
-        const { executionId: reqExecId, decision } = parsed;
+        const { executionId: reqExecId, decision, challengeId } = parsed;
 
         if (typeof reqExecId !== "string" || reqExecId.length === 0) {
           res.writeHead(400, { "Content-Type": "application/json" });
@@ -3082,10 +3482,25 @@ async function runCanvasMode(engine) {
         }
 
         if (!isValidDashboardExecutionId(reqExecId)) {
-          // U063: a route-level rejection distinct from "missing", so a
-          // traversal id never reaches the approval sink or any path build.
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "invalid_execution_id" }));
+          return;
+        }
+
+        // CS-07: execution must exist.
+        if (!executionsMap.has(reqExecId)) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "execution_not_found", executionId: reqExecId }));
+          return;
+        }
+
+        // CS-07: execution must be in review phase.
+        const execEvents = executionsMap.get(reqExecId) ?? [];
+        const hasNodeStarted = execEvents.some((e) => e.event === "NODE_STARTED");
+        const ds = detailState.get(reqExecId);
+        if (hasNodeStarted || !ds || ds.phase !== "review") {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "not_waiting_for_approval", phase: ds ? ds.phase : "unknown" }));
           return;
         }
 
@@ -3095,9 +3510,73 @@ async function runCanvasMode(engine) {
           return;
         }
 
+        // CS-07: require a valid challenge token.
+        if (!isValidChallengeId(challengeId)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "missing_challenge", hint: "obtain a challengeId via POST /api/execution/:id/challenge first" }));
+          return;
+        }
+
+        const challenge = loadChallenge(challengeId);
+        if (!challenge) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_not_found" }));
+          return;
+        }
+
+        if (challenge.sessionFingerprint !== SESSION_FINGERPRINT) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_session_mismatch" }));
+          return;
+        }
+
+        if (challenge.action !== decision) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_action_mismatch" }));
+          return;
+        }
+
+        if (challenge.execId !== reqExecId) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_exec_mismatch" }));
+          return;
+        }
+
+        if (Date.now() - new Date(challenge.issuedAt).getTime() > CHALLENGE_TTL_MS) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_expired" }));
+          return;
+        }
+
+        if (isChallengeUsed(challengeId)) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_already_used" }));
+          return;
+        }
+
+        // CS-07: load decision record and verify challenge planHash/decisionId match.
+        const decisionRecord = loadDecisionRecord(reqExecId);
+        if (!decisionRecord) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "decision_record_not_found", executionId: reqExecId }));
+          return;
+        }
+
+        if (challenge.planHash !== decisionRecord.planHash || challenge.decisionId !== decisionRecord.decisionId) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_stale" }));
+          return;
+        }
+
+        markChallengeUsed(challengeId);
+
         let result;
         try {
-          result = writeApproval(APPROVALS_DIR, reqExecId, decision, "dashboard");
+          result = writeApproval(APPROVALS_DIR, reqExecId, decision, "dashboard", {
+            decisionId: decisionRecord.decisionId,
+            planHash: decisionRecord.planHash,
+            operator_fingerprint: SESSION_FINGERPRINT,
+          });
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "write_failed", message: err?.message ?? String(err) }));
@@ -3164,7 +3643,7 @@ async function runCanvasMode(engine) {
       pathname.startsWith("/api/node/") &&
       (pathname.endsWith("/pause") || pathname.endsWith("/resume"))
     ) {
-      if (denyIfCrossOrigin(req, res)) return;
+      if (denyIfMutationBoundaryFails(req, res)) return;
       const isPause = pathname.endsWith("/pause");
       const suffix = isPause ? "/pause" : "/resume";
       const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -suffix.length));

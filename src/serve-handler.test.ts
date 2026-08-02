@@ -63,10 +63,13 @@ function neverExecutor(): AgentExecutor {
   return async () => new Promise<string>(() => {});
 }
 
+const TEST_SERVE_TOKEN = "test-serve-handler-token";
+
 function baseOptions(goal: string, extra: Partial<ServeOptions> = {}): ServeOptions {
   return {
     decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(samplePlan(goal)) },
     executor: stubExecutor(),
+    token: TEST_SERVE_TOKEN,
     ...extra,
   };
 }
@@ -134,7 +137,10 @@ function fire(handler: Handler, req: MockReq, res: MockRes, body?: string): Prom
   return res.finished;
 }
 
-const jsonHeaders = { "content-type": "application/json" };
+const jsonHeaders = {
+  "content-type": "application/json",
+  "authorization": `Bearer ${TEST_SERVE_TOKEN}`,
+};
 
 // ── Preset table + happy path ────────────────────────────────────────────────
 
@@ -280,12 +286,14 @@ describe("serve — bearer auth (E6)", () => {
     expect(cap.status).toBe(200);
   });
 
-  it("no token configured → auth not required (200)", async () => {
-    const h = createServeHandler(ctx(), baseOptions("Build a thing"));
+  it("no token configured → auth is still required (401)", async () => {
+    // createServeHandler with no token option: token is undefined → mandatory auth always fails.
+    const h = createServeHandler(ctx(), { decompose: baseOptions("Build a thing").decompose!, executor: stubExecutor() });
     const res = new MockRes();
-    const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
+    const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", { "content-type": "application/json" }), res,
       JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "Build a thing" }] }));
-    expect(cap.status).toBe(200);
+    expect(cap.status).toBe(401);
+    expect(JSON.parse(cap.body).error.code).toBe("invalid_api_key");
   });
 
   it("the token value never appears in any error body", async () => {
@@ -302,7 +310,7 @@ describe("serve — bearer auth (E6)", () => {
 describe("serve — run failure (E7)", () => {
   it("decompose failure → 500 run_failed", async () => {
     const failFetcher = (async () => new Response("bad", { status: 500 })) as unknown as typeof fetch;
-    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: failFetcher }, executor: stubExecutor() });
+    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: failFetcher }, executor: stubExecutor(), token: TEST_SERVE_TOKEN });
     const res = new MockRes();
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
       JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "hi" }] }));
@@ -419,7 +427,7 @@ describe("serve — async mode + poll route", () => {
     for (let i = 0; i < 100 && !terminal; i++) {
       await new Promise((r) => setTimeout(r, 20));
       const pres = new MockRes();
-      await fire(h, new MockReq("GET", `/aegis/v1/runs/${run_id}`), pres);
+      await fire(h, new MockReq("GET", `/aegis/v1/runs/${run_id}`, { "authorization": `Bearer ${TEST_SERVE_TOKEN}` }), pres);
       const pj = JSON.parse((await pres.finished).body);
       terminal = pj.terminal;
       if (terminal) {
@@ -433,7 +441,7 @@ describe("serve — async mode + poll route", () => {
   it("E8: invalid run_id on poll → 400 invalid_run_id", async () => {
     const h = createServeHandler(ctx(), baseOptions("g"));
     const res = new MockRes();
-    await fire(h, new MockReq("GET", "/aegis/v1/runs/..%2f..%2fetc"), res);
+    await fire(h, new MockReq("GET", "/aegis/v1/runs/..%2f..%2fetc", { "authorization": `Bearer ${TEST_SERVE_TOKEN}` }), res);
     const cap = await res.finished;
     expect(cap.status).toBe(400);
     expect(JSON.parse(cap.body).error.code).toBe("invalid_run_id");
@@ -442,7 +450,7 @@ describe("serve — async mode + poll route", () => {
   it("E9: valid-shape unknown run_id on poll → 404 run_not_found", async () => {
     const h = createServeHandler(ctx(), baseOptions("g"));
     const res = new MockRes();
-    await fire(h, new MockReq("GET", "/aegis/v1/runs/run_00000000-0000-0000-0000-000000000000"), res);
+    await fire(h, new MockReq("GET", "/aegis/v1/runs/run_00000000-0000-0000-0000-000000000000", { "authorization": `Bearer ${TEST_SERVE_TOKEN}` }), res);
     const cap = await res.finished;
     expect(cap.status).toBe(404);
     expect(JSON.parse(cap.body).error.code).toBe("run_not_found");
@@ -513,6 +521,7 @@ describe("serve — adversarial edges", () => {
     const h = createServeHandler(ctx(), {
       decompose: { apiKey: "k", fetcher: stubDecomposeFetcher(samplePlan("g")) },
       executor: throwingExecutor,
+      token: TEST_SERVE_TOKEN,
     });
     const res = new MockRes();
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
@@ -523,7 +532,7 @@ describe("serve — adversarial edges", () => {
 
   it("streaming: a run failure still closes the stream (failure delta + [DONE], no hang)", async () => {
     const failFetcher = (async () => new Response("bad", { status: 500 })) as unknown as typeof fetch;
-    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: failFetcher }, executor: stubExecutor(), streamPollMs: 15 });
+    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: failFetcher }, executor: stubExecutor(), streamPollMs: 15, token: TEST_SERVE_TOKEN });
     const res = new MockRes();
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
       JSON.stringify({ model: "aegis", stream: true, messages: [{ role: "user", content: "g" }] }));
@@ -539,18 +548,19 @@ describe("serve — adversarial edges", () => {
     expect(cap.status).toBe(401);
   });
 
-  it("origin: Origin header literally 'null' is allowed (matches dashboard loopback rule)", async () => {
+  it("origin: Origin header literally 'null' is rejected (sandboxed-iframe CSRF)", async () => {
+    // Origin: null is sent by sandboxed iframes and must not receive loopback authority.
     const h = createServeHandler(ctx(), baseOptions("Build a thing"));
     const res = new MockRes();
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", { ...jsonHeaders, origin: "null" }), res,
       JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "Build a thing" }] }));
-    expect(cap.status).toBe(200);
+    expect(cap.status).toBe(403);
   });
 
   it("usage: orchestration_tokens is 0 when the decompose response carries no usage", async () => {
     const noUsageFetcher = (async () =>
       new Response(JSON.stringify({ content: [{ type: "text", text: JSON.stringify(samplePlan("g")) }] }), { status: 200 })) as unknown as typeof fetch;
-    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: noUsageFetcher }, executor: stubExecutor() });
+    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: noUsageFetcher }, executor: stubExecutor(), token: TEST_SERVE_TOKEN });
     const res = new MockRes();
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
       JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "Build a thing" }] }));
@@ -579,7 +589,7 @@ describe("serve — routing", () => {
   it("unknown route → 404", async () => {
     const h = createServeHandler(ctx(), baseOptions("g"));
     const res = new MockRes();
-    const cap = await fire(h, new MockReq("GET", "/nope"), res);
+    const cap = await fire(h, new MockReq("GET", "/nope", { "authorization": `Bearer ${TEST_SERVE_TOKEN}` }), res);
     expect(cap.status).toBe(404);
   });
 });

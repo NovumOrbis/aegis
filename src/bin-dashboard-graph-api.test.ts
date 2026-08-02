@@ -21,6 +21,7 @@ import { saveGraph, getGraph, createRun, patchRun } from "./run-store.js";
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const STARTUP_TIMEOUT_MS = 8000;
 const HMAC_SECRET = "graph-api-test-secret";
+const GRAPH_API_TOKEN = "graph-api-test-dashboard-token";
 
 interface ServerHandle {
   child: ChildProcess;
@@ -41,6 +42,7 @@ function spawnDashboard(extraEnv: Record<string, string> = {}): Promise<ServerHa
         ...process.env,
         AEGIS_ROOT: aegisRoot,
         AEGIS_HMAC_SECRET: HMAC_SECRET,
+        AEGIS_DASHBOARD_TOKEN: GRAPH_API_TOKEN,
         PATH: process.env.PATH ?? "",
         ...extraEnv,
       },
@@ -200,6 +202,7 @@ describe("POST /api/graphs/:graphId/validate", () => {
     // "run_abc" is a valid run id format but not a valid graph id format.
     const { status, json } = await httpRequest(`${url}/api/graphs/run_abc/validate`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify(g),
     });
     expect(status).toBe(400);
@@ -211,6 +214,7 @@ describe("POST /api/graphs/:graphId/validate", () => {
     const g = sampleGraph();
     const { status, json } = await httpRequest(`${url}/api/graphs/${g.id}/validate`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify(g),
     });
     expect(status).toBe(200);
@@ -223,6 +227,7 @@ describe("POST /api/graphs/:graphId/validate", () => {
     g.edges[0] = { ...g.edges[0]!, kind: "on_failure" };
     const { status, json } = await httpRequest(`${url}/api/graphs/${g.id}/validate`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify(g),
     });
     expect(status).toBe(400);
@@ -236,6 +241,7 @@ describe("POST /api/graphs/:graphId/validate", () => {
     g.edges = [];
     const { status, json } = await httpRequest(`${url}/api/graphs/${g.id}/validate`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify(g),
     });
     expect(status).toBe(400);
@@ -261,6 +267,7 @@ describe("PUT /api/graphs/:graphId", () => {
     const { url } = await startServer();
     const { status, json } = await httpRequest(`${url}/api/graphs/run_abc`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ expectedVersion: 1 }),
     });
     expect(status).toBe(400);
@@ -272,6 +279,7 @@ describe("PUT /api/graphs/:graphId", () => {
     const g = sampleGraph();
     const { status, json } = await httpRequest(`${url}/api/graphs/${g.id}`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ nodes: g.nodes }),
     });
     expect(status).toBe(400);
@@ -282,6 +290,7 @@ describe("PUT /api/graphs/:graphId", () => {
     const { url } = await startServer();
     const { status, json } = await httpRequest(`${url}/api/graphs/graph_notexist`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ expectedVersion: 1 }),
     });
     expect(status).toBe(404);
@@ -298,6 +307,7 @@ describe("PUT /api/graphs/:graphId", () => {
     const patch = { ...graph, goal: "Updated widget goal", expectedVersion: graph.metadata.version };
     const { status, json } = await httpRequest(`${url}/api/graphs/${graph.id}`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify(patch),
     });
     expect(status).toBe(200);
@@ -315,6 +325,7 @@ describe("PUT /api/graphs/:graphId", () => {
     // The graph version is 1 (first save); send expectedVersion: 99 (wrong).
     const { status, json } = await httpRequest(`${url}/api/graphs/${graph.id}`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ ...graph, expectedVersion: 99 }),
     });
     expect(status).toBe(409);
@@ -342,6 +353,7 @@ describe("POST /api/graphs", () => {
     const g = sampleGraph();
     const { status, json } = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ graph: g }),
     });
     expect(status).toBe(201);
@@ -357,6 +369,7 @@ describe("POST /api/graphs", () => {
     const g = sampleGraph();
     const { status, json } = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ graph: { ...g, id: "bad-id" } }),
     });
     // The malformed client id is discarded in favor of a server-minted one,
@@ -370,6 +383,7 @@ describe("POST /api/graphs", () => {
     const { url } = await startServer();
     const { status, json } = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({}),
     });
     expect(status).toBe(400);
@@ -382,6 +396,7 @@ describe("POST /api/graphs", () => {
     g.edges[0] = { ...g.edges[0]!, kind: "conditional" };
     const { status, json } = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ graph: g }),
     });
     expect(status).toBe(400);
@@ -448,6 +463,7 @@ describe("C1: malformed node.position must never crash the server", () => {
     const g = poisonGraph();
     const { status, json } = await httpRequest(`${url}/api/graphs/${g.id}/validate`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify(g),
     });
     expect(status).toBe(400);
@@ -459,6 +475,7 @@ describe("C1: malformed node.position must never crash the server", () => {
     const g = poisonGraph();
     const { status, json } = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ graph: g }),
     });
     expect(status).toBe(400);
@@ -469,7 +486,11 @@ describe("C1: malformed node.position must never crash the server", () => {
   it("server survives a position:null request and continues serving other requests", async () => {
     const { url } = await startServer();
     const g = poisonGraph();
-    await httpRequest(`${url}/api/graphs`, { method: "POST", body: JSON.stringify({ graph: g }) });
+    await httpRequest(`${url}/api/graphs`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
+      body: JSON.stringify({ graph: g }),
+    });
     // The server must still be up and answering.
     const health = await httpRequest(`${url}/healthz`);
     expect(health.status).toBe(200);
@@ -480,6 +501,7 @@ describe("C1: malformed node.position must never crash the server", () => {
     const { url } = await startServer();
     const { status, json } = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ graph: { id: "graph_missing_fields" } }),
     });
     expect(status).toBe(400);
@@ -501,7 +523,11 @@ describe("C1: malformed node.position must never crash the server", () => {
       { graph: { ...poisonGraph(), edges: [null] } },
     ];
     for (const body of malformedBodies) {
-      const { status } = await httpRequest(`${url}/api/graphs`, { method: "POST", body: JSON.stringify(body) });
+      const { status } = await httpRequest(`${url}/api/graphs`, {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
+        body: JSON.stringify(body),
+      });
       expect(status).toBeGreaterThanOrEqual(400);
       expect(status).toBeLessThan(500);
     }
@@ -519,6 +545,7 @@ describe("H1: POST /api/graphs always creates with a server-side id, never overw
     const clientChosenId = "graph_attacker_chosen_id";
     const { status, json } = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ graph: { ...g, id: clientChosenId } }),
     });
     expect(status).toBe(201);
@@ -536,6 +563,7 @@ describe("H1: POST /api/graphs always creates with a server-side id, never overw
 
     const { status, json } = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ fromGraphId: source.id }),
     });
     expect(status).toBe(201);
@@ -548,6 +576,7 @@ describe("H1: POST /api/graphs always creates with a server-side id, never overw
     const { url } = await startServer();
     const { status, json } = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ fromGraphId: "graph_does_not_exist" }),
     });
     expect(status).toBe(404);
@@ -566,6 +595,7 @@ describe("H1: POST /api/graphs always creates with a server-side id, never overw
     // PUT is correctly blocked.
     const put = await httpRequest(`${url}/api/graphs/${g.id}`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ ...g, goal: "via put", expectedVersion: g.metadata.version }),
     });
     expect(put.status).toBe(423);
@@ -574,6 +604,7 @@ describe("H1: POST /api/graphs always creates with a server-side id, never overw
     // creates a brand new graph under a fresh id instead.
     const post = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ graph: { ...g, id: g.id, goal: "CLOBBER ATTEMPT" } }),
     });
     expect(post.status).toBe(201);
@@ -594,6 +625,7 @@ describe("H1: POST /api/graphs always creates with a server-side id, never overw
 
     const copy = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ fromGraphId: g.id }),
     });
     expect(copy.status).toBe(201);
@@ -602,6 +634,7 @@ describe("H1: POST /api/graphs always creates with a server-side id, never overw
     // The new copy is not attached to any run, so PUT on it succeeds.
     const put = await httpRequest(`${url}/api/graphs/${newId}`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "Edited copy", expectedVersion: 1 }),
     });
     expect(put.status).toBe(200);
@@ -644,6 +677,7 @@ describe("H2: handleListGraphs tolerates malformed graph files on disk", () => {
     const g = sampleGraph();
     const { status, json } = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ graph: { ...g, metadata: "not-an-object" } }),
     });
     expect(status).toBe(201);
@@ -656,6 +690,7 @@ describe("H2: handleListGraphs tolerates malformed graph files on disk", () => {
     const g = sampleGraph();
     const { status, json } = await httpRequest(`${url}/api/graphs`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ graph: { ...g, metadata: { ...g.metadata, version: 9999 } } }),
     });
     expect(status).toBe(201);
@@ -690,6 +725,7 @@ describe("N1: PUT /api/graphs/:graphId malformed body handling", () => {
 
     const { status, json } = await httpRequest(`${url}/api/graphs/${graph.id}`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: "null",
     });
     expect(status).toBe(400);
@@ -706,6 +742,7 @@ describe("N1: PUT /api/graphs/:graphId malformed body handling", () => {
     // Fire the null body
     await httpRequest(`${url}/api/graphs/${graph.id}`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: "null",
     });
 
@@ -723,6 +760,7 @@ describe("N1: PUT /api/graphs/:graphId malformed body handling", () => {
 
     const { status, json } = await httpRequest(`${url}/api/graphs/${graph.id}`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: "42",
     });
     expect(status).toBe(400);
@@ -734,6 +772,7 @@ describe("N1: PUT /api/graphs/:graphId malformed body handling", () => {
     const g = sampleGraph();
     const { status, json } = await httpRequest(`${url}/api/graphs/${g.id}`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: "true",
     });
     expect(status).toBe(400);
@@ -745,6 +784,7 @@ describe("N1: PUT /api/graphs/:graphId malformed body handling", () => {
     const g = sampleGraph();
     const { status, json } = await httpRequest(`${url}/api/graphs/${g.id}`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: "[]",
     });
     expect(status).toBe(400);
@@ -756,6 +796,7 @@ describe("N1: PUT /api/graphs/:graphId malformed body handling", () => {
     const g = sampleGraph();
     const { status, json } = await httpRequest(`${url}/api/graphs/${g.id}`, {
       method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: "{not json",
     });
     expect(status).toBe(400);
@@ -777,6 +818,7 @@ describe("M1: graph write lock does not deadlock across many distinct graphIds",
     for (const g of graphs) {
       const { status } = await httpRequest(`${url}/api/graphs/${g.id}`, {
         method: "PUT",
+        headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
         body: JSON.stringify({ ...g, goal: "updated", expectedVersion: 1 }),
       });
       expect(status).toBe(200);

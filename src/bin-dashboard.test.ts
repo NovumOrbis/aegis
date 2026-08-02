@@ -22,6 +22,7 @@ const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const TEST_EXEC_ID = "exec_dash_test";
 const STARTUP_TIMEOUT_MS = 8000;
 const BASE_PORT = 7700; // well away from 7432 to avoid collisions
+const TEST_DASHBOARD_TOKEN = "test-dashboard-token-bin-dashboard";
 
 let portOffset = 0;
 
@@ -72,6 +73,7 @@ function spawnServer(
           AEGIS_AUDIT_LOG: logPath,
           AEGIS_APPROVALS_DIR: join(aegisDir, "approvals"),
           AEGIS_HMAC_SECRET: hmacSecret,
+          AEGIS_DASHBOARD_TOKEN: TEST_DASHBOARD_TOKEN,
           PORT_OVERRIDE: String(port),
           ...extraEnv,
         },
@@ -133,6 +135,10 @@ async function httpRequest(
         method: options.method ?? "GET",
         headers: {
           "Content-Type": "application/json",
+          // Include auth headers by default for all requests; tests that
+          // explicitly test auth failures will override these via options.headers.
+          "Authorization": `Bearer ${TEST_DASHBOARD_TOKEN}`,
+          "X-Aegis-Request": "1",
           ...(options.headers ?? {}),
         },
       },

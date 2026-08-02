@@ -20,7 +20,7 @@
  * through the store/log (constraint 4).
  */
 
-import { createHash, timingSafeEqual } from "crypto";
+import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "http";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
@@ -84,7 +84,8 @@ function crossOriginRejection(req: IncomingMessage): string | null {
   const host = req.headers["host"] ?? "";
   if (!LOOPBACK_HOST_RE.test(String(host))) return "invalid Host header";
   const origin = req.headers["origin"];
-  if (origin && origin !== "null" && !LOOPBACK_ORIGIN_RE.test(String(origin))) return "cross-origin request";
+  // "null" is sent by sandboxed iframes and is never a safe loopback origin.
+  if (origin && !LOOPBACK_ORIGIN_RE.test(String(origin))) return "cross-origin request";
   return null;
 }
 
@@ -358,9 +359,10 @@ export function createServeHandler(
   ctx: ProjectContext,
   options: ServeOptions = {}
 ): (req: IncomingMessage, res: ServerResponse) => void {
-  // Token resolved once at construction (deterministic per server instance).
-  // Presence-only: the value is never logged, echoed, or included in errors.
-  const token = options.token ?? (process.env["AEGIS_SERVE_TOKEN"] || undefined);
+  // Token resolved once at construction. Authentication is always required;
+  // callers must supply a token via options.token or AEGIS_SERVE_TOKEN. When
+  // neither is provided the handler rejects every mutation request with 401.
+  const token: string | undefined = options.token ?? (process.env["AEGIS_SERVE_TOKEN"] || undefined);
   const streamPollMs = options.streamPollMs ?? 500;
   const timeoutMs = resolveServeTimeoutMs(options);
   const orchTelemetry = new OrchTokenTelemetry();
@@ -613,7 +615,10 @@ export function createServeHandler(
       sendError(res, 403, "invalid_request_error", "forbidden_origin", rejection); // E5
       return;
     }
-    if (token !== undefined && !bearerMatches(req.headers["authorization"], token)) {
+    // Authentication is always required regardless of whether a token was
+    // explicitly configured. When no token is set, every request is rejected
+    // with 401 so mutation routes are never reachable without auth.
+    if (!token || !bearerMatches(req.headers["authorization"], token)) {
       sendError(res, 401, "invalid_request_error", "invalid_api_key", "missing or invalid bearer token"); // E6
       return;
     }
@@ -622,6 +627,15 @@ export function createServeHandler(
     const pathname = url.split("?")[0] ?? "";
 
     if (req.method === "POST" && pathname === "/v1/chat/completions") {
+      // Content-Type must be application/json. Accepting text/plain would allow
+      // a browser no-cors simple request to reach the JSON parser without a
+      // CORS preflight and without triggering the custom-header requirement.
+      const ct = req.headers["content-type"] ?? "";
+      if (!ct.startsWith("application/json")) {
+        sendError(res, 415, "invalid_request_error", "unsupported_media_type",
+          "Content-Type must be application/json"); // E10
+        return;
+      }
       readBodyCapped(req, res, (body) => {
         try {
           const parsed = parseChatRequest(body);
@@ -669,6 +683,8 @@ export interface ServeBootInfo {
   server: Server;
   url: string;
   port: number;
+  /** The effective bearer token (ephemeral or from options/env). */
+  token: string;
 }
 
 export function startServeServer(
@@ -676,14 +692,29 @@ export function startServeServer(
   port: number,
   options: ServeOptions = {}
 ): Promise<ServeBootInfo> {
+  // Resolve or generate the bearer token before binding so the caller can
+  // log the token AFTER the bind succeeds (binding can fail; no point
+  // printing a token for a server that never started).
+  const suppliedToken = options.token ?? (process.env["AEGIS_SERVE_TOKEN"] || undefined);
+  const effectiveToken = suppliedToken ?? randomBytes(32).toString("hex");
+  const handlerOptions: ServeOptions = { ...options, token: effectiveToken };
+
   return new Promise((resolve, reject) => {
-    const server = createServer(createServeHandler(ctx, options));
+    const server = createServer(createServeHandler(ctx, handlerOptions));
     server.on("error", reject);
     // Loopback only (W2.1 req 1): a literal host argument, never 0.0.0.0.
     server.listen(port, "127.0.0.1", () => {
       const addr = server.address();
       const boundPort = typeof addr === "object" && addr !== null ? addr.port : port;
-      resolve({ server, url: `http://127.0.0.1:${boundPort}`, port: boundPort });
+      if (!suppliedToken) {
+        // Print ephemeral token to stderr once for bootstrap. Not stdout — that
+        // carries machine-readable JSON for orchestration callers.
+        process.stderr.write(
+          `[aegis] serve: ephemeral bearer token (printed once — set AEGIS_SERVE_TOKEN to avoid): ` +
+          `${effectiveToken}\n`
+        );
+      }
+      resolve({ server, url: `http://127.0.0.1:${boundPort}`, port: boundPort, token: effectiveToken });
     });
   });
 }

@@ -15,6 +15,7 @@ import http from "http";
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis-dashboard.js");
 const STARTUP_TIMEOUT_MS = 8000;
+const TEST_DASHBOARD_TOKEN = "test-dashboard-token-plan-api";
 
 interface CliHandle {
   child: ChildProcess;
@@ -74,6 +75,7 @@ function spawnDashboard(tmpDir: string, execId: string): Promise<CliHandle> {
           AEGIS_AUDIT_LOG: join(tmpDir, "audit-log.jsonl"),
           AEGIS_APPROVALS_DIR: join(tmpDir, "approvals"),
           AEGIS_HMAC_SECRET: "test-secret-for-plan-api-tests",
+          AEGIS_DASHBOARD_TOKEN: TEST_DASHBOARD_TOKEN,
         },
         stdio: ["pipe", "pipe", "pipe"],
       }
@@ -125,8 +127,16 @@ function request(
       {
         method,
         headers: payload
-          ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) }
-          : {},
+          ? {
+              "Content-Type": "application/json",
+              "Authorization": `Bearer ${TEST_DASHBOARD_TOKEN}`,
+              "X-Aegis-Request": "1",
+              "Content-Length": Buffer.byteLength(payload),
+            }
+          : {
+              "Authorization": `Bearer ${TEST_DASHBOARD_TOKEN}`,
+              "X-Aegis-Request": "1",
+            },
       },
       (res) => {
         let data = "";

@@ -32,6 +32,7 @@ const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const FETCH_STUB = join(__dirname, "bin-dashboard-run-api.fetch-stub.cjs");
 const STARTUP_TIMEOUT_MS = 8000;
 const HMAC_SECRET = "run-api-test-secret";
+const RUN_API_TOKEN = "run-api-test-dashboard-token";
 
 interface ServerHandle {
   child: ChildProcess;
@@ -83,6 +84,7 @@ function spawnDashboard(mode: "canvas" | "detail", extraEnv: Record<string, stri
         ...process.env,
         AEGIS_ROOT: aegisRoot,
         AEGIS_HMAC_SECRET: HMAC_SECRET,
+        AEGIS_DASHBOARD_TOKEN: RUN_API_TOKEN,
         ...extraEnv,
       },
       stdio: ["pipe", "pipe", "pipe"],
@@ -303,6 +305,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const resp = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
     });
     expect(resp.status).toBe(201);
@@ -318,6 +321,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
@@ -334,6 +338,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
@@ -351,6 +356,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
@@ -377,6 +383,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
 
     const bodyResp = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "x", project: "../evil", skipSpec: true }),
     });
     expect(bodyResp.status).toBe(400);
@@ -393,12 +400,14 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
 
     const resp = await httpRequest(server.url + `/api/run/${runId}/cancel?project=${PROJECT}`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: "{}",
     });
     expect(resp.status).toBe(200);
@@ -411,6 +420,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const resp = await httpRequest(server.url + `/api/run/run_does_not_exist/cancel?project=${PROJECT}`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: "{}",
     });
     expect(resp.status).toBe(404);
@@ -423,6 +433,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "build a todo api", project: PROJECT }),
     });
     expect(create.status).toBe(201);
@@ -439,6 +450,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "build a todo api", project: PROJECT }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
@@ -449,6 +461,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
 
     const resp = await httpRequest(server.url + `/api/run/${runId}/spec-confirm?project=${PROJECT}`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: "{}",
     });
     expect(resp.status).toBe(409);
@@ -459,12 +472,14 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
 
     const resp = await httpRequest(server.url + `/api/run/${runId}/spec-reply?project=${PROJECT}`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ answers: ["n/a"] }),
     });
     expect(resp.status).toBe(409);
@@ -479,6 +494,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     });
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "build a todo api", project: PROJECT }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
@@ -489,6 +505,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
 
     const resp = await httpRequest(server.url + `/api/run/${runId}/spec-reply?project=${PROJECT}`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ answers: ["Busy professionals."] }),
     });
     expect(resp.status).toBe(200);
@@ -518,6 +535,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     });
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "build a todo api", project: PROJECT }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
@@ -528,6 +546,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
 
     const reply = await httpRequest(server.url + `/api/run/${runId}/spec-reply?project=${PROJECT}`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ answers: ["CRUD only, no auth."] }),
     });
     expect(reply.status).toBe(200);
@@ -541,6 +560,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
 
     const confirm = await httpRequest(server.url + `/api/run/${runId}/spec-confirm?project=${PROJECT}`, {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: "{}",
     });
     expect(confirm.status).toBe(200);
@@ -599,10 +619,15 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
-    await httpRequest(server.url + `/api/run/${runId}/cancel?project=${PROJECT}`, { method: "POST", body: "{}" });
+    await httpRequest(server.url + `/api/run/${runId}/cancel?project=${PROJECT}`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
+      body: "{}",
+    });
 
     const messages = await sseCollect(server.url, `/api/run/${runId}/stream?project=${PROJECT}`, "shutdown");
     expect(messages.some((m) => m.type === "run_status" && m.status === "cancelled")).toBe(true);
@@ -615,6 +640,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
@@ -638,6 +664,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("canvas");
     const resp = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fix the typo in the title", project: "default", skipSpec: true }),
     });
     expect(resp.status).toBe(201);
@@ -654,6 +681,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     mkdirSync(join(server.tmpDir, ".aegis", "projects"), { recursive: true });
     const resp = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fix the typo in the title", project: "default", skipSpec: true }),
     });
     expect(resp.status).toBe(201);
@@ -694,6 +722,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     server = await spawnDashboard("detail");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
       body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
     });
     expect(create.status).toBe(201);

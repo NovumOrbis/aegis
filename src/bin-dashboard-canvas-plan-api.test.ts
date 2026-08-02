@@ -16,6 +16,7 @@ import { ChildProcess, spawn } from "child_process";
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const STARTUP_TIMEOUT_MS = 8000;
 const HMAC_SECRET = "canvas-plan-api-test-secret";
+const TEST_DASHBOARD_TOKEN = "test-dashboard-token-canvas-plan-api";
 
 interface ServerHandle {
   child: ChildProcess;
@@ -48,7 +49,7 @@ function spawnCanvas(logLines: object[] = []): Promise<ServerHandle> {
 
     const child = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
       cwd: tmpDir,
-      env: { ...process.env, AEGIS_AUDIT_LOG: logPath, AEGIS_HMAC_SECRET: HMAC_SECRET },
+      env: { ...process.env, AEGIS_AUDIT_LOG: logPath, AEGIS_HMAC_SECRET: HMAC_SECRET, AEGIS_DASHBOARD_TOKEN: TEST_DASHBOARD_TOKEN },
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -89,7 +90,12 @@ async function httpRequest(
         port: Number(parsed.port),
         path: parsed.pathname + parsed.search,
         method: options.method ?? "GET",
-        headers: { "Content-Type": "application/json", ...(options.headers ?? {}) },
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${TEST_DASHBOARD_TOKEN}`,
+          "X-Aegis-Request": "1",
+          ...(options.headers ?? {}),
+        },
       },
       (res) => {
         let body = "";
