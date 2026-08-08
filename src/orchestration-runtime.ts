@@ -27,7 +27,8 @@
  * up the same ABORTED event and stops dispatching further waves).
  */
 
-import { readFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
+import { verifyPolicySource } from "./policy-source-verify.js";
 import { AuditLog, newExecutionId, type AuditEvent } from "./audit-log.js";
 import { CostLedger } from "./cost-ledger.js";
 import {
@@ -39,7 +40,7 @@ import {
 } from "./decision-store.js";
 import { dagFromPlanGraph, planGraphFromDAG, blankNodeExecutionState, type HumanGate, type NodeExecutionState, type PlanGraph } from "./plan-graph.js";
 import { decomposeTask, type DAGPlan, type DecomposerOptions } from "./decomposer.js";
-import { evaluatePolicy } from "./policy-gate.js";
+import { evaluatePolicyWithConfig, loadPolicyForDecision } from "./policy-gate.js";
 import { executeNode, finalizeCost, type ExecuteNodeResult } from "./execute-node.js";
 import type { AgentExecutor, AuditJudge } from "./subagent-bridge.js";
 import type { ProjectContext } from "./project-context.js";
@@ -70,6 +71,7 @@ import {
 } from "./spec-state.js";
 import { evaluateSpecTrigger } from "./spec-trigger.js";
 import { refineSpec, type SpecAgentOptions } from "./spec-agent.js";
+import { isCapabilityEnabled } from "./capability-profile.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -207,6 +209,14 @@ async function decomposeAndPolicy(
     return requireRun(ctx, run.id);
   }
 
+  if (!isCapabilityEnabled("moa") && dag.nodes.some(node => node.executionPlan?.strategy === "moa")) {
+    log.append("ABORTED", executionId, {
+      reason: "capability_disabled: capability \"moa\" is disabled in this build",
+    });
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
+
   const graph = planGraphFromDAG(dag, {
     project: ctx.name,
     ...(run.specId !== undefined ? { specId: run.specId } : {}),
@@ -220,7 +230,27 @@ async function decomposeAndPolicy(
     approved_by: "auto",
   });
 
-  const decision = evaluatePolicy(dag, undefined, options.policyConfigPath);
+  // CS-03 §8: default lives here in decomposeAndPolicy, not at every caller.
+  const policyPath = options.policyConfigPath ?? ctx.policyPath;
+  const policyResult = loadPolicyForDecision(policyPath, ctx.projectIdentity.canonicalRoot);
+  if ("error" in policyResult) {
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: "*",
+      audit_layer: "policy_decision",
+      reason: policyResult.error,
+      policy_deny_code: policyResult.code,
+      remediation_action: "human_required",
+    });
+    log.append("ABORTED", executionId, {
+      reason: `policy decision refused (${policyResult.code}): ${policyResult.error}`,
+    });
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
+  const decision = evaluatePolicyWithConfig(dag, policyResult.config, undefined, {
+    projectIdentity: ctx.projectIdentity,
+    policySource: policyResult.policySource,
+  });
   decision.executionId = executionId;
   const planHash = computePlanHash(dag);
   if (planHash === undefined) throw new Error("orchestration runtime could not establish plan identity");
@@ -444,6 +474,7 @@ async function runWaves(
     planHash,
     maxAgeMs: MAX_ENFORCEMENT_DECISION_AGE_MS,
     requiredNodeIds: dag.nodes.map(node => node.id),
+    canonicalRoot: ctx.projectIdentity.canonicalRoot,  // F-4
   });
   if (!loadedDecision.ok) {
     log.append("AUDIT_FAIL", executionId, {
@@ -460,6 +491,26 @@ async function runWaves(
     return;
   }
   const decision = loadedDecision.decision;
+
+  // F-3: shared policy-source verification (CS-03 §6 pre-wave fail-fast).
+  const policyVerify = verifyPolicySource(decision.policySource, ctx.projectIdentity.canonicalRoot);
+  if (!policyVerify.ok) {
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: "*",
+      audit_layer: "policy_decision",
+      policy_deny_code: policyVerify.code,
+      expected_policy_sha256: policyVerify.expectedSha256,
+      observed_policy_sha256: policyVerify.observedSha256,
+      policy_path: policyVerify.path,
+      remediation_action: "human_required",
+    });
+    log.append("ABORTED", executionId, {
+      reason: `policy decision refused (${policyVerify.code}): ${policyVerify.reason}`,
+    });
+    rebuildRun(ctx, run.id);
+    return;
+  }
+
   const schedNodes = dag.nodes.map(n => ({ id: n.id, depends_on: n.depends_on }));
   const sched = new Scheduler(schedNodes, { maxConcurrency: decision.maxConcurrency });
   const ledger = new CostLedger(ctx.costLedgerPath);
@@ -495,7 +546,8 @@ async function runWaves(
           enforcePolicy: true,
           decisionsDir: ctx.decisionsDir,
           approvalsDir: ctx.approvalsDir,
-          projectCtx: ctx,
+          projectIdentity: ctx.projectIdentity,  // F-3, F-4
+          // CS-04: projectCtx no longer needed — endpoints come from PolicyDecision
           ...(options.executor !== undefined ? { executor: options.executor } : {}),
         })
       )

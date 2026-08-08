@@ -72,6 +72,9 @@ function makeNodePolicy(nodeId: string, overrides: Partial<NodePolicy> = {}): No
     requireHumanApproval: false,
     modelTier: "sonnet",
     provenance: {},
+    harness: "claude",
+    provider: null,
+    modelId: "claude-sonnet-4-6",
     ...overrides,
   };
 }
@@ -96,9 +99,12 @@ function makePolicy(): PolicyDecision {
       }),
     },
     requireExecutionApproval: false,
-    executor: "auto",
+    executor: "claude",
     rationale: "Test policy",
     decidedAt: "2026-01-01T00:00:00Z",
+    projectIdentity: { name: "test", canonicalRoot: "/test" },
+    policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
+    providerEndpoints: {},
   };
 }
 

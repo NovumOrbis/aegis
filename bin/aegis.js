@@ -25,7 +25,7 @@ import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -60,6 +60,7 @@ async function loadEngine() {
       import("../dist/plan-graph.js"),
       import("../dist/execution-id.js"),
       import("../dist/platform-capabilities.js"),
+      import("../dist/capability-profile.js"),
     ]);
     return {
       ...executionIdMod,
@@ -71,7 +72,7 @@ async function loadEngine() {
       ...autonomy, ...autonomyConfig, ...approvalLedger, ...batchApproval,
       ...specState, ...specTrigger, ...specAgent, ...decisionStore,
       ...memoryStore, ...memoryAgent, ...memoryContext,
-      ...orchestrationRuntime, ...runStore, ...planGraph, ...platformCapabilities,
+      ...orchestrationRuntime, ...runStore, ...planGraph, ...platformCapabilities, ...capabilityProfile,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -163,7 +164,7 @@ async function cmdSchedule(engine, args, ctx) {
     writeFileSync(autonomyStatePath(ctx), JSON.stringify(autonomy, null, 2), "utf8");
   }
 
-  // SECURITY (C1): persist the PolicyDecision alongside the waves so the
+  // SECURITY (C1 + CS-03): persist the PolicyDecision alongside the waves so the
   // execution path (`execute-node`) can load and ENFORCE the exact per-node
   // capability grants and approval requirements. Keyed by the supplied --exec id
   // (the id execute-node will run under) when given, else the decision's own id.
@@ -174,8 +175,14 @@ async function cmdSchedule(engine, args, ctx) {
         process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath,
         ctx.sharedPatternsPath
       );
-      const policyPath = process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath;
-      const decision = engine.evaluatePolicy(plan, patternStore, policyPath);
+      // CS-03 §3: AEGIS_POLICY_CONFIG is constrained to be inside canonicalRoot
+      const rawPolicyPath = process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath;
+      const policyResult = engine.loadPolicyForDecision(rawPolicyPath, ctx.projectIdentity.canonicalRoot);
+      if (policyResult.error) fail(`policy load failed (${policyResult.code}): ${policyResult.error}`);
+      const decision = engine.evaluatePolicyWithConfig(plan, policyResult.config, patternStore, {
+        projectIdentity: ctx.projectIdentity,
+        policySource: policyResult.policySource,
+      });
       if (schedExecId) decision.executionId = schedExecId;
       const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
       const planHash = engine.computePlanHash(plan);
@@ -252,6 +259,7 @@ async function cmdPatternLookup(engine, args, ctx) {
 
   out({
     query: keywords,
+    executable: false,
     risk_level: risk,
     best_match: matches[0] ?? null,
     matches,
@@ -313,6 +321,11 @@ async function cmdQualityScore(engine, args, ctx) {
 async function cmdStrategyStatus(engine, args, ctx) {
   const goal = args.join(" ").trim();
   if (!goal) fail("missing goal");
+
+  if (!engine.isCapabilityEnabled("learnedPatternReuse")) {
+    out({ goal, adapted: false, reason: "capability_disabled" });
+    return;
+  }
 
   const storePath = process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath;
   const store = new engine.PatternStore(storePath, ctx.sharedPatternsPath);
@@ -474,7 +487,7 @@ async function cmdExecuteNode(engine, args, ctx) {
   engine.ensureProjectDirs(ctx);
 
   const auditLog = new engine.AuditLog(process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath);
-  const policyConfig = engine.loadPolicyConfig(process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath);
+  // CS-03 §6: no execution-time policy reload; decisionsDir carries the authority.
   const ledger = new engine.CostLedger(ctx.costLedgerPath);
   const patternStore = new engine.PatternStore(
     process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath,
@@ -487,15 +500,16 @@ async function cmdExecuteNode(engine, args, ctx) {
     executionId,
     auditLog,
     outputsDir: ctx.outputsDir,
-    policyConfig,
+    // CS-03 §6: policyConfig REMOVED from enforcement path — only decisionsDir is the authority.
     ledger,
     // SECURITY (C1/C3): the CLI ALWAYS enforces the PolicyDecision and the hard
     // floor at execution time. The decision is loaded from decisionsDir (written
-    // by `schedule`/`policy-eval`) or re-evaluated; per-node capability grants
+    // by `schedule`/`policy-eval`); per-node capability grants
     // are applied and unapproved approval-required / hard-floor nodes hard-fail.
     enforcePolicy: true,
     decisionsDir: process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir,
     approvalsDir: process.env.AEGIS_APPROVALS_DIR ?? ctx.approvalsDir,
+    projectIdentity: ctx.projectIdentity,  // F-3, F-4
     patternStore,
     ...(modelOverride ? { modelOverride } : {}),
     ...(workspace ? { workspace } : {}),
@@ -505,100 +519,20 @@ async function cmdExecuteNode(engine, args, ctx) {
   out({ ...result, ...(workspace ? { workspace } : {}) });
 }
 
-/**
- * verify-chain [--repair --confirm-repair] — verify the HMAC chain integrity of
- * the audit log (P4).
- *
- * SECURITY (C2): `--repair` re-signs the WHOLE log with the current key, which
- * also launders any tampering into a "valid" chain. It is therefore gated
- * behind an explicit `--confirm-repair` acknowledgement and records a
- * CHAIN_REPAIRED event stamped with the authorizing operator
- * (AEGIS_OPERATOR env, else the OS user). `--repair` without `--confirm-repair`
- * refuses and exits non-zero.
- */
+/** verify-chain [--repair] — verify the audit chain; repair is unavailable. */
 async function cmdVerifyChain(engine, args, ctx) {
+  // C1 hard-disable: reject every repair request before loading the audit
+  // object, resolving a keyfile, acquiring a lock, or touching repair state.
+  if (args.includes("--repair")) {
+    fail("audit repair is unavailable in the Initial Demo build", 2);
+  }
+
   const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
-
-  if (args.includes("--repair")) {
-    if (!args.includes("--confirm-repair")) {
-      fail(
-        "verify-chain --repair re-signs the ENTIRE audit log with the current " +
-        "key. Entries that did not verify beforehand will come out reading as " +
-        "valid, so it requires explicit confirmation. The pre-repair log is " +
-        "preserved in .aegis/quarantine/ and a signed provenance record names " +
-        "exactly how many entries were re-signed unverified. Re-run with " +
-        "`verify-chain --repair --confirm-repair` if you intend to do this."
-      );
-    }
-
-    const before = log.verify();
-
-    const os = await import("os");
-    let osUser = "unknown";
-    try { osUser = os.userInfo().username || "unknown"; } catch { /* container without passwd entry */ }
-    const operator = process.env.AEGIS_OPERATOR ?? osUser;
-
-    // --confirm-repair is the explicit authorization to re-sign entries that
-    // did not verify. Without it the transaction refuses and mutates nothing.
-    let result;
-    try {
-      result = log.repair({ operator, allowUnverified: true });
-    } catch (err) {
-      fail(err && err.message ? err.message : String(err));
-    }
-
-    if (result === null) {
-      out({ repaired: false, reason: "audit log is absent or empty", path: logPath });
-      return;
-    }
-
-    // Stamp the maintenance action into the (now re-signed) chain, including
-    // the forensic identities needed to reconstruct what was replaced.
-    const execId = mostRecentExecutionId(log) ?? "chain_maintenance";
-    const entry = log.append("CHAIN_REPAIRED", execId, {
-      entries_resigned: result.entriesResigned,
-      verified_before: result.verifiedBefore,
-      resigned_unverified: result.resignedUnverified,
-      first_unverified_seq: result.firstUnverifiedSeq,
-      malformed_lines: result.malformedLines,
-      original_sha256: result.originalSha256,
-      quarantine_path: result.quarantinePath,
-      operator,
-      was_broken: !before.valid,
-    });
-
-    out({
-      repaired: true,
-      entries_resigned: result.entriesResigned,
-      verified_before: result.verifiedBefore,
-      // Above zero means this repair converted unverified history into a chain
-      // that now reads valid. The quarantined original is the evidence.
-      resigned_unverified: result.resignedUnverified,
-      first_unverified_seq: result.firstUnverifiedSeq,
-      original_sha256: result.originalSha256,
-      quarantine_path: result.quarantinePath,
-      was_broken: !before.valid,
-      operator,
-      chain_repaired_seq: entry.seq,
-      path: logPath,
-    });
-    return;
-  }
 
   const result = log.verify();
   out(result);
   if (!result.valid) process.exit(1);
-}
-
-/** Most recent execution_id in the log, or null when empty — used to scope CHAIN_REPAIRED. */
-function mostRecentExecutionId(log) {
-  const events = log.read();
-  for (let i = events.length - 1; i >= 0; i--) {
-    const id = events[i]?.execution_id;
-    if (typeof id === "string" && id && id !== "chain_maintenance") return id;
-  }
-  return null;
 }
 
 /** replay <execution_id> — reconstruct the execution snapshot, incl. parallel waves. */
@@ -657,9 +591,30 @@ async function cmdPolicyEval(engine, args, ctx) {
 
   const patternStorePath = process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath;
   const patternStore = new engine.PatternStore(patternStorePath, ctx.sharedPatternsPath);
-  const policyPath = process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath;
+  const rawPolicyPath = process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath;
 
-  const decision = engine.evaluatePolicy(plan, patternStore, policyPath);
+  // CS-03 §6: single decision-time entry point for policy loading.
+  // F-1: policy_signature_invalid is now a hard failure — tampered content is never
+  // silently discarded and replaced with defaults. All integrity failures fail closed.
+  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
+  const log = new engine.AuditLog(logPath);
+  const policyResult = engine.loadPolicyForDecision(rawPolicyPath, ctx.projectIdentity.canonicalRoot);
+  if (policyResult.error) {
+    const execIdx0 = args.indexOf("--exec");
+    if (execIdx0 >= 0 && args[execIdx0 + 1]) {
+      log.append("AUDIT_FAIL", args[execIdx0 + 1], {
+        audit_layer: "policy_decision",
+        policy_deny_code: policyResult.code,
+        policy_path: rawPolicyPath,
+        remediation_action: "human_required",
+      });
+    }
+    fail(`policy load failed (${policyResult.code}): ${policyResult.error}`);
+  }
+  const decision = engine.evaluatePolicyWithConfig(plan, policyResult.config, patternStore, {
+    projectIdentity: ctx.projectIdentity,
+    policySource: policyResult.policySource,
+  });
 
   const execIdx = args.indexOf("--exec");
   if (execIdx >= 0 && args[execIdx + 1]) decision.executionId = args[execIdx + 1];
@@ -672,8 +627,7 @@ async function cmdPolicyEval(engine, args, ctx) {
   if (!planHash) fail("cannot establish plan identity");
   engine.saveDecision(engine.decisionPath(decisionsDir, decision.executionId), decision, { planHash });
 
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
-  const log = new engine.AuditLog(logPath);
+  // log and logPath were constructed before the policy load (F-1).
   log.append("POLICY_DECISION", decision.executionId, {
     risk_level: decision.riskLevel,
     auto_execute: decision.autoExecute,
@@ -719,7 +673,17 @@ async function cmdPolicySign(engine, args, ctx) {
   const policyPath = args[0] ?? process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath;
   if (!existsSync(policyPath)) fail(`policy file not found: ${policyPath}`);
 
-  const sigPath = engine.signPolicyFile(policyPath);
+  // CS-03 §6: policy file must be inside the canonical project root.
+  try {
+    engine.assertWithinProject(policyPath, ctx.projectIdentity.canonicalRoot);
+  } catch (err) {
+    if (err && err.code === "project_boundary_violation") {
+      fail(`policy-sign: policy file is outside the project boundary — ${err.message}`);
+    }
+    throw err;
+  }
+
+  const sigPath = engine.signPolicyFile(policyPath, ctx.projectIdentity.canonicalRoot);
   out({ policy_path: policyPath, signature_path: sigPath });
 }
 
@@ -1045,6 +1009,13 @@ async function cmdResume(engine, args, ctx) {
     if (!Number.isFinite(budget) || budget <= 0) fail("--budget must be a positive number");
   }
 
+  if (budget !== undefined && !engine.isCapabilityEnabled("checkpointResume")) {
+    process.stderr.write('aegis: capability "checkpointResume" is disabled in this build\n');
+    out({ error: "capability_disabled", capability: "checkpointResume" });
+    process.exitCode = 2;
+    return;
+  }
+
   const checkpointDir = process.env.AEGIS_CHECKPOINT_DIR ?? ctx.checkpointsDir;
   const store = new engine.CheckpointStore(checkpointDir);
   const checkpoints = store.listCheckpoints(executionId);
@@ -1354,7 +1325,10 @@ async function cmdRun(engine, args, ctx) {
 
   // H3-1: validate runId from CLI arg before startRun uses it as a path.
   if (runId && !VALID_RUN_ID_RE.test(runId)) fail(`invalid run_id: ${runId}`);
-  await engine.startRun(ctx, runId, {});
+  // CS-03 §6: pass policyConfigPath so orchestration-runtime uses loadPolicyForDecision.
+  const runOptions = {};
+  if (process.env.AEGIS_POLICY_CONFIG) runOptions.policyConfigPath = process.env.AEGIS_POLICY_CONFIG;
+  await engine.startRun(ctx, runId, runOptions);
   out(engine.getRunState(ctx, runId));
 }
 
@@ -1723,7 +1697,7 @@ Commands:
   quality-score <execution_id>    print badge and quality score (0-100)
   strategy-status <goal>          show the adapted strategy for a goal (P4)
   replay <execution_id>           reconstruct snapshot + parallel waves
-  verify-chain [--repair --confirm-repair]  verify the audit log HMAC chain; repair re-signs it (P4, gated)
+  verify-chain [--repair]                 verify the audit log HMAC chain; repair is unavailable (C1)
   policy-eval <plan.yml>          run PolicyGate, print decision + per-node table (v3.0.0)
   policy-sign [policy.json]       write policy.json.sig so PolicyGate trusts the file
   dashboard [--exec <id>]         launch dashboard: canvas of all executions, or one (v4.1.0)

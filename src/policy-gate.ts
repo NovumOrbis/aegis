@@ -12,16 +12,19 @@
  * never loosen it.
  */
 
-import { existsSync, readFileSync, writeFileSync } from "fs";
-import { createHmac, randomBytes, timingSafeEqual } from "crypto";
-import { dirname } from "path";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "fs";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { dirname, join } from "path";
 import type { DAGPlan, DAGNode, RiskLevel } from "./decomposer.js";
 import type { PatternStore } from "./pattern-store.js";
 import { resolveHmacSecret } from "./audit-log.js";
 import { resolveNodeModel, type ModelStrategy } from "./model-tiering.js";
-import { resolveHarnessWithFallback } from "./harness-registry.js";
+import { resolveHarnessWithFallback, DEFAULT_HARNESS } from "./harness-registry.js";
 import { type AutonomyConfig, sanitizeAutonomyConfig, shouldPause } from "./autonomy.js";
-import { getProvider, detectAvailableProviders } from "./provider-registry.js";
+import { getProvider, getProviderForHarness, detectAvailableProviders, resolveModelForProvider, type ModelTier as ProviderModelTier } from "./provider-registry.js";
+import { omnigentConfigFromEnv } from "./omnigent-executor.js";
+import { assertWithinProject, resolveCanonicalRoot, getAegisRoot, type ProjectIdentity, ProjectBoundaryError } from "./project-context.js";
+import { DEFAULT_MODEL_IDS } from "./model-selection.js";
 
 // ─── Shared types ────────────────────────────────────────────────────────────
 
@@ -111,6 +114,23 @@ export const POLICY_DEFAULTS = {
   failureThreshold: 2,
 } as const;
 
+// ─── PolicySource ─────────────────────────────────────────────────────────────
+
+/**
+ * Authority record of the exact policy artefact that produced a decision.
+ * Recorded in PolicyDecision and inside computeDecisionId material. CS-03 §4/§5.
+ */
+export interface PolicySource {
+  /** Absolute, realpath'd, boundary-checked path. Always present even when the file is not. */
+  path: string;
+  /** Whether a policy file existed at decision time. */
+  present: boolean;
+  /** sha256 of the exact bytes read. null iff present === false. */
+  sha256: string | null;
+  /** Signature disposition observed at decision time. */
+  signature: "verified" | "absent";
+}
+
 // ─── PolicyDecision / NodePolicy ─────────────────────────────────────────────
 
 export type PolicyProvenance =
@@ -136,10 +156,20 @@ export interface NodePolicy {
   /** Hard tier override (set only when policy forces a tier); absent = advisory only. */
   model?: ModelTier | undefined;
   /**
-   * NEW (§15.7): per-node harness override. When set, wins over any spec.harness
-   * hint. L4 nodes default to "claude" unless the policy explicitly overrides.
+   * Resolved harness for this node. MANDATORY (CS-04): always set to a concrete
+   * harness at decision time; execution path reads this, not hints or cfg.harness.
    */
-  harness?: string | undefined;
+  harness: string;
+  /**
+   * Backing provider id (CS-04). null = anthropic-native ("claude" harness).
+   * Non-null = the provider id whose endpoint will be invoked.
+   */
+  provider: string | null;
+  /**
+   * Concrete model id resolved at decision time (CS-04). This is the exact id
+   * that will be passed to the executor — never re-derived at execution time.
+   */
+  modelId: string;
   provenance: Partial<Record<Capability | "approval" | "modelTier", PolicyProvenance>>;
 }
 
@@ -154,10 +184,19 @@ export interface PolicyDecision {
   nodes: Record<string, NodePolicy>;
   /** True if a per-execution human approval is required up front (e.g. any L4). */
   requireExecutionApproval: boolean;
-  /** NEW (§15.7): which executor backend this execution prefers. Default "auto". */
-  executor: "claude" | "omnigent" | "auto";
+  /**
+   * Resolved executor backend for this execution. CS-04: "auto" is NEVER stored;
+   * it is resolved to "claude" or "omnigent" at decision time.
+   */
+  executor: "claude" | "omnigent";
   rationale: string;
   decidedAt: string; // ISO-8601
+  /** Project this decision was made for. CS-03 §5. */
+  projectIdentity: ProjectIdentity;
+  /** Exact policy artefact that produced this decision. CS-03 §5. */
+  policySource: PolicySource;
+  /** Per-provider endpoint config captured at decision time. CS-04 §4. */
+  providerEndpoints: Record<string, { baseUrl: string; apiKeyEnv: string }>;
 }
 
 // ─── Baseline-by-risk ────────────────────────────────────────────────────────
@@ -259,21 +298,47 @@ function isSafeProviderBaseUrl(raw: string): boolean {
   return false;
 }
 
+/**
+ * Thrown by `loadPolicyConfig` and `evaluatePolicy` when a policy file is
+ * unreadable, has a bad signature, or contains malformed JSON. Callers on
+ * the enforcement path must never silently discard or override this error.
+ */
+export class PolicyIntegrityError extends Error {
+  readonly code: "policy_malformed" | "policy_signature_invalid" | "policy_unreadable";
+  constructor(code: "policy_malformed" | "policy_signature_invalid" | "policy_unreadable", message: string) {
+    super(message);
+    this.code = code;
+    this.name = "PolicyIntegrityError";
+  }
+}
+
 /** Path of the detached signature file for a policy config (F06). */
 export function policySignaturePath(configPath: string): string {
   return `${configPath}.sig`;
 }
 
-/** Compute the HMAC-SHA256 signature (hex) of policy file content, using the shared keyfile. */
-export function signPolicyContent(content: string, configDir = ".aegis"): string {
-  const secret = resolveHmacSecret(configDir);
+/**
+ * Compute the HMAC-SHA256 signature (hex) of policy file content.
+ * Key is derived from `canonicalRoot` (the project's canonical root), NOT
+ * from dirname(configPath) — CS-03 §4 key-derivation correction.
+ */
+export function signPolicyContent(content: string, canonicalRoot: string): string {
+  const secret = resolveHmacSecret(canonicalRoot);
   return createHmac("sha256", secret).update(content).digest("hex");
 }
 
-/** Sign a policy file in place, writing `${configPath}.sig` (used by the `policy-sign` CLI command). */
-export function signPolicyFile(configPath: string): string {
+/**
+ * Sign a policy file in place, writing `${configPath}.sig`.
+ * Derives the key from the project's canonical root (not the file's dir).
+ * Used by the `policy-sign` CLI command.
+ * @param configPath - path to the policy file
+ * @param canonicalRoot - project canonical root (for key derivation and containment)
+ */
+export function signPolicyFile(configPath: string, canonicalRoot: string): string {
   const content = readFileSync(configPath, "utf8");
-  const signature = signPolicyContent(content, dirname(configPath));
+  // F-7: canonicalRoot is required — no dirname fallback.
+  const keyDir = canonicalRoot;
+  const signature = signPolicyContent(content, keyDir);
   const sigPath = policySignaturePath(configPath);
   writeFileSync(sigPath, signature, { encoding: "utf8", mode: 0o600 });
   return sigPath;
@@ -287,7 +352,7 @@ function hexEquals(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
-function verifyPolicySignature(configPath: string, content: string): boolean {
+function verifyPolicySignature(configPath: string, content: string, canonicalRoot: string): boolean {
   const sigPath = policySignaturePath(configPath);
   let stored: string;
   try {
@@ -295,11 +360,17 @@ function verifyPolicySignature(configPath: string, content: string): boolean {
   } catch {
     return false;
   }
-  const expected = signPolicyContent(content, dirname(configPath));
+  // F-7: canonicalRoot is required — no dirname fallback.
+  const keyDir = canonicalRoot;
+  const expected = signPolicyContent(content, keyDir);
   return hexEquals(stored, expected);
 }
 
-export function loadPolicyConfig(configPath = ".aegis/policy.json"): PolicyConfig {
+/**
+ * Load and verify a policy file, throwing `PolicyIntegrityError` on any integrity
+ * failure. F-13: signature failure is now a hard reject, not a warn-and-default.
+ */
+export function loadPolicyConfig(configPath: string, canonicalRoot: string): PolicyConfig {
   if (!existsSync(configPath)) return {};
 
   let raw: string;
@@ -307,21 +378,19 @@ export function loadPolicyConfig(configPath = ".aegis/policy.json"): PolicyConfi
     raw = readFileSync(configPath, "utf8");
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
-    warnInvalid(`cannot read ${configPath} (${reason})`);
-    return {};
+    throw new PolicyIntegrityError("policy_unreadable", `cannot read ${configPath}: ${reason}`);
   }
 
   const sigPath = policySignaturePath(configPath);
   if (existsSync(sigPath)) {
     let verified = false;
     try {
-      verified = verifyPolicySignature(configPath, raw);
+      verified = verifyPolicySignature(configPath, raw, canonicalRoot);
     } catch {
       verified = false;
     }
     if (!verified) {
-      process.stderr.write(`[aegis] policy: signature verification failed for ${configPath} — using defaults\n`);
-      return {};
+      throw new PolicyIntegrityError("policy_signature_invalid", `policy_signature_invalid: signature verification failed for ${configPath}`);
     }
   } else {
     process.stderr.write(`[aegis] policy: no signature file found for ${configPath} — accepting unsigned config\n`);
@@ -332,11 +401,142 @@ export function loadPolicyConfig(configPath = ".aegis/policy.json"): PolicyConfi
     parsed = JSON.parse(raw);
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
-    warnInvalid(`malformed JSON in ${configPath} (${reason})`);
-    return {};
+    throw new PolicyIntegrityError("policy_malformed", `policy_malformed: malformed JSON in ${configPath}: ${reason}`);
   }
 
   return sanitizePolicyConfig(parsed);
+}
+
+// ─── Decision-time policy loading (CS-03 §4) ──────────────────────────────────
+
+/**
+ * Typed rejection returned by `loadPolicyForDecision`.
+ */
+export type PolicyLoadRejection =
+  | { error: string; code: "policy_outside_project" }
+  | { error: string; code: "policy_malformed" }
+  | { error: string; code: "policy_signature_invalid" }
+  | { error: string; code: "policy_unreadable" };
+
+/**
+ * The single decision-time policy entry point (CS-03 §4).
+ *
+ * Steps:
+ *  1. Canonicalize the path (realpath if exists, else resolveCanonicalRoot)
+ *  2. Containment check: must lie inside canonicalRoot → policy_outside_project
+ *  3. File absent → present:false, sha256:null, proceed with {} config
+ *  4. Read bytes → compute sha256 before any parse
+ *  5. If .sig present: verify → policy_signature_invalid on failure
+ *  6. Parse JSON → policy_malformed on failure
+ *  7. Sanitize → return { config, policySource }
+ *
+ * Returns `{ config, policySource }` on success, or a typed rejection.
+ */
+export function loadPolicyForDecision(
+  policyPath: string,
+  canonicalRoot: string
+): { config: PolicyConfig; policySource: PolicySource } | PolicyLoadRejection {
+  // 1. Canonicalize the path
+  let resolvedPath: string;
+  if (existsSync(policyPath)) {
+    try {
+      resolvedPath = realpathSync(policyPath);
+    } catch {
+      resolvedPath = policyPath;
+    }
+  } else {
+    resolvedPath = resolveCanonicalRoot(policyPath);
+  }
+
+  // 2. Containment check (CS-03 §3)
+  try {
+    assertWithinProject(resolvedPath, canonicalRoot);
+  } catch (err) {
+    if (err instanceof ProjectBoundaryError) {
+      return { error: err.message, code: "policy_outside_project" };
+    }
+    return { error: String(err), code: "policy_outside_project" };
+  }
+
+  // 3. File absent → proceed with empty config, record absence
+  if (!existsSync(resolvedPath)) {
+    return {
+      config: {},
+      policySource: {
+        path: resolvedPath,
+        present: false,
+        sha256: null,
+        signature: "absent",
+      },
+    };
+  }
+
+  // 4. Read bytes + sha256
+  let rawBytes: Buffer;
+  let rawStr: string;
+  try {
+    rawBytes = readFileSync(resolvedPath);
+    rawStr = rawBytes.toString("utf8");
+  } catch (err) {
+    // ENOENT after existsSync passes = race; treat as unreadable
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      return {
+        config: {},
+        policySource: { path: resolvedPath, present: false, sha256: null, signature: "absent" },
+      };
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    return { error: `cannot read policy file: ${reason}`, code: "policy_unreadable" };
+  }
+  const sha256 = createHash("sha256").update(rawBytes).digest("hex");
+
+  // 5. Signature check
+  const sigPath = policySignaturePath(resolvedPath);
+  let signature: "verified" | "absent" = "absent";
+  if (existsSync(sigPath)) {
+    let verified = false;
+    try {
+      verified = verifyPolicySignature(resolvedPath, rawStr, canonicalRoot);
+    } catch {
+      verified = false;
+    }
+    if (!verified) {
+      return {
+        error: `signature verification failed for ${resolvedPath}`,
+        code: "policy_signature_invalid",
+      };
+    }
+    signature = "verified";
+  } else {
+    // No sig file — accepted (signature: "absent"), emit notice
+    process.stderr.write(`[aegis] policy: no signature file found for ${resolvedPath} — accepting unsigned config\n`);
+  }
+
+  // 6. Parse JSON → fail closed (not warn-and-continue)
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawStr);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return {
+      error: `malformed JSON in policy file ${resolvedPath}: ${reason}`,
+      code: "policy_malformed",
+    };
+  }
+
+  // 7. Sanitize (field-level drops with warnings, unchanged)
+  const config = sanitizePolicyConfig(parsed);
+
+  return {
+    config,
+    policySource: {
+      path: resolvedPath,
+      present: true,
+      sha256,
+      signature,
+    },
+  };
 }
 
 /** Validate and coerce a parsed policy document into a PolicyConfig, dropping invalid fields. */
@@ -610,26 +810,48 @@ function newExecutionId(): string {
   return `pol_${randomBytes(6).toString("hex")}`;
 }
 
+/**
+ * Evaluate PolicyGate from a policy config file at `configPath` (§D.4 model/harness resolution).
+ *
+ * F-13: delegates to `loadPolicyForDecision` for integrity checking and provenance,
+ * throwing `PolicyIntegrityError` on any failure. Pass `canonicalRoot` to anchor
+ * the decision to the project's canonical root; defaults to dirname(configPath)
+ * or getAegisRoot() for backward-compat library callers.
+ */
 export function evaluatePolicy(
   plan: DAGPlan,
   patternStore?: PatternStore,
-  configPath?: string
+  configPath?: string,
+  canonicalRoot?: string
 ): PolicyDecision {
-  const config = loadPolicyConfig(configPath);
-  return evaluatePolicyWithConfig(plan, config, patternStore);
+  const resolvedRoot = canonicalRoot ?? (configPath ? resolveCanonicalRoot(dirname(configPath)) : getAegisRoot());
+  const resolvedPath = configPath ?? join(resolvedRoot, "policy.json");
+  const policyResult = loadPolicyForDecision(resolvedPath, resolvedRoot);
+  if ("error" in policyResult) {
+    throw new PolicyIntegrityError(
+      policyResult.code as "policy_malformed" | "policy_signature_invalid" | "policy_unreadable",
+      policyResult.error
+    );
+  }
+  const projectIdentity: ProjectIdentity = { name: "default", canonicalRoot: resolvedRoot };
+  return evaluatePolicyWithConfig(plan, policyResult.config, patternStore, {
+    projectIdentity,
+    policySource: policyResult.policySource,
+  });
 }
 
 /**
- * Evaluate PolicyGate from an already-loaded PolicyConfig (rather than a file
- * path). Used by the execution path (execute-node, security fix C1) to derive
- * the governing decision when no persisted decision is available, without
- * re-reading/re-validating the policy file. Identical logic to evaluatePolicy;
- * only the config source differs.
+ * Evaluate PolicyGate from an already-loaded PolicyConfig (CS-03/CS-04).
+ *
+ * `projectInfo` carries the project identity and policy source captured by
+ * `loadPolicyForDecision`. When omitted (backward-compat library path),
+ * stub values are used — callers that require enforcement must always pass it.
  */
 export function evaluatePolicyWithConfig(
   plan: DAGPlan,
   config: PolicyConfig,
-  patternStore?: PatternStore
+  patternStore?: PatternStore,
+  projectInfo?: { projectIdentity: ProjectIdentity; policySource: PolicySource }
 ): PolicyDecision {
   const maxConcurrency = config.maxConcurrency ?? POLICY_DEFAULTS.maxConcurrency;
   const l4ModelFloor: ModelTier = config.l4ModelFloor ?? POLICY_DEFAULTS.l4ModelFloor;
@@ -660,6 +882,46 @@ export function evaluatePolicyWithConfig(
     ...warnings,
   ];
 
+  // CS-04: resolve "auto" executor to a concrete value at decision time (never stored as "auto").
+  // Any unrecognized value also resolves dynamically — it never propagates as-is.
+  const rawExecutor = config.executor ?? "auto";
+  let resolvedExecutor: "claude" | "omnigent";
+  if (rawExecutor === "omnigent") {
+    resolvedExecutor = "omnigent";
+  } else if (rawExecutor === "claude") {
+    resolvedExecutor = "claude";
+  } else if (rawExecutor === "auto") {
+    // F-10: explicit "auto" → resolve against runtime.
+    resolvedExecutor = omnigentConfigFromEnv() !== null ? "omnigent" : "claude";
+  } else {
+    // Unreachable if sanitizePolicyConfig works correctly; explicit assertion guards future regressions.
+    throw new Error(`policy-gate: unrecognized executor value "${rawExecutor}" — this is a bug in sanitizePolicyConfig`);
+  }
+
+  // CS-04 §4: capture providerEndpoints from the validated providers block
+  const providerEndpoints: Record<string, { baseUrl: string; apiKeyEnv: string }> = {};
+  if (config.providers) {
+    for (const [providerId, entry] of Object.entries(config.providers)) {
+      const registryProvider = getProvider(providerId);
+      if (!registryProvider) continue;
+      const baseUrl = entry.baseUrl ?? registryProvider.baseUrl;
+      const apiKeyEnv = entry.apiKeyEnv ?? registryProvider.authEnvVar ?? "";
+      if (baseUrl) {
+        providerEndpoints[providerId] = { baseUrl, apiKeyEnv };
+      }
+    }
+  }
+
+  // CS-03 §5: project identity and policy source
+  // PS-3: stubs use absolute paths (getAegisRoot() is memoised and absolute).
+  const projectIdentity: ProjectIdentity = projectInfo?.projectIdentity ?? { name: "default", canonicalRoot: getAegisRoot() };
+  const policySource: PolicySource = projectInfo?.policySource ?? {
+    path: join(getAegisRoot(), "policy.json"),
+    present: false,
+    sha256: null,
+    signature: "absent",
+  };
+
   return {
     executionId: newExecutionId(),
     riskLevel: plan.risk_level,
@@ -667,9 +929,12 @@ export function evaluatePolicyWithConfig(
     maxConcurrency: effectiveMaxConcurrency,
     nodes,
     requireExecutionApproval,
-    executor: config.executor ?? "auto",
+    executor: resolvedExecutor,
     rationale: rationaleParts.join(" "),
     decidedAt: new Date().toISOString(),
+    projectIdentity,
+    policySource,
+    providerEndpoints,
   };
 }
 
@@ -804,10 +1069,11 @@ function evaluateNode(
     provenance.modelTier = modelSourceToProvenance(res.source);
   }
 
-  // Harness selection (§15.7 + v4.2 §D.3): an explicit policy override wins for
-  // any risk; otherwise a per-node harness_hint (or harnessPreferences) resolves
-  // through the registry with a claude fallback; L4 nodes default to the
-  // most-trusted "claude" harness when nothing else is set.
+  // Harness selection (§15.7 + v4.2 §D.3 + CS-04): an explicit policy override
+  // wins for any risk; otherwise a per-node harness_hint (or harnessPreferences)
+  // resolves through the registry with a claude fallback; L4 nodes default to
+  // the most-trusted "claude" harness when nothing else is set.
+  // CS-04: the chain ALWAYS terminates at DEFAULT_HARNESS — harness is MANDATORY.
   let harness: string | undefined = config.harness;
   if (harness === undefined) {
     const omnigentActive =
@@ -829,8 +1095,50 @@ function evaluateNode(
     if (harness !== undefined && config.allowedHarnesses && !config.allowedHarnesses.includes(harness)) {
       harness = config.allowedHarnesses.includes("claude") ? "claude" : config.allowedHarnesses[0];
     }
+    // L4 floor: L4 nodes default to "claude" (most-trusted harness) unless
+    // the policy explicitly overrides (config.harness above handles that).
+    if (harness === undefined && node.risk_level === "L4") harness = "claude";
   }
-  if (harness === undefined && node.risk_level === "L4") harness = "claude";
+  // CS-04 mandatory: ALWAYS terminate at DEFAULT_HARNESS ("claude").
+  if (harness === undefined) harness = DEFAULT_HARNESS;
+
+  // CS-04: provider — null for anthropic-native, provider id otherwise.
+  // Unknown harness with no provider is a decision-time rejection.
+  let provider: string | null;
+  if (harness === "claude") {
+    provider = null;
+  } else {
+    const providerRecord = getProviderForHarness(harness);
+    if (!providerRecord) {
+      // Unknown harness with no provider → reject (CS-04 §3)
+      throw new Error(
+        `policy-gate: harness "${harness}" has no registered provider — cannot produce a complete executor identity`
+      );
+    }
+    provider = providerRecord.id;
+  }
+
+  // CS-04: modelId — concrete model id resolved at decision time, never re-derived at execution.
+  // F-8/F-14: incomplete identity is a hard error, not a soft fallback.
+  let modelId: string;
+  if (provider !== null) {
+    // Provider-backed harness: resolve tier to the provider's model id
+    const spec = resolveModelForProvider(modelTier as ProviderModelTier, provider);
+    if (!spec) {
+      throw new Error(
+        `policy-gate: no model for tier "${modelTier}" on provider "${provider}" — cannot produce a complete executor identity`
+      );
+    }
+    modelId = spec.id;
+  } else {
+    // Anthropic-native (claude harness): check modelTierMap first, then DEFAULT_MODEL_IDS.
+    modelId = config.modelTierMap?.[modelTier as ModelTier] ?? DEFAULT_MODEL_IDS[modelTier as keyof typeof DEFAULT_MODEL_IDS];
+    if (!modelId) {
+      throw new Error(
+        `policy-gate: no model id for tier "${modelTier}" — cannot produce a complete executor identity`
+      );
+    }
+  }
 
   return {
     nodeId: node.id,
@@ -843,7 +1151,9 @@ function evaluateNode(
     requireHumanApproval,
     modelTier,
     model,
-    ...(harness !== undefined ? { harness } : {}),
+    harness,
+    provider,
+    modelId,
     provenance,
   };
 }

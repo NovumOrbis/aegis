@@ -268,9 +268,9 @@ describe("RA3x-D — a retained audit domain governs repair across substitution"
     ).toBe(false);
   });
 
-  it("AuditLog.repair still completes on a healthy log through the retained domain", () => {
+  it("AuditLog.repair is unavailable even on a healthy log", () => {
     const log = new AuditLog(logPath, SECRET);
-    expect(() => log.repair({ operator: "op" })).not.toThrow();
+    expect(() => log.repair({ operator: "op" })).toThrow(/repair is unavailable/i);
     // The foreign root is never a party to a repair of the real log.
     expect(readdirSync(foreign)).toEqual(["audit-log.jsonl"]);
   });
@@ -298,13 +298,12 @@ describe("RA3x-D — a retained audit domain governs repair across substitution"
     expect(performRepair(join(emptyDir, "audit-log.jsonl"), SECRET, { operator: "op" })).toBeNull();
   });
 
-  it("a healthy retained domain still repairs normally", () => {
-    const domain = captureAuditDomain(logPath);
-    const result = performRepair(logPath, SECRET, { operator: "op" }, domain);
-    // A healthy chain needs no re-signing, but the transaction must complete
-    // through the retained-domain path rather than refuse.
-    expect(result).not.toBeNull();
-    expect(quarantineDirFor(logPath)).toContain("quarantine");
-    expect(provenancePathFor(logPath)).toContain("repair-provenance");
+  it("a healthy AuditLog still refuses repair before the retained domain is used", () => {
+    const before = inventory(dir);
+    expect(() => new AuditLog(logPath, SECRET).repair({ operator: "op" }))
+      .toThrow(/repair is unavailable/i);
+    expect(inventory(dir)).toEqual(before);
+    expect(readdirSync(dir)).not.toContain("quarantine");
+    expect(readdirSync(dir).some(entry => entry.endsWith(".repair-provenance.jsonl"))).toBe(false);
   });
 });

@@ -23,7 +23,6 @@ import {
   type AgentExecutor,
 } from "./subagent-bridge.js";
 import { makeOpenAICompatExecutor } from "./openai-executor.js";
-import type { ProjectContext } from "./project-context.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -161,19 +160,22 @@ export function resolveHarnessWithFallback(
 }
 
 /**
- * Build the `AgentExecutor` that actually drives a node for the given harness
- * (v4.7). `claude` → the existing `claude -p` CLI executor. Any other harness
- * resolves to its backing provider (`getProviderForHarness`) and returns an
- * OpenAI-compatible HTTP executor configured from `provider-registry.ts`
- * defaults, optionally overridden by `.aegis/policy.json`'s `providers` block
- * when a `projectCtx` is supplied (read via a dynamic import of
- * `policy-gate.ts` to avoid a static import cycle — policy-gate already
- * imports this module).
+ * Build the `AgentExecutor` that actually drives a node for the given harness (CS-04 §4).
+ *
+ * `claude` → the existing `claude -p` CLI executor.
+ * Any other harness → OpenAI-compatible HTTP executor using the endpoint
+ * captured in the `PolicyDecision` at decision time.
+ *
+ * The `endpoint` parameter carries `{ baseUrl, apiKeyEnv }` from
+ * `decision.providerEndpoints[provider]`. The API key is still read from
+ * `process.env[endpoint.apiKeyEnv]` at invocation — the *secret* lives in
+ * the environment; the *name of the variable* and the *destination host* are
+ * now captured at decision time (CS-04 §4), not re-read from policy at execution time.
  */
 export async function getExecutorForHarness(
   harnessId: string,
   model: string,
-  projectCtx?: ProjectContext
+  endpoint: { baseUrl: string; apiKeyEnv: string } | null
 ): Promise<AgentExecutor> {
   if (harnessId === "claude") {
     return makeClaudeCliExecutor();
@@ -182,19 +184,9 @@ export async function getExecutorForHarness(
   if (!provider) {
     throw new Error(`harness-registry: no provider found for harness "${harnessId}"`);
   }
-  let baseUrl = provider.baseUrl;
-  let apiKeyEnv = provider.authEnvVar;
-  if (projectCtx) {
-    try {
-      const { loadPolicyConfig } = await import("./policy-gate.js");
-      const cfg = loadPolicyConfig(projectCtx.policyPath);
-      const override = cfg.providers?.[provider.id];
-      if (override?.baseUrl) baseUrl = override.baseUrl;
-      if (override?.apiKeyEnv) apiKeyEnv = override.apiKeyEnv;
-    } catch {
-      // Policy unreadable/unsigned — fall back to provider-registry defaults.
-    }
-  }
+  // CS-04 §4: endpoint is always from the decision, never re-read from policy
+  const baseUrl = endpoint?.baseUrl ?? provider.baseUrl;
+  const apiKeyEnv = endpoint?.apiKeyEnv ?? provider.authEnvVar ?? "";
   const apiKey = apiKeyEnv ? process.env[apiKeyEnv] ?? "" : "";
   return makeOpenAICompatExecutor({ baseUrl, apiKey, model });
 }

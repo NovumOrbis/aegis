@@ -51,14 +51,19 @@ function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
   return {
     nodeId: "n1", nodeType: "implement", effectiveRisk: "L2",
     allowFileWrite: true, allowShell: true, allowNetwork: true, allowGitOps: false,
-    requireHumanApproval: false, modelTier: "sonnet", provenance: {}, ...overrides,
+    requireHumanApproval: false, modelTier: "sonnet", provenance: {},
+    harness: "claude", provider: null, modelId: "claude-sonnet-4-6",
+    ...overrides,
   };
 }
 function decision(np: NodePolicy): PolicyDecision {
   return {
     executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
-    nodes: { n1: np }, requireExecutionApproval: false, executor: "auto",
+    nodes: { n1: np }, requireExecutionApproval: false, executor: "claude",
     rationale: "test", decidedAt: new Date().toISOString(),
+    projectIdentity: { name: "test", canonicalRoot: "/test" },
+    policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
+    providerEndpoints: {},
   };
 }
 function events(): AuditEvent[] { return auditLog.read(EXEC); }

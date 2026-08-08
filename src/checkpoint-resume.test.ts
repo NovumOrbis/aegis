@@ -1,12 +1,15 @@
 /**
- * Checkpoint & resume tests (design §14) — budget exhaustion checkpointing in
- * SubAgentBridge.executePlan and continuation via resumeFromCheckpoint.
+ * Checkpoint & resume tests (design §14).
+ *
+ * Fresh-run checkpoint writing remains enabled. Checkpoint consumption is
+ * unreachable in the Initial Demo build.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { existsSync, rmSync } from "fs";
+import { CapabilityDisabledError } from "./capability-profile.js";
 import { SubAgentBridge, type AgentExecutor } from "./subagent-bridge.js";
-import { CheckpointStore } from "./checkpoint-store.js";
+import { CheckpointStore, type NodeCheckpoint } from "./checkpoint-store.js";
 import { buildNodeExecutionPlan } from "./node-execution-plan.js";
 import type { DAGNode } from "./decomposer.js";
 import type { AuditLog } from "./audit-log.js";
@@ -41,8 +44,29 @@ function node(overrides: Partial<DAGNode> = {}): DAGNode {
   };
 }
 
+function validCheckpoint(): NodeCheckpoint {
+  return {
+    version: 1,
+    nodeId: "n1",
+    executionId: EXEC_ID,
+    strategy: "sequential-pipeline",
+    completedRounds: [
+      { round: 1, role: "drafter", output: "draft text", tokensUsed: 5, completedAt: new Date().toISOString() },
+    ],
+    completedSubAgents: [],
+    nextRound: 2,
+    pendingSubAgents: [
+      { subId: "n1.r2", scope: [], role: "reviser", description: "revise it" },
+    ],
+    tokensBudget: 5,
+    tokensUsed: 5,
+    savedAt: new Date().toISOString(),
+    reason: "budget_exhausted",
+  };
+}
+
 describe("executePlan — checkpoint on budget exhaustion", () => {
-  it("saves a checkpoint and logs CHECKPOINT_SAVED when sequential-pipeline runs out of budget", async () => {
+  it("CS09-T13: saves a checkpoint and logs CHECKPOINT_SAVED when sequential-pipeline runs out of budget", async () => {
     const mockLog = { append: vi.fn() };
     const checkpointStore = new CheckpointStore(CHECKPOINT_DIR);
     const bridge = new SubAgentBridge(EXEC_ID, {
@@ -57,7 +81,6 @@ describe("executePlan — checkpoint on budget exhaustion", () => {
 
     const events = mockLog.append.mock.calls.map((c: unknown[]) => c[0] as string);
     expect(events).toContain("CHECKPOINT_SAVED");
-
     const cp = checkpointStore.loadCheckpoint(EXEC_ID, "n1");
     expect(cp).not.toBeNull();
     expect(cp!.reason).toBe("budget_exhausted");
@@ -65,146 +88,76 @@ describe("executePlan — checkpoint on budget exhaustion", () => {
     expect(cp!.pendingSubAgents.length).toBeGreaterThanOrEqual(1);
   });
 
-  it("saves a checkpoint when debate runs out of budget", async () => {
+  it("CS09-T13: checkpoint writing remains enabled for debate budget exhaustion", async () => {
     const checkpointStore = new CheckpointStore(CHECKPOINT_DIR);
     const bridge = new SubAgentBridge(EXEC_ID, { executor: repeatingExecutor(), checkpointStore });
     const n = node({ type: "review", risk_level: "L4", estimated_tokens: 5 });
-    const plan = buildNodeExecutionPlan(n); // resolves to debate
+    const plan = buildNodeExecutionPlan(n);
 
     await bridge.executePlan(n, plan, EXEC_ID);
 
-    const cp = checkpointStore.loadCheckpoint(EXEC_ID, "n1");
-    expect(cp).not.toBeNull();
-    expect(cp!.strategy).toBe("debate");
+    expect(checkpointStore.loadCheckpoint(EXEC_ID, "n1")?.strategy).toBe("debate");
   });
 
-  it("still merges and audits the completed rounds (§12 behavior unchanged)", async () => {
+  it("CS09-T13: fresh execution still merges and audits completed rounds", async () => {
     const checkpointStore = new CheckpointStore(CHECKPOINT_DIR);
     const bridge = new SubAgentBridge(EXEC_ID, { executor: repeatingExecutor(), checkpointStore });
     const n = node({ executionPlan: { strategy: "sequential-pipeline", rounds: 3 } });
-    const plan = buildNodeExecutionPlan(n);
-
-    const result = await bridge.executePlan(n, plan, EXEC_ID);
+    const result = await bridge.executePlan(n, buildNodeExecutionPlan(n), EXEC_ID);
 
     expect(result.auditPassed).toBe(true);
     expect(result.output.length).toBeGreaterThan(0);
   });
 });
 
-describe("resumeFromCheckpoint", () => {
-  it("continues from the checkpoint's nextRound and deletes the checkpoint on completion", async () => {
-    const checkpointStore = new CheckpointStore(CHECKPOINT_DIR);
-    const mockLog = { append: vi.fn() };
-    const promptsSeen: string[] = [];
-    const fn: AgentExecutor = async (prompt) => {
-      promptsSeen.push(prompt);
-      return PASS;
-    };
+describe("resumeFromCheckpoint — CS-09 hard-disable", () => {
+  it("CS09-T6/T7/T16: the capability gate is first and reads no hostile checkpoint fields", async () => {
+    const executor: AgentExecutor = vi.fn(async () => "must not run");
+    const append = vi.fn();
     const bridge = new SubAgentBridge(EXEC_ID, {
-      executor: fn,
-      auditLog: mockLog as unknown as AuditLog,
+      executor,
+      auditLog: { append } as unknown as AuditLog,
+    });
+    const hostile = new Proxy({}, {
+      get() {
+        throw new Error("checkpoint content was consumed");
+      },
+    }) as NodeCheckpoint;
+
+    await expect(bridge.resumeFromCheckpoint(hostile, 1000)).rejects.toMatchObject({
+      code: "capability_disabled",
+      capability: "checkpointResume",
+      site: "SubAgentBridge.resumeFromCheckpoint",
+    });
+    expect(executor).not.toHaveBeenCalled();
+    expect(append).not.toHaveBeenCalled();
+  });
+
+  it("CS09-T8/T9/T10/T11/T12/T15: a genuine checkpoint is still refused without side effects", async () => {
+    const checkpointStore = new CheckpointStore(CHECKPOINT_DIR);
+    checkpointStore.saveCheckpoint(validCheckpoint());
+    const before = checkpointStore.loadCheckpoint(EXEC_ID, "n1");
+    const executor: AgentExecutor = vi.fn(async () => "must not run");
+    const append = vi.fn();
+    const bridge = new SubAgentBridge(EXEC_ID, {
+      executor,
+      auditLog: { append } as unknown as AuditLog,
       checkpointStore,
     });
 
-    checkpointStore.saveCheckpoint({
-      version: 1,
-      nodeId: "n1",
-      executionId: EXEC_ID,
-      strategy: "sequential-pipeline",
-      completedRounds: [
-        { round: 1, role: "drafter", output: "draft text", tokensUsed: 5, completedAt: new Date().toISOString() },
-      ],
-      completedSubAgents: [],
-      nextRound: 2,
-      pendingSubAgents: [
-        { subId: "n1.r2", scope: [], role: "reviser", description: "revise it" },
-      ],
-      tokensBudget: 5,
-      tokensUsed: 5,
-      savedAt: new Date().toISOString(),
-      reason: "budget_exhausted",
-    });
-
-    const cp = checkpointStore.loadCheckpoint(EXEC_ID, "n1")!;
-    const result = await bridge.resumeFromCheckpoint(cp, 1000);
-
-    expect(result.completed).toBe(true);
-    expect(result.output).toBe(PASS);
-    expect(promptsSeen.some((p) => p.includes("draft text"))).toBe(true);
-    expect(checkpointStore.loadCheckpoint(EXEC_ID, "n1")).toBeNull();
-
-    const events = mockLog.append.mock.calls.map((c: unknown[]) => c[0] as string);
-    expect(events).toContain("CHECKPOINT_RESUMED");
+    await expect(bridge.resumeFromCheckpoint(before!, 1000)).rejects.toBeInstanceOf(CapabilityDisabledError);
+    expect(executor).not.toHaveBeenCalled();
+    expect(append).not.toHaveBeenCalled();
+    expect(checkpointStore.loadCheckpoint(EXEC_ID, "n1")).toEqual(before);
   });
 
-  it("saves a new checkpoint when the additional budget still isn't enough", async () => {
-    const checkpointStore = new CheckpointStore(CHECKPOINT_DIR);
-    const bridge = new SubAgentBridge(EXEC_ID, { executor: repeatingExecutor(), checkpointStore });
+  it("CS09-T6: no checkpoint-derived strategy or authority reaches resume", async () => {
+    const bridge = new SubAgentBridge(EXEC_ID, { executor: repeatingExecutor() });
+    const checkpoint = { ...validCheckpoint(), strategy: "moa" as const, tokensBudget: Number.MAX_SAFE_INTEGER };
 
-    checkpointStore.saveCheckpoint({
-      version: 1,
-      nodeId: "n1",
-      executionId: EXEC_ID,
-      strategy: "sequential-pipeline",
-      completedRounds: [
-        { round: 1, role: "drafter", output: "draft text", tokensUsed: 100, completedAt: new Date().toISOString() },
-      ],
-      completedSubAgents: [],
-      nextRound: 2,
-      pendingSubAgents: [
-        { subId: "n1.r2", scope: [], role: "reviser", description: "revise it" },
-        { subId: "n1.r3", scope: [], role: "reviser", description: "revise it again" },
-      ],
-      tokensBudget: 100,
-      tokensUsed: 100,
-      savedAt: new Date().toISOString(),
-      reason: "budget_exhausted",
+    await expect(bridge.resumeFromCheckpoint(checkpoint, 1)).rejects.toMatchObject({
+      code: "capability_disabled",
+      capability: "checkpointResume",
     });
-
-    const cp = checkpointStore.loadCheckpoint(EXEC_ID, "n1")!;
-    // Tiny additional budget — enough for one more round, not both.
-    const result = await bridge.resumeFromCheckpoint(cp, 1);
-
-    expect(result.completed).toBe(false);
-    expect(result.checkpointPath).toBeDefined();
-
-    const reCheckpoint = checkpointStore.loadCheckpoint(EXEC_ID, "n1");
-    expect(reCheckpoint).not.toBeNull();
-    expect(reCheckpoint!.pendingSubAgents.length).toBeGreaterThanOrEqual(1);
-  });
-
-  it("hands the prior round's output forward as context for the next round", async () => {
-    const checkpointStore = new CheckpointStore(CHECKPOINT_DIR);
-    const seenPrompts: string[] = [];
-    const fn: AgentExecutor = async (prompt) => {
-      seenPrompts.push(prompt);
-      return PASS;
-    };
-    const bridge = new SubAgentBridge(EXEC_ID, { executor: fn, checkpointStore });
-
-    checkpointStore.saveCheckpoint({
-      version: 1,
-      nodeId: "n1",
-      executionId: EXEC_ID,
-      strategy: "debate",
-      completedRounds: [
-        { round: 1, role: "defender", output: "the initial proposal", tokensUsed: 5, completedAt: new Date().toISOString() },
-      ],
-      completedSubAgents: [],
-      nextRound: 2,
-      pendingSubAgents: [
-        { subId: "n1.r2", scope: [], role: "critic", description: "critique the proposal" },
-      ],
-      tokensBudget: 5,
-      tokensUsed: 5,
-      savedAt: new Date().toISOString(),
-      reason: "budget_exhausted",
-    });
-
-    const cp = checkpointStore.loadCheckpoint(EXEC_ID, "n1")!;
-    await bridge.resumeFromCheckpoint(cp, 1000);
-
-    expect(seenPrompts[0]).toContain("the initial proposal");
-    expect(seenPrompts[0]).toContain("critic");
   });
 });

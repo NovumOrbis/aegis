@@ -27,6 +27,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync } from "fs"
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, execFileSync, spawn } from "child_process";
+import { AuditLog } from "./audit-log.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const FETCH_STUB = join(__dirname, "bin-dashboard-run-api.fetch-stub.cjs");
@@ -53,17 +54,8 @@ function processLinesForParent(parentPid: number | undefined): string[] {
 function writeProjectAudit(tmpDir: string, project: string, execId: string): void {
   const root = join(tmpDir, ".aegis", "projects", project);
   mkdirSync(root, { recursive: true });
-  writeFileSync(join(root, "audit-log.jsonl"), [
-    JSON.stringify({
-      execution_id: execId,
-      event: "PLAN_CREATED",
-      seq: 1,
-      ts: "2026-01-01T00:00:00Z",
-      goal: `goal for ${project}`,
-      risk_level: "L1",
-      hmac: "x",
-    }),
-  ].join("\n") + "\n");
+  const audit = new AuditLog(join(root, "audit-log.jsonl"), HMAC_SECRET);
+  audit.append("PLAN_CREATED", execId, { goal: `goal for ${project}`, risk_level: "L1" });
 }
 
 function spawnDashboard(mode: "canvas" | "detail", extraEnv: Record<string, string> = {}): Promise<ServerHandle> {

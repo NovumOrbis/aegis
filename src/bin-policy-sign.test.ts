@@ -46,7 +46,14 @@ describe("aegis CLI: policy-sign", () => {
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   function baseEnv(): Record<string, string> {
-    return { ...process.env, AEGIS_HMAC_SECRET: SECRET } as Record<string, string>;
+    // CS-03 §6: AEGIS_ROOT must be the temp dir itself (not dir/.aegis) so that
+    // canonicalRoot = realpathSync(dir) and policyPath = join(dir, "policy.json")
+    // passes the project-boundary containment check (policy.json is inside dir).
+    return {
+      ...process.env,
+      AEGIS_HMAC_SECRET: SECRET,
+      AEGIS_ROOT: dir,
+    } as Record<string, string>;
   }
 
   it("fails clearly when the target policy file does not exist", () => {
@@ -147,9 +154,10 @@ describe("aegis CLI: policy-sign", () => {
       AEGIS_PATTERN_STORE: join(dir, "patterns.jsonl"),
       AEGIS_AUDIT_LOG: join(dir, "audit-log.jsonl"),
     });
-    expect(result.code).toBe(0);
-    const printed = JSON.parse(result.stdout);
-    // Tampered + unsigned-as-far-as-verification-is-concerned -> default maxConcurrency, not the tampered 10.
-    expect(printed.max_concurrency).toBe(3);
+    // F-1/F-13: tampered policy is now a hard failure, not a warn-and-default.
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("policy_signature_invalid");
+    expect(result.stdout).toBe("");
+    // Decisions dir should contain no file for this run
   });
 });

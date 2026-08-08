@@ -48,6 +48,9 @@ function nodePolicy(id: string, over: Partial<NodePolicy> = {}): NodePolicy {
     requireHumanApproval: false,
     modelTier: "sonnet",
     provenance: {},
+    harness: "claude",
+    provider: null,
+    modelId: "claude-sonnet-4-6",
     ...over,
   };
 }
@@ -60,9 +63,12 @@ function decision(over: Partial<PolicyDecision> = {}): PolicyDecision {
     maxConcurrency: 3,
     nodes: { n1: nodePolicy("n1"), n2: nodePolicy("n2") },
     requireExecutionApproval: false,
-    executor: "auto",
+    executor: "claude",
     rationale: "test",
     decidedAt: new Date().toISOString(),
+    projectIdentity: { name: "test", canonicalRoot: "/test" },
+    policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
+    providerEndpoints: {},
     ...over,
   };
 }

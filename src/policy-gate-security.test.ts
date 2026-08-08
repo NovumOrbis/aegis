@@ -54,7 +54,7 @@ describe("F01 — policy config schema validation", () => {
   it("rejects a non-numeric maxConcurrency and falls back to the default", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ maxConcurrency: "many" }), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.maxConcurrency).toBeUndefined();
     const decision = evaluatePolicy(plan(), undefined, policyPath);
     expect(decision.maxConcurrency).toBe(POLICY_DEFAULTS.maxConcurrency);
@@ -78,40 +78,40 @@ describe("F01 — policy config schema validation", () => {
     expect(decision.nodes["n1"]!.modelTier).toBe("opus");
   });
 
-  it("rejects an invalid executor value and falls back to auto", () => {
+  it("rejects an invalid executor value and falls back to claude (CS-04: auto never stored)", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ executor: "gpt4" }), "utf8");
     const decision = evaluatePolicy(plan(), undefined, policyPath);
-    expect(decision.executor).toBe("auto");
+    // CS-04: "auto" is never stored; default resolved executor is "claude".
+    expect(decision.executor).toBe("claude");
   });
 
   it("ignores unknown top-level keys without throwing, keeping valid sibling fields", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ totallyUnknownField: { nested: true }, maxConcurrency: 2 }), "utf8");
-    expect(() => loadPolicyConfig(policyPath)).not.toThrow();
+    expect(() => loadPolicyConfig(policyPath, TMP)).not.toThrow();
     const decision = evaluatePolicy(plan(), undefined, policyPath);
     expect(decision.maxConcurrency).toBe(2);
   });
 
-  it("falls back to defaults instead of crashing on malformed JSON", () => {
+  it("throws PolicyIntegrityError on malformed JSON (F-13: fail-closed, not warn-and-return-{})", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, "{ not valid json", "utf8");
-    expect(() => loadPolicyConfig(policyPath)).not.toThrow();
-    const config = loadPolicyConfig(policyPath);
-    expect(config).toEqual({});
+    // F-13: malformed JSON is a hard throw, not a warn-and-return-defaults.
+    expect(() => loadPolicyConfig(policyPath, TMP)).toThrow("policy_malformed");
   });
 
   it("rejects a non-object policy file (e.g. a bare JSON array) and falls back to defaults", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify(["not", "an", "object"]), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config).toEqual({});
   });
 
   it("logs a warning to stderr when a field is rejected", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ maxConcurrency: -5 }), "utf8");
-    loadPolicyConfig(policyPath);
+    loadPolicyConfig(policyPath, TMP);
     const calls = (process.stderr.write as unknown as { mock: { calls: unknown[][] } }).mock.calls;
     const warned = calls.some((c) => String(c[0]).includes("[aegis] policy: ignoring invalid config"));
     expect(warned).toBe(true);
@@ -174,7 +174,7 @@ describe("F03 — failureThreshold cannot be set out of range", () => {
   it("rejects failureThreshold: 999 at the schema layer and falls back to the default (2)", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ failureThreshold: 999 }), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.failureThreshold).toBeUndefined();
   });
 
@@ -195,26 +195,37 @@ describe("F03 — failureThreshold cannot be set out of range", () => {
 // ─── F04 — harness validation ─────────────────────────────────────────────────
 
 describe("F04 — harness must match the safe identifier regex", () => {
-  it("rejects a harness with shell metacharacters and leaves it unset", () => {
+  it("rejects a harness with shell metacharacters and falls back to DEFAULT_HARNESS (CS-04: harness mandatory)", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ harness: "claude; rm -rf /" }), "utf8");
     const decision = evaluatePolicy(plan(), undefined, policyPath);
-    expect(decision.nodes["n1"]!.harness).toBeUndefined();
-    expect(decision.nodes["n2"]!.harness).toBeUndefined();
+    // CS-04: harness is always set to DEFAULT_HARNESS when config.harness is invalid.
+    expect(decision.nodes["n1"]!.harness).toBe("claude");
+    expect(decision.nodes["n2"]!.harness).toBe("claude");
   });
 
   it("rejects an overlong harness string", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ harness: "x".repeat(64) }), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.harness).toBeUndefined();
   });
 
-  it("accepts a harness matching the safe identifier regex", () => {
+  it("accepts a harness matching the safe identifier regex (claude is always valid)", () => {
+    // CS-04: harness must also have a registered provider. "claude" is the built-in valid harness.
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ harness: "claude" }), "utf8");
+    const decision = evaluatePolicy(plan(), undefined, policyPath);
+    expect(decision.nodes["n1"]!.harness).toBe("claude");
+    expect(decision.nodes["n1"]!.provider).toBeNull();
+  });
+
+  it("rejects a valid-format but no-provider harness with a typed error (CS-04 §3)", () => {
+    // Format passes regex but "codex-v2" has no registered provider → rejection.
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ harness: "codex-v2" }), "utf8");
-    const decision = evaluatePolicy(plan(), undefined, policyPath);
-    expect(decision.nodes["n1"]!.harness).toBe("codex-v2");
+    expect(() => evaluatePolicy(plan(), undefined, policyPath))
+      .toThrow(/no registered provider/);
   });
 });
 
@@ -240,29 +251,29 @@ describe("F06 — policy file integrity via detached HMAC signature", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 1 }), "utf8");
     expect(existsSync(policySignaturePath(policyPath))).toBe(false);
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.maxConcurrency).toBe(1);
   });
 
   it("accepts a policy file whose signature matches its content", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 1 }), "utf8");
-    const sigPath = signPolicyFile(policyPath);
+    const sigPath = signPolicyFile(policyPath, TMP);
     expect(existsSync(sigPath)).toBe(true);
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.maxConcurrency).toBe(1);
   });
 
   it("rejects a signed policy file whose content was tampered with after signing", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 1 }), "utf8");
-    signPolicyFile(policyPath);
+    signPolicyFile(policyPath, TMP);
 
     // Tamper with the content without re-signing.
     writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 10 }), "utf8");
 
-    const config = loadPolicyConfig(policyPath);
-    expect(config).toEqual({});
+    // F-13: signature failure is now a hard throw, not warn-and-return-defaults.
+    expect(() => loadPolicyConfig(policyPath, TMP)).toThrow("policy_signature_invalid");
   });
 
   it("rejects a policy file whose .sig file contains garbage", () => {
@@ -270,26 +281,26 @@ describe("F06 — policy file integrity via detached HMAC signature", () => {
     writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 1 }), "utf8");
     writeFileSync(policySignaturePath(policyPath), "not-a-real-signature", "utf8");
 
-    const config = loadPolicyConfig(policyPath);
-    expect(config).toEqual({});
+    // F-13: signature failure is now a hard throw, not warn-and-return-defaults.
+    expect(() => loadPolicyConfig(policyPath, TMP)).toThrow("policy_signature_invalid");
   });
 
   it("re-signing after a legitimate edit makes the new content trusted again", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 1 }), "utf8");
-    signPolicyFile(policyPath);
+    signPolicyFile(policyPath, TMP);
 
     writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 5 }), "utf8");
-    signPolicyFile(policyPath);
+    signPolicyFile(policyPath, TMP);
 
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.maxConcurrency).toBe(5);
   });
 
   it("signPolicyFile writes a signature derived from the actual file content", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 2 }), "utf8");
-    const sigPath = signPolicyFile(policyPath);
+    const sigPath = signPolicyFile(policyPath, TMP);
     const sig = readFileSync(sigPath, "utf8").trim();
     expect(sig).toMatch(/^[0-9a-f]{64}$/);
   });

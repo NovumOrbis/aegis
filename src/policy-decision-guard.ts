@@ -46,8 +46,11 @@
  */
 
 import { createHash } from "crypto";
-import type { NodePolicy, PolicyDecision } from "./policy-gate.js";
+import { isAbsolute } from "path";
+import type { NodePolicy, PolicyDecision, PolicySource } from "./policy-gate.js";
 import type { RiskLevel } from "./decomposer.js";
+import type { ProjectIdentity } from "./project-context.js";
+import { DEFAULT_MODEL_IDS } from "./model-selection.js";
 
 /** Why a node's authority was refused. */
 export type DenyCode =
@@ -58,7 +61,16 @@ export type DenyCode =
   | "plan_mismatch"
   | "decision_stale"
   | "decision_unreadable"
-  | "decision_identity_mismatch";
+  | "decision_identity_mismatch"
+  | "project_mismatch"
+  | "decision_incomplete"
+  | "executor_mismatch"
+  | "decision_conflict"
+  | "policy_replaced"
+  | "policy_outside_project"
+  | "policy_malformed"
+  | "policy_signature_invalid"
+  | "policy_unreadable";
 
 export type NodePolicyResolution =
   | { status: "granted"; policy: NodePolicy }
@@ -68,6 +80,7 @@ export type NodePolicyResolution =
 /**
  * The floor a node gets when a decision exists but does not validly cover it.
  * Strictly narrower than any grant PolicyGate can produce.
+ * CS-04: includes mandatory harness, provider, modelId fields at most restrictive values.
  */
 export function denyAllPolicy(nodeId: string, nodeType: string, effectiveRisk: RiskLevel = "L4"): NodePolicy {
   return {
@@ -81,6 +94,10 @@ export function denyAllPolicy(nodeId: string, nodeType: string, effectiveRisk: R
     // A node the human never approved must not run unattended.
     requireHumanApproval: true,
     modelTier: "sonnet",
+    // CS-04 mandatory fields at their most restrictive values
+    harness: "claude",
+    provider: null,
+    modelId: DEFAULT_MODEL_IDS.sonnet ?? "claude-sonnet-4-6",
     provenance: {},
   };
 }
@@ -96,7 +113,8 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 const RISK_LEVELS = new Set(["L1", "L2", "L3", "L4"]);
 const MODEL_TIERS = new Set(["haiku", "sonnet", "opus"]);
-const EXECUTORS = new Set(["claude", "omnigent", "auto"]);
+// CS-04: "auto" is no longer a valid stored value — decisions must be resolved.
+const EXECUTORS = new Set(["claude", "omnigent"]);
 const PROVENANCE_KEYS = new Set([
   "fileWrite", "shell", "network", "gitOps", "approval", "modelTier",
 ]);
@@ -115,6 +133,9 @@ function isWellFormedProvenance(v: unknown): boolean {
  * A node entry is only usable if every capability flag it governs is present
  * and boolean. A half-written entry must not be read as "false where absent"
  * (which would be lenient in the approval field) nor as "true where absent".
+ *
+ * CS-04: `harness` is now REQUIRED (non-empty string); `provider` and `modelId`
+ * are new mandatory fields.
  */
 export function isWellFormedNodePolicy(v: unknown): v is NodePolicy {
   if (!isRecord(v)) return false;
@@ -134,9 +155,12 @@ export function isWellFormedNodePolicy(v: unknown): v is NodePolicy {
   if (v.model !== undefined && (typeof v.model !== "string" || !MODEL_TIERS.has(v.model))) {
     return false;
   }
-  if (v.harness !== undefined && (typeof v.harness !== "string" || v.harness.length === 0)) {
-    return false;
-  }
+  // CS-04: harness is now MANDATORY (non-empty string)
+  if (typeof v.harness !== "string" || v.harness.length === 0) return false;
+  // CS-04: provider is mandatory (string | null)
+  if (!("provider" in v) || (v.provider !== null && typeof v.provider !== "string")) return false;
+  // CS-04: modelId is mandatory (non-empty string)
+  if (typeof v.modelId !== "string" || v.modelId.length === 0) return false;
   return isWellFormedProvenance(v.provenance);
 }
 
@@ -152,6 +176,13 @@ export function computeDecisionId(decision: PolicyDecision): string {
     executor: decision.executor,
     decidedAt: decision.decidedAt,
     planHash: record.planHash,
+    // CS-03 §5: project identity and policy source are integrity-protected
+    projectIdentity: decision.projectIdentity,
+    policySource: decision.policySource,
+    // CS-04 §4: provider endpoints are integrity-protected
+    providerEndpoints: Object.fromEntries(
+      Object.entries(decision.providerEndpoints ?? {}).sort(([a], [b]) => a.localeCompare(b))
+    ),
     nodes: Object.keys(decision.nodes)
       .sort()
       .map(id => {
@@ -168,7 +199,9 @@ export function computeDecisionId(decision: PolicyDecision): string {
           n.requireHumanApproval,
           n.modelTier,
           n.model ?? null,
-          n.harness ?? null,
+          n.harness,      // CS-04: mandatory, no ?? null
+          n.provider,     // CS-04: new mandatory field (null for anthropic-native)
+          n.modelId,      // CS-04: new mandatory field
           Object.fromEntries(Object.entries(n.provenance).sort(([a], [b]) => a.localeCompare(b))),
         ];
       }),
@@ -195,6 +228,11 @@ export interface DecisionBinding {
   requireDecisionId?: boolean;
   /** Exact node inventory the decision must cover when enforcing a plan. */
   requiredNodeIds?: readonly string[];
+  /**
+   * CS-03 §5: When supplied, the decision's projectIdentity.canonicalRoot must
+   * match this value exactly → project_mismatch on divergence.
+   */
+  canonicalRoot?: string;
 }
 
 export type DecisionValidation =
@@ -231,6 +269,69 @@ export function validateDecision(raw: unknown, binding: DecisionBinding): Decisi
     };
   }
 
+  // CS-03 §5: projectIdentity structural check
+  if (!isRecord(raw.projectIdentity) ||
+      typeof (raw.projectIdentity as Record<string, unknown>).name !== "string" ||
+      (raw.projectIdentity as Record<string, unknown>).name === "" ||
+      typeof (raw.projectIdentity as Record<string, unknown>).canonicalRoot !== "string" ||
+      (raw.projectIdentity as Record<string, unknown>).canonicalRoot === "") {
+    return {
+      ok: false,
+      code: "decision_malformed",
+      reason: "decision is missing a valid projectIdentity (pre-SEC-1B-1 decision?)",
+    };
+  }
+
+  // CS-03 §5: policySource structural check
+  if (!isRecord(raw.policySource)) {
+    return {
+      ok: false,
+      code: "decision_malformed",
+      reason: "decision is missing policySource (pre-SEC-1B-1 decision?)",
+    };
+  }
+  const ps = raw.policySource as Record<string, unknown>;
+  if (typeof ps.present !== "boolean" ||
+      typeof ps.path !== "string" ||
+      (ps.signature !== "verified" && ps.signature !== "absent")) {
+    return {
+      ok: false,
+      code: "decision_malformed",
+      reason: "decision has malformed policySource",
+    };
+  }
+  if (ps.present === true && (typeof ps.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(ps.sha256 as string))) {
+    return {
+      ok: false,
+      code: "decision_malformed",
+      reason: "decision policySource.present=true but sha256 is absent or malformed",
+    };
+  }
+  if (ps.present === false && ps.sha256 !== null) {
+    return {
+      ok: false,
+      code: "decision_malformed",
+      reason: "decision policySource.present=false but sha256 is not null",
+    };
+  }
+  // PS-3: policySource.path must be non-empty and absolute
+  if (!(ps.path as string) || !isAbsolute(ps.path as string)) {
+    return {
+      ok: false,
+      code: "decision_malformed",
+      reason: "decision policySource.path must be a non-empty absolute path (PS-3)",
+    };
+  }
+
+  // CS-04: providerEndpoints structural check (must be a record or absent)
+  if ("providerEndpoints" in raw && !isRecord(raw.providerEndpoints)) {
+    return {
+      ok: false,
+      code: "decision_malformed",
+      reason: "decision has malformed providerEndpoints",
+    };
+  }
+
   // ── identity binding ────────────────────────────────────────────────────
   if (raw.executionId !== binding.executionId) {
     return {
@@ -240,6 +341,21 @@ export function validateDecision(raw: unknown, binding: DecisionBinding): Decisi
         `decision belongs to execution ${raw.executionId}, ` +
         `not ${binding.executionId}`,
     };
+  }
+
+  // CS-03 §5: project canonicalRoot binding — fail if the decision was made
+  // for a different project root than the loading process.
+  if (binding.canonicalRoot !== undefined) {
+    const decisionRoot = (raw.projectIdentity as Record<string, unknown>).canonicalRoot as string;
+    if (decisionRoot !== binding.canonicalRoot) {
+      return {
+        ok: false,
+        code: "project_mismatch",
+        reason:
+          `decision was made for project root "${decisionRoot}", ` +
+          `not "${binding.canonicalRoot}"`,
+      };
+    }
   }
 
   for (const [nodeId, policy] of Object.entries(raw.nodes)) {

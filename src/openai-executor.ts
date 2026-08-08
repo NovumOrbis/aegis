@@ -120,7 +120,10 @@ export async function makeOpenAICompatExecutor(
 
   return async (prompt: string, _allowedTools: string[], model: string): Promise<ExecutorResult> => {
     const url = `${opts.baseUrl}/v1/chat/completions`;
-    const usedModel = model || opts.model;
+    // F-5: require a concrete model BEFORE fetch so no network call happens under an absent identity.
+    if (!model) throw new Error("decision_incomplete: no concrete model supplied to executor");
+    // The call-time model takes precedence over the factory default (opts.model).
+    const usedModel = model;
 
     let attempt = 0;
     for (;;) {

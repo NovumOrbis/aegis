@@ -14,6 +14,9 @@ function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
     requireHumanApproval: false,
     modelTier: "sonnet",
     provenance: {},
+    harness: "claude",
+    provider: null,
+    modelId: "claude-sonnet-4-6",
     ...overrides,
   };
 }

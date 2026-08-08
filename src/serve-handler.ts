@@ -39,6 +39,7 @@ import {
 import { createRun, getRun, isValidRunId, patchRun, type RunConfig, type RunRecord } from "./run-store.js";
 import type { ProjectContext } from "./project-context.js";
 import type { DecomposerOptions } from "./decomposer.js";
+import { capabilityReport } from "./capability-profile.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -366,6 +367,8 @@ export function createServeHandler(
   const streamPollMs = options.streamPollMs ?? 500;
   const timeoutMs = resolveServeTimeoutMs(options);
   const orchTelemetry = new OrchTokenTelemetry();
+  // F-9: resolve policy config path once at construction, not per request.
+  const constructionPolicyConfigPath = options.policyConfigPath ?? process.env["AEGIS_POLICY_CONFIG"];
 
   /** Per-request runtime options with the counting decompose fetcher. */
   function runOptions(counter: { tokens: number }): OrchestrationRuntimeOptions {
@@ -374,7 +377,8 @@ export function createServeHandler(
       ...(options.decompose ?? {}),
       fetcher: countingFetcher(baseFetch, counter),
     };
-    return { ...options, decompose, interactive: false };
+    // F-9: use construction-time path, never per-request env read.
+    return { ...options, decompose, interactive: false, ...(constructionPolicyConfigPath ? { policyConfigPath: constructionPolicyConfigPath } : {}) };
   }
 
   /** Create the run record for one request (in-process marker + executionId). */
@@ -625,6 +629,11 @@ export function createServeHandler(
 
     const url = req.url ?? "";
     const pathname = url.split("?")[0] ?? "";
+
+    if (req.method === "GET" && pathname === "/api/capabilities") {
+      sendJson(res, 200, { capabilities: capabilityReport() });
+      return;
+    }
 
     if (req.method === "POST" && pathname === "/v1/chat/completions") {
       // Content-Type must be application/json. Accepting text/plain would allow

@@ -9,6 +9,7 @@
 import type { DAGPlan, RiskLevel } from "./decomposer.js";
 import type { PatternStore, ExecutionPattern } from "./pattern-store.js";
 import type { AgentProfile } from "./quality-scorer.js";
+import { assertCapabilityEnabled } from "./capability-profile.js";
 
 // ─── P4 learned-pattern strategy adaptation ──────────────────────────────────
 
@@ -53,54 +54,13 @@ function downgradeLevel(level: RiskLevel): RiskLevel {
   }
 }
 
-/**
- * Derive an adapted strategy for `goal` from the best matching learned pattern.
- *
- * Returns null when there is no matching pattern, or when the match has not been
- * reused enough (reuseCount < MIN_REUSE_FOR_ADAPTATION). When a trusted match
- * exists, approval downgrades are included only if its quality clears
- * ADAPTATION_QUALITY_FLOOR; L4 nodes are never downgraded. Agent preferences are
- * taken from the pattern's recorded per-node assignments (all of which produced
- * the Gold+ result that earned the pattern).
- */
+/** UNREACHABLE IN DEMO BUILD: learned-pattern strategy reuse is disabled. */
 export function adaptStrategy(
   goal: string,
   dag: DAGPlan,
   patternStore: PatternStore,
 ): AdaptedStrategy | null {
-  const match = patternStore.findLearnedPattern(goal);
-  if (!match) return null;
-
-  const pattern = match.pattern;
-  if (pattern.reuseCount < MIN_REUSE_FOR_ADAPTATION) return null;
-
-  // Approval downgrades — gated on quality, and only for levels present in the DAG.
-  const approvalOverrides: Partial<Record<RiskLevel, RiskLevel>> = {};
-  if (pattern.qualityScore >= ADAPTATION_QUALITY_FLOOR) {
-    for (const level of new Set(dag.nodes.map(n => n.risk_level))) {
-      const downgraded = downgradeLevel(level);
-      if (downgraded !== level) approvalOverrides[level] = downgraded;
-    }
-  }
-
-  // Agent preferences — first model seen per node type in the pattern's run.
-  const agentPreferences: Record<string, string> = {};
-  for (const assignment of Object.values(pattern.agentAssignments)) {
-    if (assignment.model && assignment.model !== "unknown" && !(assignment.type in agentPreferences)) {
-      agentPreferences[assignment.type] = assignment.model;
-    }
-  }
-
-  return {
-    goal,
-    patternId: pattern.id,
-    similarity: match.similarity,
-    reuseCount: pattern.reuseCount,
-    qualityScore: pattern.qualityScore,
-    approvalOverrides,
-    agentPreferences,
-    reason: `Pattern ${pattern.id} reused ${pattern.reuseCount}× at quality ${pattern.qualityScore} (${Math.round(match.similarity * 100)}% match).`,
-  };
+  return null;
 }
 
 /**
@@ -109,6 +69,7 @@ export function adaptStrategy(
  * chaining. Nodes whose risk level has no override (e.g. L4, L1) are untouched.
  */
 export function applyAdaptedStrategy(dag: DAGPlan, strategy: AdaptedStrategy): DAGPlan {
+  assertCapabilityEnabled("learnedPatternReuse", "applyAdaptedStrategy");
   for (const node of dag.nodes) {
     const override = strategy.approvalOverrides[node.risk_level];
     if (override) node.risk_level = override;
@@ -164,46 +125,12 @@ export class StrategyAdapter {
     this.store = store;
   }
 
-  /**
-   * Suggest adaptations for a new task before decomposition.
-   * Returns similar patterns and whether to skip LLM decomposition.
-   */
+  /** UNREACHABLE IN DEMO BUILD: learned-pattern decomposition reuse is disabled. */
   adaptDecomposition(
     goal: string,
     riskLevel: RiskLevel
   ): { suggestions: AdaptationSuggestion[]; bestMatch: ExecutionPattern | null } {
-    const matches = this.store.findSimilar(goal, riskLevel, 3);
-    const suggestions: AdaptationSuggestion[] = [];
-
-    for (const match of matches) {
-      suggestions.push({
-        source: "pattern_match",
-        confidence: match.similarity,
-        field: "dag_structure",
-        current: null,
-        suggested: match.pattern.dag,
-        reason: match.reason,
-      });
-    }
-
-    // Check for known failure patterns and warn
-    const failures = this.store.findRelevantFailures(goal, 3);
-    for (const failure of failures) {
-      suggestions.push({
-        source: "pattern_match",
-        confidence: 0.8,
-        field: "risk_warning",
-        current: null,
-        suggested: failure.mitigation,
-        reason: `This task type has failed ${failure.occurrences}× with "${failure.failureType}": ${failure.description}`,
-      });
-    }
-
-    const bestMatch = matches.length > 0 && matches[0]!.similarity >= 0.7
-      ? matches[0]!.pattern
-      : null;
-
-    return { suggestions, bestMatch };
+    return { suggestions: [], bestMatch: null };
   }
 
   /**

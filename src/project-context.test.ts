@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
+import { isAbsolute } from "path";
 import {
   contextForProject,
   ensureProjectDirs,
@@ -8,9 +9,11 @@ import {
   isLegacyLayout,
   loadGlobalConfig,
   loadProjectConfig,
+  resolveCanonicalRoot,
   resolveProject,
   saveGlobalConfig,
   saveProjectConfig,
+  __resetAegisRootForTests,
 } from "./project-context.js";
 
 const ROOT = ".aegis/test-project-context";
@@ -18,21 +21,66 @@ const ROOT = ".aegis/test-project-context";
 function cleanup() {
   if (existsSync(ROOT)) rmSync(ROOT, { recursive: true, force: true });
 }
-beforeEach(cleanup);
-afterEach(cleanup);
+beforeEach(() => {
+  // F-2: reset the memoized aegis root before each test so AEGIS_ROOT env changes take effect.
+  __resetAegisRootForTests();
+  cleanup();
+});
+afterEach(() => {
+  __resetAegisRootForTests();
+  delete process.env.AEGIS_ROOT;
+  cleanup();
+});
 
 // ─── getAegisRoot ─────────────────────────────────────────────────────────────
 
 describe("getAegisRoot", () => {
-  it("returns .aegis by default", () => {
+  it("returns an absolute canonical path to .aegis by default (F-2)", () => {
     delete process.env.AEGIS_ROOT;
-    expect(getAegisRoot()).toBe(".aegis");
+    const root = getAegisRoot();
+    // F-2: must be absolute and canonical, ending with ".aegis".
+    expect(isAbsolute(root)).toBe(true);
+    expect(root).toBe(resolveCanonicalRoot(join(process.cwd(), ".aegis")));
   });
 
-  it("honors AEGIS_ROOT override", () => {
-    process.env.AEGIS_ROOT = "/tmp/somewhere";
-    expect(getAegisRoot()).toBe("/tmp/somewhere");
+  it("honors AEGIS_ROOT override and returns a canonical absolute path (F-2)", () => {
+    process.env.AEGIS_ROOT = join(process.cwd(), ".aegis");
+    const root = getAegisRoot();
+    expect(isAbsolute(root)).toBe(true);
+    expect(root).toBe(resolveCanonicalRoot(join(process.cwd(), ".aegis")));
+  });
+
+  it("getAegisRoot() is memoized — same value on every call (F-2)", () => {
     delete process.env.AEGIS_ROOT;
+    const first = getAegisRoot();
+    process.env.AEGIS_ROOT = "/should-not-change-anything";
+    const second = getAegisRoot();
+    expect(first).toBe(second);
+  });
+
+  it("R-3: relative AEGIS_ROOT is resolved to an absolute canonical path (R-3/F-2 regression pin)", () => {
+    // Before R-3 fix: AEGIS_ROOT=myroot returned "myroot" as-is (relative).
+    // After fix: resolveCanonicalRoot(fromEnv) is applied, making it absolute.
+    process.env.AEGIS_ROOT = "myroot";
+    const root = getAegisRoot();
+    expect(isAbsolute(root)).toBe(true);
+    // Must equal what resolveCanonicalRoot would produce from cwd
+    expect(root).toBe(resolveCanonicalRoot("myroot"));
+  });
+
+  it("R-3: relative AEGIS_ROOT — all ProjectContext paths are absolute", () => {
+    // Verify that when a relative AEGIS_ROOT is set, the contextForProject paths are absolute.
+    process.env.AEGIS_ROOT = "myroot";
+    const aegisRoot = getAegisRoot();
+    expect(isAbsolute(aegisRoot)).toBe(true);
+
+    const ctx = contextForProject("myproj", aegisRoot);
+    // Every authority-bearing path must be absolute.
+    expect(isAbsolute(ctx.root)).toBe(true);
+    expect(isAbsolute(ctx.policyPath)).toBe(true);
+    expect(isAbsolute(ctx.decisionsDir)).toBe(true);
+    expect(isAbsolute(ctx.approvalsDir)).toBe(true);
+    expect(isAbsolute(ctx.auditLogPath)).toBe(true);
   });
 });
 
@@ -60,7 +108,8 @@ describe("contextForProject", () => {
   it("computes all paths under projects/<name>/", () => {
     const ctx = contextForProject("my-auth-service", ROOT);
     const root = join(ROOT, "projects", "my-auth-service");
-    expect(ctx).toEqual({
+    // Use toMatchObject so adding new fields to ProjectContext does not break this test.
+    expect(ctx).toMatchObject({
       name: "my-auth-service",
       root,
       auditLogPath: join(root, "audit-log.jsonl"),
@@ -77,6 +126,8 @@ describe("contextForProject", () => {
       runsDir: join(root, "runs"),
       graphsDir: join(root, "graphs"),
     });
+    // projectIdentity must be present with the correct name (CS-03 §2).
+    expect(ctx.projectIdentity.name).toBe("my-auth-service");
   });
 
   it("shared patterns path is global — not nested under the project root", () => {
@@ -169,8 +220,11 @@ describe("resolveProject — resolution chain (flag > env > cwd > config > defau
     process.env.AEGIS_ROOT = ROOT;
     const ctx = resolveProject();
     expect(ctx.name).toBe("default");
-    expect(ctx.root).toBe(ROOT);
-    expect(ctx.auditLogPath).toBe(join(ROOT, "audit-log.jsonl"));
+    // R-3/F-2: AEGIS_ROOT is now resolved to absolute, so ctx.root and all paths are absolute.
+    const absROOT = resolveCanonicalRoot(ROOT);
+    expect(ctx.root).toBe(absROOT);
+    expect(ctx.auditLogPath).toBe(join(absROOT, "audit-log.jsonl"));
+    expect(ctx.projectIdentity.canonicalRoot).toBe(absROOT);
   });
 
   it("explicit --project flag wins over everything else", () => {
@@ -179,7 +233,8 @@ describe("resolveProject — resolution chain (flag > env > cwd > config > defau
     saveGlobalConfig({ activeProject: "config-project", projects: {} }, ROOT);
     const ctx = resolveProject({ project: "flag-project", cwd: "/code/cwd-project" });
     expect(ctx.name).toBe("flag-project");
-    expect(ctx.root).toBe(join(ROOT, "projects", "flag-project"));
+    // R-3: AEGIS_ROOT is resolved absolute, so ctx.root uses the absolute base.
+    expect(ctx.root).toBe(join(resolveCanonicalRoot(ROOT), "projects", "flag-project"));
   });
 
   it("AEGIS_PROJECT env wins over cwd-match and config default", () => {
@@ -224,7 +279,8 @@ describe("resolveProject — resolution chain (flag > env > cwd > config > defau
     const ctx = resolveProject({ cwd: "/unrelated/dir" });
     expect(ctx.name).toBe("config-project");
     // Explicit (via config), so it resolves to a real project path, not the flat fallback.
-    expect(ctx.root).toBe(join(ROOT, "projects", "config-project"));
+    // R-3: AEGIS_ROOT is resolved absolute.
+    expect(ctx.root).toBe(join(resolveCanonicalRoot(ROOT), "projects", "config-project"));
   });
 
   it("falls back to 'default' when nothing resolves and layout is already migrated", () => {
@@ -232,13 +288,15 @@ describe("resolveProject — resolution chain (flag > env > cwd > config > defau
     mkdirSync(join(ROOT, "projects"), { recursive: true });
     const ctx = resolveProject();
     expect(ctx.name).toBe("default");
-    expect(ctx.root).toBe(join(ROOT, "projects", "default"));
+    // R-3: AEGIS_ROOT resolved absolute (dir now exists so realpathSync works).
+    expect(ctx.root).toBe(join(resolveCanonicalRoot(ROOT), "projects", "default"));
   });
 
   it("explicit --project 'default' on an unmigrated layout resolves to projects/default/, not the flat root", () => {
     process.env.AEGIS_ROOT = ROOT;
     const ctx = resolveProject({ project: "default" });
-    expect(ctx.root).toBe(join(ROOT, "projects", "default"));
+    // R-3: AEGIS_ROOT resolved absolute.
+    expect(ctx.root).toBe(join(resolveCanonicalRoot(ROOT), "projects", "default"));
   });
 
   it("does not create or move any files on disk", () => {

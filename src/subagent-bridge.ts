@@ -30,6 +30,7 @@ import { extractPattern } from "./pattern-extractor.js";
 import { PatternStore, extractKeywords, type SaveResult, type SplitPattern } from "./pattern-store.js";
 import { scoreAlignment } from "./alignment-scorer.js";
 import { adaptStrategy, applyAdaptedStrategy, type AdaptedStrategy } from "./strategy-adapter.js";
+import { assertCapabilityEnabled, isCapabilityEnabled } from "./capability-profile.js";
 import type { NodeType, DAGPlan, DAGNode } from "./decomposer.js";
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
 import {
@@ -612,6 +613,43 @@ export class SubAgentBridge {
   }
 
   /**
+   * Resolve the concrete model for a node (F-5).
+   *
+   * When a PolicyDecision is present:
+   *   1. Node absent or malformed → DENY_ALL floor (tools already restricted);
+   *      fall back to the bridge default model so execution is not blocked.
+   *   2. np.model (tier override) is set → "policy" source, tier→id via resolveModel.
+   *   3. Hint provided (spec.model) → "hint" source, use the hint directly.
+   *   4. Otherwise → "decision" source, consume np.modelId directly (F-5).
+   *
+   * Without a decision (unenforced library path): delegate to resolveModel as before.
+   */
+  private resolveNodeModel(
+    nodeId: string,
+    nodeType: string,
+    hint: string | undefined
+  ): { model: string; source: string } {
+    if (this.decision) {
+      const res = resolveNodePolicy(this.decision, nodeId, nodeType);
+      if (res.status !== "granted") {
+        // DENY_ALL floor: node absent or malformed in decision.
+        // Tool restrictions are already applied by filterToolsByResolution.
+        // Fall back to the bridge's default model so execution proceeds.
+        return resolveModel({ preferredModel: hint }, undefined, this.model);
+      }
+      const np = res.policy;
+      // R-1/F-5: np.modelId is the sole execution-time model authority on the enforced path.
+      // Tier re-resolution (np.model → resolveModel) and hint override are prohibited after
+      // approval. The approved concrete id is consumed directly; no re-derivation occurs.
+      if (!np.modelId) {
+        throw new Error("decision_incomplete: approved modelId absent in NodePolicy");
+      }
+      return { model: np.modelId, source: "decision" };
+    }
+    return resolveModel({ preferredModel: hint }, effectiveNodePolicy(this.resolvePolicy(nodeId, nodeType)), this.model);
+  }
+
+  /**
    * Prove this node may write its output BEFORE any process is spawned
    * (pre-I/O enforcement).
    *
@@ -630,8 +668,21 @@ export class SubAgentBridge {
     const resolution = this.resolvePolicy(spec.nodeId, spec.nodeType);
     const nodePolicy = effectiveNodePolicy(resolution);
     const tools = filterToolsByResolution(resolveAllowlist(spec.nodeType), resolution);
-    const { model, source: modelSource } = resolveModel({ preferredModel: spec.model }, nodePolicy, this.model);
+    const { model, source: modelSource } = this.resolveNodeModel(spec.nodeId, spec.nodeType, spec.model);
     const executor = this.resolveExecutor(nodePolicy);
+
+    // R-5/F-6: assert model identity on the single-node path before any executor invocation.
+    // After R-1, resolveNodeModel already returns np.modelId; this assertion is a
+    // fail-closed defence-in-depth boundary at the last point before the provider call.
+    if (this.decision) {
+      const assertRes = resolveNodePolicy(this.decision, spec.nodeId, spec.nodeType);
+      if (assertRes.status === "granted" && assertRes.policy.modelId && model !== assertRes.policy.modelId) {
+        throw new Error(
+          `model_identity_mismatch: approved "${assertRes.policy.modelId}", invoked "${model}"` +
+          ` — single-node execute path`
+        );
+      }
+    }
 
     // Authority before I/O: containment and execution binding are proven
     // before the sub-agent process starts, not after its output exists.
@@ -722,12 +773,25 @@ export class SubAgentBridge {
    * path and its tests are completely unaffected (backward compatible).
    */
   async executePlan(node: DAGNode, plan: NodeExecutionPlan, executionId: string): Promise<SubAgentResult> {
+    // F-5: MoA has no per-sub-task approved model — reject with authority error.
+    if (this.decision && plan.strategy === "moa") {
+      throw new Error("decision_incomplete: MoA strategy cannot execute under policy enforcement — no approved per-sub-task model identity");
+    }
+
+    // SEC-1B-2: preserve the accepted F-5 authority rejection above, then
+    // refuse direct-library MoA calls before any plan-dependent work or I/O.
+    if (plan.strategy === "moa") {
+      assertCapabilityEnabled("moa", "SubAgentBridge.executePlan");
+    }
+
+    // CS-04 §5: when a PolicyDecision is present, the decision's pinned modelId
+    // is the authority — do not let node.preferredModel compete with it.
     const spec: SubAgentSpec = {
       nodeId: node.id,
       nodeName: node.name,
       nodeType: node.type,
       description: node.description,
-      ...(node.preferredModel !== undefined ? { model: node.preferredModel } : {}),
+      ...(node.preferredModel !== undefined && !this.decision ? { model: node.preferredModel } : {}),
     };
 
     // Single strategy is exactly today's behavior.
@@ -740,7 +804,7 @@ export class SubAgentBridge {
     const resolution = this.resolvePolicy(node.id, node.type);
     const nodePolicy = effectiveNodePolicy(resolution);
     const tools = filterToolsByResolution(resolveAllowlist(node.type), resolution);
-    const { model } = resolveModel({ preferredModel: spec.model }, nodePolicy, this.model);
+    const { model } = this.resolveNodeModel(node.id, node.type, spec.model);
     const executor = this.resolveExecutor(nodePolicy);
 
     // Authority before I/O — same rule as the single-node path, and it matters
@@ -893,7 +957,7 @@ export class SubAgentBridge {
         if (i >= total) break;
         const sub = subs[i]!;
         results[i] = await this.dispatchRound(
-          node.id, sub, i + 1, total, sub.description, tools, model, executor, executionId
+          node.id, node.type, sub, i + 1, total, sub.description, tools, model, executor, executionId
         );
       }
     };
@@ -932,7 +996,7 @@ export class SubAgentBridge {
         ? `${this.buildHandoff(prev, plan.handoff)}\n\nNow, as the ${sub.role}: ${sub.description}`
         : sub.description;
 
-      const out = await this.dispatchRound(node.id, sub, r, plan.rounds, prompt, tools, model, executor, executionId);
+      const out = await this.dispatchRound(node.id, node.type, sub, r, plan.rounds, prompt, tools, model, executor, executionId);
       usedTokens += out.tokensUsed;
       outputs.push(out);
     }
@@ -983,7 +1047,7 @@ export class SubAgentBridge {
       // P6: the critic must not share the drafter's model.
       const roundModel = sub.role === "critic" ? this.crossModel(model) : model;
 
-      const out = await this.dispatchRound(node.id, sub, r, plan.rounds, prompt, tools, roundModel, executor, executionId);
+      const out = await this.dispatchRound(node.id, node.type, sub, r, plan.rounds, prompt, tools, roundModel, executor, executionId);
       usedTokens += out.tokensUsed;
       outputs.push(out);
     }
@@ -1028,6 +1092,7 @@ export class SubAgentBridge {
       plan.subTasks.map((sub, i) =>
         this.dispatchRound(
           node.id,
+          node.type,
           sub,
           i + 1,
           total,
@@ -1068,6 +1133,7 @@ export class SubAgentBridge {
    */
   private async dispatchRound(
     nodeId: string,
+    nodeType: string,
     sub: SubTaskSpec,
     round: number,
     totalRounds: number,
@@ -1078,6 +1144,14 @@ export class SubAgentBridge {
     executionId: string,
     proposerModel?: string
   ): Promise<SubAgentRunOutput> {
+    // R-5/F-6: assert model identity before dispatch using the real nodeType.
+    if (this.decision) {
+      const res = resolveNodePolicy(this.decision, nodeId, nodeType);
+      if (res.status === "granted" && res.policy.modelId && model !== res.policy.modelId) {
+        throw new Error(`model_identity_mismatch: approved "${res.policy.modelId}", invoked "${model}" in NODE_ROUND_STARTED`);
+      }
+    }
+
     this.auditLog?.append("NODE_ROUND_STARTED", executionId, {
       node_id: nodeId,
       round,
@@ -1085,6 +1159,14 @@ export class SubAgentBridge {
       role: sub.role,
       executor_type: this.executorTypeOf(executor),
       ...(proposerModel !== undefined ? { proposer_model: proposerModel } : {}),
+      // F-6: add decision_id and approved_model_id
+      ...(this.decision ? {
+        decision_id: (this.decision as PolicyDecision & { decisionId?: string }).decisionId,
+        approved_model_id: (() => {
+          const res = resolveNodePolicy(this.decision!, nodeId, nodeType);
+          return res.status === "granted" ? res.policy.modelId : model;
+        })(),
+      } : {}),
     });
 
     const raw = await executor(prompt, tools, model);
@@ -1196,6 +1278,8 @@ export class SubAgentBridge {
    * original §12 behavior) rather than failing.
    */
   async resumeFromCheckpoint(checkpoint: NodeCheckpoint, additionalBudget: number): Promise<ResumeResult> {
+    assertCapabilityEnabled("checkpointResume", "SubAgentBridge.resumeFromCheckpoint");
+
     const { nodeId, executionId } = checkpoint;
 
     this.auditLog?.append("CHECKPOINT_RESUMED", executionId, {
@@ -1211,7 +1295,7 @@ export class SubAgentBridge {
     const resolution = this.resolvePolicy(nodeId, "unknown");
     const nodePolicy = effectiveNodePolicy(resolution);
     const tools = filterToolsByResolution(ALL_TOOLS, resolution);
-    const { model } = resolveModel({}, nodePolicy, this.model);
+    const { model } = this.resolveNodeModel(nodeId, "unknown", undefined);
     const executor = this.resolveExecutor(nodePolicy);
     const newBudget = checkpoint.tokensBudget + additionalBudget;
 
@@ -1242,7 +1326,9 @@ export class SubAgentBridge {
         ? `${this.buildHandoff(prev, "structured_summary")}\n\nNow, as the ${sub.role}: ${sub.description}`
         : sub.description;
 
-      const out = await this.dispatchRound(nodeId, sub, round, totalRounds, prompt, tools, model, executor, executionId);
+      // NodeCheckpoint carries no node type; "unknown" is safe here — resolveNodePolicy
+      // uses nodeId as the lookup key; nodeType only shapes DENY_ALL-floor metadata.
+      const out = await this.dispatchRound(nodeId, "unknown", sub, round, totalRounds, prompt, tools, model, executor, executionId);
       usedTokens += out.tokensUsed;
       outputs.push(out);
     }
@@ -1445,6 +1531,7 @@ export class SubAgentBridge {
    * no adaptation applies (no plan/store, no match, or insufficient reuse).
    */
   async startExecution(executionId: string): Promise<AdaptedStrategy | null> {
+    if (!isCapabilityEnabled("learnedPatternReuse")) return null;
     if (!this.plan || !this.patternStore) return null;
 
     const strategy = adaptStrategy(this.plan.goal, this.plan, this.patternStore);

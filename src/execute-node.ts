@@ -59,7 +59,8 @@ import type { DAGPlan, DAGNode } from "./decomposer.js";
 import type { AuditLog, CostSummaryFields } from "./audit-log.js";
 import type { CostLedger } from "./cost-ledger.js";
 import type { PatternStore } from "./pattern-store.js";
-import type { ProjectContext } from "./project-context.js";
+import type { ProjectContext, ProjectIdentity } from "./project-context.js";
+import { verifyPolicySource } from "./policy-source-verify.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -125,10 +126,15 @@ export interface ExecuteNodeParams {
   /** Optional pattern store, only used to add failure history to a re-evaluated decision. */
   patternStore?: PatternStore;
   /**
-   * Project context (v4.7 — design: docs/design/multi-provider.md §6/§7). When
-   * the resolved harness is provider-backed (non-claude), passed through to
-   * `getExecutorForHarness` so a `.aegis/policy.json` `providers` override
-   * (baseUrl/apiKeyEnv) is honored. Ignored for the `claude` harness.
+   * Resolved canonical project identity (CS-03 §2). Required when enforcePolicy === true.
+   * Provides the canonical root for policy source verification (F-3/F-4).
+   */
+  projectIdentity?: ProjectIdentity;
+  /**
+   * @deprecated CS-04: projectCtx is no longer used for endpoint resolution.
+   * Provider endpoints are captured in PolicyDecision.providerEndpoints at
+   * decision time. This field is retained for backward compatibility only
+   * and is ignored on the enforcePolicy === true path.
    */
   projectCtx?: ProjectContext;
 }
@@ -190,6 +196,20 @@ function resolveEnforcementDecision(
   params: ExecuteNodeParams,
   plan: DAGPlan
 ): PolicyDecision {
+  // R-2/F-4: params.projectIdentity is required on every enforced path, including direct-library
+  // executeNode({decision}). The decision's own projectIdentity MUST NOT substitute as the
+  // authority anchor — that would be self-anchoring authority (the decision validating itself).
+  const effectiveProjectIdentity = params.projectIdentity;
+  if (!effectiveProjectIdentity) {
+    params.auditLog.append("AUDIT_FAIL", params.executionId, {
+      node_id: params.nodeId,
+      audit_layer: "policy_decision",
+      policy_deny_code: "decision_incomplete",
+      reason: "projectIdentity not supplied for an enforced execution",
+      remediation_action: "human_required",
+    });
+    throw new Error("execute-node: decision_incomplete — projectIdentity is required when enforcePolicy === true");
+  }
   const planHash = computePlanHash(plan);
   if (planHash === undefined) {
     throw new Error("execute-node: cannot establish plan identity");
@@ -200,6 +220,7 @@ function resolveEnforcementDecision(
     maxAgeMs: MAX_ENFORCEMENT_DECISION_AGE_MS,
     requireDecisionId: true,
     requiredNodeIds: plan.nodes.map(node => node.id),
+    canonicalRoot: effectiveProjectIdentity.canonicalRoot,  // F-4
   };
   let loaded;
   if (params.decision) {
@@ -229,6 +250,27 @@ function resolveEnforcementDecision(
     });
     throw new Error(`execute-node: policy decision refused (${loaded.code}): ${loaded.reason}`);
   }
+
+  // F-3: shared policy-source verification (CS-03 §6)
+  const policyVerify = verifyPolicySource(loaded.decision.policySource, effectiveProjectIdentity.canonicalRoot);
+  if (!policyVerify.ok) {
+    params.auditLog.append("AUDIT_FAIL", params.executionId, {
+      node_id: params.nodeId,
+      audit_layer: "policy_decision",
+      policy_deny_code: policyVerify.code,
+      expected_policy_sha256: policyVerify.expectedSha256,
+      observed_policy_sha256: policyVerify.observedSha256,
+      policy_path: policyVerify.path,
+      remediation_action: "human_required",
+    });
+    params.auditLog.append("NODE_FAILED", params.executionId, {
+      node_id: params.nodeId,
+      error: policyVerify.reason,
+      reason: policyVerify.code,
+    });
+    throw new Error(`execute-node: ${policyVerify.code}: ${policyVerify.reason}`);
+  }
+
   return loaded.decision;
 }
 
@@ -240,17 +282,78 @@ function nodeHasApproval(approvalsDir: string | undefined, executionId: string, 
 }
 
 /**
- * Clone a decision with every per-node `model` cleared so the bridge keeps
- * execute-node's already-resolved model authoritative (avoids the M1 model
- * divergence) while still applying the capability grants the bridge reads from
- * each NodePolicy (allowFileWrite/allowShell/allowNetwork/allowGitOps).
+ * Pass the decision to the bridge unchanged.
+ * F-5: do NOT write `model` — consume np.modelId in the bridge directly via resolveNodeModel.
+ * Every capability grant, modelTier, harness, provider, modelId and requireHumanApproval
+ * are carried through unchanged.
  */
 function decisionForBridge(decision: PolicyDecision): PolicyDecision {
-  const nodes: Record<string, NodePolicy> = {};
-  for (const [id, np] of Object.entries(decision.nodes)) {
-    nodes[id] = { ...np, model: undefined };
+  // F-5: pass the decision unchanged; the bridge reads modelId via resolveNodeModel.
+  return decision;
+}
+
+/**
+ * Assert executor identity BEFORE any executor is constructed (CS-04 §3).
+ * Fires before `NODE_STARTED` and before any credential env var is read.
+ */
+function assertExecutorIdentity(
+  np: NodePolicy,
+  decision: PolicyDecision,
+  params: ExecuteNodeParams,
+  auditLog: AuditLog
+): void {
+  const executorKind: "claude" | "omnigent" = np.provider === null ? "claude" : "omnigent";
+
+  // Check for competing authority inputs while enforcing
+  if (params.policyConfig !== undefined) {
+    auditLog.append("AUDIT_FAIL", params.executionId, {
+      node_id: params.nodeId,
+      audit_layer: "policy_decision",
+      policy_deny_code: "decision_conflict",
+      reason: "policyConfig supplied while enforcePolicy === true — competing authority",
+      remediation_action: "human_required",
+    });
+    throw new Error(`execute-node: decision_conflict — policyConfig must not be supplied when enforcing`);
   }
-  return { ...decision, nodes };
+  if (params.modelOverride !== undefined) {
+    auditLog.append("AUDIT_FAIL", params.executionId, {
+      node_id: params.nodeId,
+      audit_layer: "policy_decision",
+      policy_deny_code: "decision_conflict",
+      reason: "modelOverride supplied while enforcePolicy === true — competing authority",
+      remediation_action: "human_required",
+    });
+    throw new Error(`execute-node: decision_conflict — modelOverride must not be supplied when enforcing`);
+  }
+
+  // Check mandatory fields
+  if (!np.harness || !("provider" in np) || !np.modelId) {
+    auditLog.append("AUDIT_FAIL", params.executionId, {
+      node_id: params.nodeId,
+      audit_layer: "policy_decision",
+      policy_deny_code: "decision_incomplete",
+      reason: "NodePolicy is missing mandatory executor-identity fields (harness/provider/modelId)",
+      remediation_action: "human_required",
+    });
+    throw new Error(`execute-node: decision_incomplete — mandatory executor-identity fields absent in NodePolicy for node "${params.nodeId}"`);
+  }
+
+  // executor kind must match decision.executor
+  if (executorKind !== decision.executor) {
+    auditLog.append("AUDIT_FAIL", params.executionId, {
+      node_id: params.nodeId,
+      audit_layer: "policy_decision",
+      policy_deny_code: "executor_mismatch",
+      reason: `derived executor kind "${executorKind}" does not match approved decision.executor "${decision.executor}"`,
+      remediation_action: "human_required",
+    });
+    auditLog.append("NODE_FAILED", params.executionId, {
+      node_id: params.nodeId,
+      error: `executor_mismatch: derived "${executorKind}" vs approved "${decision.executor}"`,
+      reason: "executor_mismatch",
+    });
+    throw new Error(`execute-node: executor_mismatch — derived executor "${executorKind}" does not match approved "${decision.executor}"`);
+  }
 }
 
 /**
@@ -399,58 +502,115 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     }
   }
 
-  // 1. Resolve the model. A persisted/injected PolicyDecision's hard `model`
-  // override is the PRIMARY source (fix M1) — without this, a node approved
-  // under e.g. `modelTierByRisk` could silently re-derive and run on a
-  // different (weaker/stronger) model than what was approved and displayed.
-  // Re-derivation via resolveNodeModel (§D.4) is only a fallback for when no
-  // decision is available at all.
-  const decisionModel = enforcementDecision?.nodes[node.id]?.model;
+  // When enforcing, get the resolved node policy from the decision.
+  // We need this BEFORE model/harness resolution so the enforcement path
+  // reads from the decision, not from cfg or node hints.
+  let enforcedNp: NodePolicy | undefined;
+  if (params.enforcePolicy && enforcementDecision) {
+    const npResolution = resolveNodePolicy(enforcementDecision, node.id, node.type);
+    if (npResolution.status === "granted") {
+      enforcedNp = npResolution.policy;
+    }
+    // denied/unenforced cases are handled by enforceExecutionGates which already ran
+  }
+
+  // 1. Resolve the model.
+  // CS-04 enforcement path: use decision's modelTier + modelId directly.
+  // Non-enforcement path: A persisted/injected PolicyDecision's hard `model`
+  // override is the PRIMARY source (fix M1). Re-derivation via resolveNodeModel
+  // (§D.4) is only a fallback for when no decision is available at all.
   let modelTier: string;
   let modelSource: string;
-  if (decisionModel) {
-    modelTier = decisionModel;
+  let concreteModel: string;
+
+  if (params.enforcePolicy && enforcedNp) {
+    // CS-04 §3: harness/model read ONLY from decision, never from cfg/hints/env
+    modelTier = enforcedNp.modelTier;
+    concreteModel = enforcedNp.modelId;
     modelSource = "decision";
   } else {
-    const res = resolveNodeModel({
-      nodeType: node.type,
-      riskLevel: node.risk_level,
-      userOverride: toTier(params.modelOverride),
-      policyOverride: cfg.modelOverrides?.[node.type],
-      planHint: node.model_hint,
-      strategy: cfg.modelStrategy ?? "intelligent",
-      l4Floor: cfg.l4ModelFloor ?? "opus",
-      allowedModels: cfg.allowedModels,
-    });
-    modelTier = res.model;
-    modelSource = res.source;
+    const decisionModel = enforcementDecision?.nodes[node.id]?.model;
+    if (decisionModel) {
+      modelTier = decisionModel;
+      modelSource = "decision";
+    } else {
+      const res = resolveNodeModel({
+        nodeType: node.type,
+        riskLevel: node.risk_level,
+        userOverride: toTier(params.modelOverride),
+        policyOverride: cfg.modelOverrides?.[node.type],
+        planHint: node.model_hint,
+        strategy: cfg.modelStrategy ?? "intelligent",
+        l4Floor: cfg.l4ModelFloor ?? "opus",
+        allowedModels: cfg.allowedModels,
+      });
+      modelTier = res.model;
+      modelSource = res.source;
+    }
+    // Non-enforcement concrete model resolution (v4.7)
+    // On the non-enforced path, check cfg.harness first, then harness_hint,
+    // so provider-backed harnesses resolve to the provider's model id rather
+    // than the claude model id for the same tier.
+    const providerForModel = (() => {
+      if (params.enforcePolicy && enforcedNp) return enforcedNp.provider;
+      const h = cfg.harness ?? node.harness_hint;
+      if (h && h !== "claude") return getProviderForHarness(h)?.id ?? undefined;
+      return undefined;
+    })();
+    const providerModelSpec = providerForModel ? resolveModelForProvider(modelTier as ModelTier, providerForModel) : null;
+    concreteModel = providerModelSpec?.id ?? DEFAULT_MODEL_IDS[modelTier as keyof typeof DEFAULT_MODEL_IDS] ?? modelTier;
   }
+
   // 2. Resolve the harness (registry + allow-list, mirroring PolicyGate).
   const omnigentActive = params.omnigentActive ?? (omnigentConfigFromEnv() !== null);
   let harness: string;
   let harnessSource: string;
-  if (cfg.harness) {
-    harness = cfg.harness;
-    harnessSource = "policy";
-  } else {
-    const hint = node.harness_hint ?? cfg.harnessPreferences?.[node.type] ?? cfg.harnessPreferences?.["default"];
-    const hres = resolveHarnessWithFallback(hint, omnigentActive);
-    harness = hres.harness;
-    harnessSource = hres.source;
-    if (cfg.allowedHarnesses && !cfg.allowedHarnesses.includes(harness)) {
-      harness = cfg.allowedHarnesses.includes("claude") ? "claude" : (cfg.allowedHarnesses[0] ?? "claude");
-      harnessSource = "policy";
-    }
-  }
-  const provider = harness === "claude" ? undefined : getProviderForHarness(harness)?.id;
+  let provider: string | null | undefined; // null for native claude, undefined for unenforced path
 
-  // 1b. The concrete model id depends on which backend will run the node
-  // (v4.7): a provider-backed harness resolves the tier to THAT provider's own
-  // model id (e.g. sonnet → "deepseek-chat") via provider-registry.ts, instead
-  // of an Anthropic model id that the provider's API would never recognize.
-  const providerModelSpec = provider ? resolveModelForProvider(modelTier as ModelTier, provider) : null;
-  const concreteModel =
-    providerModelSpec?.id ?? DEFAULT_MODEL_IDS[modelTier as keyof typeof DEFAULT_MODEL_IDS] ?? modelTier;
+  if (params.enforcePolicy && enforcedNp) {
+    // CS-04 §3: harness read ONLY from decision
+    harness = enforcedNp.harness;
+    harnessSource = "decision";
+    provider = enforcedNp.provider; // null for anthropic-native
+  } else {
+    if (cfg.harness) {
+      harness = cfg.harness;
+      harnessSource = "policy";
+    } else {
+      const hint = node.harness_hint ?? cfg.harnessPreferences?.[node.type] ?? cfg.harnessPreferences?.["default"];
+      const hres = resolveHarnessWithFallback(hint, omnigentActive);
+      harness = hres.harness;
+      harnessSource = hres.source;
+      if (cfg.allowedHarnesses && !cfg.allowedHarnesses.includes(harness)) {
+        harness = cfg.allowedHarnesses.includes("claude") ? "claude" : (cfg.allowedHarnesses[0] ?? "claude");
+        harnessSource = "policy";
+      }
+    }
+    provider = harness === "claude" ? undefined : getProviderForHarness(harness)?.id;
+  }
+
+  // 1b. Provider endpoint — CS-04 §3: from decision.providerEndpoints on enforcement path.
+  let endpoint: { baseUrl: string; apiKeyEnv: string } | null = null;
+  if (params.enforcePolicy && enforcedNp && enforcedNp.provider !== null && enforcementDecision) {
+    const ep = enforcementDecision.providerEndpoints?.[enforcedNp.provider];
+    if (!ep) {
+      // Provider endpoint missing from decision → reject (CS-04 §3)
+      auditLog.append("AUDIT_FAIL", executionId, {
+        node_id: node.id,
+        audit_layer: "policy_decision",
+        policy_deny_code: "decision_incomplete",
+        reason: `provider "${enforcedNp.provider}" endpoint not found in decision.providerEndpoints`,
+        remediation_action: "human_required",
+      });
+      auditLog.append("NODE_FAILED", executionId, {
+        node_id: node.id, node_name: node.name,
+        error: `decision_incomplete: provider "${enforcedNp.provider}" has no endpoint in decision`,
+        reason: "decision_incomplete",
+      });
+      throw new Error(`execute-node: decision_incomplete — no endpoint for provider "${enforcedNp.provider}"`);
+    }
+    endpoint = ep;
+  }
 
   // 3. Build the self-contained cold-start prompt (§B.3).
   // U044 / decision 3: every output path is scoped to THIS execution. Node
@@ -465,6 +625,11 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   //     so the no-workspace path still lets the bridge pick claude/Omnigent.
   const workspaceCwd = workspaceForNode(node, params.workspace);
 
+  // CS-04 §3: assertExecutorIdentity BEFORE any executor is constructed.
+  if (params.enforcePolicy && enforcedNp && enforcementDecision) {
+    assertExecutorIdentity(enforcedNp, enforcementDecision, params, auditLog);
+  }
+
   // Track which executor (CLI or API) we end up using for logging.
   let executorType = "unknown";
 
@@ -473,10 +638,10 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     executorOverride = params.executorFactory(workspaceCwd);
     executorType = "cli"; // executorFactory is CLI-based
   } else if (!executorOverride && harness !== "claude") {
-    // v4.7: a provider-backed harness never goes through the claude CLI — the
-    // bridge's executor is built from the harness registry's resolved
-    // provider (baseUrl/apiKey, optionally overridden by policy.json).
-    executorOverride = await getExecutorForHarness(harness, concreteModel, params.projectCtx);
+    // CS-04 §4: provider-backed harness — use endpoint from decision (enforcement path)
+    // or fall back to null (unenforced path uses registry defaults).
+    const harnessEndpoint = endpoint ?? null;
+    executorOverride = await getExecutorForHarness(harness, concreteModel, harnessEndpoint);
     executorType = `${harness || "openai-compat"}`;
   } else if (!executorOverride && harness === "claude") {
     // Smart selection: try CLI first, fall back to API.
@@ -518,6 +683,9 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     ...(params.ledger ? { ledger: params.ledger } : {}),
   });
 
+  // Gather plan hash for audit evidence (CS-04 §8)
+  const planHashForAudit = computePlanHash(plan);
+
   auditLog.append("NODE_STARTED", executionId, {
     node_id: node.id,
     node_name: node.name,
@@ -529,7 +697,19 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     harness_source: harnessSource,
     ...(node.model_rationale !== undefined ? { model_rationale: node.model_rationale } : {}),
     executor_type: executorType,
-    ...(provider !== undefined ? { provider } : {}),
+    ...(provider !== undefined && provider !== null ? { provider } : {}),
+    // CS-04 §8: new evidence fields
+    ...(enforcementDecision ? {
+      decision_id: (enforcementDecision as PolicyDecision & { decisionId?: string }).decisionId,
+      policy_sha256: enforcementDecision.policySource?.sha256 ?? null,
+      project: enforcementDecision.projectIdentity?.name,
+      approved_harness: enforcedNp?.harness ?? harness,
+      approved_provider: enforcedNp?.provider ?? null,
+      approved_model_id: enforcedNp?.modelId ?? concreteModel,
+      approved_executor: enforcementDecision.executor,
+      provider_base_url: endpoint?.baseUrl ?? null,
+      plan_hash: planHashForAudit,
+    } : {}),
   });
 
   let result: SubAgentResult;
@@ -556,7 +736,8 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   }
 
   // 5. Cost from the model that actually ran, then write NODE_COMPLETED.
-  const cost = computeCost(result.inputTokens, result.outputTokens, concreteModel, provider);
+  const providerForCost = (provider !== undefined && provider !== null) ? provider : undefined;
+  const cost = computeCost(result.inputTokens, result.outputTokens, concreteModel, providerForCost);
 
   auditLog.append("NODE_COMPLETED", executionId, {
     node_id: node.id,
@@ -578,7 +759,14 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     output_path: result.outputPath,
     output_sha256: createHash("sha256").update(result.output, "utf8").digest("hex"),
     output_bytes: Buffer.byteLength(result.output, "utf8"),
-    ...(provider !== undefined ? { provider } : {}),
+    ...(providerForCost !== undefined ? { provider: providerForCost } : {}),
+    // CS-04 §8: new evidence fields for NODE_COMPLETED
+    ...(enforcementDecision ? {
+      decision_id: (enforcementDecision as PolicyDecision & { decisionId?: string }).decisionId,
+      model_id: concreteModel,
+      approved_model_id: enforcedNp?.modelId ?? concreteModel,  // F-5
+      provider_base_url: endpoint?.baseUrl ?? null,
+    } : {}),
   });
 
   return {
@@ -586,7 +774,7 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     status: "completed",
     model: modelTier,
     harness,
-    ...(provider !== undefined ? { provider } : {}),
+    ...(providerForCost !== undefined ? { provider: providerForCost } : {}),
     input_tokens: result.inputTokens,
     output_tokens: result.outputTokens,
     cost_usd: cost,

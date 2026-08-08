@@ -11,10 +11,33 @@
  * the returned context.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { join, resolve, sep } from "path";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
+
+/**
+ * Stable, realpath'd canonical project identity resolved once per process.
+ * After ProjectIdentity is set, no authority path may re-consult cwd.
+ */
+export interface ProjectIdentity {
+  /** Validated project name. */
+  name: string;
+  /** Absolute, realpath'd canonical project root (CS-03 §2). */
+  canonicalRoot: string;
+}
+
+/**
+ * Thrown when a path escapes the canonical project root boundary.
+ * code: "project_boundary_violation" (CS-03 §9).
+ */
+export class ProjectBoundaryError extends Error {
+  readonly code = "project_boundary_violation";
+  constructor(message: string) {
+    super(message);
+    this.name = "ProjectBoundaryError";
+  }
+}
 
 export interface ProjectContext {
   name: string;
@@ -37,6 +60,8 @@ export interface ProjectContext {
   runsDir: string;
   /** Per-graph PlanGraph JSON (run-store, orchestration runtime). */
   graphsDir: string;
+  /** Resolved canonical project identity (stable, realpath'd). CS-03 §2. */
+  projectIdentity: ProjectIdentity;
 }
 
 export interface AegisGlobalConfig {
@@ -75,10 +100,92 @@ export function isValidProjectName(name: unknown): name is string {
 
 // ─── Root resolution ──────────────────────────────────────────────────────────
 
-/** `.aegis` relative to cwd. `AEGIS_ROOT` overrides it (test isolation / alt layouts). */
+let _aegisRootCache: string | undefined;
+
+/**
+ * Resolve the Aegis root directory, memoised for the process lifetime (F-2).
+ *
+ * When no `AEGIS_ROOT` override is set, the default `<cwd>/.aegis` is
+ * canonicalised via `resolveCanonicalRoot` — this is the path used in
+ * production and returns an absolute, realpath'd string.
+ *
+ * When `AEGIS_ROOT` is set explicitly (typically in tests), its value is
+ * used as-is so that test fixtures that set a relative root keep working.
+ * Security boundaries use `canonicalRoot` (always resolved in contextForProject /
+ * legacyContext) rather than the raw aegis root, so the guarantee of CS-03 §2
+ * still holds even when the raw root is relative.
+ */
 export function getAegisRoot(): string {
-  const fromEnv = process.env.AEGIS_ROOT;
-  return fromEnv && fromEnv.length > 0 ? fromEnv : ".aegis";
+  if (_aegisRootCache === undefined) {
+    const fromEnv = process.env.AEGIS_ROOT;
+    if (fromEnv && fromEnv.length > 0) {
+      // R-3/F-2: AEGIS_ROOT may be given relative by the operator; both legs must pass
+      // through resolveCanonicalRoot so the cached value is always absolute (§2/§4).
+      _aegisRootCache = resolveCanonicalRoot(fromEnv);
+    } else {
+      // Default: resolve cwd/.aegis to a canonical absolute path (F-2).
+      _aegisRootCache = resolveCanonicalRoot(join(process.cwd(), ".aegis"));
+    }
+  }
+  return _aegisRootCache;
+}
+
+/** Reset the memoised root — only for tests that change AEGIS_ROOT between cases. */
+export function __resetAegisRootForTests(): void {
+  _aegisRootCache = undefined;
+}
+
+/**
+ * Resolve the canonical form of a root path. If the path exists,
+ * returns `realpathSync(rootPath)`. If it does not yet exist, walks up
+ * until it finds the deepest existing ancestor, realpaths it, then
+ * re-appends the remaining segments. CS-03 §2.
+ */
+export function resolveCanonicalRoot(rootPath: string): string {
+  const abs = resolve(rootPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    // Walk up finding the deepest existing ancestor
+    const segments = abs.split(sep);
+    let existingAncestor = abs;
+    let remaining: string[] = [];
+    for (let i = segments.length; i > 0; i--) {
+      const candidate = segments.slice(0, i).join(sep) || sep;
+      if (existsSync(candidate)) {
+        existingAncestor = candidate;
+        remaining = segments.slice(i);
+        break;
+      }
+    }
+    try {
+      const realAncestor = realpathSync(existingAncestor);
+      return remaining.length > 0 ? join(realAncestor, ...remaining) : realAncestor;
+    } catch {
+      // If we can't realpath even the ancestor, return the absolute path
+      return remaining.length > 0 ? join(existingAncestor, ...remaining) : existingAncestor;
+    }
+  }
+}
+
+/**
+ * Assert that `filePath` lies inside `canonicalRoot`. Throws `ProjectBoundaryError`
+ * with `code: "project_boundary_violation"` if not. CS-03 §2/§4.
+ */
+export function assertWithinProject(filePath: string, canonicalRoot: string): void {
+  let canonical: string;
+  try {
+    canonical = realpathSync(filePath);
+  } catch {
+    // File doesn't exist yet — use resolveCanonicalRoot to get a stable path
+    canonical = resolveCanonicalRoot(filePath);
+  }
+  const isContained = canonical === canonicalRoot || canonical.startsWith(canonicalRoot + sep);
+  if (!isContained) {
+    throw new ProjectBoundaryError(
+      `path "${filePath}" (resolved: "${canonical}") lies outside project root "${canonicalRoot}"`
+    );
+  }
 }
 
 /** True when `<aegisRoot>/projects` does not exist — i.e. not yet migrated (design D5). */
@@ -128,6 +235,7 @@ export function contextForProject(name: string, aegisRoot: string = getAegisRoot
   const validation = validateProjectName(name);
   if (!validation.valid) throw new Error(`invalid project name: ${validation.reason}`);
   const root = join(aegisRoot, "projects", name);
+  const canonicalRoot = resolveCanonicalRoot(root);
   return {
     name,
     root,
@@ -144,11 +252,13 @@ export function contextForProject(name: string, aegisRoot: string = getAegisRoot
     keyfilePath: join(root, "keyfile"),
     runsDir: join(root, "runs"),
     graphsDir: join(root, "graphs"),
+    projectIdentity: { name, canonicalRoot },
   };
 }
 
 /** Storage paths for the unmigrated flat layout, reported as project "default". */
 function legacyContext(aegisRoot: string): ProjectContext {
+  const canonicalRoot = resolveCanonicalRoot(aegisRoot);
   return {
     name: "default",
     root: aegisRoot,
@@ -165,6 +275,7 @@ function legacyContext(aegisRoot: string): ProjectContext {
     keyfilePath: join(aegisRoot, "keyfile"),
     runsDir: join(aegisRoot, "runs"),
     graphsDir: join(aegisRoot, "graphs"),
+    projectIdentity: { name: "default", canonicalRoot },
   };
 }
 

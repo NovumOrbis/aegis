@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { existsSync, rmSync } from "fs";
 import { contextForProject } from "./project-context.js";
 import { AuditLog } from "./audit-log.js";
@@ -159,6 +159,36 @@ describe("startRun — decompose failure", () => {
     const log = new AuditLog(c.auditLogPath);
     const events = log.read(final?.executionId as string).map(e => e.event);
     expect(events).toContain("ABORTED");
+  });
+
+  it("CS02-T1/T6: aborts an MoA decomposition before graph or policy state", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    const plan = samplePlan(run.goal);
+    plan.nodes[1]!.executionPlan = {
+      strategy: "moa",
+      subTasks: [
+        { subId: "n2.p1", scope: [], role: "proposer", description: "work" },
+        { subId: "n2.p2", scope: [], role: "proposer", description: "work" },
+      ],
+    };
+    const executor = vi.fn(async () => "must not run") as unknown as AgentExecutor;
+
+    await startRun(c, run.id, {
+      decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(plan) },
+      executor,
+      interactive: false,
+    });
+
+    const final = getRun(c, run.id) as NonNullable<ReturnType<typeof getRun>>;
+    const events = new AuditLog(c.auditLogPath).read(final.executionId as string).map(e => e.event);
+    const abortedIndex = events.indexOf("ABORTED");
+    expect(abortedIndex).toBeGreaterThanOrEqual(0);
+    expect(events).not.toContain("PLAN_CREATED");
+    expect(events).not.toContain("POLICY_DECISION");
+    expect(executor).not.toHaveBeenCalled();
+    expect(final.graphId).toBeUndefined();
+    expect(final.failureReason).toMatch(/moa.*disabled.*build/i);
   });
 });
 

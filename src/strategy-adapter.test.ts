@@ -34,40 +34,33 @@ describe("StrategyAdapter.adaptDecomposition", () => {
     expect(bestMatch).toBeNull();
   });
 
-  it("returns pattern_match suggestions when similar patterns exist", () => {
+  it("returns no suggestions even when similar patterns exist", () => {
     const store = new PatternStore(STORE_PATH);
     store.recordSuccess("exec_1", PLAN, 90, 4800, 120);
 
     const adapter = new StrategyAdapter(store);
-    const { suggestions } = adapter.adaptDecomposition("refactor authentication tokens", "L2");
-    const patternSuggestions = suggestions.filter(s => s.source === "pattern_match" && s.field === "dag_structure");
-    expect(patternSuggestions.length).toBeGreaterThan(0);
+    const { suggestions, bestMatch } = adapter.adaptDecomposition("refactor authentication tokens", "L2");
+    expect(suggestions).toEqual([]);
+    expect(bestMatch).toBeNull();
   });
 
-  it("sets bestMatch when similarity >= 0.7", () => {
+  it("does not expose a bestMatch when similarity >= 0.7", () => {
     const store = new PatternStore(STORE_PATH);
     // Record with exact same goal keywords
     store.recordSuccess("exec_1", PLAN, 92, 4800, 120);
 
     const adapter = new StrategyAdapter(store);
     const { bestMatch } = adapter.adaptDecomposition("refactor auth module to use JWT", "L2");
-    // High similarity — bestMatch should exist
-    if (bestMatch !== null) {
-      expect(bestMatch.qualityScore).toBe(92);
-    }
-    // Either found or not — both valid depending on similarity calc
-    expect(bestMatch === null || bestMatch.qualityScore > 0).toBe(true);
+    expect(bestMatch).toBeNull();
   });
 
-  it("includes risk_warning suggestions from failure patterns", () => {
+  it("does not expose risk warnings from failure patterns", () => {
     const store = new PatternStore(STORE_PATH);
     store.recordFailure("exec_fail", "refactor auth module", "L2", "timeout", "Agent stalled", "Increase timeout", ["implement"]);
 
     const adapter = new StrategyAdapter(store);
     const { suggestions } = adapter.adaptDecomposition("refactor auth module", "L2");
-    const warnings = suggestions.filter(s => s.field === "risk_warning");
-    expect(warnings.length).toBeGreaterThan(0);
-    expect(warnings[0]!.suggested).toBe("Increase timeout");
+    expect(suggestions).toEqual([]);
   });
 });
 

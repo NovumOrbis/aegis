@@ -63,14 +63,19 @@ function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
   return {
     nodeId: "n2", nodeType: "implement", effectiveRisk: "L2",
     allowFileWrite: true, allowShell: true, allowNetwork: true, allowGitOps: false,
-    requireHumanApproval: false, modelTier: "sonnet", provenance: {}, ...overrides,
+    requireHumanApproval: false, modelTier: "sonnet", provenance: {},
+    harness: "claude", provider: null, modelId: "claude-sonnet-4-6",
+    ...overrides,
   };
 }
 function decision(np: NodePolicy): PolicyDecision {
   return {
     executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
-    nodes: { n2: np }, requireExecutionApproval: false, executor: "auto",
+    nodes: { n2: np }, requireExecutionApproval: false, executor: "claude",
     rationale: "test", decidedAt: new Date().toISOString(),
+    projectIdentity: { name: "test", canonicalRoot: "/test" },
+    policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
+    providerEndpoints: {},
   };
 }
 
@@ -100,6 +105,9 @@ async function runPersisted(executionPlan: DAGPlan, calls: Call[] = []): Promise
     enforcePolicy: true,
     decisionsDir,
     approvalsDir,
+    // F-4: projectIdentity must match the canonicalRoot stored in the persisted decision.
+    // decision() uses "/test" as canonicalRoot, so supply the same value here.
+    projectIdentity: { name: "test", canonicalRoot: "/test" },
   });
 }
 
@@ -114,6 +122,7 @@ describe("C1 — capability enforcement", () => {
       executor: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true,
       decision: decision(nodePolicy({ allowShell: false, allowFileWrite: false })),
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
     // implement allowlist is [Read, Write, Edit, Bash]; with shell+write denied → [Read].
     expect(calls[0]!.tools).toEqual(["Read"]);
@@ -131,6 +140,7 @@ describe("C1 — capability enforcement", () => {
       decision: decision(nodePolicy({
         allowShell: true, allowFileWrite: true, allowNetwork: true, allowGitOps: true,
       })),
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
     expect(calls[0]!.tools).toEqual(["Read", "Write", "Edit", "Bash"]);
   });
@@ -149,6 +159,7 @@ describe("C1 — capability enforcement", () => {
           allowShell: true, allowFileWrite: true, allowNetwork: true, allowGitOps: true,
           [denied]: false,
         })),
+        projectIdentity: { name: "test", canonicalRoot: "/test" },
       });
       expect(calls[0]!.tools, `Bash must be withheld when ${denied} is denied`)
         .not.toContain("Bash");
@@ -168,6 +179,8 @@ describe("C1 — capability enforcement", () => {
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
       executor: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true, decisionsDir,
+      // F-4: canonicalRoot must match the value stored in the decision (decision() uses "/test").
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
     expect(calls[0]!.tools).toEqual(["Read"]);
   });
@@ -196,6 +209,7 @@ describe("C1 — requireHumanApproval gate", () => {
         executor: stubExecutor(calls), omnigentActive: false,
         enforcePolicy: true, approvalsDir,
         decision: decision(nodePolicy({ requireHumanApproval: true })),
+        projectIdentity: { name: "test", canonicalRoot: "/test" },
       })
     ).rejects.toThrow(/requires human approval/);
     expect(calls).toHaveLength(0); // never spawned
@@ -209,6 +223,7 @@ describe("C1 — requireHumanApproval gate", () => {
         executor: stubExecutor([]), omnigentActive: false,
         enforcePolicy: true, approvalsDir,
         decision: decision(nodePolicy({ requireHumanApproval: true })),
+        projectIdentity: { name: "test", canonicalRoot: "/test" },
       })
     ).rejects.toThrow();
     const failed = events().find((e) => e.event === "NODE_FAILED");
@@ -226,6 +241,7 @@ describe("C1 — requireHumanApproval gate", () => {
       executor: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true, approvalsDir,
       decision: decision(nodePolicy({ requireHumanApproval: true })),
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
     expect(r.status).toBe("completed");
     expect(calls).toHaveLength(1);
@@ -245,6 +261,7 @@ describe("C3 — hard floor at the execution path", () => {
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
         executor: stubExecutor(calls), omnigentActive: false,
         enforcePolicy: true, approvalsDir, decisionsDir,
+        projectIdentity: { name: "test", canonicalRoot: "/test" },
       })
     ).rejects.toThrow(/hard-floor operations detected: production_deploy/);
     expect(calls).toHaveLength(0);
@@ -261,6 +278,7 @@ describe("C3 — hard floor at the execution path", () => {
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
         executor: stubExecutor([]), omnigentActive: false,
         enforcePolicy: true, approvalsDir, decisionsDir,
+        projectIdentity: { name: "test", canonicalRoot: "/test" },
       })
     ).rejects.toThrow(/credential_access/);
   });
@@ -275,6 +293,7 @@ describe("C3 — hard floor at the execution path", () => {
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
       executor: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true, approvalsDir, decisionsDir,
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
     expect(r.status).toBe("completed");
     expect(calls).toHaveLength(1);
@@ -306,8 +325,11 @@ describe("Security work B — omission cannot widen authority", () => {
     return {
       executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
       nodes: { someOtherNode: nodePolicy({ nodeId: "someOtherNode" }) },
-      requireExecutionApproval: false, executor: "auto",
+      requireExecutionApproval: false, executor: "claude",
       rationale: "test", decidedAt: new Date().toISOString(),
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
+      policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
+      providerEndpoints: {},
     };
   }
 
@@ -320,6 +342,7 @@ describe("Security work B — omission cannot widen authority", () => {
         executor: stubExecutor(calls), omnigentActive: false,
         enforcePolicy: true, approvalsDir,
         decision: decisionWithoutN2(),
+        projectIdentity: { name: "test", canonicalRoot: "/test" },
       })
     ).rejects.toThrow(/decision_malformed/);
     expect(calls).toHaveLength(0); // never spawned
@@ -333,6 +356,7 @@ describe("Security work B — omission cannot widen authority", () => {
         executor: stubExecutor([]), omnigentActive: false,
         enforcePolicy: true, approvalsDir,
         decision: decisionWithoutN2(),
+        projectIdentity: { name: "test", canonicalRoot: "/test" },
       })
     ).rejects.toThrow();
 
@@ -349,8 +373,11 @@ describe("Security work B — omission cannot widen authority", () => {
       executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
       // allowShell / requireHumanApproval missing — a half-written entry.
       nodes: { n2: { nodeId: "n2", allowFileWrite: true } as unknown as NodePolicy },
-      requireExecutionApproval: false, executor: "auto",
+      requireExecutionApproval: false, executor: "claude",
       rationale: "test", decidedAt: new Date().toISOString(),
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
+      policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
+      providerEndpoints: {},
     };
 
     await expect(
@@ -360,6 +387,7 @@ describe("Security work B — omission cannot widen authority", () => {
         executor: stubExecutor(calls), omnigentActive: false,
         enforcePolicy: true, approvalsDir,
         decision: malformed,
+        projectIdentity: { name: "test", canonicalRoot: "/test" },
       })
     ).rejects.toThrow(/decision_malformed/);
     expect(calls).toHaveLength(0);
@@ -375,6 +403,7 @@ describe("Security work B — omission cannot widen authority", () => {
       executor: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true, approvalsDir,
       decision: decisionWithoutN2(),
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
     })).rejects.toThrow(/decision_malformed/);
 
     expect(calls).toHaveLength(0);

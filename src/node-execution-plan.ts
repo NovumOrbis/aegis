@@ -9,6 +9,7 @@
  */
 
 import type { DAGNode, RiskLevel } from "./decomposer.js";
+import { assertCapabilityEnabled } from "./capability-profile.js";
 
 // ─── Strategy / role / merge vocab ────────────────────────────────────────────
 
@@ -100,7 +101,12 @@ export function riskAtLeast(level: RiskLevel, min: RiskLevel): boolean {
 export function resolveStrategy(node: DAGNode): IntraNodeStrategy {
   // 1. Explicit user/decomposer annotation always wins.
   const annotated = node.executionPlan?.strategy;
-  if (annotated) return annotated;
+  if (annotated) {
+    if (annotated === "moa") {
+      assertCapabilityEnabled("moa", "resolveStrategy");
+    }
+    return annotated;
+  }
 
   // 2. Big write-heavy implement → split the work across disjoint slices.
   if (node.type === "implement" && node.estimated_tokens > SPLIT_TOKEN_THRESHOLD) {
@@ -150,6 +156,9 @@ function defaultMerge(strategy: IntraNodeStrategy): MergeStrategy {
 export function buildNodeExecutionPlan(node: DAGNode): NodeExecutionPlan {
   const annotation = node.executionPlan;
   const strategy = resolveStrategy(node);
+  if (strategy === "moa") {
+    assertCapabilityEnabled("moa", "buildNodeExecutionPlan");
+  }
   const rounds = annotation?.rounds && annotation.rounds >= 1
     ? annotation.rounds
     : defaultRounds(strategy);

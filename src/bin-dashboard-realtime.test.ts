@@ -13,6 +13,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, rmSync } from "fs"
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, spawn } from "child_process";
+import { AuditLog, type EventType } from "./audit-log.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const TEST_EXEC_ID = "exec_rt_test";
@@ -28,6 +29,25 @@ interface ServerHandle {
   logPath: string;
 }
 
+function writeSignedAuditLog(logPath: string, execId: string, logLines: object[]): void {
+  if (logLines.length === 0) {
+    writeFileSync(logPath, "");
+    return;
+  }
+  const audit = new AuditLog(logPath, HMAC_SECRET);
+  for (const line of logLines) {
+    const fields = { ...(line as Record<string, unknown>) };
+    const event = fields.event;
+    delete fields.event;
+    delete fields.execution_id;
+    delete fields.hmac;
+    delete fields.seq;
+    delete fields.ts;
+    if (typeof event !== "string") throw new Error("test audit fixture event must be a string");
+    audit.append(event as EventType, execId, fields);
+  }
+}
+
 function spawnServer(execId: string, logLines: object[]): Promise<ServerHandle> {
   return new Promise((resolve, reject) => {
     const tmpDir = mkdtempSync(join(tmpdir(), "aegis-rt-test-"));
@@ -35,10 +55,7 @@ function spawnServer(execId: string, logLines: object[]): Promise<ServerHandle> 
     mkdirSync(aegisDir, { recursive: true });
 
     const logPath = join(aegisDir, "audit-log.jsonl");
-    const logContent =
-      logLines.map((l) => JSON.stringify({ execution_id: execId, hmac: "x", ...l })).join("\n") +
-      (logLines.length ? "\n" : "");
-    writeFileSync(logPath, logContent);
+    writeSignedAuditLog(logPath, execId, logLines);
 
     const planYaml =
       `goal: "Test plan"\nrisk_level: L1\nnodes:\n` +
@@ -89,10 +106,7 @@ function spawnCanvas(execId: string, logLines: object[]): Promise<ServerHandle> 
     const aegisDir = join(tmpDir, ".aegis");
     mkdirSync(aegisDir, { recursive: true });
     const logPath = join(aegisDir, "audit-log.jsonl");
-    const logContent =
-      logLines.map((l) => JSON.stringify({ execution_id: execId, hmac: "x", ...l })).join("\n") +
-      (logLines.length ? "\n" : "");
-    writeFileSync(logPath, logContent);
+    writeSignedAuditLog(logPath, execId, logLines);
     writeFileSync(join(aegisDir, "keyfile"), HMAC_SECRET, { mode: 0o600 });
 
     const child = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
@@ -307,6 +321,21 @@ describe("aegis-dashboard real-time node endpoints", () => {
     expect((resp.json as Record<string, unknown>).state).toBe("paused");
     const paused = readLog(server.logPath).find((e) => e.event === "NODE_PAUSED");
     expect(paused).toBeDefined();
+  });
+
+  it("C1. invalid audit history refuses a dashboard pause without appending", async () => {
+    server = await spawnServer(TEST_EXEC_ID, [
+      { event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", node_name: "Step one", node_type: "research", model: "claude-sonnet-4-6" },
+    ]);
+    const tampered = JSON.parse(readFileSync(server.logPath, "utf8")) as Record<string, unknown>;
+    tampered.hmac = "0".repeat(64);
+    const invalidBytes = JSON.stringify(tampered) + "\n";
+    writeFileSync(server.logPath, invalidBytes);
+
+    const resp = await httpRequest(server.url + "/api/node/n1/pause", { method: "POST" });
+    expect(resp.status).toBe(500);
+    expect(readFileSync(server.logPath, "utf8")).toBe(invalidBytes);
+    expect(readLog(server.logPath).some((e) => e.event === "NODE_PAUSED")).toBe(false);
   });
 
   it("11. canvas mode: pause an unknown node returns 404", async () => {

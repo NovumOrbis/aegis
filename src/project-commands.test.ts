@@ -9,7 +9,7 @@ import {
   cmdProjectMigrate,
   cmdProjectSwitch,
 } from "./project-commands.js";
-import { contextForProject, loadGlobalConfig } from "./project-context.js";
+import { contextForProject, loadGlobalConfig, resolveCanonicalRoot } from "./project-context.js";
 import { AuditLog } from "./audit-log.js";
 
 const ROOT = ".aegis/test-project-commands";
@@ -235,6 +235,7 @@ describe("cmdProjectMigrate", () => {
     seedFlatLayout();
     cmdProjectMigrate(ROOT);
     const ctx = cmdProjectCurrent();
-    expect(ctx.root).toBe(join(ROOT, "projects", "default"));
+    // R-3/F-2: AEGIS_ROOT is resolved to absolute, so ctx.root uses the absolute base.
+    expect(ctx.root).toBe(join(resolveCanonicalRoot(ROOT), "projects", "default"));
   });
 });

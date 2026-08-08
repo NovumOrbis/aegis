@@ -17,6 +17,7 @@ import {
   readFileSync,
   writeFileSync,
   appendFileSync,
+  readdirSync,
   renameSync,
   symlinkSync,
   unlinkSync,
@@ -26,7 +27,7 @@ import { randomUUID } from "crypto";
 import { spawn } from "child_process";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
-import { AuditLog } from "./audit-log.js";
+import { AuditIntegrityError, AuditLog, AuditRepairUnavailableError } from "./audit-log.js";
 import { captureAuditDomain } from "./audit-authority.js";
 
 const SECRET = "f5-concurrent-test-secret";
@@ -109,7 +110,7 @@ describe("AuditLog.append — tail re-seed across instances (F5)", () => {
     expect(new AuditLog(path).verify()).toEqual({ valid: true });
   });
 
-  it("a torn (malformed) trailing line does not break re-seed — append walks back to the last parseable entry", () => {
+  it("a torn (malformed) trailing line refuses append without walking backward", () => {
     const path = logPath();
     const log = new AuditLog(path);
     log.append("PLAN_CREATED", "exec_torn", {});
@@ -117,11 +118,19 @@ describe("AuditLog.append — tail re-seed across instances (F5)", () => {
     // Simulate a torn write from a crashed process: a partial trailing line.
     appendFileSync(path, '{"seq":3,"event":"NODE_COMP', "utf8");
 
-    const e = new AuditLog(path).append("ABORTED", "exec_torn", { reason: "x" });
-    expect(e.seq).toBe(3); // chained after the last COMPLETE entry (seq 2)
+    const before = readFileSync(path);
+    expect(() => new AuditLog(path).append("ABORTED", "exec_torn", { reason: "x" }))
+      .toThrow(AuditIntegrityError);
+    expect(readFileSync(path)).toEqual(before);
+    expect(existsSync(path + ".lock")).toBe(false);
+
+    // Restore only the known-good fixture bytes to prove the refusal released
+    // the lock; no recovery is performed by the product path.
+    writeFileSync(path, before.toString("utf8").split("\n").slice(0, 2).join("\n") + "\n", "utf8");
+    expect(new AuditLog(path).append("ABORTED", "exec_torn", { reason: "x" }).seq).toBe(3);
   });
 
-  it("broken-chain behavior is preserved: appends continue from the tail seq with a fresh genesis anchor, and never duplicate seq", () => {
+  it("broken-chain append refuses and never starts a fresh genesis generation", () => {
     const path = logPath();
     const log = new AuditLog(path);
     log.append("PLAN_CREATED", "exec_broken", {});
@@ -132,40 +141,42 @@ describe("AuditLog.append — tail re-seed across instances (F5)", () => {
     const tampered = (lines[0] as string).replace('"PLAN_CREATED"', '"PLAN_CREATED "');
     writeFileSync(path, [tampered, ...lines.slice(1)].join("\n") + "\n", "utf8");
 
-    const broken = new AuditLog(path); // warns + flags chain broken
-    const e1 = broken.append("ABORTED", "exec_broken", { reason: "x" });
-    expect(e1.seq).toBe(3); // no duplicate seq even on a broken log
-    const e2 = broken.append("EXECUTION_COMPLETED", "exec_broken", {});
-    expect(e2.seq).toBe(4);
-
-    // Still invalid until an explicit repair — the fix must not silently
-    // launder a tampered chain.
-    expect(new AuditLog(path).verify().valid).toBe(false);
-    const repairer = new AuditLog(path);
-    // This chain really was tampered with, so repairing it launders unverified
-    // history — which now requires explicit authorization and an accountable
-    // operator, and leaves a signed provenance trail behind.
-    const result = repairer.repair({ operator: "test-operator", allowUnverified: true });
-    expect(result?.resignedUnverified).toBeGreaterThan(0);
-    expect(new AuditLog(path).verify()).toEqual({ valid: true });
-    // ...and the laundering stays visible after the fact.
-    expect(new AuditLog(path).verifyWithProvenance()).toMatchObject({
-      valid: true,
-      repaired: true,
-      provenanceSignaturesValid: true,
-    });
+    const before = readFileSync(path);
+    expect(() => new AuditLog(path).append("ABORTED", "exec_broken", { reason: "x" }))
+      .toThrow(AuditIntegrityError);
+    expect(readFileSync(path)).toEqual(before);
+    expect(existsSync(path + ".lock")).toBe(false);
   });
 
-  it("append after repair() chains correctly", () => {
+  it("HMAC-invalid tail refuses append without resetting the predecessor", () => {
+    const path = logPath();
+    const log = new AuditLog(path);
+    log.append("PLAN_CREATED", "exec_hmac_broken", {});
+    log.append("NODE_STARTED", "exec_hmac_broken", { node_id: "n1" });
+
+    const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
+    const tail = JSON.parse(lines[1]!) as Record<string, unknown>;
+    tail.hmac = "0".repeat(64);
+    lines[1] = JSON.stringify(tail);
+    writeFileSync(path, lines.join("\n") + "\n", "utf8");
+
+    const before = readFileSync(path);
+    expect(() => new AuditLog(path).append("ABORTED", "exec_hmac_broken", { reason: "x" }))
+      .toThrow(/HMAC mismatch/);
+    expect(readFileSync(path)).toEqual(before);
+    expect(existsSync(path + ".lock")).toBe(false);
+  });
+
+  it("repair() refuses before mutation even on a healthy chain", () => {
     const path = logPath();
     const log = new AuditLog(path);
     log.append("PLAN_CREATED", "exec_rep", {});
     log.append("NODE_STARTED", "exec_rep", { node_id: "n1" });
-    // Healthy chain: no unverified entries, so no laundering authorization needed.
-    log.repair({ operator: "test-operator" });
-    log.append("NODE_COMPLETED", "exec_rep", { node_id: "n1" });
-    expect(new AuditLog(path).verify()).toEqual({ valid: true });
-    expect(rawSeqs(path)).toEqual([1, 2, 3]);
+    const before = readFileSync(path);
+    expect(() => log.repair({ operator: "test-operator" })).toThrow(AuditRepairUnavailableError);
+    expect(readFileSync(path)).toEqual(before);
+    expect(existsSync(path + ".lock")).toBe(false);
+    expect(readdirSync(dir).filter(name => /quarantine|provenance|\.tmp/.test(name))).toEqual([]);
   });
 
   it("a stale lock file from a dead process is broken automatically (crash recovery)", () => {
@@ -306,56 +317,6 @@ for (let i = 0; i < 40; i++) log.append("AUDIT_PASS", "exec_ten", { tag, i });
     const seqs = rawSeqs(path);
     expect(seqs.length).toBe(400);
     expect(seqs).toEqual(Array.from({ length: 400 }, (_, i) => i + 1));
-    expect(new AuditLog(path).verify()).toEqual({ valid: true });
-  }, 60_000);
-
-  it("repair() heartbeats its lock so a long re-sign is not stale-broken and no concurrent append is lost", async () => {
-    process.env["AEGIS_LOCK_STALE_MS"] = "150";
-    process.env["AEGIS_LOCK_TIMEOUT_MS"] = "20000";
-    const path = logPath();
-    // Build a log big enough that repair() outlives the staleness window.
-    // Content just needs to be re-signable JSONL; hmacs may be garbage.
-    const lines: string[] = [];
-    for (let i = 1; i <= 30_000; i++) {
-      lines.push(JSON.stringify({ ts: "t", event: "AUDIT_PASS", execution_id: "e", seq: i, hmac: "x" }));
-    }
-    writeFileSync(path, lines.join("\n") + "\n", "utf8");
-
-    const repairer = join(dir, "repairer.mjs");
-    const distAuditLog = join(__dirname, "..", "dist", "audit-log.js");
-    writeFileSync(
-      repairer,
-      `
-import { AuditLog } from ${JSON.stringify(distAuditLog)};
-new AuditLog(process.argv[2]).repair({ operator: "test-repairer", allowUnverified: true });
-`,
-      "utf8"
-    );
-    const child = spawn(process.execPath, [repairer, path], {
-      env: { ...process.env, AEGIS_HMAC_SECRET: SECRET },
-      stdio: ["ignore", "ignore", "pipe"],
-    });
-    let stderr = "";
-    child.stderr.on("data", (c: Buffer) => { stderr += c.toString(); });
-    const repairDone = new Promise<void>((resolve, reject) => {
-      child.on("exit", (code) =>
-        code === 0 ? resolve() : reject(new Error(`repairer exited ${code}: ${stderr}`)));
-    });
-    // Append concurrently while the repair runs; each append contends for the
-    // same lock. Pre-heartbeat, one of these would stale-break the repair's
-    // lock mid-rewrite and the rewrite would drop the interleaved append.
-    const appender = new AuditLog(path);
-    let appended = 0;
-    const interval = setInterval(() => {
-      appender.append("NODE_RETRY", "exec_rep", { n: appended });
-      appended++;
-    }, 10);
-    await repairDone;
-    clearInterval(interval);
-
-    const count = readFileSync(path, "utf8").split("\n").filter(Boolean).length;
-    expect(count).toBe(30_000 + appended);
-    expect(appended).toBeGreaterThan(0); // the race actually happened
     expect(new AuditLog(path).verify()).toEqual({ valid: true });
   }, 60_000);
 

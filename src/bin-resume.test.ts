@@ -123,18 +123,13 @@ describe("aegis CLI: resume", () => {
     expect(existsSync(join(checkpointDir, "exec_list", "n1.json"))).toBe(true);
   });
 
-  it("resumes with --budget, completes the node, and deletes the checkpoint", () => {
+  it("CS09-T1/T11/T12: rejects --budget before checkpoint listing or consumption", () => {
     seedCheckpoint("exec_run", "n1");
-    const fakeBinDir = fakeClaudeBin(dir);
-    const env = { ...baseEnv(), PATH: `${fakeBinDir}:${process.env.PATH}` };
-
-    const r = runCli(["resume", "exec_run", "--budget", "5000"], env);
-    expect(r.code).toBe(0);
-    const parsed = JSON.parse(r.stdout);
-    expect(parsed.resumed).toHaveLength(1);
-    expect(parsed.resumed[0].node_id).toBe("n1");
-    expect(parsed.resumed[0].completed).toBe(true);
-    expect(existsSync(join(checkpointDir, "exec_run", "n1.json"))).toBe(false);
+    const r = runCli(["resume", "exec_run", "--budget", "5000"], baseEnv());
+    expect(r.code).toBe(2);
+    expect(JSON.parse(r.stdout)).toEqual({ error: "capability_disabled", capability: "checkpointResume" });
+    expect(r.stderr).toMatch(/capability "checkpointResume" is disabled in this build/);
+    expect(existsSync(join(checkpointDir, "exec_run", "n1.json"))).toBe(true);
   });
 
   it("rejects a non-positive --budget", () => {

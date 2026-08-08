@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync, statSync, mkdtempSync, symlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { AuditLog, newExecutionId } from "../src/audit-log.js";
+import { AuditIntegrityError, AuditLog, newExecutionId } from "../src/audit-log.js";
 import { runStaticAudit } from "../src/static-audit.js";
 
 // ─── AuditLog tests ───────────────────────────────────────
@@ -175,9 +175,22 @@ describe("AuditLog", () => {
     expect(reopened.verify().valid).toBe(true);
   });
 
-  // ─── H2: malformed lines don't crash read()/verify() ───────────────────
+  it("retains valid semantics for a complete JSON object without a final newline", () => {
+    const log = new AuditLog(TEST_LOG, "explicit-secret");
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, { goal: "complete" });
+    writeFileSync(TEST_LOG, readFileSync(TEST_LOG, "utf8").replace(/\n$/, ""));
 
-  it("read() skips a malformed line instead of throwing", () => {
+    expect(new AuditLog(TEST_LOG, "explicit-secret").verify()).toEqual({ valid: true });
+    expect(new AuditLog(TEST_LOG, "explicit-secret").read()).toHaveLength(1);
+    const next = new AuditLog(TEST_LOG, "explicit-secret").append("NODE_STARTED", id, { node_id: "n1" });
+    expect(next.seq).toBe(2);
+    expect(new AuditLog(TEST_LOG, "explicit-secret").verify()).toEqual({ valid: true });
+  });
+
+  // ─── C1: malformed lines never become authority ────────────────────────
+
+  it("read() fails closed on a malformed line and returns no partial authority", () => {
     const log = new AuditLog(TEST_LOG);
     const id = newExecutionId();
     log.append("PLAN_CREATED", id, {});
@@ -186,9 +199,21 @@ describe("AuditLog", () => {
     const lines = readFileSync(TEST_LOG, "utf8").split("\n").filter(Boolean);
     writeFileSync(TEST_LOG, [lines[0], "{not valid json", lines[1]].join("\n") + "\n");
 
-    expect(() => log.read()).not.toThrow();
-    const events = log.read();
-    expect(events).toHaveLength(2);
+    expect(() => log.read()).toThrow(AuditIntegrityError);
+    expect(() => log.read()).toThrow(/line 2|malformed JSON/);
+  });
+
+  it("read() fails closed on valid JSON with an invalid HMAC", () => {
+    const log = new AuditLog(TEST_LOG, "explicit-secret");
+    const id = newExecutionId();
+    log.append("PLAN_CREATED", id, {});
+
+    const entry = JSON.parse(readFileSync(TEST_LOG, "utf8").split("\n")[0]!) as Record<string, unknown>;
+    entry.hmac = "0".repeat(64);
+    writeFileSync(TEST_LOG, JSON.stringify(entry) + "\n");
+
+    expect(() => log.read()).toThrow(AuditIntegrityError);
+    expect(() => log.read()).toThrow(/HMAC mismatch/);
   });
 
   it("verify() reports malformed JSON as a broken chain instead of throwing", () => {
@@ -244,6 +269,7 @@ describe("AuditLog", () => {
     writeFileSync(TEST_LOG, [lines[0], "{not valid json", lines[1]].join("\n") + "\n");
 
     const result = log.readWithWarnings();
+    expect(result.trusted).toBe(false);
     expect(result.events).toHaveLength(2);
     expect(result.warnings).toHaveLength(1);
     expect(result.warnings[0]).toContain("line 2");

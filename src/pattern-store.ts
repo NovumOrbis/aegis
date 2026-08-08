@@ -125,6 +125,129 @@ function cosineSimilarity(a: string[], b: string[]): number {
   return intersection / Math.sqrt(setA.size * setB.size);
 }
 
+const VALID_RISK_LEVELS = new Set<RiskLevel>(["L1", "L2", "L3", "L4"]);
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/** Accept JSON records only; never carry attacker-controlled class instances into the store. */
+function isSafePlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  return !Object.keys(value).some(key => DANGEROUS_KEYS.has(key));
+}
+
+function isRiskLevel(value: unknown): value is RiskLevel {
+  return typeof value === "string" && VALID_RISK_LEVELS.has(value as RiskLevel);
+}
+
+function isDAGStructure(value: unknown): boolean {
+  if (!isSafePlainRecord(value)) return false;
+  return Number.isInteger(value.nodeCount) && (value.nodeCount as number) >= 0
+    && Array.isArray(value.nodeTypes) && value.nodeTypes.every(type => typeof type === "string")
+    && Number.isInteger(value.parallelRoots) && (value.parallelRoots as number) >= 0;
+}
+
+function isDAGPlanShape(value: unknown): boolean {
+  if (!isSafePlainRecord(value)) return false;
+  return typeof value.goal === "string"
+    && isRiskLevel(value.risk_level)
+    && Array.isArray(value.nodes)
+    && value.nodes.every(node => isSafePlainRecord(node));
+}
+
+function isExecutionPatternShape(value: Record<string, unknown>): boolean {
+  return typeof value.id === "string"
+    && typeof value.fingerprint === "string"
+    && typeof value.goal === "string"
+    && isRiskLevel(value.riskLevel)
+    && isDAGStructure(value.dag)
+    && typeof value.qualityScore === "number" && Number.isFinite(value.qualityScore)
+    && typeof value.totalTokens === "number" && Number.isFinite(value.totalTokens)
+    && typeof value.durationSeconds === "number" && Number.isFinite(value.durationSeconds)
+    && typeof value.createdAt === "string"
+    && value.type === "success_pattern"
+    && Array.isArray(value.tags) && value.tags.every(tag => typeof tag === "string");
+}
+
+function isFailurePatternShape(value: Record<string, unknown>): boolean {
+  return typeof value.id === "string"
+    && typeof value.fingerprint === "string"
+    && typeof value.goal === "string"
+    && isRiskLevel(value.riskLevel)
+    && ["static_audit", "llm_judge", "timeout", "agent_error", "consistency"].includes(String(value.failureType))
+    && typeof value.description === "string"
+    && typeof value.mitigation === "string"
+    && typeof value.occurrences === "number" && Number.isFinite(value.occurrences)
+    && typeof value.firstSeen === "string"
+    && typeof value.lastSeen === "string"
+    && value.type === "failure_pattern"
+    && Array.isArray(value.tags) && value.tags.every(tag => typeof tag === "string");
+}
+
+function isSplitPatternShape(value: Record<string, unknown>): boolean {
+  return value.type === "split_pattern"
+    && typeof value.id === "string"
+    && typeof value.taskType === "string"
+    && Array.isArray(value.goalFingerprint) && value.goalFingerprint.every(word => typeof word === "string")
+    && Array.isArray(value.splitStrategy)
+    && value.splitStrategy.every(item => {
+      if (!isSafePlainRecord(item)) return false;
+      return typeof item.subId === "string"
+        && Array.isArray(item.scope) && item.scope.every(scope => typeof scope === "string")
+        && typeof item.role === "string"
+        && typeof item.description === "string";
+    })
+    && typeof value.alignmentScore === "number" && Number.isFinite(value.alignmentScore)
+    && typeof value.qualityScore === "number" && Number.isFinite(value.qualityScore)
+    && typeof value.tokenCost === "number" && Number.isFinite(value.tokenCost)
+    && typeof value.reuseCount === "number" && Number.isFinite(value.reuseCount)
+    && typeof value.extractedAt === "string"
+    && typeof value.executionId === "string";
+}
+
+function isLearnedPatternShape(value: Record<string, unknown>): boolean {
+  if (value.type !== "learned_pattern"
+    || typeof value.id !== "string"
+    || typeof value.goal !== "string"
+    || !Array.isArray(value.fingerprint) || !value.fingerprint.every(word => typeof word === "string")
+    || !isDAGPlanShape(value.dag)
+    || !isSafePlainRecord(value.agentAssignments)
+    || !isSafePlainRecord(value.approvalStrategy)
+    || typeof value.qualityScore !== "number" || !Number.isFinite(value.qualityScore)
+    || typeof value.tokenCost !== "number" || !Number.isFinite(value.tokenCost)
+    || typeof value.durationSeconds !== "number" || !Number.isFinite(value.durationSeconds)
+    || !isRiskLevel(value.riskLevel)
+    || typeof value.executionId !== "string"
+    || typeof value.extractedAt !== "string"
+    || typeof value.reuseCount !== "number" || !Number.isFinite(value.reuseCount)) return false;
+
+  const assignments = value.agentAssignments as Record<string, unknown>;
+  if (!Object.values(assignments).every(assignment => {
+    if (!isSafePlainRecord(assignment)) return false;
+    return typeof assignment.type === "string" && typeof assignment.model === "string";
+  })) return false;
+
+  const approval = value.approvalStrategy as Record<string, unknown>;
+  return Array.isArray(approval.humanRequiredNodes)
+    && approval.humanRequiredNodes.every(nodeId => typeof nodeId === "string")
+    && Array.isArray(approval.remediatedNodes)
+    && approval.remediatedNodes.every(item => {
+      if (!isSafePlainRecord(item)) return false;
+      return typeof item.nodeId === "string" && typeof item.action === "string";
+    });
+}
+
+function isValidStoredPattern(value: unknown): value is StoredPattern {
+  if (!isSafePlainRecord(value) || typeof value.type !== "string") return false;
+  switch (value.type) {
+    case "success_pattern": return isExecutionPatternShape(value);
+    case "failure_pattern": return isFailurePatternShape(value);
+    case "split_pattern": return isSplitPatternShape(value);
+    case "learned_pattern": return isLearnedPatternShape(value);
+    default: return false;
+  }
+}
+
 /**
  * Load a JSONL pattern file from disk. A single malformed line must never
  * take down the whole store — it's skipped with a warning, every
@@ -136,7 +259,12 @@ function loadPatternsFromFile(path: string): StoredPattern[] {
   const patterns: StoredPattern[] = [];
   lines.forEach((line, i) => {
     try {
-      patterns.push(JSON.parse(line) as StoredPattern);
+      const parsed: unknown = JSON.parse(line);
+      if (!isValidStoredPattern(parsed)) {
+        process.stderr.write(`[aegis] PatternStore: skipping invalid line ${i + 1} in ${path}: invalid pattern shape\n`);
+        return;
+      }
+      patterns.push(parsed);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[aegis] PatternStore: skipping corrupt line ${i + 1} in ${path}: ${reason}\n`);

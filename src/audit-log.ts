@@ -35,7 +35,6 @@ import {
   resolveCanonVersion,
 } from "./audit-canon.js";
 import {
-  performRepair,
   inspectAndVerifyProvenance,
   inspectRepairQuarantine,
   verifyProvenance,
@@ -124,6 +123,39 @@ export interface AuditEvent {
   seq: number;              // monotonic sequence number
   [key: string]: unknown;   // event-specific fields
 }
+
+/** A complete audit chain is required before events can be used as authority. */
+export class AuditIntegrityError extends Error {
+  readonly code = "AUDIT_CHAIN_INVALID" as const;
+
+  constructor(readonly reason: string, readonly brokenAt?: number) {
+    super(
+      `audit chain integrity failure${brokenAt === undefined ? "" : ` at line ${brokenAt}`}: ${reason}`
+    );
+    this.name = "AuditIntegrityError";
+  }
+}
+
+/** Repair is unavailable in the Initial Demo build. */
+export class AuditRepairUnavailableError extends Error {
+  readonly code = "AUDIT_REPAIR_UNAVAILABLE" as const;
+
+  constructor() {
+    super("audit repair is unavailable in the Initial Demo build");
+    this.name = "AuditRepairUnavailableError";
+  }
+}
+
+/** Diagnostic inspection is deliberately not an authority-bearing result. */
+export interface UntrustedAuditDiagnostic {
+  readonly trusted: false;
+  events: AuditEvent[];
+  warnings: string[];
+}
+
+type VerifiedAuditRead =
+  | { valid: true; events: AuditEvent[] }
+  | { valid: false; brokenAt?: number; reason: string };
 
 export interface AuditLogHooks {
   /** Test-only interposition point; every callback is followed by authority revalidation. */
@@ -382,9 +414,6 @@ const LOCK_STALE_MS = 10_000;
 const LOCK_ACQUIRE_TIMEOUT_MS = 12_000;
 /** Sleep between lock-acquisition retries. */
 const LOCK_RETRY_MS = 5;
-/** How often repair()'s re-sign loop refreshes the lock mtime (heartbeat). */
-const LOCK_HEARTBEAT_EVERY_ENTRIES = 1_000;
-
 /** Test-only overrides so staleness/timeout behavior is testable in ms, not seconds. */
 function lockStaleMs(): number {
   const v = Number(process.env.AEGIS_LOCK_STALE_MS);
@@ -394,9 +423,6 @@ function lockAcquireTimeoutMs(): number {
   const v = Number(process.env.AEGIS_LOCK_TIMEOUT_MS);
   return Number.isFinite(v) && v > 0 ? v : LOCK_ACQUIRE_TIMEOUT_MS;
 }
-/** Bounded tail window for per-append re-seed (see readTailEntry). */
-const TAIL_READ_BYTES = 64 * 1024;
-
 /** Synchronous sleep (append() must stay synchronous — see acquireAppendLock). */
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -489,7 +515,7 @@ export class AuditLog {
     revalidateAuditDomain(domain);
     this.acquireAppendLock(domain);
     try {
-      this.reseedFromTail(domain);
+      const needsSeparator = this.reseedFromTail(domain);
       this.seq += 1;
       const entry: AuditEvent = {
         ...persistedFields,
@@ -505,10 +531,11 @@ export class AuditLog {
       entry.hmac = this.computeHmac(entry, this.prevHash, CANON_VERSION_CURRENT);
       this.prevHash = entry.hmac;
 
-      secureAuditAppend(this.path, JSON.stringify(entry) + "\n", domain);
-      // If the chain was broken at load, this entry deliberately anchored a
-      // fresh chain at "genesis" (see loadState); subsequent appends follow
-      // the tail normally so the fresh chain stays self-consistent.
+      secureAuditAppend(
+        this.path,
+        `${needsSeparator ? "\n" : ""}${JSON.stringify(entry)}\n`,
+        domain
+      );
       this._chainBroken = false;
       return entry;
     } finally {
@@ -518,20 +545,23 @@ export class AuditLog {
 
   /** Read all entries, optionally filtered by execution_id */
   read(executionId?: string): AuditEvent[] {
-    return this.readWithWarnings(executionId).events;
+    const snapshot = this.verifiedRead();
+    if (!snapshot.valid) {
+      throw new AuditIntegrityError(snapshot.reason, snapshot.brokenAt);
+    }
+    return executionId
+      ? snapshot.events.filter((event) => event.execution_id === executionId)
+      : snapshot.events;
   }
 
   /**
-   * Like read(), but also returns a `warnings` list — one entry per skipped
-   * malformed line, with the 1-based line number and a content preview. This
-   * surfaces what read() and verify() otherwise diverge on silently: read()
-   * skips a bad line and moves on, while verify() treats the same line as a
-   * broken chain — callers that want to know data was lost can check here
-   * instead of only seeing the stderr log (fix L3).
+   * Raw diagnostic inspection. It returns parsed lines and a `warnings` list
+   * for malformed lines, but is explicitly marked untrusted and cannot mint
+   * authority. Authority callers must use read()/verifiedRead().
    */
-  readWithWarnings(executionId?: string): { events: AuditEvent[]; warnings: string[] } {
+  readWithWarnings(executionId?: string): UntrustedAuditDiagnostic {
     const snapshot = secureAuditSnapshot(this.path);
-    if (snapshot.length === 0) return { events: [], warnings: [] };
+    if (snapshot.length === 0) return { trusted: false, events: [], warnings: [] };
     const lines = snapshot.toString("utf8")
       .split("\n")
       .filter(Boolean);
@@ -549,6 +579,7 @@ export class AuditLog {
       }
     }
     return {
+      trusted: false,
       events: executionId ? events.filter((e) => e.execution_id === executionId) : events,
       warnings,
     };
@@ -578,13 +609,32 @@ export class AuditLog {
   verifiedRead():
     | { valid: true; events: AuditEvent[] }
     | { valid: false; brokenAt?: number; reason: string } {
-    const lines = secureAuditSnapshot(this.path).toString("utf8").split("\n").filter(Boolean);
-    if (lines.length === 0) return { valid: true, events: [] };
+    return this.readVerifiedSnapshot().result;
+  }
+
+  private readVerifiedSnapshot(domain?: AuditDomainSnapshot): {
+    result: VerifiedAuditRead;
+    needsSeparator: boolean;
+  } {
+    const bytes = secureAuditSnapshot(this.path, domain);
+    const lines = bytes.toString("utf8").split("\n").filter(Boolean);
+    const needsSeparator = bytes.length > 0 && bytes[bytes.length - 1] !== 0x0a;
+    if (lines.length === 0) return { result: { valid: true, events: [] }, needsSeparator };
     const verdict = this.verifyInternal(lines);
     if (!verdict.valid) {
-      return { valid: false, ...(verdict.brokenAt ? { brokenAt: verdict.brokenAt } : {}), reason: verdict.reason ?? "audit chain invalid" };
+      return {
+        result: {
+          valid: false,
+          ...(verdict.brokenAt !== undefined ? { brokenAt: verdict.brokenAt } : {}),
+          reason: verdict.reason ?? "audit chain invalid",
+        },
+        needsSeparator,
+      };
     }
-    return { valid: true, events: lines.map((line) => JSON.parse(line) as AuditEvent) };
+    return {
+      result: { valid: true, events: lines.map((line) => JSON.parse(line) as AuditEvent) },
+      needsSeparator,
+    };
   }
 
   /**
@@ -596,11 +646,25 @@ export class AuditLog {
   ): { valid: boolean; brokenAt?: number; reason?: string } {
     let prev = "genesis";
     for (let i = 0; i < lines.length; i++) {
-      let entry: AuditEvent;
+      let parsed: unknown;
       try {
-        entry = JSON.parse(lines[i]!) as AuditEvent;
+        parsed = JSON.parse(lines[i]!);
       } catch {
         return { valid: false, brokenAt: i + 1, reason: "malformed JSON" };
+      }
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { valid: false, brokenAt: i + 1, reason: "audit entry is not a JSON object" };
+      }
+      const entry = parsed as AuditEvent;
+      if (typeof entry.hmac !== "string" || entry.hmac.length === 0) {
+        return { valid: false, brokenAt: i + 1, reason: "missing or malformed hmac" };
+      }
+      if (typeof entry.seq !== "number" || !Number.isInteger(entry.seq) || entry.seq !== i + 1) {
+        return {
+          valid: false,
+          brokenAt: i + 1,
+          reason: `audit sequence invalid: expected ${i + 1}, got ${String(entry.seq)}`,
+        };
       }
       const storedHmac = entry.hmac;
       let expected: string;
@@ -626,53 +690,9 @@ export class AuditLog {
     return { valid: true };
   }
 
-  /**
-   * Re-sign every entry in the log with the current key, restoring chain
-   * integrity after a keyfile rotation. The data payload of each entry is
-   * untouched; only `hmac` values are recomputed. Safe to run on a healthy
-   * chain (idempotent). Returns the number of entries re-signed.
-   *
-   * This is valid because HMACs are integrity checks (tamper-evidence), not
-   * signatures (non-repudiation). Re-signing with a new key preserves the
-   * guarantee that the data has not been modified since it was *last* signed
-   * with the current key — it deliberately trades historical non-repudiation
-   * for chain durability across keyfile rotations, which are routine (e.g.
-   * `.aegis/` cleaned, CI ephemeral volumes, keyfile regeneration on
-   * permission loss).
-   *
-   * SECURITY: because repair() launders a tampered chain into a valid one, the
-   * CLI gates it behind an explicit `--confirm-repair` flag and records a
-   * `CHAIN_REPAIRED` audit event with the authorizing operator (see
-   * bin/aegis.js cmdVerifyChain). Do not call this from automated paths.
-   */
-  repair(options: RepairOptions): RepairResult | null {
-    // Same lock as append(): a repair racing a concurrent append would
-    // otherwise lose that append (read-lines → rewrite is not atomic).
-    const domain = captureAuditDomain(this.path);
-    this.acquireAppendLock(domain);
-    try {
-      this.touchAppendLock(); // fresh mtime for the transaction
-      // Heartbeat the lock while walking a large log: a repair that outlives
-      // LOCK_STALE_MS would otherwise have its lock stale-broken by a
-      // concurrent appender, which would then lose its own append when the
-      // repair published.
-      // The domain captured above (and already proven by the lock acquisition)
-      // is retained across the call. performRepair must not recapture: a
-      // substitution landing at its entry check would otherwise become the
-      // authority the transaction mutates.
-      const result = performRepair(this.path, this.secret, {
-        ...options,
-        onProgress: options.onProgress ?? (() => this.touchAppendLock()),
-      }, domain);
-      if (result === null) return null;
-
-      // Re-seed state from the repaired log so the next append chains correctly.
-      this._chainBroken = false;
-      this.loadState();
-      return result;
-    } finally {
-      this.releaseAppendLock();
-    }
+  /** Repair is completely unavailable in the Initial Demo build. */
+  repair(_options: RepairOptions): RepairResult | null {
+    throw new AuditRepairUnavailableError();
   }
 
   /** Every repair transaction recorded for this log, with its signature checked. */
@@ -776,8 +796,7 @@ export class AuditLog {
    *     path (e.g. a directory) fails loudly at the timeout instead of
    *     spinning forever.
    *
-   * Long critical sections keep their lock fresh via mtime heartbeats
-   * (repair() touches the lock every LOCK_HEARTBEAT_EVERY_ENTRIES entries),
+   * Long critical sections may keep their lock fresh via mtime heartbeats,
    * so the staleness escape only fires for genuinely abandoned locks.
    *
    * Synchronous by design: append() must stay synchronous (every call site
@@ -973,79 +992,39 @@ export class AuditLog {
   }
 
   /**
-   * Re-seed seq/prevHash from the log's actual last entry. Called inside the
-   * append critical section so the composed entry always chains onto the
-   * true tip, even when another AuditLog instance (this process or another)
-   * appended since this instance last looked. Reads a bounded tail window,
-   * not the whole file — append() must stay O(1)-ish on long logs.
-   *
-   * When the chain was detected broken at load (_chainBroken), prevHash is
-   * left at "genesis" for the next append — preserving loadState()'s
-   * documented fresh-chain-until-repair behavior — but seq still adopts the
-   * tail so even a broken log never gets duplicate seq numbers.
+   * Verify the exact descriptor-bound bytes inside the append critical
+   * section, then seed from the verified snapshot's real tail. A malformed or
+   * invalid existing chain throws before sequence/HMAC composition or append.
    */
-  private reseedFromTail(domain?: AuditDomainSnapshot): void {
-    const tail = this.readTailEntry(domain);
-    if (tail === null) return; // missing/empty log: keep constructor state
-    if (typeof tail.seq === "number" && Number.isFinite(tail.seq)) {
-      this.seq = tail.seq;
+  private reseedFromTail(domain?: AuditDomainSnapshot): boolean {
+    const snapshot = this.readVerifiedSnapshot(domain);
+    if (!snapshot.result.valid) {
+      throw new AuditIntegrityError(snapshot.result.reason, snapshot.result.brokenAt);
     }
-    if (!this._chainBroken) {
-      this.prevHash =
-        typeof tail.hmac === "string" && tail.hmac.length > 0 ? tail.hmac : "genesis";
-    }
-  }
-
-  /** Parse the last complete JSONL entry using a bounded read from the end. */
-  private readTailEntry(domain?: AuditDomainSnapshot): AuditEvent | null {
-    const bytes = secureAuditSnapshot(this.path, domain);
-    const lines = bytes.toString("utf8").split("\n").filter(Boolean);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      try {
-        const parsed = JSON.parse(lines[i] as string) as AuditEvent;
-        if (typeof parsed.seq === "number") return parsed;
-      } catch { /* torn/malformed line — walk backward */ }
-    }
-    return null;
+    const tail = snapshot.result.events.at(-1);
+    if (!tail) return snapshot.needsSeparator; // missing/empty log: keep constructor state
+    this.seq = tail.seq;
+    this.prevHash = tail.hmac;
+    return snapshot.needsSeparator;
   }
 
   /** Seed seq and prevHash from last line of existing log. */
   private loadState() {
-    const snapshot = secureAuditSnapshot(this.path);
-    const lines = snapshot.toString("utf8").split("\n").filter(Boolean);
-    if (lines.length === 0) return;
-    const lastLine = lines[lines.length - 1];
-    if (!lastLine) return;
-    let last: AuditEvent;
-    try {
-      last = JSON.parse(lastLine) as AuditEvent;
-    } catch {
-      return;
-    }
-
-    // v4.6.1: validate the chain on load so a rotated keyfile doesn't silently
-    // produce a half-verifiable log. When the chain is broken, warn and start
-    // fresh — the old entries are preserved but the new append starts from
-    // genesis so future entries form a self-consistent chain with the current
-    // key. The caller can run `verify-chain --repair` to re-sign the whole log
-    // with the current key and restore full verifiability.
-    const chainStatus = this.verifyInternal(lines);
-    if (!chainStatus.valid) {
+    const snapshot = this.readVerifiedSnapshot().result;
+    if (!snapshot.valid) {
       process.stderr.write(
-        `[aegis] audit-log: HMAC chain broken at seq ${chainStatus.brokenAt} ` +
-        `(${chainStatus.reason}). Keyfile may have been rotated or the log was ` +
-        `tampered with. Starting a fresh chain from seq ${(last.seq ?? 0) + 1} — ` +
-        `existing entries will remain unverifiable until you run ` +
-        `\`aegis verify-chain --repair --confirm-repair\`.\n`
+        `[aegis] audit-log: refusing invalid existing chain` +
+        `${snapshot.brokenAt === undefined ? "" : ` at line ${snapshot.brokenAt}`}` +
+        ` (${snapshot.reason}). Existing bytes remain unchanged; no new ` +
+        `genesis generation will be started.\n`
       );
-      this.seq = safeSeq(last.seq);
-      this.prevHash = "genesis"; // break the chain deliberately so repairs are explicit
       this._chainBroken = true;
       return;
     }
-
+    const last = snapshot.events.at(-1);
+    if (!last) return;
     this.seq = safeSeq(last.seq);
-    this.prevHash = typeof last.hmac === "string" && last.hmac.length > 0 ? last.hmac : "genesis";
+    this.prevHash = last.hmac;
   }
 
   private _chainBroken = false;

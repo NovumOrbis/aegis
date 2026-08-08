@@ -23,6 +23,7 @@ const SERVER_BIN = join(__dirname, "../bin/aegis-serve.js");
 const STARTUP_TIMEOUT_MS = 8000;
 const TEST_TIMEOUT_MS = 15000;
 const HMAC_SECRET = "serve-integration-secret";
+const TEST_SERVE_TOKEN = "serve-integration-token";
 
 interface Handle { child: ChildProcess; url: string; tmpDir: string; }
 const handles: Handle[] = [];
@@ -89,6 +90,21 @@ function httpJson(url: string, opts: { method?: string; headers?: Record<string,
 const JH = { "content-type": "application/json", host: "127.0.0.1" };
 
 describe("bin/aegis-serve — spawned integration", () => {
+  it("reports the exact frozen demo capability profile", async () => {
+    const h = await spawnServe({ AEGIS_SERVE_TOKEN: "serve-capability-token" });
+    const host = new URL(h.url).host;
+    const r = await httpJson(`${h.url}/api/capabilities`, {
+      headers: { host, authorization: "Bearer serve-capability-token" },
+    });
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ capabilities: {
+      moa: false,
+      checkpointResume: false,
+      executionResume: false,
+      learnedPatternReuse: false,
+    } });
+  }, TEST_TIMEOUT_MS);
+
   it("boots, binds loopback, and rejects an unknown model (E1) over real HTTP", async () => {
     const h = await spawnServe();
     expect(h.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);

@@ -110,6 +110,23 @@ function isValidGraphId(id) {
   return typeof id === "string" && VALID_GRAPH_ID_RE.test(id);
 }
 
+function containsMoaStrategy(value) {
+  const nodes = value && Array.isArray(value.nodes) ? value.nodes : [];
+  return nodes.some((node) => (
+    node?.config?.executionPlan?.strategy === "moa" ||
+    node?.executionPlan?.strategy === "moa"
+  ));
+}
+
+function sendCapabilityDisabled(res, capability, site) {
+  res.writeHead(501, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({
+    error: "capability_disabled",
+    capability,
+    message: `Capability "${capability}" is disabled at ${site}`,
+  }));
+}
+
 /** Returns a rejection reason string when a request is cross-origin, else null. */
 function crossOriginRejection(req) {
   const host = req.headers["host"] ?? "";
@@ -399,6 +416,7 @@ async function loadEngine() {
       providerSettingsMod,
       keyedMutexMod,
       executionIdMod,
+      capabilityMod,
     ] = await Promise.all([
       import("../dist/dashboard-state.js"),
       import("../dist/audit-log.js"),
@@ -415,6 +433,7 @@ async function loadEngine() {
       import("../dist/dashboard-provider-settings.js"),
       import("../dist/keyed-mutex.js"),
       import("../dist/execution-id.js"),
+      import("../dist/capability-profile.js"),
     ]);
     return {
       ...dashState,
@@ -432,6 +451,7 @@ async function loadEngine() {
       ...providerSettingsMod,
       ...keyedMutexMod,
       ...executionIdMod,
+      ...capabilityMod,
     };
   } catch (err) {
     process.stderr.write(
@@ -809,8 +829,16 @@ function createRunApi(engine) {
   function spawnRunner(ctx, runId, projectName) {
     const args = [BIN_PATH, "run", runId];
     if (projectName) args.push("--project", projectName);
+    // F-2: forward the already-resolved AEGIS_ROOT to the spawned child so
+    // getAegisRoot() in the child process reads an absolute, canonical path
+    // and does not re-derive it from cwd (which may differ in the child).
+    // R-6/F-2: forward the .aegis state root (not the project's canonicalRoot) so the
+    // spawned child's getAegisRoot() is the same as the parent's. The child already
+    // receives --project <name> and re-derives the project root from it.
+    const childEnv = { ...process.env, AEGIS_ROOT: getAegisRoot() };
     const child = spawn(process.execPath, args, {
       stdio: ["ignore", "pipe", "pipe"],
+      env: childEnv,
     });
     child.stdout.on("data", (chunk) => process.stderr.write(`[run ${runId}] ${chunk}`));
     child.stderr.on("data", (chunk) => process.stderr.write(`[run ${runId}] ${chunk}`));
@@ -1488,6 +1516,7 @@ function createGraphApi(engine) {
     listRuns,
     validatePlanGraph,
     createKeyedMutex,
+    isCapabilityEnabled,
   } = engine;
 
   /** In-process per-graphId mutex (Promise-chain tail pattern). */
@@ -1597,6 +1626,10 @@ function createGraphApi(engine) {
           res.end(JSON.stringify({ error: "graph_id_mismatch", expected: graphId, got: graphCandidate.id }));
           return;
         }
+        if (containsMoaStrategy(graphCandidate) && !isCapabilityEnabled("moa")) {
+          sendCapabilityDisabled(res, "moa", "dashboard graph validation");
+          return;
+        }
         const result = validatePlanGraph({ ...graphCandidate, id: graphId });
         if (!result.ok) {
           res.writeHead(400, { "Content-Type": "application/json" });
@@ -1639,6 +1672,10 @@ function createGraphApi(engine) {
       }
       const expectedVersion = parsed.expectedVersion;
       const graphPatch = parsed.graph ?? parsed;
+      if (containsMoaStrategy(graphPatch) && !isCapabilityEnabled("moa")) {
+        sendCapabilityDisabled(res, "moa", "dashboard graph update");
+        return;
+      }
 
       withGraphLock(graphId, () => new Promise((resolve) => {
         try {
@@ -1676,6 +1713,11 @@ function createGraphApi(engine) {
               version: current.metadata.version,
             },
           };
+          if (containsMoaStrategy(updated) && !isCapabilityEnabled("moa")) {
+            sendCapabilityDisabled(res, "moa", "dashboard graph update");
+            resolve();
+            return;
+          }
           // Validate before saving.
           const validationResult = validatePlanGraph(updated);
           if (!validationResult.ok) {
@@ -1759,6 +1801,10 @@ function createGraphApi(engine) {
               source: "dashboard",
             },
           };
+        }
+        if (containsMoaStrategy(graph) && !isCapabilityEnabled("moa")) {
+          sendCapabilityDisabled(res, "moa", "dashboard graph creation");
+          return;
         }
         // Defense-in-depth: a fresh randomUUID() colliding with an existing
         // graph file is not expected to happen, but if it ever did, refuse
@@ -2183,6 +2229,11 @@ async function runDetailMode(engine) {
 
     if (method === "POST" && sub === "resume") {
       readBodyCapped(req, res, (body) => {
+        if (!engine.isCapabilityEnabled("executionResume")) {
+          sendCapabilityDisabled(res, "executionResume", "dashboard execution resume");
+          return;
+        }
+
         let parsed;
         try {
           parsed = JSON.parse(body || "{}");
@@ -2376,6 +2427,14 @@ async function runDetailMode(engine) {
     // ── GET / → serve dashboard.html ──
     if (method === "GET" && pathname === "/") {
       serveHtml(res);
+      return;
+    }
+
+    // ── GET /api/capabilities → frozen demo capability profile ──
+    if (method === "GET" && pathname === "/api/capabilities") {
+      if (denyIfCrossOrigin(req, res)) return;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ capabilities: engine.capabilityReport() }));
       return;
     }
 
@@ -3066,6 +3125,11 @@ async function runCanvasMode(engine) {
 
     if (method === "POST" && sub === "resume") {
       readBodyCapped(req, res, (body) => {
+        if (!engine.isCapabilityEnabled("executionResume")) {
+          sendCapabilityDisabled(res, "executionResume", "dashboard execution resume");
+          return;
+        }
+
         let parsed;
         try {
           parsed = JSON.parse(body || "{}");
@@ -3151,6 +3215,14 @@ async function runCanvasMode(engine) {
       return;
     }
 
+    // ── GET /api/capabilities → frozen demo capability profile ──
+    if (method === "GET" && pathname === "/api/capabilities") {
+      if (denyIfCrossOrigin(req, res)) return;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ capabilities: engine.capabilityReport() }));
+      return;
+    }
+
     // ── GET /api/canvas → CanvasState JSON ──
     if (method === "GET" && pathname === "/api/canvas") {
       if (denyIfCrossOrigin(req, res)) return;
@@ -3206,6 +3278,11 @@ async function runCanvasMode(engine) {
           return;
         }
 
+        if (containsMoaStrategy(plan) && !engine.isCapabilityEnabled("moa")) {
+          sendCapabilityDisabled(res, "moa", "dashboard plan validation");
+          return;
+        }
+
         const result = validateDAG(plan);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ valid: result.valid, errors: result.errors || [] }));
@@ -3230,6 +3307,11 @@ async function runCanvasMode(engine) {
         if (!plan || typeof plan !== "object") {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "missing_plan" }));
+          return;
+        }
+
+        if (containsMoaStrategy(plan) && !engine.isCapabilityEnabled("moa")) {
+          sendCapabilityDisabled(res, "moa", "dashboard plan save");
           return;
         }
 

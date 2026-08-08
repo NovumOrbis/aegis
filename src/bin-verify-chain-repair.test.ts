@@ -1,18 +1,10 @@
-/**
- * Security tests for `verify-chain --repair` gating (fix C2).
- *
- * repair() launders a tampered chain into a "valid" one, so the CLI must:
- *   · refuse `--repair` without an explicit `--confirm-repair`,
- *   · on confirmation, re-sign and record a CHAIN_REPAIRED event stamped with
- *     the authorizing operator.
- *
- * The CLI imports the compiled engine from dist/, so we build once first.
- */
+/** C1: every CLI repair request is unavailable and byte-preserving. */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { createHash } from "crypto";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis.js");
@@ -31,7 +23,7 @@ function runCli(args: string[], logPath: string, extraEnv: Record<string, string
   }
 }
 
-describe("aegis CLI: verify-chain --repair gating (C2)", () => {
+describe("aegis CLI: verify-chain repair hard-disable (C1)", () => {
   let dir: string;
   let logPath: string;
 
@@ -40,55 +32,29 @@ describe("aegis CLI: verify-chain --repair gating (C2)", () => {
   }, 120000);
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "aegis-repair-"));
+    dir = mkdtempSync(join(tmpdir(), "aegis-repair-disabled-"));
     logPath = join(dir, "audit-log.jsonl");
     runCli(["audit-append", JSON.stringify({ event: "PLAN_CREATED", execution_id: "c1", goal: "g", nodes: ["n1"] })], logPath);
     runCli(["audit-append", JSON.stringify({ event: "NODE_COMPLETED", execution_id: "c1", node_id: "n1", tokens_used: 100 })], logPath);
   });
+
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  function readLog(): Array<Record<string, unknown>> {
-    return readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  }
-  function tamper(): void {
-    const lines = readFileSync(logPath, "utf8").split("\n").filter(Boolean);
-    lines[1] = lines[1]!.replace('"tokens_used":100', '"tokens_used":999');
-    writeFileSync(logPath, lines.join("\n") + "\n", "utf8");
-  }
+  it.each([
+    ["--repair"],
+    ["--repair", "--confirm-repair"],
+    ["--confirm-repair", "--repair"],
+    ["--repair", "--repair"],
+    ["--repair", "--confirm-repair", "--repair"],
+  ])("refuses repair flags %j before mutation", (...args: string[]) => {
+    const before = readFileSync(logPath);
+    const beforeHash = createHash("sha256").update(before).digest("hex");
+    const result = runCli(["verify-chain", ...args], logPath, { AEGIS_OPERATOR: "alice" });
 
-  it("refuses --repair without --confirm-repair (non-zero, no rewrite)", () => {
-    const before = readFileSync(logPath, "utf8");
-    const r = runCli(["verify-chain", "--repair"], logPath);
-    expect(r.code).not.toBe(0);
-    expect(r.stderr).toMatch(/--confirm-repair/);
-    expect(readFileSync(logPath, "utf8")).toBe(before); // log untouched
-    expect(readLog().some((e) => e.event === "CHAIN_REPAIRED")).toBe(false);
-  });
-
-  it("repairs with --confirm-repair and records CHAIN_REPAIRED with the operator", () => {
-    const r = runCli(["verify-chain", "--repair", "--confirm-repair"], logPath, { AEGIS_OPERATOR: "alice" });
-    expect(r.code).toBe(0);
-    const parsed = JSON.parse(r.stdout);
-    expect(parsed.repaired).toBe(true);
-    expect(parsed.operator).toBe("alice");
-
-    const repaired = readLog().find((e) => e.event === "CHAIN_REPAIRED");
-    expect(repaired).toBeDefined();
-    expect(repaired!.operator).toBe("alice");
-    expect(repaired!.was_broken).toBe(false);
-
-    // The re-signed chain (incl. the new CHAIN_REPAIRED entry) verifies clean.
-    expect(JSON.parse(runCli(["verify-chain"], logPath).stdout).valid).toBe(true);
-  });
-
-  it("re-signs a tampered chain and flags was_broken: true", () => {
-    tamper();
-    expect(JSON.parse(runCli(["verify-chain"], logPath).stdout).valid).toBe(false);
-
-    const r = runCli(["verify-chain", "--repair", "--confirm-repair"], logPath, { AEGIS_OPERATOR: "bob" });
-    expect(r.code).toBe(0);
-    const repaired = readLog().find((e) => e.event === "CHAIN_REPAIRED");
-    expect(repaired!.was_broken).toBe(true);
-    expect(JSON.parse(runCli(["verify-chain"], logPath).stdout).valid).toBe(true);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toMatch(/repair is unavailable/i);
+    expect(readFileSync(logPath)).toEqual(before);
+    expect(createHash("sha256").update(readFileSync(logPath)).digest("hex")).toBe(beforeHash);
+    expect(readFileSync(logPath, "utf8")).not.toMatch(/CHAIN_REPAIRED/);
   });
 });

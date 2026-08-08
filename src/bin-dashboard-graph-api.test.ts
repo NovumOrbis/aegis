@@ -9,7 +9,7 @@
 
 import { describe, it, expect, afterEach } from "vitest";
 import { ChildProcess, spawn } from "child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { planGraphFromDAG } from "./plan-graph.js";
@@ -129,6 +129,12 @@ function sampleGraph(project = "default"): PlanGraph {
   return planGraphFromDAG(sampleDAGPlan(), { project });
 }
 
+function moaGraph(project = "default"): PlanGraph {
+  const graph = sampleGraph(project);
+  graph.nodes[1]!.config.executionPlan = { strategy: "moa" };
+  return graph;
+}
+
 const handles: ServerHandle[] = [];
 afterEach(() => {
   for (const h of handles.splice(0)) {
@@ -142,6 +148,20 @@ async function startServer(extraEnv: Record<string, string> = {}): Promise<Serve
   handles.push(h);
   return h;
 }
+
+describe("GET /api/capabilities", () => {
+  it("reports the exact frozen demo capability profile", async () => {
+    const h = await startServer();
+    const { status, json } = await httpRequest(`${h.url}/api/capabilities`);
+    expect(status).toBe(200);
+    expect(json).toEqual({ capabilities: {
+      moa: false,
+      checkpointResume: false,
+      executionResume: false,
+      learnedPatternReuse: false,
+    } });
+  });
+});
 
 // ─── GET /api/graphs ─────────────────────────────────────────────────────────
 
@@ -412,6 +432,71 @@ describe("POST /api/graphs", () => {
       headers: { "Host": "127.0.0.1:7432", "Origin": "https://evil.example.com" },
     });
     expect(status).toBe(403);
+  });
+
+  it("CS02-T4: returns 501 for MoA without persisting the graph", async () => {
+    const { url } = await startServer();
+    const g = moaGraph();
+    const { status, json } = await httpRequest(`${url}/api/graphs`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
+      body: JSON.stringify({ graph: g }),
+    });
+    expect(status).toBe(501);
+    expect(json).toMatchObject({ error: "capability_disabled", capability: "moa" });
+
+    const listed = await httpRequest(`${url}/api/graphs`);
+    expect(listed.status).toBe(200);
+    expect(listed.json.graphs).toEqual([]);
+  });
+
+  it("CS02-T4: returns 501 for a MoA PUT before version CAS or persistence", async () => {
+    const { url, tmpDir } = await startServer();
+    const ctx = contextForProject("default", join(tmpDir, ".aegis"));
+    const existing = sampleGraph();
+    saveGraph(ctx, existing);
+    const proposed = { ...moaGraph(), id: existing.id, expectedVersion: 999 };
+
+    const { status, json } = await httpRequest(`${url}/api/graphs/${existing.id}`, {
+      method: "PUT",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
+      body: JSON.stringify(proposed),
+    });
+    expect(status).toBe(501);
+    expect(json).toMatchObject({ error: "capability_disabled", capability: "moa" });
+    expect(getGraph(ctx, existing.id)?.nodes[1]?.config.executionPlan).toBeUndefined();
+  });
+});
+
+describe("POST /api/plan and /api/plan/validate", () => {
+  function moaPlan(): DAGPlan {
+    const plan = sampleDAGPlan();
+    plan.nodes[1]!.executionPlan = { strategy: "moa" };
+    return plan;
+  }
+
+  it("CS02-T5: returns 501 for MoA plan validation", async () => {
+    const { url, tmpDir } = await startServer();
+    const { status, json } = await httpRequest(`${url}/api/plan/validate`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
+      body: JSON.stringify({ plan: moaPlan() }),
+    });
+    expect(status).toBe(501);
+    expect(json).toMatchObject({ error: "capability_disabled", capability: "moa" });
+    expect(existsSync(join(tmpDir, ".aegis/current-plan.yml"))).toBe(false);
+  });
+
+  it("CS02-T5: returns 501 for MoA plan save before CAS or persistence", async () => {
+    const { url, tmpDir } = await startServer();
+    const { status, json } = await httpRequest(`${url}/api/plan`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
+      body: JSON.stringify({ plan: moaPlan(), version: 0 }),
+    });
+    expect(status).toBe(501);
+    expect(json).toMatchObject({ error: "capability_disabled", capability: "moa" });
+    expect(existsSync(join(tmpDir, ".aegis/current-plan.yml"))).toBe(false);
   });
 });
 

@@ -26,7 +26,7 @@ afterEach(() => {
 function writePolicy(config: Record<string, unknown>): void {
   writeFileSync(configPath, JSON.stringify(config), "utf8");
   // Sign relative to the config's own dir so resolveHmacSecret uses a keyfile there.
-  signPolicyFile(configPath);
+  signPolicyFile(configPath, dir);
 }
 
 function node(overrides: Partial<DAGNode> = {}): DAGNode {
@@ -50,7 +50,7 @@ describe("loadPolicyConfig — v4.2 fields", () => {
       allowedModels: ["opus", "sonnet", "haiku"],
       allowedHarnesses: ["claude"],
     });
-    const cfg: PolicyConfig = loadPolicyConfig(configPath);
+    const cfg: PolicyConfig = loadPolicyConfig(configPath, dir);
     expect(cfg.modelStrategy).toBe("cost-optimized");
     expect(cfg.modelOverrides).toEqual({ implement: "sonnet", review: "opus" });
     expect(cfg.harnessPreferences).toEqual({ frontend: "gemini", default: "claude" });
@@ -60,14 +60,14 @@ describe("loadPolicyConfig — v4.2 fields", () => {
 
   it("drops invalid modelStrategy and invalid override values, keeping valid ones", () => {
     writePolicy({ modelStrategy: "bogus", modelOverrides: { implement: "gpt", review: "opus" } });
-    const cfg = loadPolicyConfig(configPath);
+    const cfg = loadPolicyConfig(configPath, dir);
     expect(cfg.modelStrategy).toBeUndefined();
     expect(cfg.modelOverrides).toEqual({ review: "opus" });
   });
 
   it("rejects a non-array allowedModels", () => {
     writePolicy({ allowedModels: "opus" });
-    expect(loadPolicyConfig(configPath).allowedModels).toBeUndefined();
+    expect(loadPolicyConfig(configPath, dir).allowedModels).toBeUndefined();
   });
 });
 

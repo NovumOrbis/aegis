@@ -10,6 +10,7 @@ import { dirname } from "path";
 import type { NodeExecutionPlan, SubTaskSpec, SubAgentRole } from "./node-execution-plan.js";
 import { getHarnessProfile } from "./harness-registry.js";
 import { resolveAnthropicKey, resolveAnthropicBaseUrl } from "./env-config.js";
+import { isCapabilityEnabled } from "./capability-profile.js";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -143,6 +144,10 @@ function validateExecutionPlan(nodeId: string, plan: NodeExecutionAnnotation): s
   const errors: string[] = [];
   if (plan.strategy !== undefined && !VALID_STRATEGIES.has(plan.strategy)) {
     errors.push(`Node ${nodeId} executionPlan.strategy is invalid: "${String(plan.strategy)}"`);
+  }
+  if (plan.strategy === "moa" && !isCapabilityEnabled("moa")) {
+    errors.push(`Node ${nodeId} executionPlan.strategy "moa" is disabled in this build`);
+    return errors;
   }
   if (plan.mergeStrategy !== undefined && !VALID_MERGE_STRATEGIES.has(plan.mergeStrategy)) {
     errors.push(`Node ${nodeId} executionPlan.mergeStrategy is invalid: "${String(plan.mergeStrategy)}"`);

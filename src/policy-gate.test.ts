@@ -245,9 +245,9 @@ describe("evaluatePolicy — general shape", () => {
 // ─── Omnigent integration (design §15.7) ─────────────────────────────────────
 
 describe("evaluatePolicy — executor backend (§15.7)", () => {
-  it("defaults the executor to \"auto\" when the policy file omits it", () => {
+  it("defaults the executor to \"claude\" when the policy file omits it (CS-04: auto never stored)", () => {
     const decision = evaluatePolicy(plan(), undefined, join(TMP, "missing.json"));
-    expect(decision.executor).toBe("auto");
+    expect(decision.executor).toBe("claude");
   });
 
   it("reads the executor field from the policy config", () => {
@@ -276,25 +276,43 @@ describe("evaluatePolicy — harness selection (§15.7)", () => {
     expect(decision.nodes["n1"]!.harness).toBe("claude");
   });
 
-  it("leaves the harness unset for non-L4 nodes with no override", () => {
+  it("defaults non-L4 nodes to \"claude\" harness when no override is given (CS-04: harness mandatory)", () => {
+    // CS-04: harness is now mandatory; non-L4 with no hint/override → DEFAULT_HARNESS.
     const decision = evaluatePolicy(plan(), undefined, join(TMP, "missing.json"));
-    expect(decision.nodes["n1"]!.harness).toBeUndefined();
-    expect(decision.nodes["n2"]!.harness).toBeUndefined();
+    expect(decision.nodes["n1"]!.harness).toBe("claude");
+    expect(decision.nodes["n2"]!.harness).toBe("claude");
   });
 
-  it("an explicit harness override wins, even for L4 nodes", () => {
+  it("an explicit provider-backed harness override wins, even for L4 nodes", () => {
+    // CS-04: override must name a harness with a registered provider.
+    // "openai" has an "opus"-tier model (gpt-4o) compatible with L4.
+    // F-8: provider must have a model for the node's tier; deepseek has no opus tier.
+    process.env.OPENAI_API_KEY = "sk-test";
     const policyPath = join(TMP, "policy.json");
-    writeFileSync(policyPath, JSON.stringify({ harness: "codex" }), "utf8");
+    writeFileSync(policyPath, JSON.stringify({ harness: "openai" }), "utf8");
     const decision = evaluatePolicy(l4Plan, undefined, policyPath);
-    expect(decision.nodes["n1"]!.harness).toBe("codex");
+    expect(decision.nodes["n1"]!.harness).toBe("openai");
+    expect(decision.nodes["n1"]!.provider).toBe("openai");
+    delete process.env.OPENAI_API_KEY;
   });
 
-  it("applies an explicit harness override to lower-risk nodes too", () => {
+  it("applies an explicit provider-backed harness override to lower-risk nodes too", () => {
+    // CS-04: override must name a harness with a registered provider.
+    process.env.DEEPSEEK_API_KEY = "ds-test";
     const policyPath = join(TMP, "policy.json");
-    writeFileSync(policyPath, JSON.stringify({ harness: "pi" }), "utf8");
+    writeFileSync(policyPath, JSON.stringify({ harness: "deepseek" }), "utf8");
     const decision = evaluatePolicy(plan(), undefined, policyPath);
-    expect(decision.nodes["n1"]!.harness).toBe("pi");
-    expect(decision.nodes["n2"]!.harness).toBe("pi");
+    expect(decision.nodes["n1"]!.harness).toBe("deepseek");
+    expect(decision.nodes["n2"]!.harness).toBe("deepseek");
+    delete process.env.DEEPSEEK_API_KEY;
+  });
+
+  it("rejects an unknown harness (no provider) with a typed error (CS-04 §3)", () => {
+    // Harnesses with no registered provider cannot produce a complete executor identity.
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ harness: "nosuchprovider" }), "utf8");
+    expect(() => evaluatePolicy(plan(), undefined, policyPath))
+      .toThrow(/no registered provider/);
   });
 });
 
@@ -305,8 +323,8 @@ describe("evaluatePolicy — providers config validation", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ providers: { notaprovider: { enabled: true } } }), "utf8");
     const decision = evaluatePolicy(plan(), undefined, policyPath);
-    // Unknown provider entry is dropped; evaluation still succeeds with defaults.
-    expect(decision.nodes["n1"]!.harness).toBeUndefined();
+    // Unknown provider entry is dropped; evaluation still succeeds with DEFAULT_HARNESS.
+    expect(decision.nodes["n1"]!.harness).toBe("claude");
   });
 
   it("ignores a malformed entry within an otherwise-valid providers block", () => {
@@ -316,11 +334,12 @@ describe("evaluatePolicy — providers config validation", () => {
     expect(decision.maxConcurrency).toBe(POLICY_DEFAULTS.maxConcurrency);
   });
 
-  it("ignores an unrecognized providerStrategy value", () => {
+  it("ignores an unrecognized providerStrategy value, falls back to DEFAULT_HARNESS", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ providerStrategy: "fastest" }), "utf8");
     const decision = evaluatePolicy(plan(), undefined, policyPath);
-    expect(decision.nodes["n1"]!.harness).toBeUndefined();
+    // CS-04: harness is always set; unrecognized strategy → DEFAULT_HARNESS.
+    expect(decision.nodes["n1"]!.harness).toBe("claude");
   });
 });
 
@@ -330,56 +349,56 @@ describe("evaluatePolicy — providers config SSRF/exfiltration hardening (fix M
   it("accepts a normal https baseUrl override", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ providers: { openai: { baseUrl: "https://my-proxy.example.com" } } }), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.providers?.openai?.baseUrl).toBe("https://my-proxy.example.com");
   });
 
   it("accepts http:// only for localhost/loopback (e.g. a local ollama-style gateway)", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ providers: { custom: { baseUrl: "http://localhost:8080" } } }), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.providers?.custom?.baseUrl).toBe("http://localhost:8080");
   });
 
   it("drops a baseUrl override pointing at a private IP (SSRF) even under https", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ providers: { openai: { baseUrl: "https://10.0.0.5" } } }), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.providers?.openai?.baseUrl).toBeUndefined();
   });
 
   it("drops a plain http:// baseUrl override to a non-loopback host", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ providers: { openai: { baseUrl: "http://attacker.example.com" } } }), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.providers?.openai?.baseUrl).toBeUndefined();
   });
 
   it("drops an unparseable baseUrl override", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ providers: { openai: { baseUrl: "not a url" } } }), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.providers?.openai?.baseUrl).toBeUndefined();
   });
 
   it("rejects an apiKeyEnv override that redirects a known provider's fixed auth env var", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ providers: { openai: { apiKeyEnv: "DEEPSEEK_API_KEY" } } }), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.providers?.openai?.apiKeyEnv).toBeUndefined();
   });
 
   it("accepts an apiKeyEnv override that merely restates a known provider's own auth env var", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ providers: { openai: { apiKeyEnv: "OPENAI_API_KEY" } } }), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.providers?.openai?.apiKeyEnv).toBe("OPENAI_API_KEY");
   });
 
   it("accepts a free-choice apiKeyEnv for the custom provider (no fixed registry auth env var)", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ providers: { custom: { apiKeyEnv: "MY_GATEWAY_KEY" } } }), "utf8");
-    const config = loadPolicyConfig(policyPath);
+    const config = loadPolicyConfig(policyPath, TMP);
     expect(config.providers?.custom?.apiKeyEnv).toBe("MY_GATEWAY_KEY");
   });
 });
@@ -419,12 +438,14 @@ describe("evaluatePolicy — providerStrategy harness tie-break (§5)", () => {
     process.env.DEEPSEEK_API_KEY = "ds-test";
     process.env.OPENAI_API_KEY = "sk-test";
     const decision = evaluatePolicy(plan(), undefined, writePolicy({ providerStrategy: "quality-first" }));
-    expect(decision.nodes["n1"]!.harness).toBeUndefined();
+    // CS-04: harness is mandatory; quality-first → no provider picked → DEFAULT_HARNESS.
+    expect(decision.nodes["n1"]!.harness).toBe("claude");
   });
 
-  it("does not engage providerStrategy when no provider key is configured", () => {
+  it("does not engage providerStrategy when no provider key is configured, falls back to DEFAULT_HARNESS", () => {
     const decision = evaluatePolicy(plan(), undefined, writePolicy({ providerStrategy: "cost-optimized" }));
-    expect(decision.nodes["n1"]!.harness).toBeUndefined();
+    // CS-04: harness is mandatory; no keys → no provider → DEFAULT_HARNESS.
+    expect(decision.nodes["n1"]!.harness).toBe("claude");
   });
 
   it("never overrides the L4 node's claude floor, even under cost-optimized", () => {
@@ -437,10 +458,19 @@ describe("evaluatePolicy — providerStrategy harness tie-break (§5)", () => {
     expect(decision.nodes["n1"]!.harness).toBe("claude");
   });
 
-  it("an explicit harness override still wins over providerStrategy", () => {
+  it("an explicit provider-backed harness override still wins over providerStrategy", () => {
+    // CS-04: harness override must name a provider-backed harness.
+    // F-8: deepseek has a "sonnet"-tier model (deepseek-chat), required for the L2 plan nodes.
+    // openai has no "sonnet"-tier model, so it cannot serve L2 nodes — use deepseek explicitly.
+    // "quality-first" strategy with OPENAI_API_KEY set would prefer openai, but the explicit
+    // deepseek override wins and selects deepseek-chat for the sonnet-tier L2 nodes.
     process.env.DEEPSEEK_API_KEY = "ds-test";
-    const decision = evaluatePolicy(plan(), undefined, writePolicy({ harness: "codex", providerStrategy: "cost-optimized" }));
-    expect(decision.nodes["n1"]!.harness).toBe("codex");
+    process.env.OPENAI_API_KEY = "sk-test";
+    const decision = evaluatePolicy(plan(), undefined, writePolicy({ harness: "deepseek", providerStrategy: "quality-first" }));
+    expect(decision.nodes["n1"]!.harness).toBe("deepseek");
+    expect(decision.nodes["n1"]!.provider).toBe("deepseek");
+    delete process.env.DEEPSEEK_API_KEY;
+    delete process.env.OPENAI_API_KEY;
   });
 });
 

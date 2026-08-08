@@ -24,6 +24,9 @@ function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
     requireHumanApproval: false,
     modelTier: "sonnet",
     provenance: {},
+    harness: "claude",
+    provider: null,
+    modelId: "claude-sonnet-4-6",
     ...overrides,
   };
 }
@@ -36,9 +39,12 @@ function decisionWith(nodePolicies: Record<string, NodePolicy>): PolicyDecision 
     maxConcurrency: 3,
     nodes: nodePolicies,
     requireExecutionApproval: false,
-    executor: "auto",
+    executor: "claude",
     rationale: "test",
     decidedAt: new Date().toISOString(),
+    projectIdentity: { name: "test", canonicalRoot: "/test" },
+    policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
+    providerEndpoints: {},
   };
 }
 
@@ -51,22 +57,26 @@ beforeEach(cleanup);
 afterEach(cleanup);
 
 describe("SubAgentBridge — policy-driven model resolution", () => {
-  it("logs model_source: policy when the PolicyDecision overrides the model", async () => {
+  it("R-1: np.modelId wins over np.model tier on the enforced decision path (model_source: decision)", async () => {
+    // Before R-1: np.model="opus" caused tier re-resolution → "claude-opus-4-8" (wrong).
+    // After R-1: np.modelId is terminal; np.model is ignored on the enforced path.
     const log = new AuditLog(LOG_PATH);
-    const decision = decisionWith({ n1: nodePolicy({ model: "opus" }) });
+    const decision = decisionWith({ n1: nodePolicy({ model: "opus" }) }); // np.modelId="claude-sonnet-4-6"
     const bridge = new SubAgentBridge(EXEC_ID, { executor: makeExecutor(), auditLog: log, decision });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "implement" }, EXEC_ID);
 
     const events = log.read(EXEC_ID);
     const started = events.find(e => e.event === "NODE_STARTED");
-    expect(started?.model_source).toBe("policy");
-    expect(started?.model).toBe("claude-opus-4-8");
+    expect(started?.model_source).toBe("decision");
+    expect(started?.model).toBe("claude-sonnet-4-6"); // np.modelId, not tier-resolved claude-opus-4-8
   });
 
-  it("logs model_source: hint when the node's preferredModel is used", async () => {
+  it("R-1: np.modelId wins over preferredModel hint on the enforced decision path (model_source: decision)", async () => {
+    // Before R-1: when np.model was absent, the spec.model hint won (wrong).
+    // After R-1: np.modelId is terminal; hint is unreachable on the enforced path.
     const log = new AuditLog(LOG_PATH);
-    const decision = decisionWith({ n1: nodePolicy({ model: undefined }) });
+    const decision = decisionWith({ n1: nodePolicy({ model: undefined }) }); // np.modelId="claude-sonnet-4-6"
     const bridge = new SubAgentBridge(EXEC_ID, { executor: makeExecutor(), auditLog: log, decision });
 
     await bridge.execute(
@@ -76,8 +86,8 @@ describe("SubAgentBridge — policy-driven model resolution", () => {
 
     const events = log.read(EXEC_ID);
     const started = events.find(e => e.event === "NODE_STARTED");
-    expect(started?.model_source).toBe("hint");
-    expect(started?.model).toBe("claude-haiku-4-5-20251001");
+    expect(started?.model_source).toBe("decision");
+    expect(started?.model).toBe("claude-sonnet-4-6"); // np.modelId, not the hint
   });
 
   it("logs model_source: default when neither policy nor hint is present", async () => {

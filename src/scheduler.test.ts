@@ -293,6 +293,9 @@ function makeDecision(maxConcurrency: number): PolicyDecision {
     requireHumanApproval: false,
     modelTier: "sonnet",
     provenance: {},
+    harness: "claude",
+    provider: null,
+    modelId: "claude-sonnet-4-6",
   };
   return {
     executionId: "exec_test",
@@ -301,9 +304,12 @@ function makeDecision(maxConcurrency: number): PolicyDecision {
     maxConcurrency,
     nodes: { n1: nodePolicy },
     requireExecutionApproval: false,
-    executor: "auto",
+    executor: "claude",
     rationale: "test",
     decidedAt: new Date().toISOString(),
+    projectIdentity: { name: "test", canonicalRoot: "/test" },
+    policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
+    providerEndpoints: {},
   };
 }
 

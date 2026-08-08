@@ -91,7 +91,7 @@ describe("SubAgentBridge.startExecution", () => {
     expect(events.some(e => e.event === "STRATEGY_ADAPTED")).toBe(false);
   });
 
-  it("applies overrides, mutates the plan, and logs STRATEGY_ADAPTED once a pattern is trusted", async () => {
+  it("returns null and leaves the plan untouched even when a pattern is trusted", async () => {
     const { events, log } = captureLog();
     const store = new PatternStore(STORE_PATH);
     seed(store, 3); // reuseCount === 3, quality 90
@@ -100,20 +100,13 @@ describe("SubAgentBridge.startExecution", () => {
     const bridge = new SubAgentBridge("exec_strat", { auditLog: log, plan, patternStore: store, outputDir: OUT_DIR, executor: async () => "x" });
     const strategy = await bridge.startExecution("exec_strat");
 
-    expect(strategy).not.toBeNull();
-    // plan mutated: n1 L2→L1, n3 L3→L2, n2 L4 untouched
-    expect(plan.nodes[0]!.risk_level).toBe("L1");
-    expect(plan.nodes[2]!.risk_level).toBe("L2");
-    expect(plan.nodes[1]!.risk_level).toBe("L4");
-    // agent hint applied
-    expect(plan.nodes[0]!.preferredModel).toBe("claude-haiku-4-5-20251001");
-
-    const adapted = events.find(e => e.event === "STRATEGY_ADAPTED");
-    expect(adapted).toBeDefined();
-    expect((adapted as { approval_overrides?: Record<string, string> }).approval_overrides).toEqual({ L2: "L1", L3: "L2" });
+    expect(strategy).toBeNull();
+    expect(plan.nodes.map(node => node.risk_level)).toEqual(["L2", "L4", "L3"]);
+    expect(plan.nodes.some(node => "preferredModel" in node)).toBe(false);
+    expect(events.some(e => e.event === "STRATEGY_ADAPTED")).toBe(false);
   });
 
-  it("acceptance: reused Gold pattern → 4th run logs STRATEGY_ADAPTED with downgrades, L4 untouched", async () => {
+  it("acceptance: reused Gold pattern remains unreachable and does not downgrade L4", async () => {
     const store = new PatternStore(STORE_PATH);
 
     // Three Gold runs reinforce the pattern, then enough to cross reuseCount ≥ 3.
@@ -125,13 +118,10 @@ describe("SubAgentBridge.startExecution", () => {
     const bridge = new SubAgentBridge("exec_strat", { auditLog: log, plan, patternStore: store, outputDir: OUT_DIR, executor: async () => "x" });
     await bridge.startExecution("exec_strat");
 
-    const adapted = events.find(e => e.event === "STRATEGY_ADAPTED") as
-      | (AuditEvent & { approval_overrides: Record<string, string> })
-      | undefined;
-    expect(adapted).toBeDefined();
-    expect(adapted!.approval_overrides["L3"]).toBe("L2");
-    // L4 node never downgraded
+    expect(events.find(e => e.event === "STRATEGY_ADAPTED")).toBeUndefined();
+    expect(plan.nodes.find(n => n.id === "n1")!.risk_level).toBe("L2");
     expect(plan.nodes.find(n => n.id === "n2")!.risk_level).toBe("L4");
+    expect(plan.nodes.find(n => n.id === "n3")!.risk_level).toBe("L3");
   });
 
   it("convergence guard: a below-Gold completeExecution resets the streak", async () => {

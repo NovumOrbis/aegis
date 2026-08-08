@@ -201,7 +201,7 @@ describe("aegis-dashboard execution checkpoint & resume endpoints", () => {
     expect((resp.json as Record<string, unknown>).error).toBe("execution_not_found");
   });
 
-  it("3. POST resume with an unknown checkpoint_id returns 404", async () => {
+  it("CS09-T3. POST resume returns 501 before checkpoint lookup", async () => {
     server = await spawnServer(TEST_EXEC_ID, [
       { event: "NODE_COMPLETED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", tokens_used: 100 },
     ]);
@@ -209,11 +209,11 @@ describe("aegis-dashboard execution checkpoint & resume endpoints", () => {
       method: "POST",
       body: JSON.stringify({ checkpoint_id: "ckpt_ghost" }),
     });
-    expect(resp.status).toBe(404);
-    expect((resp.json as Record<string, unknown>).error).toBe("checkpoint_not_found");
+    expect(resp.status).toBe(501);
+    expect(resp.json).toMatchObject({ error: "capability_disabled", capability: "executionResume" });
   });
 
-  it("4. POST resume with a known checkpoint_id appends EXECUTION_RESUMED to the audit log", async () => {
+  it("CS09-T3. POST resume with a known checkpoint_id does not append EXECUTION_RESUMED", async () => {
     server = await spawnServer(TEST_EXEC_ID, [
       { event: "NODE_COMPLETED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", tokens_used: 100 },
     ]);
@@ -221,32 +221,27 @@ describe("aegis-dashboard execution checkpoint & resume endpoints", () => {
       method: "POST",
       body: JSON.stringify({ checkpoint_id: "ckpt_n1_1" }),
     });
-    expect(resp.status).toBe(200);
-    const json = resp.json as Record<string, unknown>;
-    expect(json.ok).toBe(true);
-    expect(json.checkpointId).toBe("ckpt_n1_1");
-    expect(json.nodesCompleted).toBe(1);
+    expect(resp.status).toBe(501);
+    expect(resp.json).toMatchObject({ error: "capability_disabled", capability: "executionResume" });
 
     const resumed = readLog(server.logPath).find((e) => e.event === "EXECUTION_RESUMED");
-    expect(resumed).toBeDefined();
-    expect(resumed!.checkpoint_id).toBe("ckpt_n1_1");
-    expect(resumed!.source).toBe("dashboard");
+    expect(resumed).toBeUndefined();
   });
 
-  it("5. a resume propagates into /state via the tailer (resumedFromCheckpoint set, node marked)", async () => {
+  it("CS09-T3. refused resume does not alter /state", async () => {
     server = await spawnServer(TEST_EXEC_ID, [
       { event: "NODE_COMPLETED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", tokens_used: 100 },
     ]);
-    await httpRequest(server.url + `/api/execution/${TEST_EXEC_ID}/resume`, {
+    const resp = await httpRequest(server.url + `/api/execution/${TEST_EXEC_ID}/resume`, {
       method: "POST",
       body: JSON.stringify({ checkpoint_id: "ckpt_n1_1" }),
     });
+    expect(resp.status).toBe(501);
     const state = await poll(
       async () => (await httpRequest(server!.url + "/state")).json as Record<string, any>,
-      (s) => s?.resumedFromCheckpoint !== null
+      (s) => s !== null
     );
-    expect(state.resumedFromCheckpoint).toEqual({ checkpointId: "ckpt_n1_1", nodesCompleted: 1 });
-    expect(state.nodes.n1.resumedBeforeCheckpoint).toBe(true);
+    expect(state.resumedFromCheckpoint).toBeNull();
   });
 
   // ── Canvas mode (project-wide): same endpoints, path-scoped by :id ────────
@@ -273,7 +268,7 @@ describe("aegis-dashboard execution checkpoint & resume endpoints", () => {
     expect((resp.json as Record<string, unknown>).error).toBe("execution_not_found");
   });
 
-  it("8. canvas mode: POST resume on a known checkpoint appends EXECUTION_RESUMED", async () => {
+  it("CS09-T4. canvas mode: POST resume returns 501 without EXECUTION_RESUMED", async () => {
     server = await spawnCanvas(TEST_EXEC_ID, [
       { event: "NODE_COMPLETED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", tokens_used: 100 },
     ]);
@@ -285,14 +280,15 @@ describe("aegis-dashboard execution checkpoint & resume endpoints", () => {
       method: "POST",
       body: JSON.stringify({ checkpoint_id: "ckpt_n1_1" }),
     });
-    expect(resp.status).toBe(200);
+    expect(resp.status).toBe(501);
+    expect(resp.json).toMatchObject({ error: "capability_disabled", capability: "executionResume" });
     const resumed = readLog(server.logPath).find((e) => e.event === "EXECUTION_RESUMED");
-    expect(resumed).toBeDefined();
+    expect(resumed).toBeUndefined();
   });
 
   // ── M4: idempotent resume ──────────────────────────────────────────────────
 
-  it("9. a second resume of the SAME checkpoint returns 409 and does not double-append", async () => {
+  it("CS09-T3. repeated detail resume attempts remain capability-disabled", async () => {
     server = await spawnServer(TEST_EXEC_ID, [
       { event: "NODE_COMPLETED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", tokens_used: 100 },
     ]);
@@ -300,20 +296,20 @@ describe("aegis-dashboard execution checkpoint & resume endpoints", () => {
       method: "POST",
       body: JSON.stringify({ checkpoint_id: "ckpt_n1_1" }),
     });
-    expect(first.status).toBe(200);
+    expect(first.status).toBe(501);
 
     const second = await httpRequest(server.url + `/api/execution/${TEST_EXEC_ID}/resume`, {
       method: "POST",
       body: JSON.stringify({ checkpoint_id: "ckpt_n1_1" }),
     });
-    expect(second.status).toBe(409);
-    expect((second.json as Record<string, unknown>).error).toBe("already_resumed");
+    expect(second.status).toBe(501);
+    expect(second.json).toMatchObject({ error: "capability_disabled", capability: "executionResume" });
 
     const resumedEvents = readLog(server.logPath).filter((e) => e.event === "EXECUTION_RESUMED");
-    expect(resumedEvents).toHaveLength(1);
+    expect(resumedEvents).toHaveLength(0);
   });
 
-  it("10. distinct checkpoints (each node's own seq) can each be resumed once", async () => {
+  it("CS09-T3. distinct detail resume requests are both refused", async () => {
     server = await spawnServer(TEST_EXEC_ID, [
       { event: "NODE_COMPLETED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", tokens_used: 100 },
       { event: "NODE_COMPLETED", seq: 2, ts: "2026-01-01T00:00:05Z", node_id: "n2", tokens_used: 200 },
@@ -322,18 +318,18 @@ describe("aegis-dashboard execution checkpoint & resume endpoints", () => {
       method: "POST",
       body: JSON.stringify({ checkpoint_id: "ckpt_n1_1" }),
     });
-    expect(r1.status).toBe(200);
+    expect(r1.status).toBe(501);
     const r2 = await httpRequest(server.url + `/api/execution/${TEST_EXEC_ID}/resume`, {
       method: "POST",
       body: JSON.stringify({ checkpoint_id: "ckpt_n2_2" }),
     });
-    expect(r2.status).toBe(200);
+    expect(r2.status).toBe(501);
 
     const resumedEvents = readLog(server.logPath).filter((e) => e.event === "EXECUTION_RESUMED");
-    expect(resumedEvents).toHaveLength(2);
+    expect(resumedEvents).toHaveLength(0);
   });
 
-  it("11. canvas mode: a second resume of the same checkpoint also returns 409", async () => {
+  it("CS09-T4. canvas repeated resume attempts remain capability-disabled", async () => {
     server = await spawnCanvas(TEST_EXEC_ID, [
       { event: "NODE_COMPLETED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", tokens_used: 100 },
     ]);
@@ -345,11 +341,12 @@ describe("aegis-dashboard execution checkpoint & resume endpoints", () => {
       method: "POST",
       body: JSON.stringify({ checkpoint_id: "ckpt_n1_1" }),
     });
-    expect(first.status).toBe(200);
+    expect(first.status).toBe(501);
     const second = await httpRequest(server.url + `/api/execution/${TEST_EXEC_ID}/resume`, {
       method: "POST",
       body: JSON.stringify({ checkpoint_id: "ckpt_n1_1" }),
     });
-    expect(second.status).toBe(409);
+    expect(second.status).toBe(501);
+    expect(second.json).toMatchObject({ error: "capability_disabled", capability: "executionResume" });
   });
 });
