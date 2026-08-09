@@ -266,13 +266,28 @@ describe("aegis dashboard: /api/plan endpoints (v4.9 DAG editor)", () => {
     const planPath = join(tmpDir, ".aegis", "current-plan.yml");
     writeFileSync(planPath, JSON.stringify(validPlan()), "utf8");
     const execId = "exec_plan_locked";
+
+    // CS-07: write a PLAN_CREATED event so requirePositiveExecutionEvidence() passes.
+    const auditLog = join(tmpDir, "audit-log.jsonl");
+    writeFileSync(auditLog, JSON.stringify({
+      event: "PLAN_CREATED", execution_id: execId, seq: 1,
+      ts: "2026-01-01T00:00:00Z", goal: "Build a thing",
+      risk_level: "L2", node_count: 2, nodes: ["n1", "n2"], hmac: "x",
+    }) + "\n");
+
+    // CS-07: write a decision record so the challenge flow can proceed.
+    const decisionsDir = join(tmpDir, ".aegis", "decisions");
+    mkdirSync(decisionsDir, { recursive: true });
+    writeFileSync(join(decisionsDir, `${execId}.json`), JSON.stringify({ planHash: "test-plan-hash", decisionId: "test-decision-id" }));
+
     handle = await spawnDashboard(tmpDir, execId);
 
     const get = await request(handle.url, "GET", "/api/plan");
 
-    // Move phase out of "review" via the same /approve flow a real reviewer
-    // uses (buildDashboardState derives phase "executing" from a "go" decision).
-    const approve = await request(handle.url, "POST", "/approve", { executionId: execId, decision: "go" });
+    // Move phase out of "review" via the challenge-protected /approve flow.
+    const chal = await request(handle.url, "POST", "/challenge", { action: "go" });
+    expect(chal.status).toBe(200);
+    const approve = await request(handle.url, "POST", "/approve", { executionId: execId, decision: "go", challengeId: chal.json.challengeId });
     expect(approve.status).toBe(200);
 
     const post = await request(handle.url, "POST", "/api/plan", { plan: validPlan(), version: get.json.version });

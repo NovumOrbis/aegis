@@ -13,6 +13,9 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, spawn } from "child_process";
 
+const TEST_CANVAS_TOKEN = "canvas-test-dashboard-token";
+const AUTH_HEADERS = { "Authorization": `Bearer ${TEST_CANVAS_TOKEN}`, "X-Aegis-Request": "1" };
+
 // ── Test helpers ─────────────────────────────────────────────────────────────
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
@@ -58,6 +61,7 @@ function spawnCanvasServer(
           AEGIS_APPROVALS_DIR: join(aegisDir, "approvals"),
           AEGIS_HMAC_SECRET: hmacSecret,
           AEGIS_PROJECT_NAME: "canvas-test-project",
+          AEGIS_DASHBOARD_TOKEN: TEST_CANVAS_TOKEN,
           ...extraEnv,
         },
         stdio: ["pipe", "pipe", "pipe"],
@@ -114,6 +118,7 @@ async function httpRequest(
         method: options.method ?? "GET",
         headers: {
           "Content-Type": "application/json",
+          ...AUTH_HEADERS,
           ...(options.headers ?? {}),
         },
       },
@@ -287,9 +292,21 @@ describe("aegis-dashboard server — canvas mode", () => {
     server = await spawnCanvasServer([
       { event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", execution_id: "exec_a", goal: "Goal A", risk_level: "L1", node_count: 1, nodes: ["n1"] },
     ]);
+    // CS-07: create a decision record so the challenge flow can proceed.
+    const decisionsDir = join(server.tmpDir, ".aegis", "decisions");
+    mkdirSync(decisionsDir, { recursive: true });
+    writeFileSync(join(decisionsDir, "exec_a.json"), JSON.stringify({ planHash: "test-hash-canvas-a", decisionId: "test-dec-canvas-a" }));
+    // Obtain a one-time challenge token for the "go" decision.
+    const chalResp = await httpRequest(`${server.url}/api/execution/exec_a/challenge`, {
+      method: "POST",
+      body: JSON.stringify({ action: "go" }),
+    });
+    expect(chalResp.status).toBe(200);
+    const { challengeId } = chalResp.json as { challengeId: string };
+    // Approve with the challenge token.
     const resp = await httpRequest(server.url + "/approve", {
       method: "POST",
-      body: JSON.stringify({ executionId: "exec_a", decision: "go" }),
+      body: JSON.stringify({ executionId: "exec_a", decision: "go", challengeId }),
     });
     expect(resp.status).toBe(200);
     const json = resp.json as Record<string, unknown>;
@@ -356,10 +373,23 @@ describe("aegis-dashboard canvas — execution-ID route validation (U063, U071)"
   });
 
   it("accepts a well-formed execution id", async () => {
-    server = await spawnCanvasServer([]);
+    const execId = "exec_valid000001";
+    server = await spawnCanvasServer([
+      { event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", execution_id: execId, goal: "G", risk_level: "L1", node_count: 1, nodes: ["n1"] },
+    ]);
+    // CS-07: create a decision record and use the challenge flow.
+    const decisionsDir = join(server.tmpDir, ".aegis", "decisions");
+    mkdirSync(decisionsDir, { recursive: true });
+    writeFileSync(join(decisionsDir, `${execId}.json`), JSON.stringify({ planHash: "test-hash-valid", decisionId: "test-dec-valid" }));
+    const chalResp = await httpRequest(`${server.url}/api/execution/${execId}/challenge`, {
+      method: "POST",
+      body: JSON.stringify({ action: "go" }),
+    });
+    expect(chalResp.status).toBe(200);
+    const { challengeId } = chalResp.json as { challengeId: string };
     const resp = await httpRequest(server.url + "/approve", {
       method: "POST",
-      body: JSON.stringify({ executionId: "exec_valid000001", decision: "go" }),
+      body: JSON.stringify({ executionId: execId, decision: "go", challengeId }),
     });
     expect(resp.status).toBe(200);
   });

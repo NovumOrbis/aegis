@@ -106,11 +106,11 @@ describe("bin/aegis-serve — spawned integration", () => {
   }, TEST_TIMEOUT_MS);
 
   it("boots, binds loopback, and rejects an unknown model (E1) over real HTTP", async () => {
-    const h = await spawnServe();
+    const h = await spawnServe({ AEGIS_SERVE_TOKEN: TEST_SERVE_TOKEN });
     expect(h.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
     const host = new URL(h.url).host;
     const r = await httpJson(`${h.url}/v1/chat/completions`, {
-      method: "POST", headers: { ...JH, host },
+      method: "POST", headers: { ...JH, host, authorization: `Bearer ${TEST_SERVE_TOKEN}` },
       body: JSON.stringify({ model: "gpt-4", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(r.status).toBe(404);
@@ -118,14 +118,15 @@ describe("bin/aegis-serve — spawned integration", () => {
   }, TEST_TIMEOUT_MS);
 
   it("E2 invalid JSON and E3 invalid messages over real HTTP", async () => {
-    const h = await spawnServe();
+    const h = await spawnServe({ AEGIS_SERVE_TOKEN: TEST_SERVE_TOKEN });
     const host = new URL(h.url).host;
-    const bad = await httpJson(`${h.url}/v1/chat/completions`, { method: "POST", headers: { ...JH, host }, body: "{oops" });
+    const authJH = { ...JH, host, authorization: `Bearer ${TEST_SERVE_TOKEN}` };
+    const bad = await httpJson(`${h.url}/v1/chat/completions`, { method: "POST", headers: authJH, body: "{oops" });
     expect(bad.status).toBe(400);
     expect((bad.json as { error: { code: string } }).error.code).toBe("invalid_json");
 
     const noUser = await httpJson(`${h.url}/v1/chat/completions`, {
-      method: "POST", headers: { ...JH, host },
+      method: "POST", headers: authJH,
       body: JSON.stringify({ model: "aegis", messages: [{ role: "assistant", content: "x" }] }),
     });
     expect(noUser.status).toBe(400);
@@ -155,22 +156,23 @@ describe("bin/aegis-serve — spawned integration", () => {
   }, TEST_TIMEOUT_MS);
 
   it("E8/E9 poll route validates run_id shape then existence", async () => {
-    const h = await spawnServe();
+    const h = await spawnServe({ AEGIS_SERVE_TOKEN: TEST_SERVE_TOKEN });
     const host = new URL(h.url).host;
-    const bad = await httpJson(`${h.url}/aegis/v1/runs/..%2f..%2fetc`, { headers: { host } });
+    const authH = { host, authorization: `Bearer ${TEST_SERVE_TOKEN}` };
+    const bad = await httpJson(`${h.url}/aegis/v1/runs/..%2f..%2fetc`, { headers: authH });
     expect(bad.status).toBe(400);
     expect((bad.json as { error: { code: string } }).error.code).toBe("invalid_run_id");
 
-    const missing = await httpJson(`${h.url}/aegis/v1/runs/run_00000000-0000-0000-0000-000000000000`, { headers: { host } });
+    const missing = await httpJson(`${h.url}/aegis/v1/runs/run_00000000-0000-0000-0000-000000000000`, { headers: authH });
     expect(missing.status).toBe(404);
     expect((missing.json as { error: { code: string } }).error.code).toBe("run_not_found");
   }, TEST_TIMEOUT_MS);
 
   it("E4 rejects an oversized body with 413", async () => {
-    const h = await spawnServe();
+    const h = await spawnServe({ AEGIS_SERVE_TOKEN: TEST_SERVE_TOKEN });
     const host = new URL(h.url).host;
     const r = await httpJson(`${h.url}/v1/chat/completions`, {
-      method: "POST", headers: { ...JH, host },
+      method: "POST", headers: { ...JH, host, authorization: `Bearer ${TEST_SERVE_TOKEN}` },
       body: JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "x".repeat(1_100_000) }] }),
     });
     expect(r.status).toBe(413);

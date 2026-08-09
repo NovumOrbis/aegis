@@ -195,6 +195,7 @@ const FETCH_STUB = join(__dirname, "run-lifecycle-integration.fetch-stub.cjs");
 const STARTUP_TIMEOUT_MS = 8000;
 const HMAC_SECRET = "run-lifecycle-test-secret";
 const PROJECT = "lifecycle_test_project";
+const LIFECYCLE_TOKEN = "run-lifecycle-dashboard-token";
 
 /** PATH with the real `claude` CLI's directory removed, forcing execute-node.ts's
  * smart executor selection to fall through to the (stubbable) ANTHROPIC_API_KEY path. */
@@ -235,6 +236,7 @@ function spawnDashboard(extraEnv: Record<string, string> = {}): Promise<ServerHa
         ...process.env,
         AEGIS_ROOT: aegisRoot,
         AEGIS_HMAC_SECRET: HMAC_SECRET,
+        AEGIS_DASHBOARD_TOKEN: LIFECYCLE_TOKEN,
         PATH: pathWithoutClaude(),
         ...extraEnv,
       },
@@ -283,7 +285,7 @@ async function httpRequest(
         port: Number(parsed.port),
         path: parsed.pathname + parsed.search,
         method: options.method ?? "GET",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${LIFECYCLE_TOKEN}`, "X-Aegis-Request": "1" },
       },
       (res) => {
         let body = "";

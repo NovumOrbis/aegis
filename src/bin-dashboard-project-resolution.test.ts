@@ -26,6 +26,7 @@ import { ChildProcess, execFileSync, spawn } from "child_process";
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const STARTUP_TIMEOUT_MS = 8000;
 const HMAC_SECRET = "project-resolution-test-secret";
+const PROJ_RES_TOKEN = "proj-res-dashboard-token";
 
 interface ServerHandle {
   child: ChildProcess;
@@ -53,7 +54,7 @@ function spawnDashboard(): Promise<ServerHandle> {
 
     const child = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
       cwd: tmpDir,
-      env: { ...process.env, AEGIS_ROOT: aegisRoot, AEGIS_HMAC_SECRET: HMAC_SECRET },
+      env: { ...process.env, AEGIS_ROOT: aegisRoot, AEGIS_HMAC_SECRET: HMAC_SECRET, AEGIS_DASHBOARD_TOKEN: PROJ_RES_TOKEN },
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -99,7 +100,7 @@ async function httpRequest(
         port: Number(parsed.port),
         path: parsed.pathname + parsed.search,
         method: options.method ?? "GET",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${PROJ_RES_TOKEN}`, "X-Aegis-Request": "1" },
       },
       (res) => {
         let body = "";

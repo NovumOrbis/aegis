@@ -22,13 +22,13 @@ interface ServerHandle {
   tmpDir: string;
 }
 
-function spawnServer(execId: string): Promise<ServerHandle> {
+function spawnServer(execId: string, logContent = ""): Promise<ServerHandle> {
   return new Promise((resolve, reject) => {
     const tmpDir = mkdtempSync(join(tmpdir(), "aegis-body-limit-"));
     const aegisDir = join(tmpDir, ".aegis");
     mkdirSync(aegisDir, { recursive: true });
     const logPath = join(aegisDir, "audit-log.jsonl");
-    writeFileSync(logPath, "");
+    writeFileSync(logPath, logContent);
     writeFileSync(join(aegisDir, "keyfile"), HMAC_SECRET, { mode: 0o600 });
 
     const child = spawn(process.execPath, [SERVER_BIN, "--exec", execId, "--no-open"], {
@@ -166,10 +166,21 @@ describe("aegis-dashboard POST body size cap (fix M5)", () => {
   });
 
   it("detail mode: a normal-sized POST /approve still works (no false positives)", async () => {
-    server = await spawnServer(TEST_EXEC_ID);
+    const planCreatedLine = JSON.stringify({
+      event: "PLAN_CREATED", execution_id: TEST_EXEC_ID, seq: 1,
+      ts: "2026-01-01T00:00:00Z", goal: "Test", risk_level: "L1",
+      node_count: 1, nodes: ["n1"], hmac: "x",
+    }) + "\n";
+    server = await spawnServer(TEST_EXEC_ID, planCreatedLine);
+    // CS-07: write a decision record and use the challenge flow.
+    const decisionsDir = join(server.tmpDir, ".aegis", "decisions");
+    mkdirSync(decisionsDir, { recursive: true });
+    writeFileSync(join(decisionsDir, `${TEST_EXEC_ID}.json`), JSON.stringify({ planHash: "test-hash", decisionId: "test-dec" }));
+    const chalResp = await httpRequest(server.url + "/challenge", { method: "POST", body: JSON.stringify({ action: "go" }) });
+    const { challengeId } = chalResp.json as { challengeId: string };
     const resp = await httpRequest(server.url + "/approve", {
       method: "POST",
-      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go" }),
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go", challengeId }),
     });
     expect(resp.status).toBe(200);
   });

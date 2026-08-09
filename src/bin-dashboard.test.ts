@@ -158,6 +158,24 @@ async function httpRequest(
   });
 }
 
+/** Write a minimal decision record so POST /challenge can proceed (CS-07). */
+function writeDecisionRecord(tmpDir: string, execId: string): void {
+  const decisionsDir = join(tmpDir, ".aegis", "decisions");
+  mkdirSync(decisionsDir, { recursive: true });
+  writeFileSync(join(decisionsDir, `${execId}.json`), JSON.stringify({ planHash: "test-plan-hash", decisionId: "test-decision-id" }));
+}
+
+/** Obtain a one-time challenge token from the detail-mode dashboard (CS-07). */
+async function obtainChallenge(serverUrl: string, action: "go" | "abort"): Promise<string> {
+  const resp = await httpRequest(`${serverUrl}/challenge`, {
+    method: "POST",
+    body: JSON.stringify({ action }),
+  });
+  return (resp.json as { challengeId: string }).challengeId;
+}
+
+const PLAN_CREATED_EVENT = { event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "Test plan", risk_level: "L1", node_count: 2, nodes: ["n1", "n2"] };
+
 // ── Test suite ────────────────────────────────────────────────────────────────
 
 describe("aegis-dashboard server", () => {
@@ -244,10 +262,12 @@ describe("aegis-dashboard server", () => {
 
   // ── 8. POST /approve writes O_EXCL approval file on "go" ─────────────────
   it("POST /approve 'go' creates the approval file", async () => {
-    server = await spawnServer(TEST_EXEC_ID, []);
+    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT]);
+    writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
+    const challengeId = await obtainChallenge(server.url, "go");
     const resp = await httpRequest(server.url + "/approve", {
       method: "POST",
-      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go" }),
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go", challengeId }),
     });
     expect(resp.status).toBe(200);
     const json = resp.json as Record<string, unknown>;
@@ -262,32 +282,34 @@ describe("aegis-dashboard server", () => {
     expect(record.source).toBe("dashboard");
   });
 
-  // ── 9. POST /approve returns 409 if already decided ──────────────────────
+  // ── 9. POST /approve returns 409 if phase is no longer review ───────────
   it("POST /approve returns 409 on second call (already decided)", async () => {
-    server = await spawnServer(TEST_EXEC_ID, []);
-    // First call
+    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT]);
+    writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
+    // First call: go through challenge flow → 200 (phase transitions to executing).
+    const challengeId = await obtainChallenge(server.url, "go");
     await httpRequest(server.url + "/approve", {
       method: "POST",
-      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go" }),
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go", challengeId }),
     });
-    // Second call
+    // Second call: phase is now "executing" (not "review") → 409.
     const resp = await httpRequest(server.url + "/approve", {
       method: "POST",
       body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "abort" }),
     });
     expect(resp.status).toBe(409);
     const json = resp.json as Record<string, unknown>;
-    expect(json.error).toBe("already_decided");
-    const existing = json.existing as Record<string, unknown>;
-    expect(existing.decision).toBe("go"); // first decision wins
+    expect(json.error).toBe("not_waiting_for_approval");
   });
 
   // ── 10. POST /approve "abort" also writes approval file ───────────────────
   it("POST /approve 'abort' creates the approval file with abort decision", async () => {
-    server = await spawnServer(TEST_EXEC_ID, []);
+    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT]);
+    writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
+    const challengeId = await obtainChallenge(server.url, "abort");
     const resp = await httpRequest(server.url + "/approve", {
       method: "POST",
-      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "abort" }),
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "abort", challengeId }),
     });
     expect(resp.status).toBe(200);
     const appFile = join(server.tmpDir, ".aegis", "approvals", `${TEST_EXEC_ID}.json`);
@@ -317,9 +339,11 @@ describe("aegis-dashboard server", () => {
     server = await spawnServer(TEST_EXEC_ID, [
       { event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "Test plan", risk_level: "L1", node_count: 2, nodes: ["n1","n2"] },
     ]);
+    writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
+    const challengeId = await obtainChallenge(server.url, "go");
     await httpRequest(server.url + "/approve", {
       method: "POST",
-      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go" }),
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go", challengeId }),
     });
     const resp = await httpRequest(server.url + "/state");
     const json = resp.json as Record<string, unknown>;
@@ -433,21 +457,25 @@ describe("aegis-dashboard server", () => {
   });
 
   it("POST /approve succeeds with a same-origin loopback Origin header", async () => {
-    server = await spawnServer(TEST_EXEC_ID, []);
+    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT]);
+    writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
+    const challengeId = await obtainChallenge(server.url, "go");
     const resp = await httpRequest(server.url + "/approve", {
       method: "POST",
       headers: { Origin: `http://localhost:${server.port}` },
-      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go" }),
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go", challengeId }),
     });
     expect(resp.status).toBe(200);
     expect((resp.json as Record<string, unknown>).accepted).toBe(true);
   });
 
   it("POST /approve still works for a CLI caller that sends no Origin", async () => {
-    server = await spawnServer(TEST_EXEC_ID, []);
+    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT]);
+    writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
+    const challengeId = await obtainChallenge(server.url, "go");
     const resp = await httpRequest(server.url + "/approve", {
       method: "POST",
-      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go" }),
+      body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go", challengeId }),
     });
     expect(resp.status).toBe(200);
     expect((resp.json as Record<string, unknown>).accepted).toBe(true);
