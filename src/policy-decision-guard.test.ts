@@ -14,7 +14,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, symlinkSync, mkdirSync, readdirSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import type { NodePolicy, PolicyDecision } from "./policy-gate.js";
+import type { NodePolicy, PolicyDecision, ExecutableDecision } from "./policy-gate.js";
 import {
   resolveNodePolicy,
   validateDecision,
@@ -33,6 +33,11 @@ import {
   computePlanHash,
 } from "./decision-store.js";
 import { PersistedStateContradictionError } from "./persisted-append.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
+
+/** C3: every executable decision must name an approved executor. Node's own
+ * binary is a stable, real, absolute executable — no fixture file to manage. */
+const APPROVED_EXECUTOR = resolveLocalExecutorIdentity({ command: process.execPath });
 
 const EXEC = "exec_policyguard01";
 
@@ -55,7 +60,7 @@ function nodePolicy(id: string, over: Partial<NodePolicy> = {}): NodePolicy {
   };
 }
 
-function decision(over: Partial<PolicyDecision> = {}): PolicyDecision {
+function decision(over: Partial<ExecutableDecision> = {}): ExecutableDecision {
   return {
     executionId: EXEC,
     riskLevel: "L2",
@@ -63,7 +68,7 @@ function decision(over: Partial<PolicyDecision> = {}): PolicyDecision {
     maxConcurrency: 3,
     nodes: { n1: nodePolicy("n1"), n2: nodePolicy("n2") },
     requireExecutionApproval: false,
-    executor: "claude",
+    executor: "claude", approvedExecutor: APPROVED_EXECUTOR,
     rationale: "test",
     decidedAt: new Date().toISOString(),
     projectIdentity: { name: "test", canonicalRoot: "/test" },
@@ -177,7 +182,7 @@ describe("PolicyDecision fail-closed resolution (Security work B)", () => {
   describe("capability escalation attempts", () => {
     it("a decision claiming a node it does not define cannot widen tools", () => {
       // Attacker adds a permissive-looking top-level flag but no node entry.
-      const d = decision({ nodes: {} }) as PolicyDecision & Record<string, unknown>;
+      const d = decision({ nodes: {} }) as ExecutableDecision & Record<string, unknown>;
       d.allowFileWrite = true;
       d.allowShell = true;
       const r = resolveNodePolicy(d, "n1", "implement");

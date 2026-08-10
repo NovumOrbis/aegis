@@ -61,6 +61,11 @@ import type { CostLedger } from "./cost-ledger.js";
 import type { PatternStore } from "./pattern-store.js";
 import type { ProjectContext, ProjectIdentity } from "./project-context.js";
 import { verifyPolicySource } from "./policy-source-verify.js";
+import {
+  validateExecutorIdentity,
+  verifyLocalExecutorIdentity,
+  type ExecutorIdentityVerification,
+} from "./executor-identity.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -76,8 +81,32 @@ export interface ExecuteNodeParams {
   policyConfig?: PolicyConfig;
   /** `--model` user override (tier or concrete id). Honored within the risk floor. */
   modelOverride?: string;
-  /** Test seam: a stub executor. When omitted, the bridge's real claudeCliExecutor runs. */
+  /**
+   * Test seam: a stub executor for the UNENFORCED library path.
+   *
+   * P0-B2 Issue 1: supplying this while `enforcePolicy === true` is a competing
+   * executor authority and is REFUSED (`decision_conflict`) — it can no longer
+   * replace the approved executor. Enforced tests use
+   * `testExecutorTransport` instead, which sits BELOW the authority boundary.
+   */
   executor?: AgentExecutor;
+  /**
+   * TEST-ONLY transport seam, consulted strictly BELOW the approved-executor
+   * authority boundary (design §4, "internal dependency parameter used only
+   * below an already-established approved executor boundary").
+   *
+   * Every authority check still runs first: the decision must carry a valid
+   * approved executor identity, `assertExecutorIdentity` must pass, and the
+   * approved class must be honored. Only then does this replace the concrete
+   * transport, so an enforced test can avoid spawning a real subprocess without
+   * being able to skip a single descriptor check.
+   *
+   * It is not reachable from any production entrypoint: neither `bin/aegis.js`
+   * nor the orchestration runtime's own dispatch sets it (asserted by test
+   * C3-T3). It exists so closing the production bypass does not require a
+   * production bypass to keep tests running.
+   */
+  testExecutorTransport?: AgentExecutor;
   /**
    * Isolated workspace directory (worktree-manager). When set, file-writing
    * nodes (implement | deliver) run with cwd = workspace so the spawned worker
@@ -304,6 +333,35 @@ function assertExecutorIdentity(
 ): void {
   const executorKind: "claude" | "omnigent" = np.provider === null ? "claude" : "omnigent";
 
+  // P0-B2 Issue 1/2: a caller-supplied executor is REFUSED under enforcement, not
+  // validated after the fact. An `AgentExecutor` is an opaque closure, so no token
+  // the supplier attaches to it can bind what it spawns — the only sound rule is
+  // that Aegis constructs the executor from the approved identity and never accepts
+  // one. The same applies to a factory (its output is equally opaque) and to the
+  // availability probe (it selects the executor class). These are competing
+  // authority inputs exactly like `policyConfig` and `modelOverride` below.
+  const competingExecutorInput =
+    params.executor !== undefined
+      ? "executor"
+      : params.executorFactory !== undefined
+        ? "executorFactory"
+        : params.executorAvailabilityCheck !== undefined
+          ? "executorAvailabilityCheck"
+          : null;
+  if (competingExecutorInput !== null) {
+    auditLog.append("AUDIT_FAIL", params.executionId, {
+      node_id: params.nodeId,
+      audit_layer: "policy_decision",
+      policy_deny_code: "decision_conflict",
+      reason: `${competingExecutorInput} supplied while enforcePolicy === true — competing executor authority`,
+      remediation_action: "human_required",
+    });
+    throw new Error(
+      `execute-node: decision_conflict — ${competingExecutorInput} must not be supplied when enforcing; ` +
+        "the executor is constructed from the approved decision identity"
+    );
+  }
+
   // Check for competing authority inputs while enforcing
   if (params.policyConfig !== undefined) {
     auditLog.append("AUDIT_FAIL", params.executionId, {
@@ -336,6 +394,50 @@ function assertExecutorIdentity(
       remediation_action: "human_required",
     });
     throw new Error(`execute-node: decision_incomplete — mandatory executor-identity fields absent in NodePolicy for node "${params.nodeId}"`);
+  }
+
+  // C3: the decision's approved executor identity is authority. `validateDecision`
+  // already refused a decision without one, so reaching here without a valid
+  // identity is a contract violation, not a runtime condition — it still fails
+  // closed rather than trusting the surrounding code.
+  const approvedExecutor = validateExecutorIdentity(
+    (decision as PolicyDecision & { approvedExecutor?: unknown }).approvedExecutor
+  );
+  if (!approvedExecutor.ok) {
+    auditLog.append("AUDIT_FAIL", params.executionId, {
+      node_id: params.nodeId,
+      audit_layer: "policy_decision",
+      policy_deny_code: "decision_incomplete",
+      reason: `approved executor identity is absent or malformed: ${approvedExecutor.reason}`,
+      remediation_action: "human_required",
+    });
+    throw new Error(
+      `execute-node: decision_incomplete — approved executor identity is absent or malformed`
+    );
+  }
+
+  // A-S6: the executor CLASS is fixed at approval. A node whose approved policy
+  // is not Anthropic-native cannot run under a local-CLI identity, and a local
+  // identity can never be silently substituted by an API/provider executor.
+  if (executorKind !== "claude" || np.harness !== "claude") {
+    auditLog.append("AUDIT_FAIL", params.executionId, {
+      node_id: params.nodeId,
+      audit_layer: "policy_decision",
+      policy_deny_code: "executor_mismatch",
+      reason:
+        `node approves harness "${np.harness}" / provider ${JSON.stringify(np.provider)}, ` +
+        `which cannot be honored by the approved "${approvedExecutor.identity.kind}" executor identity`,
+      remediation_action: "human_required",
+    });
+    auditLog.append("NODE_FAILED", params.executionId, {
+      node_id: params.nodeId,
+      error: `executor_mismatch: approved executor class cannot serve harness "${np.harness}"`,
+      reason: "executor_mismatch",
+    });
+    throw new Error(
+      `execute-node: executor_mismatch — approved executor identity "${approvedExecutor.identity.kind}" ` +
+        `cannot serve harness "${np.harness}"`
+    );
   }
 
   // executor kind must match decision.executor
@@ -632,19 +734,93 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
 
   // Track which executor (CLI or API) we end up using for logging.
   let executorType = "unknown";
+  /** C4 evidence: the verified identity behind an enforced execution. */
+  let executorVerification: Extract<ExecutorIdentityVerification, { ok: true }> | undefined;
 
-  let executorOverride: AgentExecutor | undefined = params.executor;
-  if (!executorOverride && params.executorFactory) {
+  let executorOverride: AgentExecutor | undefined;
+  const enforcedIdentity =
+    params.enforcePolicy && enforcementDecision
+      ? (enforcementDecision as PolicyDecision & { approvedExecutor?: unknown }).approvedExecutor
+      : undefined;
+  if (enforcedIdentity !== undefined) {
+    // ── ENFORCED CONSTRUCTION (P0-B2 Issues 1 & 2) ──────────────────────────
+    // The executor is CONSTRUCTED from the approved identity. It is never
+    // supplied, never produced by a caller factory, and never selected from the
+    // environment or from machine state: `resolveExecutor`, `AEGIS_EXECUTOR`,
+    // the `which claude` probe and the API fallback are all unreachable here, so
+    // an approved local CLI can no longer become an API call (A-S6) and no
+    // factory output can move the approved path.
+    //
+    // `bin` is the approved absolute path. That binds WHICH executable is
+    // launched; it does NOT re-verify its bytes immediately before the spawn —
+    // that is PKG-C4, and residual R4-LOCAL stays open until then (ADR-006).
+    const identity = validateExecutorIdentity(enforcedIdentity);
+    if (!identity.ok) {
+      // Unreachable: validateDecision and assertExecutorIdentity both refuse a
+      // decision without a valid identity. Fails closed regardless.
+      auditLog.append("NODE_FAILED", executionId, {
+        node_id: node.id,
+        node_name: node.name,
+        error: `approved executor identity is malformed: ${identity.reason}`,
+        reason: "decision_incomplete",
+      });
+      throw new Error(`execute-node: decision_incomplete — approved executor identity is malformed`);
+    }
+    // ── C4 authority-layer gate ────────────────────────────────────────────
+    // Verify the approved executable BEFORE `NODE_STARTED` is written, so a
+    // node whose executor already fails identity never produces a start record
+    // and never reaches the spawn boundary at all. This is distinct from — and
+    // does not replace — the immediate pre-spawn revalidation inside
+    // `runClaudeCli`, which is the security-critical one and runs per spawn.
+    const preflight = verifyLocalExecutorIdentity(identity.identity);
+    if (!preflight.ok) {
+      auditLog.append("AUDIT_FAIL", executionId, {
+        node_id: node.id,
+        audit_layer: "policy_decision",
+        policy_deny_code: "executor_mismatch",
+        reason: `approved executor failed revalidation (${preflight.code}): ${preflight.reason}`,
+        remediation_action: "human_required",
+      });
+      auditLog.append("NODE_FAILED", executionId, {
+        node_id: node.id,
+        node_name: node.name,
+        error: `executor identity revalidation failed (${preflight.code}): ${preflight.reason}`,
+        reason: "executor_identity_mismatch",
+      });
+      // No fallback of any kind: not PATH, not a default binary, not the API.
+      throw new Error(
+        `execute-node: executor_identity_mismatch — ${preflight.code}: ${preflight.reason}`
+      );
+    }
+    executorVerification = preflight;
+
+    executorOverride =
+      params.testExecutorTransport ??
+      makeClaudeCliExecutor({
+        // The approved identity drives the spawn: `runClaudeCli` revalidates it
+        // and targets `resolvedPath` directly. `bin` is redundant under
+        // enforcement but kept so the target is explicit at both layers.
+        bin: identity.identity.resolvedPath,
+        approvedExecutor: identity.identity,
+        expectedEnv: identity.identity.approvedEnv,
+        ...(workspaceCwd ? { cwd: workspaceCwd } : {}),
+      });
+    executorType = "cli";
+  } else if (!executorOverride && params.executor) {
+    executorOverride = params.executor;
+  }
+  if (!executorOverride && enforcedIdentity === undefined && params.executorFactory) {
     executorOverride = params.executorFactory(workspaceCwd);
     executorType = "cli"; // executorFactory is CLI-based
-  } else if (!executorOverride && harness !== "claude") {
+  } else if (!executorOverride && enforcedIdentity === undefined && harness !== "claude") {
     // CS-04 §4: provider-backed harness — use endpoint from decision (enforcement path)
     // or fall back to null (unenforced path uses registry defaults).
     const harnessEndpoint = endpoint ?? null;
     executorOverride = await getExecutorForHarness(harness, concreteModel, harnessEndpoint);
     executorType = `${harness || "openai-compat"}`;
-  } else if (!executorOverride && harness === "claude") {
-    // Smart selection: try CLI first, fall back to API.
+  } else if (!executorOverride && enforcedIdentity === undefined && harness === "claude") {
+    // Smart selection: try CLI first, fall back to API. UNENFORCED PATH ONLY —
+    // the enforced path above constructs from the approved identity instead.
     try {
       let resolvedExecutor: AgentExecutor | undefined;
       if (workspaceCwd) {
@@ -698,6 +874,16 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     ...(node.model_rationale !== undefined ? { model_rationale: node.model_rationale } : {}),
     executor_type: executorType,
     ...(provider !== undefined && provider !== null ? { provider } : {}),
+    // C4 §15: VERIFIED executor evidence — projected from the verification
+    // result, never from a caller-set label. Present only when an enforced
+    // execution actually revalidated its approved executable. Carries no
+    // secret, no credential and no file content.
+    ...(executorVerification ? {
+      executor_resolved_path: executorVerification.resolvedPath,
+      executor_content_sha256: executorVerification.contentSha256,
+      executor_platform: executorVerification.platform,
+      executor_identity_verified_at: executorVerification.verifiedAt,
+    } : {}),
     // CS-04 §8: new evidence fields
     ...(enforcementDecision ? {
       decision_id: (enforcementDecision as PolicyDecision & { decisionId?: string }).decisionId,

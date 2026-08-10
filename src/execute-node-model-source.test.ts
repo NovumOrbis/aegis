@@ -18,7 +18,12 @@ import { AuditLog, type AuditEvent } from "./audit-log.js";
 import { computePlanHash, saveDecision, decisionPath } from "./decision-store.js";
 import type { AgentExecutor, ExecutorResult } from "./subagent-bridge.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
-import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
+import type { PolicyDecision, NodePolicy, ExecutableDecision } from "./policy-gate.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
+
+/** C3: every executable decision must name an approved executor. Node's own
+ * binary is a stable, real, absolute executable — no fixture file to manage. */
+const APPROVED_EXECUTOR = resolveLocalExecutorIdentity({ command: process.execPath });
 
 const EXEC = "exec_modelsrc";
 let dir: string;
@@ -56,10 +61,10 @@ function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
     ...overrides,
   };
 }
-function decision(np: NodePolicy): PolicyDecision {
+function decision(np: NodePolicy): ExecutableDecision {
   return {
     executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
-    nodes: { n1: np }, requireExecutionApproval: false, executor: "claude",
+    nodes: { n1: np }, requireExecutionApproval: false, executor: "claude", approvedExecutor: APPROVED_EXECUTOR,
     rationale: "test", decidedAt: new Date().toISOString(),
     projectIdentity: { name: "test", canonicalRoot: "/test" },
     policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },

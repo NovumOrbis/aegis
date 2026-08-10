@@ -25,7 +25,13 @@
 
 import { join } from "path";
 import { createHash } from "crypto";
-import type { PolicyDecision } from "./policy-gate.js";
+import type { ExecutableDecision, PolicyDecision } from "./policy-gate.js";
+import {
+  ExecutorIdentityError,
+  resolveLocalExecutorIdentity,
+  validateExecutorIdentity,
+  type ApprovedEnvSpec,
+} from "./executor-identity.js";
 import { atomicWriteFile } from "./atomic-file.js";
 import { assertValidExecutionId } from "./execution-id.js";
 import {
@@ -70,7 +76,7 @@ export function computePlanHash(plan: { nodes: { id: string }[] } | undefined): 
     .digest("hex");
 }
 
-export type PersistedPolicyDecision = PolicyDecision & {
+export type PersistedPolicyDecision = ExecutableDecision & {
   planHash: string;
   decisionId: string;
 };
@@ -78,8 +84,71 @@ export type PersistedPolicyDecision = PolicyDecision & {
 /** Maximum lifetime of an execution authority record. */
 export const MAX_ENFORCEMENT_DECISION_AGE_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Capture the approved executor identity and bind it to a decision (PKG-C3).
+ *
+ * This is the ONLY way to turn an evaluation result into an `ExecutableDecision`.
+ * Identity is captured HERE, at approval time — never deferred to execution,
+ * where PATH, environment and filesystem are no longer the approving operator's
+ * (design §6 T2/T3).
+ *
+ * Fails closed rather than producing an unbound executable decision:
+ *   · a decision whose approved execution is not local (any node bound to a
+ *     provider/harness other than the Anthropic-native CLI) cannot obtain a
+ *     mandatory identity under current authority — remote executor identity is
+ *     a separate boundary (design §8, ADR-006 §3, HD-B2-2 pending). It is
+ *     REFUSED here rather than accepted without identity;
+ *   · a command that cannot be resolved and inspected throws
+ *     (`ExecutorIdentityError`), so approval fails on the approving machine
+ *     instead of the failure surfacing mid-execution.
+ */
+export function attachApprovedExecutor(
+  decision: PolicyDecision,
+  options: { command?: string; approvedEnv?: ApprovedEnvSpec; argv0?: string } = {}
+): ExecutableDecision {
+  const remoteNode = Object.values(decision.nodes).find(
+    node => node.provider !== null || node.harness !== "claude"
+  );
+  if (remoteNode) {
+    throw new ExecutorIdentityError(
+      "COMMAND_UNRESOLVABLE",
+      `node "${remoteNode.nodeId}" approves a non-local executor ` +
+        `(harness "${remoteNode.harness}", provider ${JSON.stringify(remoteNode.provider)}); ` +
+        "remote executor identity is not representable under current authority, so this " +
+        "decision cannot be made executable"
+    );
+  }
+  const approvedExecutor = resolveLocalExecutorIdentity({
+    command: options.command ?? defaultExecutorCommand(),
+    ...(options.approvedEnv ? { approvedEnv: options.approvedEnv } : {}),
+    ...(options.argv0 !== undefined ? { argv0: options.argv0 } : {}),
+  });
+  return { ...decision, approvedExecutor };
+}
+
+/**
+ * The command an approval resolves when the caller names none.
+ *
+ * `AEGIS_EXECUTOR` is honored ONLY here, as bounded selection input at capture
+ * time (design §10 A-S3). Once the identity is captured it is authority, and
+ * the variable can no longer influence anything: nothing downstream reads it.
+ */
+export function defaultExecutorCommand(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.AEGIS_EXECUTOR;
+  return explicit && explicit.length > 0 ? explicit : "claude";
+}
+
 /** Stamp all identity fields before a decision crosses an authority boundary. */
-export function stampDecision(decision: PolicyDecision, planHash: string): PersistedPolicyDecision {
+export function stampDecision(decision: ExecutableDecision, planHash: string): PersistedPolicyDecision {
+  // C3: an executable decision without a structurally valid executor identity
+  // is refused here, so no unbound record can ever be stamped or persisted.
+  const identity = validateExecutorIdentity((decision as { approvedExecutor?: unknown }).approvedExecutor);
+  if (!identity.ok) {
+    throw new ExecutorIdentityError(
+      "DESCRIPTOR_MALFORMED",
+      `decision cannot be stamped without a valid approved executor identity: ${identity.reason}`
+    );
+  }
   const withPlan = { ...decision, planHash };
   return { ...withPlan, decisionId: computeDecisionId(withPlan) };
 }
@@ -93,7 +162,7 @@ export function stampDecision(decision: PolicyDecision, planHash: string): Persi
  */
 export function saveDecision(
   path: string,
-  decision: PolicyDecision,
+  decision: ExecutableDecision,
   opts: { planHash: string }
 ): void {
   const stamped = stampDecision(decision, opts.planHash);

@@ -68,7 +68,7 @@ const TEST_SERVE_TOKEN = "test-serve-handler-token";
 function baseOptions(goal: string, extra: Partial<ServeOptions> = {}): ServeOptions {
   return {
     decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(samplePlan(goal)) },
-    executor: stubExecutor(),
+    testExecutorTransport: stubExecutor(),
     token: TEST_SERVE_TOKEN,
     ...extra,
   };
@@ -288,7 +288,7 @@ describe("serve — bearer auth (E6)", () => {
 
   it("no token configured → auth is still required (401)", async () => {
     // createServeHandler with no token option: token is undefined → mandatory auth always fails.
-    const h = createServeHandler(ctx(), { decompose: baseOptions("Build a thing").decompose!, executor: stubExecutor() });
+    const h = createServeHandler(ctx(), { decompose: baseOptions("Build a thing").decompose!, testExecutorTransport: stubExecutor() });
     const res = new MockRes();
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", { "content-type": "application/json" }), res,
       JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "Build a thing" }] }));
@@ -310,7 +310,7 @@ describe("serve — bearer auth (E6)", () => {
 describe("serve — run failure (E7)", () => {
   it("decompose failure → 500 run_failed", async () => {
     const failFetcher = (async () => new Response("bad", { status: 500 })) as unknown as typeof fetch;
-    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: failFetcher }, executor: stubExecutor(), token: TEST_SERVE_TOKEN });
+    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: failFetcher }, testExecutorTransport: stubExecutor(), token: TEST_SERVE_TOKEN });
     const res = new MockRes();
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
       JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "hi" }] }));
@@ -341,7 +341,7 @@ describe("serve — streaming", () => {
 describe("serve — request timeout", () => {
   it("sync request returns a stable OpenAI-compatible timeout error", async () => {
     const h = createServeHandler(ctx(), baseOptions("Build slowly", {
-      executor: neverExecutor(),
+      testExecutorTransport: neverExecutor(),
       timeoutMs: 20,
     }));
     const res = new MockRes();
@@ -360,7 +360,7 @@ describe("serve — request timeout", () => {
 
   it("streaming request emits an SSE error event and closes deterministically", async () => {
     const h = createServeHandler(ctx(), baseOptions("Stream slowly", {
-      executor: neverExecutor(),
+      testExecutorTransport: neverExecutor(),
       streamPollMs: 5,
       timeoutMs: 20,
     }));
@@ -379,7 +379,7 @@ describe("serve — request timeout", () => {
   it("timeout errors do not leak bearer secrets or internal stack details", async () => {
     const secret = "super-secret-timeout-token";
     const h = createServeHandler(ctx(), baseOptions("Build slowly", {
-      executor: neverExecutor(),
+      testExecutorTransport: neverExecutor(),
       timeoutMs: 20,
       token: secret,
     }));
@@ -520,7 +520,7 @@ describe("serve — adversarial edges", () => {
     const throwingExecutor: AgentExecutor = async () => { throw new Error("node blew up"); };
     const h = createServeHandler(ctx(), {
       decompose: { apiKey: "k", fetcher: stubDecomposeFetcher(samplePlan("g")) },
-      executor: throwingExecutor,
+      testExecutorTransport: throwingExecutor,
       token: TEST_SERVE_TOKEN,
     });
     const res = new MockRes();
@@ -532,7 +532,7 @@ describe("serve — adversarial edges", () => {
 
   it("streaming: a run failure still closes the stream (failure delta + [DONE], no hang)", async () => {
     const failFetcher = (async () => new Response("bad", { status: 500 })) as unknown as typeof fetch;
-    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: failFetcher }, executor: stubExecutor(), streamPollMs: 15, token: TEST_SERVE_TOKEN });
+    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: failFetcher }, testExecutorTransport: stubExecutor(), streamPollMs: 15, token: TEST_SERVE_TOKEN });
     const res = new MockRes();
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
       JSON.stringify({ model: "aegis", stream: true, messages: [{ role: "user", content: "g" }] }));
@@ -560,7 +560,7 @@ describe("serve — adversarial edges", () => {
   it("usage: orchestration_tokens is 0 when the decompose response carries no usage", async () => {
     const noUsageFetcher = (async () =>
       new Response(JSON.stringify({ content: [{ type: "text", text: JSON.stringify(samplePlan("g")) }] }), { status: 200 })) as unknown as typeof fetch;
-    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: noUsageFetcher }, executor: stubExecutor(), token: TEST_SERVE_TOKEN });
+    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: noUsageFetcher }, testExecutorTransport: stubExecutor(), token: TEST_SERVE_TOKEN });
     const res = new MockRes();
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
       JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "Build a thing" }] }));

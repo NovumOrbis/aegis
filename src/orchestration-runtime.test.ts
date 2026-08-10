@@ -68,7 +68,7 @@ function failingExecutor(marker: string): AgentExecutor {
 function optionsFor(goal: string, executorOverride?: AgentExecutor): OrchestrationRuntimeOptions {
   return {
     decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(samplePlan(goal)) },
-    executor: executorOverride ?? stubExecutor(),
+    testExecutorTransport: executorOverride ?? stubExecutor(),
   };
 }
 
@@ -176,7 +176,7 @@ describe("startRun — decompose failure", () => {
 
     await startRun(c, run.id, {
       decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(plan) },
-      executor,
+      testExecutorTransport: executor,
       interactive: false,
     });
 
@@ -583,7 +583,7 @@ describe("sanitizeFailureMessage", () => {
       const run = createRun(c, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true }, "test goal");
       await startRun(c, run.id, {
         decompose: { apiKey: "k", fetcher: failFetcher },
-        executor: async () => "x",
+        testExecutorTransport: async () => "x",
       });
 
       const updated = getRun(c, run.id);

@@ -23,6 +23,7 @@ import { resolveHarnessWithFallback, DEFAULT_HARNESS } from "./harness-registry.
 import { type AutonomyConfig, sanitizeAutonomyConfig, shouldPause } from "./autonomy.js";
 import { getProvider, getProviderForHarness, detectAvailableProviders, resolveModelForProvider, type ModelTier as ProviderModelTier } from "./provider-registry.js";
 import { omnigentConfigFromEnv } from "./omnigent-executor.js";
+import type { LocalExecutorIdentity } from "./executor-identity.js";
 import { assertWithinProject, resolveCanonicalRoot, getAegisRoot, type ProjectIdentity, ProjectBoundaryError } from "./project-context.js";
 import { DEFAULT_MODEL_IDS } from "./model-selection.js";
 
@@ -198,6 +199,26 @@ export interface PolicyDecision {
   /** Per-provider endpoint config captured at decision time. CS-04 §4. */
   providerEndpoints: Record<string, { baseUrl: string; apiKeyEnv: string }>;
 }
+
+/**
+ * A decision that may AUTHORIZE EXECUTION (P0-B2 / PKG-C3).
+ *
+ * `PolicyDecision` is the result of *evaluating* policy; evaluation is not
+ * authority and cannot reach a spawn. The moment a decision is persisted,
+ * stamped, or enforced it must name the exact executor it approves, so the
+ * identity is REQUIRED here — never optional, nullable, or defaultable. There
+ * is no legacy or compatibility variant: a decision without a valid
+ * `approvedExecutor` cannot be stamped (`stampDecision`), cannot be persisted
+ * (`saveDecision`), and cannot be validated for execution (`validateDecision`).
+ *
+ * `approvedExecutor` binds the executor identity captured at approval time
+ * (`resolveLocalExecutorIdentity`, PKG-C2). It says WHICH executable was
+ * approved; it does NOT prove which bytes are later executed — pre-spawn
+ * revalidation is PKG-C4 and residual R4-LOCAL remains open (ADR-006).
+ */
+export type ExecutableDecision = PolicyDecision & {
+  approvedExecutor: LocalExecutorIdentity;
+};
 
 // ─── Baseline-by-risk ────────────────────────────────────────────────────────
 

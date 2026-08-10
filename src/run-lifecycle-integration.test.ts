@@ -13,13 +13,19 @@
  * (decompose, spec agent, node execution) via `run-lifecycle-integration
  * .fetch-stub.cjs`, dispatching on the request body's `system` field, and
  * strip the directory containing the real `claude` CLI from the child's
- * `PATH` so `execute-node.ts`'s smart executor selection falls through to
- * the API-key path (interceptable by the stub) instead of trying to spawn
- * the real CLI.
+ * `PATH` so nothing resolves the operator's own binary.
+ *
+ * C3: under enforcement the executor is constructed from the decision's
+ * approved identity, and the CLI-unavailable API fallback no longer exists
+ * (A-S6). These tests therefore approve a STUB executable via `AEGIS_EXECUTOR`
+ * — the supported operator input at capture time — which makes the spawned run
+ * exercise the real production path end to end: capture at approval, identity
+ * bound into the decision id, and enforced construction spawning exactly the
+ * approved absolute path.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
-import { existsSync, rmSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "fs";
-import { execFileSync, spawn, type ChildProcess } from "child_process";
+import { chmodSync, existsSync, rmSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "fs";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "child_process";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { contextForProject } from "./project-context.js";
@@ -104,7 +110,7 @@ describe("cancelRun — mid-execution (not just from draft)", () => {
 
     await startRun(c, run.id, {
       decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(chainPlan(run.goal)) },
-      executor: cancelDuringN1,
+      testExecutorTransport: cancelDuringN1,
     });
 
     const final = getRun(c, run.id);
@@ -154,7 +160,7 @@ describe("cancelRun — mid-execution (not just from draft)", () => {
 
     await startRun(c, run.id, {
       decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(chainPlan(run.goal)) },
-      executor: pauseDuringN1,
+      testExecutorTransport: pauseDuringN1,
     });
 
     const log = new AuditLog(c.auditLogPath);
@@ -174,7 +180,7 @@ describe("full lifecycle cross-check", () => {
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a pipeline");
     await startRun(c, run.id, {
       decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(chainPlan(run.goal)) },
-      executor: (async () => "stub output") as AgentExecutor,
+      testExecutorTransport: (async () => "stub output") as AgentExecutor,
     });
 
     const rebuilt = rebuildRun(c, run.id);
@@ -199,6 +205,42 @@ const LIFECYCLE_TOKEN = "run-lifecycle-dashboard-token";
 
 /** PATH with the real `claude` CLI's directory removed, forcing execute-node.ts's
  * smart executor selection to fall through to the (stubbable) ANTHROPIC_API_KEY path. */
+/**
+ * A stub `claude` CLI: emits the JSON shape `makeClaudeCliExecutor` parses.
+ * Created once per suite; never a system binary, never mutated in place.
+ *
+ * Compiled as a NATIVE image rather than written as a `#!` script: since
+ * HD-B2-4 a script is not an authorized executor class and approval refuses one
+ * (C9). The production `claude` CLI is likewise a native image, so this keeps
+ * the lifecycle suite driving a real spawn of the same class it does in
+ * production.
+ */
+let stubExecutorPath: string | null = null;
+function approvedStubExecutor(): string {
+  if (stubExecutorPath && existsSync(stubExecutorPath)) return stubExecutorPath;
+  const dir = mkdtempSync(join(tmpdir(), "aegis-lifecycle-bin-"));
+  const path = join(dir, "claude-stub");
+  const src = join(dir, "claude-stub.c");
+  writeFileSync(
+    src,
+    '#include <stdio.h>\n' +
+      "int main(void) {\n" +
+      '  printf("{\\"result\\":\\"stub node output\\",\\"usage\\":{\\"input_tokens\\":11,\\"output_tokens\\":7}}");\n' +
+      "  return 0;\n" +
+      "}\n"
+  );
+  const cc = spawnSync("cc", ["-O0", "-o", path, src], { encoding: "utf8" });
+  if (cc.status !== 0) {
+    throw new Error(
+      `lifecycle fixture requires a C compiler to build a non-script stub executor: ${cc.stderr ?? cc.error}`
+    );
+  }
+  rmSync(src, { force: true });
+  chmodSync(path, 0o755);
+  stubExecutorPath = path;
+  return path;
+}
+
 function pathWithoutClaude(): string {
   let claudeDir: string | null = null;
   try {
@@ -238,6 +280,7 @@ function spawnDashboard(extraEnv: Record<string, string> = {}): Promise<ServerHa
         AEGIS_HMAC_SECRET: HMAC_SECRET,
         AEGIS_DASHBOARD_TOKEN: LIFECYCLE_TOKEN,
         PATH: pathWithoutClaude(),
+        AEGIS_EXECUTOR: approvedStubExecutor(),
         ...extraEnv,
       },
       stdio: ["pipe", "pipe", "pipe"],
@@ -515,6 +558,7 @@ describe("aegis run CLI — cross-process consistency", () => {
         NODE_OPTIONS: `--require ${FETCH_STUB}`,
         AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify(chainPlan("ship the widget")),
         PATH: pathWithoutClaude(),
+        AEGIS_EXECUTOR: approvedStubExecutor(),
       }
     );
     expect(result.code).toBe(0);

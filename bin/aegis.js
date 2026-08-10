@@ -187,7 +187,15 @@ async function cmdSchedule(engine, args, ctx) {
       const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
       const planHash = engine.computePlanHash(plan);
       if (!planHash) throw new Error("cannot establish plan identity");
-      engine.saveDecision(engine.decisionPath(decisionsDir, decision.executionId), decision, { planHash });
+      // P0-B2 / C3: bind the approved executor identity before the decision
+      // becomes executable authority. Resolution and inspection happen here, on
+      // the approving machine, never at execution time.
+      const executableDecision = engine.attachApprovedExecutor(decision);
+      engine.saveDecision(
+        engine.decisionPath(decisionsDir, decision.executionId),
+        executableDecision,
+        { planHash }
+      );
       decisionPersisted = true;
     } catch (err) {
       fail(`failed to persist bound policy decision: ${err?.message ?? String(err)}`);
@@ -625,7 +633,18 @@ async function cmdPolicyEval(engine, args, ctx) {
   const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
   const planHash = engine.computePlanHash(plan);
   if (!planHash) fail("cannot establish plan identity");
-  engine.saveDecision(engine.decisionPath(decisionsDir, decision.executionId), decision, { planHash });
+  // P0-B2 / C3: bind the approved executor identity at approval time.
+  let executableDecision;
+  try {
+    executableDecision = engine.attachApprovedExecutor(decision);
+  } catch (err) {
+    fail(`cannot establish approved executor identity: ${err?.message ?? String(err)}`);
+  }
+  engine.saveDecision(
+    engine.decisionPath(decisionsDir, decision.executionId),
+    executableDecision,
+    { planHash }
+  );
 
   // log and logPath were constructed before the policy load (F-1).
   log.append("POLICY_DECISION", decision.executionId, {

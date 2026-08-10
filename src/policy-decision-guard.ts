@@ -47,10 +47,14 @@
 
 import { createHash } from "crypto";
 import { isAbsolute } from "path";
-import type { NodePolicy, PolicyDecision, PolicySource } from "./policy-gate.js";
+import type { ExecutableDecision, NodePolicy, PolicyDecision, PolicySource } from "./policy-gate.js";
 import type { RiskLevel } from "./decomposer.js";
 import type { ProjectIdentity } from "./project-context.js";
 import { DEFAULT_MODEL_IDS } from "./model-selection.js";
+import {
+  canonicalExecutorIdentityMaterial,
+  validateExecutorIdentity,
+} from "./executor-identity.js";
 
 /** Why a node's authority was refused. */
 export type DenyCode =
@@ -166,8 +170,18 @@ export function isWellFormedNodePolicy(v: unknown): v is NodePolicy {
 
 /** Stable identity of a decision's authoritative content. */
 export function computeDecisionId(decision: PolicyDecision): string {
-  const record = decision as PolicyDecision & { planHash?: unknown };
+  const record = decision as PolicyDecision & { planHash?: unknown; approvedExecutor?: unknown };
+  const identity = validateExecutorIdentity(record.approvedExecutor);
   const material = {
+    // P0-B2 / C3: the approved executor is authority, so it is integrity-protected
+    // exactly like the plan, project, policy source and provider endpoints. Only
+    // AUTHORITATIVE material participates — the canonical form from the C2
+    // substrate, which excludes the diagnostic `requestedCommand` / `resolvedAt`
+    // and the non-authoritative `statHint`. The `null` branch is unreachable on a
+    // protected path: `validateDecision` rejects an absent or malformed identity
+    // before any decision id is compared, and `stampDecision` refuses to produce
+    // a record without one.
+    approvedExecutor: identity.ok ? canonicalExecutorIdentityMaterial(identity.identity) : null,
     executionId: decision.executionId,
     riskLevel: decision.riskLevel,
     autoExecute: decision.autoExecute,
@@ -236,7 +250,10 @@ export interface DecisionBinding {
 }
 
 export type DecisionValidation =
-  | { ok: true; decision: PolicyDecision; decisionId: string }
+  // C3: a validated decision is an ExecutableDecision — the approved executor
+  // identity is proven present and structurally valid by this function, so the
+  // guarantee travels with the type rather than being re-checked downstream.
+  | { ok: true; decision: ExecutableDecision; decisionId: string }
   | { ok: false; code: DenyCode; reason: string };
 
 /**
@@ -332,6 +349,29 @@ export function validateDecision(raw: unknown, binding: DecisionBinding): Decisi
     };
   }
 
+  // P0-B2 / C3: approved executor identity is MANDATORY for every decision that
+  // can authorize execution. There is no optional, nullable, defaultable or
+  // "legacy decision" variant: a record without a structurally valid identity is
+  // refused here, before any node policy is resolved and before the decision id
+  // is recomputed. A decision predating this contract simply fails closed —
+  // decisions expire after MAX_ENFORCEMENT_DECISION_AGE_MS, so a fresh approval
+  // is the (only) remedy, and no compatibility path is required or provided.
+  if (!("approvedExecutor" in raw) || raw.approvedExecutor === undefined || raw.approvedExecutor === null) {
+    return {
+      ok: false,
+      code: "decision_incomplete",
+      reason: "decision carries no approvedExecutor identity — it cannot authorize execution",
+    };
+  }
+  const approvedExecutor = validateExecutorIdentity(raw.approvedExecutor);
+  if (!approvedExecutor.ok) {
+    return {
+      ok: false,
+      code: "decision_malformed",
+      reason: `decision has a malformed approvedExecutor identity: ${approvedExecutor.reason}`,
+    };
+  }
+
   // ── identity binding ────────────────────────────────────────────────────
   if (raw.executionId !== binding.executionId) {
     return {
@@ -423,7 +463,7 @@ export function validateDecision(raw: unknown, binding: DecisionBinding): Decisi
     };
   }
 
-  const decision = raw as unknown as PolicyDecision;
+  const decision = raw as unknown as ExecutableDecision;
   const computedDecisionId = computeDecisionId(decision);
   if (binding.requireDecisionId &&
       (typeof raw.decisionId !== "string" || raw.decisionId !== computedDecisionId)) {

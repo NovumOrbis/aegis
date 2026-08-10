@@ -43,6 +43,13 @@ import {
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
 import type { NodeExecutionPlan } from "./node-execution-plan.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
+import { attachApprovedExecutor } from "./decision-store.js";
+import type { ExecutableDecision } from "./policy-gate.js";
+
+/** C3: every executable decision must name an approved executor. Node's own
+ * binary is a stable, real, absolute executable — no fixture file to manage. */
+const APPROVED_EXECUTOR = resolveLocalExecutorIdentity({ command: process.execPath });
 
 // ─── Required fixtures ───────────────────────────────────────────────────────
 
@@ -129,10 +136,10 @@ function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
 function makeDecision(
   np: NodePolicy,
   extra: Partial<PolicyDecision> = {}
-): PolicyDecision {
+): ExecutableDecision {
   return {
     executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
-    nodes: { n1: np }, requireExecutionApproval: false, executor: "claude",
+    nodes: { n1: np }, requireExecutionApproval: false, executor: "claude", approvedExecutor: APPROVED_EXECUTOR,
     rationale: "test", decidedAt: new Date().toISOString(),
     projectIdentity: { name: "test", canonicalRoot: "/test" },
     policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
@@ -149,10 +156,10 @@ function makeDecisionForRoot(
   np: NodePolicy,
   root: string,
   extra: Partial<PolicyDecision> = {}
-): PolicyDecision {
+): ExecutableDecision {
   return {
     executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
-    nodes: { n1: np }, requireExecutionApproval: false, executor: "claude",
+    nodes: { n1: np }, requireExecutionApproval: false, executor: "claude", approvedExecutor: APPROVED_EXECUTOR,
     rationale: "test", decidedAt: new Date().toISOString(),
     projectIdentity: { name: "test", canonicalRoot: root },
     policySource: { path: join(root, "policy.json"), present: false, sha256: null, signature: "absent" },
@@ -201,7 +208,7 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
       executionId: EXEC,
       auditLog: log,
       outputsDir,
-      executor,
+      testExecutorTransport: executor,
       omnigentActive: false,
       enforcePolicy: true,
       projectIdentity,
@@ -226,7 +233,7 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
       executionId: EXEC,
       auditLog: log,
       outputsDir,
-      executor,
+      testExecutorTransport: executor,
       omnigentActive: false,
       enforcePolicy: true,
       projectIdentity,
@@ -273,7 +280,7 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
       executionId: EXEC,
       auditLog: log,
       outputsDir,
-      executor,
+      testExecutorTransport: executor,
       omnigentActive: false,
       enforcePolicy: true,
       projectIdentity,
@@ -300,7 +307,7 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
       executionId: EXEC,
       auditLog: log,
       outputsDir,
-      executor,
+      testExecutorTransport: executor,
       omnigentActive: false,
       enforcePolicy: true,
       projectIdentity,
@@ -374,7 +381,7 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
       executionId: EXEC,
       auditLog: log,
       outputsDir,
-      executor,
+      testExecutorTransport: executor,
       omnigentActive: false,
       enforcePolicy: true,
       projectIdentity,
@@ -569,12 +576,12 @@ describe("CF10 — executor normalization", () => {
     const { executor, calls } = recordingExecutor();
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
     const np = nodePolicy();
-    const badDecision: PolicyDecision = makeDecisionForRoot(np, canonicalDir, { executor: "auto" as never });
+    const badDecision: ExecutableDecision = makeDecisionForRoot(np, canonicalDir, { executor: "auto" as never });
 
     await expect(
       executeNode({
         plan: minPlan(), nodeId: "n1", executionId: EXEC,
-        auditLog: log, outputsDir, executor, omnigentActive: false,
+        auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
         enforcePolicy: true, projectIdentity, decision: badDecision,
       })
     ).rejects.toThrow(/decision_malformed/);
@@ -631,14 +638,14 @@ describe("PS-3: policySource.path must be non-empty and absolute in validateDeci
     const { executor, calls } = recordingExecutor();
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
     const np = nodePolicy();
-    const badDecision: PolicyDecision = makeDecisionForRoot(np, canonicalDir, {
+    const badDecision: ExecutableDecision = makeDecisionForRoot(np, canonicalDir, {
       policySource: { path: "", present: false, sha256: null, signature: "absent" },
     });
 
     await expect(
       executeNode({
         plan: minPlan(), nodeId: "n1", executionId: EXEC,
-        auditLog: log, outputsDir, executor, omnigentActive: false,
+        auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
         enforcePolicy: true, projectIdentity, decision: badDecision,
       })
     ).rejects.toThrow(/decision_malformed/);
@@ -652,14 +659,14 @@ describe("PS-3: policySource.path must be non-empty and absolute in validateDeci
     const { executor, calls } = recordingExecutor();
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
     const np = nodePolicy();
-    const badDecision: PolicyDecision = makeDecisionForRoot(np, canonicalDir, {
+    const badDecision: ExecutableDecision = makeDecisionForRoot(np, canonicalDir, {
       policySource: { path: "relative/policy.json", present: false, sha256: null, signature: "absent" },
     });
 
     await expect(
       executeNode({
         plan: minPlan(), nodeId: "n1", executionId: EXEC,
-        auditLog: log, outputsDir, executor, omnigentActive: false,
+        auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
         enforcePolicy: true, projectIdentity, decision: badDecision,
       })
     ).rejects.toThrow(/decision_malformed/);
@@ -673,13 +680,13 @@ describe("PS-3: policySource.path must be non-empty and absolute in validateDeci
     const { executor, calls } = recordingExecutor();
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
     const np = nodePolicy();
-    const goodDecision: PolicyDecision = makeDecisionForRoot(np, canonicalDir, {
+    const goodDecision: ExecutableDecision = makeDecisionForRoot(np, canonicalDir, {
       policySource: { path: join(canonicalDir, "policy.json"), present: false, sha256: null, signature: "absent" },
     });
 
     await executeNode({
       plan: minPlan(), nodeId: "n1", executionId: EXEC,
-      auditLog: log, outputsDir, executor, omnigentActive: false,
+      auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
       enforcePolicy: true, projectIdentity, decision: goodDecision,
     });
 
@@ -712,14 +719,19 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
                 type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 1000 }],
     };
     const policySource = { path: join(canonicalDir, "policy.json"), present: false, sha256: null, signature: "absent" as const };
-    const decision = evaluatePolicyWithConfig(
-      l2Plan,
-      {
-        modelTierByRisk: { L2: "opus" },      // sets np.model = "opus" for L2 nodes
-        modelTierMap: { opus: "org-approved-opus-v9" }, // maps tier to custom modelId
-      },
-      undefined,
-      { projectIdentity, policySource }
+    // C3: an evaluation result is not authority — `attachApprovedExecutor` is
+    // what turns it into an executable decision, exactly as the CLI does.
+    const decision = attachApprovedExecutor(
+      evaluatePolicyWithConfig(
+        l2Plan,
+        {
+          modelTierByRisk: { L2: "opus" },      // sets np.model = "opus" for L2 nodes
+          modelTierMap: { opus: "org-approved-opus-v9" }, // maps tier to custom modelId
+        },
+        undefined,
+        { projectIdentity, policySource }
+      ),
+      { command: process.execPath }
     );
 
     // Verify the decision producer set np.model (tier) and np.modelId (from tierMap).
@@ -730,7 +742,7 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
     await executeNode({
       // Use the decision's own executionId so the binding check passes.
       plan: l2Plan, nodeId: "n1", executionId: decision.executionId,
-      auditLog: log, outputsDir, executor, omnigentActive: false,
+      auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
       enforcePolicy: true, projectIdentity, decision,
     });
 
@@ -847,7 +859,7 @@ describe("R-2 — projectIdentity: enforced direct-library call without it rejec
     await expect(
       executeNode({
         plan: minPlan(), nodeId: "n1", executionId: EXEC,
-        auditLog: log, outputsDir, executor, omnigentActive: false,
+        auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
         enforcePolicy: true,
         // projectIdentity intentionally absent
         decision: foreignDecision,
@@ -866,7 +878,7 @@ describe("R-2 — projectIdentity: enforced direct-library call without it rejec
 
     await executeNode({
       plan: minPlan(), nodeId: "n1", executionId: EXEC,
-      auditLog: log, outputsDir, executor, omnigentActive: false,
+      auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
       enforcePolicy: true, projectIdentity, decision,
     });
 
@@ -915,7 +927,7 @@ describe("R-5 — model identity assertion: single-node execute path", () => {
 
     await executeNode({
       plan: minPlan(), nodeId: "n1", executionId: EXEC,
-      auditLog: log, outputsDir, executor, omnigentActive: false,
+      auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
       enforcePolicy: true, projectIdentity, decision,
     });
 

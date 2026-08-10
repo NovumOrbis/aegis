@@ -173,13 +173,21 @@ describe("output containment guard (Security work C / U044)", () => {
       const victim = join(outside, "m9-victim.txt");
       writeFileSync(victim, "VICTIM", "utf8");
 
-      expect(() => scope.readLeaf("n1", {
-        afterContainment: (observedLeaf) => {
-          expect(observedLeaf.endsWith(join("n1", "n1.txt"))).toBe(true);
-          unlinkSync(observedLeaf);
-          symlinkSync(victim, observedLeaf);
-        },
-      })).toThrow(/symlink/);
+      let thrown: unknown;
+      try {
+        scope.readLeaf("n1", {
+          afterContainment: (observedLeaf) => {
+            expect(observedLeaf.endsWith(join("n1", "n1.txt"))).toBe(true);
+            unlinkSync(observedLeaf);
+            symlinkSync(victim, observedLeaf);
+          },
+        });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(OutputAuthorityError);
+      expect((thrown as OutputAuthorityError).code).toBe("symlink_component");
+      expect((thrown as Error).message).toMatch(/through a symlink/);
       expect(readFileSync(victim, "utf8")).toBe("VICTIM");
     });
 

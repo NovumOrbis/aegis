@@ -8,13 +8,18 @@ import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync, readdirSync,
 import { tmpdir } from "os";
 import { join } from "path";
 import { decisionPath, saveDecision, loadDecision } from "./decision-store.js";
-import type { PolicyDecision } from "./policy-gate.js";
+import type { PolicyDecision, ExecutableDecision } from "./policy-gate.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
+
+/** C3: every executable decision must name an approved executor. Node's own
+ * binary is a stable, real, absolute executable — no fixture file to manage. */
+const APPROVED_EXECUTOR = resolveLocalExecutorIdentity({ command: process.execPath });
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "aegis-dec-")); });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-function decision(): PolicyDecision {
+function decision(): ExecutableDecision {
   return {
     executionId: "exec_dec",
     riskLevel: "L2",
@@ -29,7 +34,7 @@ function decision(): PolicyDecision {
       },
     },
     requireExecutionApproval: false,
-    executor: "claude",
+    executor: "claude", approvedExecutor: APPROVED_EXECUTOR,
     projectIdentity: { name: "test", canonicalRoot: "/test" },
     policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
     providerEndpoints: {},

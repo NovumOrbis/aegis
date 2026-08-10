@@ -56,7 +56,7 @@ function stubExecutor(): AgentExecutor {
 function makeHandler(extra: Partial<ServeOptions> = {}) {
   return createServeHandler(ctx(), {
     decompose: { apiKey: "k", fetcher: stubFetcher(samplePlan("test")) },
-    executor: stubExecutor(),
+    testExecutorTransport: stubExecutor(),
     token: TOKEN,
     ...extra,
   });
@@ -162,7 +162,7 @@ describe("CS-01 item 4: no token configured → 401", () => {
   it("handler with no token option: any request is rejected with 401", async () => {
     const h = createServeHandler(ctx(), {
       decompose: { apiKey: "k", fetcher: stubFetcher(samplePlan("t")) },
-      executor: stubExecutor(),
+      testExecutorTransport: stubExecutor(),
     });
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", { "content-type": "application/json", "authorization": `Bearer ${TOKEN}` }), jsonBody());
     expect(cap.status).toBe(401);
@@ -270,7 +270,7 @@ describe("CS-01 item 14: token not leaked in error body", () => {
     const secretToken = "super-secret-token-value-must-not-appear";
     const h = createServeHandler(ctx(), {
       decompose: { apiKey: "k", fetcher: stubFetcher(samplePlan("t")) },
-      executor: stubExecutor(),
+      testExecutorTransport: stubExecutor(),
       token: secretToken,
     });
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", { "content-type": "application/json", "authorization": "Bearer wrong" }), jsonBody());
@@ -289,7 +289,7 @@ describe("CS-01 item 15: AEGIS_SERVE_TOKEN env var", () => {
     // accepted by a handler created with that token explicitly set.
     const h = createServeHandler(ctx(), {
       decompose: { apiKey: "k", fetcher: stubFetcher(samplePlan("t")) },
-      executor: stubExecutor(),
+      testExecutorTransport: stubExecutor(),
       token: "env-token-value",
     });
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", { "content-type": "application/json", "authorization": "Bearer env-token-value" }), jsonBody());

@@ -43,6 +43,7 @@ import {
 import { loadSpecState, newSpecState, saveSpecState, specPath } from "./spec-state.js";
 import { PersistedStateContradictionError } from "./persisted-append.js";
 import type { ProjectContext } from "./project-context.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 
 const EXEC = "exec_absence00001";
 
@@ -204,7 +205,14 @@ describe("RB3-01 — a contradictory record is never silently overwritten", () =
     symlinkSync(victim, p);
 
     expect(() =>
-      saveDecision(p, { nodes: {} } as never, { planHash: "h" })
+      saveDecision(
+        // C3: a decision must carry an approved executor identity to be
+        // stampable at all, so the fixture supplies one — otherwise this test
+        // would stop exercising the symlink-contradiction path it exists for.
+        p,
+        { nodes: {}, approvedExecutor: resolveLocalExecutorIdentity({ command: process.execPath }) } as never,
+        { planHash: "h" }
+      )
     ).toThrow(PersistedStateContradictionError);
     expect(readFileSync(victim, "utf8")).toBe("VICTIM BYTES\n");
   });

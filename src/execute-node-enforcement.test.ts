@@ -21,7 +21,12 @@ import {
 } from "./approval-ledger.js";
 import type { AgentExecutor, ExecutorResult } from "./subagent-bridge.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
-import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
+import type { PolicyDecision, NodePolicy, ExecutableDecision } from "./policy-gate.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
+
+/** C3: every executable decision must name an approved executor. Node's own
+ * binary is a stable, real, absolute executable — no fixture file to manage. */
+const APPROVED_EXECUTOR = resolveLocalExecutorIdentity({ command: process.execPath });
 
 const EXEC = "exec_enf";
 let dir: string;
@@ -68,10 +73,10 @@ function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
     ...overrides,
   };
 }
-function decision(np: NodePolicy): PolicyDecision {
+function decision(np: NodePolicy): ExecutableDecision {
   return {
     executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
-    nodes: { n2: np }, requireExecutionApproval: false, executor: "claude",
+    nodes: { n2: np }, requireExecutionApproval: false, executor: "claude", approvedExecutor: APPROVED_EXECUTOR,
     rationale: "test", decidedAt: new Date().toISOString(),
     projectIdentity: { name: "test", canonicalRoot: "/test" },
     policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
@@ -87,7 +92,7 @@ function grantOnce(nodeId: string): void {
   saveLedger(ledgerPath(approvalsDir, EXEC), ledger);
 }
 
-function persist(executionPlan: DAGPlan, value: PolicyDecision): void {
+function persist(executionPlan: DAGPlan, value: ExecutableDecision): void {
   saveDecision(decisionPath(decisionsDir, EXEC), value, {
     planHash: computePlanHash(executionPlan)!,
   });
@@ -100,7 +105,7 @@ async function runPersisted(executionPlan: DAGPlan, calls: Call[] = []): Promise
     executionId: EXEC,
     auditLog,
     outputsDir,
-    executor: stubExecutor(calls),
+    testExecutorTransport: stubExecutor(calls),
     omnigentActive: false,
     enforcePolicy: true,
     decisionsDir,
@@ -119,7 +124,7 @@ describe("C1 — capability enforcement", () => {
     await executeNode({
       plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-      executor: stubExecutor(calls), omnigentActive: false,
+      testExecutorTransport: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true,
       decision: decision(nodePolicy({ allowShell: false, allowFileWrite: false })),
       projectIdentity: { name: "test", canonicalRoot: "/test" },
@@ -133,7 +138,7 @@ describe("C1 — capability enforcement", () => {
     await executeNode({
       plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-      executor: stubExecutor(calls), omnigentActive: false,
+      testExecutorTransport: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true,
       // U026: Bash requires the FULL transitive set, because a shell can do
       // file-write, network and git regardless of how those are flagged.
@@ -153,7 +158,7 @@ describe("C1 — capability enforcement", () => {
       await executeNode({
         plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-        executor: stubExecutor(calls), omnigentActive: false,
+        testExecutorTransport: stubExecutor(calls), omnigentActive: false,
         enforcePolicy: true,
         decision: decision(nodePolicy({
           allowShell: true, allowFileWrite: true, allowNetwork: true, allowGitOps: true,
@@ -177,7 +182,7 @@ describe("C1 — capability enforcement", () => {
     await executeNode({
       plan: executionPlan,
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-      executor: stubExecutor(calls), omnigentActive: false,
+      testExecutorTransport: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true, decisionsDir,
       // F-4: canonicalRoot must match the value stored in the decision (decision() uses "/test").
       projectIdentity: { name: "test", canonicalRoot: "/test" },
@@ -206,7 +211,7 @@ describe("C1 — requireHumanApproval gate", () => {
       executeNode({
         plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-        executor: stubExecutor(calls), omnigentActive: false,
+        testExecutorTransport: stubExecutor(calls), omnigentActive: false,
         enforcePolicy: true, approvalsDir,
         decision: decision(nodePolicy({ requireHumanApproval: true })),
         projectIdentity: { name: "test", canonicalRoot: "/test" },
@@ -220,7 +225,7 @@ describe("C1 — requireHumanApproval gate", () => {
       executeNode({
         plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-        executor: stubExecutor([]), omnigentActive: false,
+        testExecutorTransport: stubExecutor([]), omnigentActive: false,
         enforcePolicy: true, approvalsDir,
         decision: decision(nodePolicy({ requireHumanApproval: true })),
         projectIdentity: { name: "test", canonicalRoot: "/test" },
@@ -238,7 +243,7 @@ describe("C1 — requireHumanApproval gate", () => {
     const r = await executeNode({
       plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-      executor: stubExecutor(calls), omnigentActive: false,
+      testExecutorTransport: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true, approvalsDir,
       decision: decision(nodePolicy({ requireHumanApproval: true })),
       projectIdentity: { name: "test", canonicalRoot: "/test" },
@@ -259,7 +264,7 @@ describe("C3 — hard floor at the execution path", () => {
       executeNode({
         plan: executionPlan,
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-        executor: stubExecutor(calls), omnigentActive: false,
+        testExecutorTransport: stubExecutor(calls), omnigentActive: false,
         enforcePolicy: true, approvalsDir, decisionsDir,
         projectIdentity: { name: "test", canonicalRoot: "/test" },
       })
@@ -276,7 +281,7 @@ describe("C3 — hard floor at the execution path", () => {
       executeNode({
         plan: executionPlan,
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-        executor: stubExecutor([]), omnigentActive: false,
+        testExecutorTransport: stubExecutor([]), omnigentActive: false,
         enforcePolicy: true, approvalsDir, decisionsDir,
         projectIdentity: { name: "test", canonicalRoot: "/test" },
       })
@@ -291,7 +296,7 @@ describe("C3 — hard floor at the execution path", () => {
     const r = await executeNode({
       plan: executionPlan,
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-      executor: stubExecutor(calls), omnigentActive: false,
+      testExecutorTransport: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true, approvalsDir, decisionsDir,
       projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
@@ -321,11 +326,11 @@ describe("C3 — hard floor at the execution path", () => {
 
 describe("Security work B — omission cannot widen authority", () => {
   /** A valid, complete decision that simply says nothing about node n2. */
-  function decisionWithoutN2(): PolicyDecision {
+  function decisionWithoutN2(): ExecutableDecision {
     return {
       executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
       nodes: { someOtherNode: nodePolicy({ nodeId: "someOtherNode" }) },
-      requireExecutionApproval: false, executor: "claude",
+      requireExecutionApproval: false, executor: "claude", approvedExecutor: APPROVED_EXECUTOR,
       rationale: "test", decidedAt: new Date().toISOString(),
       projectIdentity: { name: "test", canonicalRoot: "/test" },
       policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
@@ -339,7 +344,7 @@ describe("Security work B — omission cannot widen authority", () => {
       executeNode({
         plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-        executor: stubExecutor(calls), omnigentActive: false,
+        testExecutorTransport: stubExecutor(calls), omnigentActive: false,
         enforcePolicy: true, approvalsDir,
         decision: decisionWithoutN2(),
         projectIdentity: { name: "test", canonicalRoot: "/test" },
@@ -353,7 +358,7 @@ describe("Security work B — omission cannot widen authority", () => {
       executeNode({
         plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-        executor: stubExecutor([]), omnigentActive: false,
+        testExecutorTransport: stubExecutor([]), omnigentActive: false,
         enforcePolicy: true, approvalsDir,
         decision: decisionWithoutN2(),
         projectIdentity: { name: "test", canonicalRoot: "/test" },
@@ -369,11 +374,11 @@ describe("Security work B — omission cannot widen authority", () => {
 
   it("hard-fails a node whose policy entry is malformed", async () => {
     const calls: Call[] = [];
-    const malformed: PolicyDecision = {
+    const malformed: ExecutableDecision = {
       executionId: EXEC, riskLevel: "L2", autoExecute: true, maxConcurrency: 3,
       // allowShell / requireHumanApproval missing — a half-written entry.
       nodes: { n2: { nodeId: "n2", allowFileWrite: true } as unknown as NodePolicy },
-      requireExecutionApproval: false, executor: "claude",
+      requireExecutionApproval: false, executor: "claude", approvedExecutor: APPROVED_EXECUTOR,
       rationale: "test", decidedAt: new Date().toISOString(),
       projectIdentity: { name: "test", canonicalRoot: "/test" },
       policySource: { path: "/test/policy.json", present: false, sha256: null, signature: "absent" },
@@ -384,7 +389,7 @@ describe("Security work B — omission cannot widen authority", () => {
       executeNode({
         plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
         nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-        executor: stubExecutor(calls), omnigentActive: false,
+        testExecutorTransport: stubExecutor(calls), omnigentActive: false,
         enforcePolicy: true, approvalsDir,
         decision: malformed,
         projectIdentity: { name: "test", canonicalRoot: "/test" },
@@ -400,7 +405,7 @@ describe("Security work B — omission cannot widen authority", () => {
     await expect(executeNode({
       plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-      executor: stubExecutor(calls), omnigentActive: false,
+      testExecutorTransport: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true, approvalsDir,
       decision: decisionWithoutN2(),
       projectIdentity: { name: "test", canonicalRoot: "/test" },

@@ -34,6 +34,7 @@ import { CostLedger } from "./cost-ledger.js";
 import {
   computePlanHash,
   decisionPath,
+  attachApprovedExecutor,
   loadBoundDecision,
   MAX_ENFORCEMENT_DECISION_AGE_MS,
   saveDecision,
@@ -96,8 +97,16 @@ export interface OrchestrationRuntimeOptions {
   decompose?: DecomposerOptions;
   /** Test seam, forwarded to `refineSpec` as `SpecAgentOptions.runner`. */
   specRunner?: SpecAgentOptions["runner"];
-  /** Test seam, forwarded to every `executeNode` call as `ExecuteNodeParams.executor`. */
-  executor?: AgentExecutor;
+  /**
+   * TEST-ONLY transport seam, forwarded to every `executeNode` call as
+   * `ExecuteNodeParams.testExecutorTransport`.
+   *
+   * P0-B2 Issue 1: `runWaves` always enforces (`enforcePolicy: true`), so the
+   * previous `executor` forwarding was a production-reachable injection into an
+   * enforced execution. It now maps to the below-authority transport seam, which
+   * cannot skip a single approved-identity check — see `ExecuteNodeParams`.
+   */
+  testExecutorTransport?: AgentExecutor;
   /** `false` in CI / no-TTY (mirrors `AEGIS_NO_INTERACTION` in bin/aegis.js). Default true. */
   interactive?: boolean;
   /** Override `.aegis/policy.json` resolution (test seam). */
@@ -254,7 +263,11 @@ async function decomposeAndPolicy(
   decision.executionId = executionId;
   const planHash = computePlanHash(dag);
   if (planHash === undefined) throw new Error("orchestration runtime could not establish plan identity");
-  saveDecision(decisionPath(ctx.decisionsDir, executionId), decision, { planHash });
+  // P0-B2 / C3: capture the approved executor identity at APPROVAL time. A run
+  // whose executor cannot be resolved and inspected here never becomes an
+  // executable decision — the failure surfaces at approval, not mid-execution.
+  const executableDecision = attachApprovedExecutor(decision);
+  saveDecision(decisionPath(ctx.decisionsDir, executionId), executableDecision, { planHash });
   log.append("POLICY_DECISION", executionId, {
     risk_level: decision.riskLevel,
     auto_execute: decision.autoExecute,
@@ -548,7 +561,9 @@ async function runWaves(
           approvalsDir: ctx.approvalsDir,
           projectIdentity: ctx.projectIdentity,  // F-3, F-4
           // CS-04: projectCtx no longer needed — endpoints come from PolicyDecision
-          ...(options.executor !== undefined ? { executor: options.executor } : {}),
+          ...(options.testExecutorTransport !== undefined
+            ? { testExecutorTransport: options.testExecutorTransport }
+            : {}),
         })
       )
     );

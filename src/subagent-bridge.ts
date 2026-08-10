@@ -13,6 +13,14 @@ import { basename, join, resolve } from "path";
 import { OutputScope, executionScopedOutputsDir } from "./output-paths.js";
 import { assertValidExecutionId } from "./execution-id.js";
 import { execFile, spawn } from "child_process";
+import {
+  ExecutorIdentityError,
+  isForbiddenExecutionAuthorityEnvName,
+  resolveApprovedEnv,
+  verifyLocalExecutorIdentity,
+  type ApprovedEnvBinding,
+  type LocalExecutorIdentity,
+} from "./executor-identity.js";
 import { createHash } from "crypto";
 import { promisify } from "util";
 import { AuditLog } from "./audit-log.js";
@@ -294,14 +302,163 @@ const CLAUDE_CLI_MAX_BUFFER_BYTES = 1024 * 1024; // mirrors child_process's exec
  * `stdio: ["ignore", "pipe", "pipe"]` gives the child `stdin === null`, so
  * `claude -p` sees EOF immediately instead of hanging ~3s per node.
  */
+/**
+ * Environment variables that carry EXECUTOR AUTHORITY and must never reach the
+ * child by inheritance (P0-B2 A-S4, design §10).
+ *
+ * Binding the executable image does not bind the authority that image
+ * exercises: the `claude` CLI honors endpoint, credential and backend variables
+ * from its own environment, so an unapproved `ANTHROPIC_BASE_URL` would redirect
+ * a fully verified binary to an arbitrary host. Anything matching these
+ * patterns is dropped unless the decision approved it explicitly — by value
+ * (`approvedEnv.values`) or by name (`approvedEnv.secretNames`).
+ *
+ * This is an authority boundary, not a full environment minimization: variables
+ * that carry no executor authority (HOME, TMPDIR, LANG, TERM, …) are inherited
+ * so the child keeps working. See CHILD-ENVIRONMENT-BOUNDARY.md for the
+ * category classification and the residual.
+ *
+ * These patterns are the COMPETING_AUTHORITY class: dropped from inheritance,
+ * but a decision may legitimately re-admit one (an API key is precisely what
+ * `approvedEnv.secretNames` exists for). The separate
+ * FORBIDDEN_EXECUTION_AUTHORITY class in `executor-identity.ts` — dynamic
+ * loader, runtime option injection, interpreter and shell-init variables — is
+ * categorically forbidden and cannot be re-admitted by any approval (C9 §11).
+ */
+const FORBIDDEN_CHILD_ENV_PATTERNS: readonly RegExp[] = [
+  /^AEGIS_/i,          // AEGIS_EXECUTOR, AEGIS_ANTHROPIC_BASE_URL, AEGIS_DECISIONS_DIR, …
+  /^ANTHROPIC_/i,      // endpoint + credentials
+  /^OMNIGENT_/i,       // alternate execution backend
+  /^OPENAI_/i,
+  /_API_KEY$/i,
+  /_AUTH_TOKEN$/i,
+  /^.*_TOKEN$/i,
+  /^.*_SECRET$/i,
+  /_PROXY$/i,          // HTTP_PROXY / HTTPS_PROXY / ALL_PROXY redirect network authority
+  /^NO_PROXY$/i,
+];
+
+/**
+ * Does this variable name carry COMPETING executor authority (provider,
+ * endpoint, credential, transport)?
+ *
+ * This is one of the two classes the child boundary filters, not the whole
+ * test: `isForbiddenExecutionAuthorityEnvName` covers the categorically
+ * forbidden execution-authority class. "Will this reach a protected child?" is
+ * answered by `buildApprovedChildEnv`, which applies both.
+ */
+export function isForbiddenChildEnvName(name: string): boolean {
+  return FORBIDDEN_CHILD_ENV_PATTERNS.some(re => re.test(name));
+}
+
+/**
+ * Build the child environment for an approved executor.
+ *
+ * APPROVED_AUTHORITY          — `binding.values`, exactly as approved.
+ * SECRET_BY_NAME              — `binding.secretNames`, resolved from `source` at
+ *                               spawn time; a missing one fails closed and no
+ *                               value is ever recorded.
+ * FORBIDDEN_EXECUTION_AUTHORITY — dropped from inheritance AND unapprovable;
+ *                               a binding naming one fails closed (C9 §16).
+ * FORBIDDEN_COMPETING_AUTHORITY — dropped from the inherited environment.
+ * REQUIRED_RUNTIME_NON_AUTHORITY — everything else, inherited unchanged.
+ */
+export function buildApprovedChildEnv(
+  binding: ApprovedEnvBinding,
+  source: NodeJS.ProcessEnv = process.env
+): Record<string, string> {
+  // C9 §16: refuse BEFORE building. `captureApprovedEnv` and
+  // `validateExecutorIdentity` both already reject this class, so reaching here
+  // means the binding was constructed out of band — the spawn fails closed
+  // rather than quietly stripping a variable the decision still claims to
+  // authorize.
+  for (const name of [...Object.keys(binding.values), ...binding.secretNames]) {
+    if (isForbiddenExecutionAuthorityEnvName(name)) {
+      throw new ExecutorIdentityError(
+        "ENVIRONMENT_INVALID",
+        `approved environment binds execution-authority variable "${name}", which ` +
+          "cannot be admitted to a protected child process"
+      );
+    }
+  }
+
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    // C9 §13/§14: an ambient loader- or runtime-injection variable is stripped
+    // here by Aegis. Platform behaviour (macOS hardened runtime discarding
+    // `DYLD_*`, ld.so ignoring `LD_PRELOAD` for setuid images) is NOT relied on
+    // as the guarantee — where Aegis can remove the authority, it removes it.
+    if (isForbiddenExecutionAuthorityEnvName(name)) continue;
+    if (isForbiddenChildEnvName(name)) continue;
+    env[name] = value;
+  }
+  // The approved overlay wins over anything inherited, and re-admits exactly
+  // the authority-bearing variables the decision approved. It can never
+  // re-admit the execution-authority class — that was refused above.
+  Object.assign(env, resolveApprovedEnv(binding, source));
+  return env;
+}
+
 function runClaudeCli(
   args: string[],
-  opts: { cwd?: string; bin?: string }
+  opts: {
+    cwd?: string;
+    bin?: string;
+    /**
+     * When present the spawn is ENFORCED: the approved identity is revalidated
+     * immediately before `spawn`, and the target is the approved canonical
+     * absolute path — never `opts.bin`, never a bare command name.
+     */
+    approvedExecutor?: LocalExecutorIdentity;
+    /** The decision's approved environment, proven equal to the descriptor's. */
+    expectedEnv?: ApprovedEnvBinding;
+  }
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(opts.bin ?? "claude", args, {
+    // ── P0-B2 C4: immediate pre-spawn revalidation ─────────────────────────
+    // Nothing may sit between this verification and the `spawn` below. It runs
+    // per spawn (not per node), so a multi-agent node revalidates for every
+    // child it starts.
+    //
+    // It proves the object inspected HERE has the approved path, content, size
+    // and platform identity. It does NOT prove the bytes the kernel executes:
+    // Node exposes no `fexecve`, so `spawn` re-resolves the pathname after this
+    // returns. That bounded interval is residual R4-LOCAL — still
+    // HUMAN_RATIFICATION_PENDING under candidate ADR-006, not closed here.
+    let command = opts.bin ?? "claude";
+    let childEnv: Record<string, string> | undefined;
+    let childArgv0: string | undefined;
+    if (opts.approvedExecutor) {
+      const verification = verifyLocalExecutorIdentity(opts.approvedExecutor, {
+        ...(opts.expectedEnv ? { expectedEnv: opts.expectedEnv } : {}),
+      });
+      if (!verification.ok) {
+        rejectPromise(
+          new ExecutorIdentityError(
+            verification.code,
+            `approved executor failed pre-spawn revalidation: ${verification.reason}`
+          )
+        );
+        return;
+      }
+      // The approved canonical absolute path — never a PATH lookup, never the
+      // logical command, never a caller-supplied `bin`.
+      command = opts.approvedExecutor.resolvedPath;
+      try {
+        childEnv = buildApprovedChildEnv(opts.approvedExecutor.approvedEnv);
+      } catch (err) {
+        rejectPromise(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+      childArgv0 = opts.approvedExecutor.approvedArgv0;
+    }
+
+    const child = spawn(command, args, {
       stdio: ["ignore", "pipe", "pipe"],
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(childEnv ? { env: childEnv } : {}),
+      ...(childArgv0 !== undefined ? { argv0: childArgv0 } : {}),
     });
 
     let stdout = "";
@@ -427,12 +584,23 @@ export function buildClaudeCliArgs(
  * consulted and does not depend on it, so a test binary receives byte-identical
  * arguments to the real one. That property is asserted directly.
  */
-export function makeClaudeCliExecutor(opts: { cwd?: string; bin?: string } = {}): AgentExecutor {
+export function makeClaudeCliExecutor(
+  opts: {
+    cwd?: string;
+    bin?: string;
+    /** Approved identity (C3 decision). Present ⇒ enforced, revalidated spawn. */
+    approvedExecutor?: LocalExecutorIdentity;
+    /** The decision's approved environment, compared to the descriptor's. */
+    expectedEnv?: ApprovedEnvBinding;
+  } = {}
+): AgentExecutor {
   return async (prompt, allowedTools, model): Promise<ExecutorResult> => {
     const args = buildClaudeCliArgs(prompt, allowedTools, model);
     const { stdout } = await runClaudeCli(args, {
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.bin ? { bin: opts.bin } : {}),
+      ...(opts.approvedExecutor ? { approvedExecutor: opts.approvedExecutor } : {}),
+      ...(opts.expectedEnv ? { expectedEnv: opts.expectedEnv } : {}),
     });
     try {
       const data = JSON.parse(stdout.trim()) as {
