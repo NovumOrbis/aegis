@@ -42,7 +42,7 @@ import {
   type RepairProvenanceRecord,
   type RepairResult,
 } from "./audit-repair.js";
-import { assertValidExecutionId } from "./execution-id.js";
+import { assertValidExecutionId, isValidExecutionId, isValidNodeId } from "./execution-id.js";
 import {
   assertAuditLeaf,
   assertDescriptorIdentity,
@@ -112,6 +112,12 @@ export type EventType =
   | "EXECUTION_RESUMED"       // a whole DAG execution was resumed from a checkpoint
   // ── v0.4.1 orchestration runtime ──
   | "EXECUTION_STARTED"       // emitted after POLICY_DECISION; maps to "running" in deriveStatus (H3-4)
+  // ── S2 recursive child-link audit contract (schema-only; no producers) ──
+  | "CHILD_RUN_CREATE_REQUESTED"
+  | "CHILD_RUN_CREATED"
+  | "CHILD_RUN_STARTED"
+  | "CHILD_RUN_TERMINAL"
+  | "CHILD_RUN_CANCEL_REQUESTED"
   // ── chain maintenance ──
   | "CHAIN_REPAIRED";        // the HMAC chain was re-signed via verify-chain --repair --confirm-repair
 
@@ -397,6 +403,287 @@ export interface ChainRepairedFields {
   operator: string;
   /** True when the chain was already broken before repair (informational). */
   was_broken: boolean;
+}
+
+// ── S2 recursive child-link audit contracts (U003; schema-only) ────────────
+
+/** The only child-link events authorized by the S2 audit contract. */
+export const CHILD_RUN_EVENT_TYPES = [
+  "CHILD_RUN_CREATE_REQUESTED",
+  "CHILD_RUN_CREATED",
+  "CHILD_RUN_STARTED",
+  "CHILD_RUN_TERMINAL",
+  "CHILD_RUN_CANCEL_REQUESTED",
+] as const satisfies readonly EventType[];
+
+export type ChildRunEventType = (typeof CHILD_RUN_EVENT_TYPES)[number];
+
+export type ChildRunTerminalStatus = "completed" | "failed" | "cancelled" | "timeout";
+
+/** Correlation and idempotency fields shared by every child-link event. */
+export interface ChildRunLinkFields {
+  parent_run_id: string;
+  parent_execution_id: string;
+  parent_node_id: string;
+  root_run_id: string;
+  root_execution_id: string;
+  depth: number;
+  orchestrateChildKey: string;
+  attemptIndex: number;
+}
+
+/** Parent-owned request before a child identity exists. */
+export type ChildRunCreateRequestedFields = ChildRunLinkFields;
+
+/** Parent-owned link after the child RunRecord/execution identity exists. */
+export interface ChildRunCreatedFields extends ChildRunLinkFields {
+  child_run_id: string;
+  child_execution_id: string;
+}
+
+/** Child-owned acknowledgement that normal child lifecycle start occurred. */
+export type ChildRunStartedFields = ChildRunCreatedFields;
+
+/** Parent-owned summary of an independently evidenced child terminal state. */
+export interface ChildRunTerminalFields extends ChildRunCreatedFields {
+  terminalStatus: ChildRunTerminalStatus;
+  reason?: string;
+}
+
+/** Parent-owned cancellation propagation request after child identity exists. */
+export interface ChildRunCancelRequestedFields extends ChildRunCreatedFields {
+  reason: string;
+}
+
+export type ChildRunEventFields =
+  | ChildRunCreateRequestedFields
+  | ChildRunCreatedFields
+  | ChildRunStartedFields
+  | ChildRunTerminalFields
+  | ChildRunCancelRequestedFields;
+
+export interface ChildRunValidationResult {
+  readonly valid: boolean;
+  readonly errors: readonly string[];
+}
+
+const CHILD_RUN_EVENT_SET: ReadonlySet<string> = new Set(CHILD_RUN_EVENT_TYPES);
+const CHILD_RUN_TERMINAL_STATUS_SET: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "timeout",
+]);
+const RUN_LINK_ID_PATTERN = /^run_[A-Za-z0-9_-]+$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isValidRunLinkId(value: unknown): value is string {
+  return typeof value === "string" && RUN_LINK_ID_PATTERN.test(value);
+}
+
+function addError(errors: string[], message: string): void {
+  errors.push(message);
+}
+
+function requireString(
+  fields: Record<string, unknown>,
+  name: string,
+  predicate: (value: unknown) => value is string,
+  errors: string[],
+): void {
+  if (!predicate(fields[name])) addError(errors, `${name} must be a valid non-empty identifier`);
+}
+
+function requireNonNegativeInteger(
+  fields: Record<string, unknown>,
+  name: string,
+  errors: string[],
+): void {
+  const value = fields[name];
+  if (!Number.isSafeInteger(value) || (value as number) < 0) {
+    addError(errors, `${name} must be a non-negative integer`);
+  }
+}
+
+function requirePositiveInteger(
+  fields: Record<string, unknown>,
+  name: string,
+  errors: string[],
+): void {
+  const value = fields[name];
+  if (!Number.isSafeInteger(value) || (value as number) < 1) {
+    addError(errors, `${name} must be a positive integer`);
+  }
+}
+
+function validateChildRunFieldShape(
+  event: ChildRunEventType,
+  fields: Record<string, unknown>,
+  errors: string[],
+): void {
+  const baseKeys = [
+    "parent_run_id",
+    "parent_execution_id",
+    "parent_node_id",
+    "root_run_id",
+    "root_execution_id",
+    "depth",
+    "orchestrateChildKey",
+    "attemptIndex",
+  ];
+  const childKeys = ["child_run_id", "child_execution_id"];
+  const eventKeys =
+    event === "CHILD_RUN_CREATE_REQUESTED"
+      ? baseKeys
+      : event === "CHILD_RUN_TERMINAL"
+        ? [...baseKeys, ...childKeys, "terminalStatus", "reason"]
+        : event === "CHILD_RUN_CANCEL_REQUESTED"
+          ? [...baseKeys, ...childKeys, "reason"]
+          : [...baseKeys, ...childKeys];
+  const allowed = new Set(eventKeys);
+  for (const key of Object.keys(fields)) {
+    if (!allowed.has(key)) addError(errors, `field ${key} is not authorized for ${event}`);
+  }
+
+  requireString(fields, "parent_run_id", isValidRunLinkId, errors);
+  requireString(fields, "parent_execution_id", isValidExecutionId, errors);
+  requireString(fields, "parent_node_id", isValidNodeId, errors);
+  requireString(fields, "root_run_id", isValidRunLinkId, errors);
+  requireString(fields, "root_execution_id", isValidExecutionId, errors);
+  requirePositiveInteger(fields, "depth", errors);
+  requireNonNegativeInteger(fields, "attemptIndex", errors);
+
+  const parentExecutionId = fields.parent_execution_id;
+  const parentNodeId = fields.parent_node_id;
+  const attemptIndex = fields.attemptIndex;
+  if (
+    isValidExecutionId(parentExecutionId) &&
+    isValidNodeId(parentNodeId) &&
+    Number.isSafeInteger(attemptIndex) &&
+    (attemptIndex as number) >= 0
+  ) {
+    const expectedKey = `${parentExecutionId}:${parentNodeId}:${attemptIndex}`;
+    if (fields.orchestrateChildKey !== expectedKey) {
+      addError(errors, "orchestrateChildKey must match parent_execution_id:parent_node_id:attemptIndex");
+    }
+  } else if (!isNonEmptyString(fields.orchestrateChildKey)) {
+    addError(errors, "orchestrateChildKey must be a non-empty string");
+  }
+
+  if (event !== "CHILD_RUN_CREATE_REQUESTED") {
+    requireString(fields, "child_run_id", isValidRunLinkId, errors);
+    requireString(fields, "child_execution_id", isValidExecutionId, errors);
+  }
+
+  if (event === "CHILD_RUN_TERMINAL") {
+    if (typeof fields.terminalStatus !== "string" || !CHILD_RUN_TERMINAL_STATUS_SET.has(fields.terminalStatus)) {
+      addError(errors, "terminalStatus must be completed, failed, cancelled, or timeout");
+    }
+    if (Object.prototype.hasOwnProperty.call(fields, "reason") && !isNonEmptyString(fields.reason)) {
+      addError(errors, "reason must be a non-empty string when present");
+    }
+  }
+
+  if (event === "CHILD_RUN_CANCEL_REQUESTED" && !isNonEmptyString(fields.reason)) {
+    addError(errors, "reason is required and must be a non-empty string");
+  }
+}
+
+function envelopeOwner(event: ChildRunEventType, fields: Record<string, unknown>): unknown {
+  return event === "CHILD_RUN_STARTED" ? fields.child_execution_id : fields.parent_execution_id;
+}
+
+/**
+ * Pure structural validation for a child-link payload. No I/O, audit append,
+ * replay, runtime, or recovery behavior is reachable from this function.
+ */
+export function validateChildRunEventFields(
+  event: unknown,
+  fields: unknown,
+  envelopeExecutionId?: unknown,
+): ChildRunValidationResult {
+  const errors: string[] = [];
+  if (typeof event !== "string" || !CHILD_RUN_EVENT_SET.has(event)) {
+    addError(errors, "event is not an authorized CHILD_RUN event");
+    return { valid: false, errors };
+  }
+  if (!isRecord(fields)) {
+    addError(errors, "fields must be a non-null object");
+    return { valid: false, errors };
+  }
+
+  validateChildRunFieldShape(event as ChildRunEventType, fields, errors);
+  if (envelopeExecutionId !== undefined) {
+    if (!isValidExecutionId(envelopeExecutionId)) {
+      addError(errors, "envelope execution_id must be a valid execution identifier");
+    } else if (envelopeExecutionId !== envelopeOwner(event as ChildRunEventType, fields)) {
+      addError(errors, "envelope execution_id does not own this child-link event");
+    }
+  }
+  return { valid: errors.length === 0, errors };
+}
+
+/** Validate the existing AuditEvent envelope together with its child-link fields. */
+export function validateChildRunEvent(
+  event: unknown,
+  executionId: unknown,
+  fields: unknown,
+): ChildRunValidationResult {
+  return validateChildRunEventFields(event, fields, executionId);
+}
+
+export function isChildRunEventType(value: unknown): value is ChildRunEventType {
+  return typeof value === "string" && CHILD_RUN_EVENT_SET.has(value);
+}
+
+export function isValidChildRunEventFields(
+  event: unknown,
+  fields: unknown,
+  envelopeExecutionId?: unknown,
+): fields is ChildRunEventFields {
+  return validateChildRunEventFields(event, fields, envelopeExecutionId).valid;
+}
+
+export function isChildRunCreateRequestedFields(
+  fields: unknown,
+  envelopeExecutionId?: unknown,
+): fields is ChildRunCreateRequestedFields {
+  return isValidChildRunEventFields("CHILD_RUN_CREATE_REQUESTED", fields, envelopeExecutionId);
+}
+
+export function isChildRunCreatedFields(
+  fields: unknown,
+  envelopeExecutionId?: unknown,
+): fields is ChildRunCreatedFields {
+  return isValidChildRunEventFields("CHILD_RUN_CREATED", fields, envelopeExecutionId);
+}
+
+export function isChildRunStartedFields(
+  fields: unknown,
+  envelopeExecutionId?: unknown,
+): fields is ChildRunStartedFields {
+  return isValidChildRunEventFields("CHILD_RUN_STARTED", fields, envelopeExecutionId);
+}
+
+export function isChildRunTerminalFields(
+  fields: unknown,
+  envelopeExecutionId?: unknown,
+): fields is ChildRunTerminalFields {
+  return isValidChildRunEventFields("CHILD_RUN_TERMINAL", fields, envelopeExecutionId);
+}
+
+export function isChildRunCancelRequestedFields(
+  fields: unknown,
+  envelopeExecutionId?: unknown,
+): fields is ChildRunCancelRequestedFields {
+  return isValidChildRunEventFields("CHILD_RUN_CANCEL_REQUESTED", fields, envelopeExecutionId);
 }
 
 // ─── F5 append-lock configuration ─────────────────────────
