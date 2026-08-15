@@ -378,7 +378,17 @@ export function createServeHandler(
       fetcher: countingFetcher(baseFetch, counter),
     };
     // F-9: use construction-time path, never per-request env read.
-    return { ...options, decompose, interactive: false, ...(constructionPolicyConfigPath ? { policyConfigPath: constructionPolicyConfigPath } : {}) };
+    return {
+      ...options,
+      decompose,
+      interactive: false,
+      // Serve is a trusted existing product surface whose contract predates
+      // the governed Alpha plan-approval moment. Keep the runtime's safe
+      // default everywhere else; this explicit internal boundary scopes only
+      // the run-level plan gate and leaves all policy/node enforcement intact.
+      requirePlanApproval: false,
+      ...(constructionPolicyConfigPath ? { policyConfigPath: constructionPolicyConfigPath } : {}),
+    };
   }
 
   /** Create the run record for one request (in-process marker + executionId). */

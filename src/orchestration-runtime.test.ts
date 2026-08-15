@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { existsSync, rmSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { join } from "path";
 import { contextForProject } from "./project-context.js";
 import { AuditLog } from "./audit-log.js";
 import { createRun, getRun, type RunConfig } from "./run-store.js";
@@ -72,12 +73,52 @@ function optionsFor(goal: string, executorOverride?: AgentExecutor): Orchestrati
   };
 }
 
+function writePlanApproval(
+  c: ReturnType<typeof ctx>,
+  run: NonNullable<ReturnType<typeof getRun>>,
+  decision: "go" | "abort" = "go",
+  binding: Partial<{ planHash: string; decisionId: string }> = {}
+): void {
+  const executionId = run.executionId as string;
+  const persisted = JSON.parse(readFileSync(join(c.decisionsDir, `${executionId}.json`), "utf8")) as {
+    planHash: string;
+    decisionId: string;
+  };
+  mkdirSync(c.approvalsDir, { recursive: true });
+  writeFileSync(
+    join(c.approvalsDir, `${executionId}.json`),
+    JSON.stringify({
+      decision,
+      source: "test",
+      decidedAt: new Date().toISOString(),
+      planHash: binding.planHash ?? persisted.planHash,
+      decisionId: binding.decisionId ?? persisted.decisionId,
+    }),
+    { flag: "wx" }
+  );
+}
+
+async function startWithPlanApproval(
+  c: ReturnType<typeof ctx>,
+  run: NonNullable<ReturnType<typeof getRun>>,
+  options: OrchestrationRuntimeOptions,
+  decision: "go" | "abort" = "go",
+  binding: Partial<{ planHash: string; decisionId: string }> = {}
+): Promise<void> {
+  await startRun(c, run.id, options);
+  const pending = getRun(c, run.id);
+  if (pending?.status === "waiting_for_approval") {
+    writePlanApproval(c, pending, decision, binding);
+    await startRun(c, run.id, options);
+  }
+}
+
 describe("startRun — skipSpec happy path", () => {
   it("drives draft → spec_confirmed → running → completed", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
 
-    await startRun(c, run.id, optionsFor(run.goal));
+    await startWithPlanApproval(c, run, optionsFor(run.goal));
 
     const final = getRun(c, run.id);
     expect(final?.status).toBe("completed");
@@ -90,7 +131,7 @@ describe("startRun — skipSpec happy path", () => {
   it("writes SPEC_SKIPPED, PLAN_CREATED, POLICY_DECISION, NODE_*, EXECUTION_COMPLETED in order", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
-    await startRun(c, run.id, optionsFor(run.goal));
+    await startWithPlanApproval(c, run, optionsFor(run.goal));
 
     const final = getRun(c, run.id) as NonNullable<ReturnType<typeof getRun>>;
     const log = new AuditLog(c.auditLogPath);
@@ -110,11 +151,11 @@ describe("startRun — skipSpec happy path", () => {
   it("is a no-op on an already-terminal run", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "goal");
-    await startRun(c, run.id, optionsFor(run.goal));
+    await startWithPlanApproval(c, run, optionsFor(run.goal));
     const completed = getRun(c, run.id);
     expect(completed?.status).toBe("completed");
 
-    await startRun(c, run.id, optionsFor(run.goal));
+    await startWithPlanApproval(c, run, optionsFor(run.goal));
     expect(getRun(c, run.id)).toEqual(completed);
   });
 
@@ -122,7 +163,7 @@ describe("startRun — skipSpec happy path", () => {
     const c = ctx();
     // names a specific artifact + precise verb → trigger skips on its own merits
     const run = createRun(c, null, defaultConfig(), "review src/auth.ts for bugs");
-    await startRun(c, run.id, optionsFor(run.goal));
+    await startWithPlanApproval(c, run, optionsFor(run.goal));
 
     const final = getRun(c, run.id);
     expect(final?.status).toBe("completed");
@@ -137,7 +178,7 @@ describe("startRun — node failure", () => {
   it("transitions the run to 'failed' when a node throws", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
-    await startRun(c, run.id, optionsFor(run.goal, failingExecutor("alpha")));
+    await startWithPlanApproval(c, run, optionsFor(run.goal, failingExecutor("alpha")));
 
     const final = getRun(c, run.id);
     expect(final?.status).toBe("failed");
@@ -274,14 +315,14 @@ describe("resolveGate — spec dialogue", () => {
     await resolveGate(c, { gateId: "spec", runId: run.id, decision: "proceed", data: { confirm: true } });
     expect(getRun(c, run.id)?.status).toBe("spec_confirmed");
 
-    await startRun(c, run.id, optionsFor(run.goal));
+    await startWithPlanApproval(c, run, optionsFor(run.goal));
     expect(getRun(c, run.id)?.status).toBe("completed");
   });
 
   it("throws when resolving the spec gate on a run that has none open", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "goal");
-    await startRun(c, run.id, optionsFor(run.goal));
+    await startWithPlanApproval(c, run, optionsFor(run.goal));
     expect(getRun(c, run.id)?.status).toBe("completed");
 
     await expect(resolveGate(c, { gateId: "spec", runId: run.id, decision: "proceed" })).rejects.toThrow();
@@ -336,7 +377,7 @@ describe("getRunState", () => {
   it("reports per-node status derived from the audit log after a completed run", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
-    await startRun(c, run.id, optionsFor(run.goal));
+    await startWithPlanApproval(c, run, optionsFor(run.goal));
 
     const state = getRunState(c, run.id);
     expect(state.run.status).toBe("completed");
@@ -381,7 +422,7 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
   it("calls the audit pipeline after finalizeCost (COST_SUMMARY precedes AUDIT_* and EXECUTION_COMPLETED)", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
-    await startRun(c, run.id, optionsFor(run.goal, qualityExecutor()));
+    await startWithPlanApproval(c, run, optionsFor(run.goal, qualityExecutor()));
 
     const final = getRun(c, run.id);
     expect(final?.status).toBe("completed");
@@ -404,7 +445,7 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
   it("writes AUDIT_PASS events (static + consistency layers) when every node's output passes", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
-    await startRun(c, run.id, optionsFor(run.goal, qualityExecutor()));
+    await startWithPlanApproval(c, run, optionsFor(run.goal, qualityExecutor()));
 
     const final = getRun(c, run.id);
     const log = new AuditLog(c.auditLogPath);
@@ -420,7 +461,7 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
   it("skips the LLM Judge layer gracefully when no API key is set, while Static still runs", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
-    await startRun(c, run.id, optionsFor(run.goal, qualityExecutor()));
+    await startWithPlanApproval(c, run, optionsFor(run.goal, qualityExecutor()));
 
     const final = getRun(c, run.id);
     const log = new AuditLog(c.auditLogPath);
@@ -434,7 +475,7 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
   it("scores above Bronze once the post-wave audit pipeline records passing layers", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
-    await startRun(c, run.id, optionsFor(run.goal, qualityExecutor()));
+    await startWithPlanApproval(c, run, optionsFor(run.goal, qualityExecutor()));
 
     const final = getRun(c, run.id);
     expect(final?.quality?.score).toBeGreaterThanOrEqual(60);
@@ -457,7 +498,7 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
       };
     };
 
-    await startRun(c, run.id, {
+    await startWithPlanApproval(c, run, {
       ...optionsFor(run.goal, qualityExecutor()),
       judge: stubJudge as never,
     });
@@ -482,7 +523,7 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
     const deniedJudge = async () => { throw new JudgeApiError(403, "invalid x-api-key"); };
 
-    await startRun(c, run.id, {
+    await startWithPlanApproval(c, run, {
       ...optionsFor(run.goal, qualityExecutor()),
       judge: deniedJudge as never,
     });
@@ -509,7 +550,7 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
     const brokenJudge = async () => { throw new JudgeApiError(500, "internal error"); };
 
-    await startRun(c, run.id, {
+    await startWithPlanApproval(c, run, {
       ...optionsFor(run.goal, qualityExecutor()),
       judge: brokenJudge as never,
     });
@@ -530,6 +571,8 @@ describe("createOrchestrationRuntime", () => {
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
     const runtime = createOrchestrationRuntime(c, optionsFor(run.goal));
 
+    await runtime.startRun(run.id);
+    writePlanApproval(c, getRun(c, run.id) as NonNullable<ReturnType<typeof getRun>>);
     await runtime.startRun(run.id);
     expect(runtime.getRunState(run.id).run.status).toBe("completed");
   });

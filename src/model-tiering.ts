@@ -8,25 +8,34 @@
  * default → bridge default, and the rule that the risk floor only ever RAISES a
  * model, never lowers it (an L4 haiku hint becomes opus; an opus choice on an L1
  * node is honored).
+ *
+ * NODE_TYPE_TIER and MODEL_RANK are canonical projections from
+ * src/model-intelligence/catalog.ts — the single authoritative source.
+ * Do not add independent literal copies of these facts here.
  */
+
+import {
+  CANONICAL_NODE_TYPE_TIER,
+  CANONICAL_MODEL_RANK,
+} from "./model-intelligence/index.js";
 
 // ─── Vocabulary ───────────────────────────────────────────────────────────────
 
 export type ModelStrategy = "intelligent" | "cost-optimized" | "quality-first" | "fixed";
 
-/** Fallback tier by node type (design §D.2 — guidance, overridable per task). */
-export const NODE_TYPE_TIER: Record<string, string> = {
-  research: "opus",
-  plan: "opus",
-  implement: "sonnet", // default fallback; the intelligent strategy overrides per task
-  test: "sonnet",
-  deliver: "sonnet",
-  review: "opus",
-  audit: "opus",
-};
+/**
+ * Fallback tier by node type (design §D.2 — guidance, overridable per task).
+ * Compatibility re-export derived from CANONICAL_NODE_TYPE_TIER in
+ * src/model-intelligence/catalog.ts.
+ */
+export const NODE_TYPE_TIER: Record<string, string> = CANONICAL_NODE_TYPE_TIER as Record<string, string>;
 
-/** Ordinal rank used by enforceFloor / clamping (haiku < sonnet < opus). */
-export const MODEL_RANK: Record<string, number> = { haiku: 1, sonnet: 2, opus: 3 };
+/**
+ * Ordinal rank used by enforceFloor / clamping (haiku < sonnet < opus).
+ * Compatibility re-export derived from CANONICAL_MODEL_RANK in
+ * src/model-intelligence/catalog.ts.
+ */
+export const MODEL_RANK: Record<string, number> = CANONICAL_MODEL_RANK as Record<string, number>;
 
 const TIER_BY_RANK: Record<number, string> = { 1: "haiku", 2: "sonnet", 3: "opus" };
 

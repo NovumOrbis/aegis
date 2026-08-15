@@ -8,15 +8,20 @@
  * The PolicyGate carries only an abstract tier (ModelTier); this module is
  * the single place that turns a tier into a concrete model id, via
  * `modelTierMap` (from .aegis/policy.json) or the built-in defaults.
+ *
+ * DEFAULT_MODEL_IDS is a canonical projection from src/model-intelligence/catalog.ts.
+ * Do not add independent literal copies of tier→model data here.
  */
 
 import type { ModelTier, ModelSource } from "./policy-gate.js";
+import { CANONICAL_DEFAULT_MODEL_IDS } from "./model-intelligence/index.js";
 
-export const DEFAULT_MODEL_IDS: Record<ModelTier, string> = {
-  haiku: "claude-haiku-4-5-20251001",
-  sonnet: "claude-sonnet-4-6",
-  opus: "claude-opus-4-8",
-};
+/**
+ * Compatibility re-export. Derived from CANONICAL_DEFAULT_MODEL_IDS in
+ * src/model-intelligence/catalog.ts — the single authoritative source.
+ * Changing the catalog default necessarily changes this export.
+ */
+export const DEFAULT_MODEL_IDS: Record<ModelTier, string> = CANONICAL_DEFAULT_MODEL_IDS as Record<ModelTier, string>;
 
 export interface ModelResolution {
   model: string;

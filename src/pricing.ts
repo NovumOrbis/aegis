@@ -13,9 +13,14 @@
  * `provider-registry.ts`'s own `ModelSpec.{input,output}CostPer1M` (each
  * provider declares its own published rates) instead of the Anthropic table
  * below — `pricingFor`/`computeCost` stay the single entry point either way.
+ *
+ * MODEL_PRICING is a canonical projection from src/model-intelligence/catalog.ts
+ * — the single authoritative source for Anthropic model pricing data.
+ * Do not add independent literal copies of model pricing here.
  */
 
 import { getProvider, type ModelTier } from "./provider-registry.js";
+import { CANONICAL_MODEL_PRICING } from "./model-intelligence/index.js";
 
 export interface ModelPricing {
   model: string;            // concrete model id (or tier alias)
@@ -25,13 +30,18 @@ export interface ModelPricing {
   providerId?: string;
 }
 
-// Verified 2026-06-24 against published Anthropic pricing.
-export const MODEL_PRICING: ModelPricing[] = [
-  { model: "claude-opus-4-8",            inputCostPer1M: 15.0, outputCostPer1M: 75.0 },
-  { model: "claude-opus-4-6",            inputCostPer1M: 15.0, outputCostPer1M: 75.0 },
-  { model: "claude-sonnet-4-6",          inputCostPer1M:  3.0, outputCostPer1M: 15.0 },
-  { model: "claude-haiku-4-5-20251001",  inputCostPer1M:  0.8, outputCostPer1M:  4.0 },
-];
+/**
+ * Compatibility re-export. Derived from CANONICAL_MODEL_PRICING in
+ * src/model-intelligence/catalog.ts — the single authoritative source.
+ * Changing catalog costPer1M values necessarily changes this export.
+ *
+ * Pricing verified 2026-06-24 against published Anthropic pricing.
+ */
+export const MODEL_PRICING: ModelPricing[] = CANONICAL_MODEL_PRICING.map((p) => ({
+  model: p.model,
+  inputCostPer1M: p.inputCostPer1M,
+  outputCostPer1M: p.outputCostPer1M,
+}));
 
 /** Tier aliases so a bare "opus"/"sonnet"/"haiku" prices identically to its id. */
 const TIER_PRICING: Record<string, ModelPricing> = {

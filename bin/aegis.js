@@ -790,6 +790,26 @@ async function cmdAwaitApproval(engine, args, ctx) {
   const { join } = await import("path");
 
   const approvalsDir = process.env.AEGIS_APPROVALS_DIR ?? ctx.approvalsDir;
+  const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
+  let decisionRecord;
+  try {
+    decisionRecord = engine.loadDecision(engine.decisionPath(decisionsDir, executionId));
+  } catch (err) {
+    fail(`plan approval unavailable: ${err?.message ?? String(err)}`);
+  }
+  if (
+    !decisionRecord ||
+    typeof decisionRecord.planHash !== "string" ||
+    decisionRecord.planHash.length === 0 ||
+    typeof decisionRecord.decisionId !== "string" ||
+    decisionRecord.decisionId.length === 0
+  ) {
+    fail(`plan approval unavailable: no bound policy decision for execution ${executionId}`);
+  }
+  const approvalBinding = {
+    planHash: decisionRecord.planHash,
+    decisionId: decisionRecord.decisionId,
+  };
   mkdirSync(approvalsDir, { recursive: true });
   const approvalFile = join(approvalsDir, `${executionId}.json`);
 
@@ -798,7 +818,7 @@ async function cmdAwaitApproval(engine, args, ctx) {
   function writeAndExit(decision, source) {
     if (resolved) return;
     resolved = true;
-    const record = { decision, source, decidedAt: new Date().toISOString() };
+    const record = { decision, source, decidedAt: new Date().toISOString(), ...approvalBinding };
     try {
       writeFileSync(approvalFile, JSON.stringify(record), { flag: "wx" }); // O_EXCL
     } catch (err) {
@@ -836,13 +856,22 @@ async function cmdAwaitApproval(engine, args, ctx) {
   if (resolved) return;
 
   let fileWatcher = null;
+  function fallBackToPolling() {
+    if (resolved) return;
+    if (fileWatcher) {
+      try { fileWatcher.close(); } catch { /* ignore */ }
+      fileWatcher = null;
+    }
+    watchFile(approvalFile, { interval: 200 }, checkFile);
+  }
   try {
     fileWatcher = fsWatch(approvalsDir, (eventType, filename) => {
       if (filename === `${executionId}.json`) checkFile();
     });
+    fileWatcher.on("error", fallBackToPolling);
   } catch {
     // Fallback: poll every 200ms
-    watchFile(approvalFile, { interval: 200 }, checkFile);
+    fallBackToPolling();
   }
 
   // (B) Read stdin for "go" / "abort"
@@ -1728,7 +1757,7 @@ Commands:
   spec-status <exec_id>           print the current spec, phase, open questions + transcript
   spec-confirm <exec_id>          lock the spec, write SPEC_CONFIRMED, gate decomposition
   decompose                       decompose a goal into a DAG plan (--goal <text> | --from-spec <exec_id>) (--plan <path>)
-  run --goal <text>               create + drive a run end-to-end (spec gate → decompose → execute) (v0.4.1)
+  run --goal <text>               create + drive a run to its next gate or terminal state (v0.4.1)
   run <run_id>                    advance an existing run to its next gate or terminal state (--cancel, --status)
   project init <name>             create a new project (--description, --working-dir)
   project list                    list all initialized projects

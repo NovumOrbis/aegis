@@ -25,6 +25,7 @@ export interface CapabilityGrant {
 }
 
 export type HumanGateKind =
+  | "plan_approval"
   | "before_node"
   | "after_node"
   | "on_failure"
@@ -35,7 +36,7 @@ export type HumanGateKind =
   | "branch_from_checkpoint"
   | "compare_outputs";
 
-/** Type designed for the editor/intervention milestone — not driven in v0.4.1. */
+/** Type designed for editor/intervention milestones; the run-level plan_approval gate is live. */
 export interface HumanGate {
   kind: HumanGateKind;
   /** Node this gate is anchored to (omitted for run-level gates like spec). */

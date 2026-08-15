@@ -174,6 +174,15 @@ describe("serve — preset table + non-streaming happy path", () => {
     expect(typeof u.aegis.quality_score).toBe("number");
     expect(u.aegis.execution_id).toMatch(/^exec_/);
   });
+
+  it("keeps the trusted Serve boundary exempt from the run-level plan gate", async () => {
+    const h = createServeHandler(ctx(), baseOptions("Build a thing", { requirePlanApproval: true }));
+    const res = new MockRes();
+    const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
+      JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "Build a thing" }] }));
+    expect(cap.status).toBe(200);
+    expect(JSON.parse(cap.body).choices[0].finish_reason).toBe("stop");
+  });
 });
 
 // ── Error table E1–E6 (POST) ─────────────────────────────────────────────────

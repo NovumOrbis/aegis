@@ -27,7 +27,8 @@
  * up the same ABORTED event and stops dispatching further waves).
  */
 
-import { existsSync, readFileSync } from "fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from "fs";
+import { join } from "path";
 import { verifyPolicySource } from "./policy-source-verify.js";
 import { AuditLog, newExecutionId, type AuditEvent } from "./audit-log.js";
 import { CostLedger } from "./cost-ledger.js";
@@ -73,10 +74,11 @@ import {
 import { evaluateSpecTrigger } from "./spec-trigger.js";
 import { refineSpec, type SpecAgentOptions } from "./spec-agent.js";
 import { isCapabilityEnabled } from "./capability-profile.js";
+import { isValidExecutionId } from "./execution-id.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
-/** §7.1 — the resolution payload for any paused gate. v0.4.1 only drives `gateId: "spec"`. */
+/** §7.1 — the resolution payload for any paused gate. */
 export interface GateResolution {
   gateId: string;
   runId: string;
@@ -88,7 +90,7 @@ export interface RunState {
   run: RunRecord;
   graph: PlanGraph | null;
   nodes: Record<string, NodeExecutionState>;
-  /** Always [] in v0.4.1 — no node-level HumanGate kind has a live driver yet (§7.3). */
+  /** Live run-level gates currently exposed by the runtime (§7.3). */
   pendingGates: HumanGate[];
 }
 
@@ -111,6 +113,13 @@ export interface OrchestrationRuntimeOptions {
   interactive?: boolean;
   /** Override `.aegis/policy.json` resolution (test seam). */
   policyConfigPath?: string;
+  /**
+   * Trusted internal product-surface scope: when omitted, the run-level plan
+   * approval gate is required. Only an explicitly authorized internal caller
+   * may set this false; it grants no policy, capability, node, or identity
+   * authority.
+   */
+  requirePlanApproval?: boolean;
   /**
    * Test seam for the post-wave LLM Judge layer (BUG A). When omitted, a real
    * cross-model judge runs iff `resolveAnthropicKey()` returns a key;
@@ -144,6 +153,180 @@ function requireRun(ctx: ProjectContext, runId: string): RunRecord {
 function specGateData(data: unknown): { answers?: string[]; confirm?: boolean } {
   if (data && typeof data === "object") return data as { answers?: string[]; confirm?: boolean };
   return {};
+}
+
+const PLAN_APPROVAL_GATE_ID = "plan_approval" as const;
+
+interface PlanApprovalRecord {
+  decision: "go" | "abort";
+  planHash: string;
+  decisionId: string;
+  source?: string;
+}
+
+type PlanApprovalRead =
+  | { kind: "missing" }
+  | { kind: "invalid"; reason: string }
+  | { kind: "valid"; record: PlanApprovalRecord };
+
+function planApprovalPath(ctx: ProjectContext, executionId: string): string {
+  if (!isValidExecutionId(executionId)) throw new Error(`invalid execution_id ${JSON.stringify(executionId)}`);
+  return join(ctx.approvalsDir, `${executionId}.json`);
+}
+
+/** Read the existing run-level approval broker without following a leaf symlink. */
+function readPlanApproval(ctx: ProjectContext, executionId: string): PlanApprovalRead {
+  const path = planApprovalPath(ctx, executionId);
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    if (!fstatSync(fd).isFile()) return { kind: "invalid", reason: "approval record is not a regular file" };
+    const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
+    if (parsed === null || typeof parsed !== "object") {
+      return { kind: "invalid", reason: "approval record is not an object" };
+    }
+    const record = parsed as Record<string, unknown>;
+    if (record.decision !== "go" && record.decision !== "abort") {
+      return { kind: "invalid", reason: "approval record has no valid go/abort decision" };
+    }
+    if (typeof record.planHash !== "string" || record.planHash.length === 0) {
+      return { kind: "invalid", reason: "approval record has no planHash binding" };
+    }
+    if (typeof record.decisionId !== "string" || record.decisionId.length === 0) {
+      return { kind: "invalid", reason: "approval record has no decisionId binding" };
+    }
+    return {
+      kind: "valid",
+      record: {
+        decision: record.decision,
+        planHash: record.planHash,
+        decisionId: record.decisionId,
+        ...(typeof record.source === "string" ? { source: record.source } : {}),
+      },
+    };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
+    return {
+      kind: "invalid",
+      reason: `approval record is unreadable: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+  }
+}
+
+interface PlanApprovalBinding {
+  graph: PlanGraph;
+  planHash: string;
+  decisionId: string;
+  riskLevel: PlanGraph["riskLevel"];
+}
+
+function currentPlanApprovalBinding(ctx: ProjectContext, run: RunRecord):
+  | { ok: true; binding: PlanApprovalBinding }
+  | { ok: false; reason: string } {
+  const executionId = run.executionId;
+  if (executionId === undefined) return { ok: false, reason: "run has no execution id" };
+  if (run.graphId === undefined) return { ok: false, reason: "run has no PlanGraph" };
+  const graph = getGraph(ctx, run.graphId);
+  if (graph === null) return { ok: false, reason: "run has no resolvable PlanGraph" };
+  const dag = dagFromPlanGraph(graph);
+  const planHash = computePlanHash(dag);
+  if (planHash === undefined) return { ok: false, reason: "cannot establish plan identity" };
+  const loaded = loadBoundDecision(decisionPath(ctx.decisionsDir, executionId), {
+    executionId,
+    planHash,
+    maxAgeMs: MAX_ENFORCEMENT_DECISION_AGE_MS,
+    requiredNodeIds: dag.nodes.map(node => node.id),
+    canonicalRoot: ctx.projectIdentity.canonicalRoot,
+  });
+  if (!loaded.ok) return { ok: false, reason: loaded.reason };
+  return {
+    ok: true,
+    binding: { graph, planHash, decisionId: loaded.decisionId, riskLevel: graph.riskLevel },
+  };
+}
+
+function abortForPlanApprovalFailure(
+  ctx: ProjectContext,
+  run: RunRecord,
+  log: AuditLog,
+  reason: string,
+  fields: Record<string, unknown> = {}
+): RunRecord {
+  const executionId = run.executionId as string;
+  log.append("AUDIT_FAIL", executionId, {
+    node_id: "*",
+    audit_layer: "plan_approval",
+    reason,
+    remediation_action: "human_required",
+    ...fields,
+  });
+  log.append("ABORTED", executionId, {
+    reason: `plan approval refused: ${reason}`,
+    ...fields,
+  });
+  rebuildRun(ctx, run.id);
+  return requireRun(ctx, run.id);
+}
+
+/** Resolve the shared run-level approval record; missing approval remains pending. */
+function resolvePlanApproval(ctx: ProjectContext, run: RunRecord, log: AuditLog): RunRecord {
+  const executionId = run.executionId as string;
+  const current = currentPlanApprovalBinding(ctx, run);
+  if (!current.ok) return abortForPlanApprovalFailure(ctx, run, log, current.reason);
+
+  const approval = readPlanApproval(ctx, executionId);
+  if (approval.kind === "missing") return requireRun(ctx, run.id);
+  if (approval.kind === "invalid") return abortForPlanApprovalFailure(ctx, run, log, approval.reason);
+
+  const { binding } = current;
+  const approvalFields = {
+    plan_hash: binding.planHash,
+    decision_id: binding.decisionId,
+    source: approval.record.source ?? "unknown",
+    risk_level: binding.riskLevel,
+  };
+  if (approval.record.planHash !== binding.planHash) {
+    return abortForPlanApprovalFailure(ctx, run, log, "approval record planHash does not match the current plan", {
+      ...approvalFields,
+      observed_plan_hash: approval.record.planHash,
+    });
+  }
+  if (approval.record.decisionId !== binding.decisionId) {
+    return abortForPlanApprovalFailure(ctx, run, log, "approval record decisionId does not match the bound policy decision", {
+      ...approvalFields,
+      observed_decision_id: approval.record.decisionId,
+    });
+  }
+
+  if (approval.record.decision === "abort") {
+    log.append("SCHEDULE_DECISION", executionId, {
+      gate: PLAN_APPROVAL_GATE_ID,
+      outcome: "rejected",
+      method: "human",
+      ...approvalFields,
+    });
+    log.append("ABORTED", executionId, { reason: "plan approval rejected", ...approvalFields });
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
+
+  log.append("SCHEDULE_DECISION", executionId, {
+    gate: PLAN_APPROVAL_GATE_ID,
+    outcome: "approved",
+    method: "human",
+    ...approvalFields,
+  });
+  log.append("EXECUTION_STARTED", executionId, {
+    goal: run.goal,
+    graph_id: binding.graph.id,
+    ...approvalFields,
+  });
+  patchRun(ctx, run.id, { status: "running", graphId: binding.graph.id });
+  return requireRun(ctx, run.id);
 }
 
 // ─── Spec stage (draft → spec_refining|spec_confirmed) ────────────────────
@@ -268,6 +451,27 @@ async function decomposeAndPolicy(
   // executable decision — the failure surfaces at approval, not mid-execution.
   const executableDecision = attachApprovedExecutor(decision);
   saveDecision(decisionPath(ctx.decisionsDir, executionId), executableDecision, { planHash });
+  const boundDecision = loadBoundDecision(decisionPath(ctx.decisionsDir, executionId), {
+    executionId,
+    planHash,
+    maxAgeMs: MAX_ENFORCEMENT_DECISION_AGE_MS,
+    requiredNodeIds: dag.nodes.map(node => node.id),
+    canonicalRoot: ctx.projectIdentity.canonicalRoot,
+  });
+  if (!boundDecision.ok) {
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: "*",
+      audit_layer: "policy_decision",
+      reason: boundDecision.reason,
+      policy_deny_code: boundDecision.code,
+      remediation_action: "human_required",
+    });
+    log.append("ABORTED", executionId, {
+      reason: `policy decision refused (${boundDecision.code}): ${boundDecision.reason}`,
+    });
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
   log.append("POLICY_DECISION", executionId, {
     risk_level: decision.riskLevel,
     auto_execute: decision.autoExecute,
@@ -277,14 +481,28 @@ async function decomposeAndPolicy(
     nodes: decision.nodes,
   });
 
-  // H3-4: emit EXECUTION_STARTED BEFORE patching the cache so the log is always
-  // the authoritative source for "running" status. The SSE rebuild now safely
-  // derives "running" from this event instead of relying on the cached patch.
-  log.append("EXECUTION_STARTED", executionId, {
-    goal: run.goal,
-    graph_id: graph.id,
+  if (options.requirePlanApproval === false) {
+    // The existing non-gated product surface remains on the same policy,
+    // executor-identity, and per-node enforcement path. This option only
+    // scopes the run-level plan-approval product moment.
+    log.append("EXECUTION_STARTED", executionId, {
+      goal: run.goal,
+      graph_id: graph.id,
+    });
+    patchRun(ctx, run.id, { status: "running", graphId: graph.id });
+    return requireRun(ctx, run.id);
+  }
+
+  log.append("SCHEDULE_DECISION", executionId, {
+    gate: PLAN_APPROVAL_GATE_ID,
+    outcome: "pending",
+    method: "human",
+    risk_level: graph.riskLevel,
+    plan_hash: planHash,
+    decision_id: boundDecision.decisionId,
+    reason: "human_plan_approval_required",
   });
-  patchRun(ctx, run.id, { status: "running", graphId: graph.id });
+  patchRun(ctx, run.id, { status: "waiting_for_approval", graphId: graph.id });
   return requireRun(ctx, run.id);
 }
 
@@ -602,11 +820,11 @@ async function runWaves(
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 /**
- * Drives `runId` forward from its current status as far as it can go without
- * a human: draft → (spec_refining, PAUSE) | spec_confirmed → running →
- * completed|failed. Resuming an already-`running` run is safe — it re-derives
- * scheduler state from the graph + audit log rather than assuming nothing
- * has executed yet. No-op on a terminal run.
+ * Drives `runId` forward from its current status: draft → (spec_refining,
+ * PAUSE) | spec_confirmed → waiting_for_approval → running → completed|failed.
+ * Resuming an already-`running` run is safe — it re-derives scheduler state
+ * from the graph + audit log rather than assuming nothing has executed yet.
+ * No-op on a terminal run.
  */
 export async function startRun(
   ctx: ProjectContext,
@@ -633,6 +851,10 @@ export async function startRun(
 
   if (run.status === "spec_confirmed") {
     run = await decomposeAndPolicy(ctx, run, log, options);
+  }
+
+  if (run.status === "waiting_for_approval") {
+    run = resolvePlanApproval(ctx, run, log);
   }
 
   if (run.status !== "running") return;
@@ -669,16 +891,24 @@ export async function cancelRun(ctx: ProjectContext, runId: string): Promise<voi
 export function getRunState(ctx: ProjectContext, runId: string): RunState {
   const cached = requireRun(ctx, runId);
   // H3-2: use read-only rebuild so the SSE poller (5×/sec) doesn't cause disk writes.
-  const run = rebuildRunReadOnly(ctx, runId) ?? cached;
+  const auditEvents: AuditEvent[] =
+    cached.executionId !== undefined ? new AuditLog(ctx.auditLogPath).read(cached.executionId) : [];
+  const hasPendingPlanApproval =
+    cached.status === "waiting_for_approval" &&
+    auditEvents.some(e => e.event === "SCHEDULE_DECISION" && e["gate"] === PLAN_APPROVAL_GATE_ID && e["outcome"] === "pending") &&
+    !auditEvents.some(e => e.event === "EXECUTION_STARTED" || e.event === "ABORTED");
+  const rebuilt = rebuildRunReadOnly(ctx, runId) ?? cached;
+  // The existing reducer predates the run-level plan gate and falls back to
+  // SPEC_CONFIRMED when it sees PLAN_CREATED without EXECUTION_STARTED. Keep
+  // the materialized waiting state visible without changing that shared store.
+  const run = hasPendingPlanApproval ? { ...rebuilt, status: "waiting_for_approval" as const } : rebuilt;
   const graph = run.graphId !== undefined ? getGraph(ctx, run.graphId) : null;
 
   const nodes: Record<string, NodeExecutionState> = {};
   if (graph !== null) {
     for (const n of graph.nodes) nodes[n.id] = blankNodeExecutionState();
     if (run.executionId !== undefined) {
-      const log = new AuditLog(ctx.auditLogPath);
-      const events: AuditEvent[] = log.read(run.executionId);
-      for (const e of events) {
+      for (const e of auditEvents) {
         const nodeId = typeof e["node_id"] === "string" ? e["node_id"] : undefined;
         if (nodeId === undefined || !(nodeId in nodes)) continue;
         if (e.event === "NODE_STARTED") {
@@ -704,24 +934,73 @@ export function getRunState(ctx: ProjectContext, runId: string): RunState {
     }
   }
 
-  return { run, graph, nodes, pendingGates: [] };
+  const pendingGates: HumanGate[] =
+    run.status === "waiting_for_approval" && run.executionId !== undefined
+      ? [{
+          kind: PLAN_APPROVAL_GATE_ID,
+          id: PLAN_APPROVAL_GATE_ID,
+          prompt:
+            `Plan approval is required before execution for run ${run.id}. ` +
+            `Approve execution ${run.executionId} through the dashboard or ` +
+            `run \`aegis await-approval ${run.executionId}\`, then resume the run.`,
+        }]
+      : [];
+
+  return { run, graph, nodes, pendingGates };
 }
 
 /**
- * Resolves a paused gate. v0.4.1 drives exactly one gate kind: `gateId:
- * "spec"`, the live spec_refining dialogue (§7.3). `decision: "abort"` always
- * cancels the run outright, regardless of which gate is open. Resolving the
- * spec gate only advances spec state / RunStatus — it does NOT itself call
- * `startRun()` to continue into decompose; the caller (CLI / dashboard) drives
- * that the same way it resumes any other run.
+ * Resolves a paused gate. The live gates are the spec dialogue and the shared
+ * run-level plan approval record. `decision: "abort"` always cancels the run
+ * outright, regardless of which gate is open. Resolving plan approval reads the
+ * same O_EXCL broker used by the CLI and dashboard; the caller then resumes the
+ * run through `startRun()`.
  */
 export async function resolveGate(
   ctx: ProjectContext,
   resolution: GateResolution,
   options: OrchestrationRuntimeOptions = {}
 ): Promise<void> {
+  if (resolution.decision === "abort" && resolution.gateId === PLAN_APPROVAL_GATE_ID) {
+    const run = requireRun(ctx, resolution.runId);
+    if (run.status !== "waiting_for_approval") {
+      throw new Error(`run ${run.id} has no live plan approval gate (status: ${run.status})`);
+    }
+    const log = new AuditLog(ctx.auditLogPath);
+    const current = currentPlanApprovalBinding(ctx, run);
+    if (!current.ok) {
+      abortForPlanApprovalFailure(ctx, run, log, current.reason);
+      return;
+    }
+    const { binding } = current;
+    log.append("SCHEDULE_DECISION", run.executionId as string, {
+      gate: PLAN_APPROVAL_GATE_ID,
+      outcome: "rejected",
+      method: "human",
+      source: "runtime",
+      risk_level: binding.riskLevel,
+      plan_hash: binding.planHash,
+      decision_id: binding.decisionId,
+    });
+    log.append("ABORTED", run.executionId as string, {
+      reason: "plan approval rejected",
+      risk_level: binding.riskLevel,
+      plan_hash: binding.planHash,
+      decision_id: binding.decisionId,
+    });
+    rebuildRun(ctx, run.id);
+    return;
+  }
   if (resolution.decision === "abort") {
     await cancelRun(ctx, resolution.runId);
+    return;
+  }
+  if (resolution.gateId === PLAN_APPROVAL_GATE_ID) {
+    const run = requireRun(ctx, resolution.runId);
+    if (run.status !== "waiting_for_approval") {
+      throw new Error(`run ${run.id} has no live plan approval gate (status: ${run.status})`);
+    }
+    resolvePlanApproval(ctx, run, new AuditLog(ctx.auditLogPath));
     return;
   }
   if (resolution.gateId !== "spec") {

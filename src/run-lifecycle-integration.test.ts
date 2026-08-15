@@ -71,6 +71,39 @@ function stubDecomposeFetcher(plan: DAGPlan): typeof fetch {
     )) as unknown as typeof fetch;
 }
 
+function approvePlan(c: ReturnType<typeof ctx>, run: NonNullable<ReturnType<typeof getRun>>): void {
+  const executionId = run.executionId as string;
+  const decision = JSON.parse(readFileSync(join(c.decisionsDir, `${executionId}.json`), "utf8")) as {
+    planHash: string;
+    decisionId: string;
+  };
+  mkdirSync(c.approvalsDir, { recursive: true });
+  writeFileSync(
+    join(c.approvalsDir, `${executionId}.json`),
+    JSON.stringify({
+      decision: "go",
+      source: "test",
+      decidedAt: new Date().toISOString(),
+      planHash: decision.planHash,
+      decisionId: decision.decisionId,
+    }),
+    { flag: "wx" }
+  );
+}
+
+async function startWithPlanApproval(
+  c: ReturnType<typeof ctx>,
+  run: NonNullable<ReturnType<typeof getRun>>,
+  options: Parameters<typeof startRun>[2]
+): Promise<void> {
+  await startRun(c, run.id, options);
+  const pending = getRun(c, run.id);
+  if (pending?.status === "waiting_for_approval") {
+    approvePlan(c, pending);
+    await startRun(c, run.id, options);
+  }
+}
+
 // ─── Part A: in-process — stale/corrupt cache + mid-wave cancellation ──────
 
 describe("rebuildRun / getRunState — corrupt cache fallback", () => {
@@ -108,7 +141,7 @@ describe("cancelRun — mid-execution (not just from draft)", () => {
       return "stub output";
     };
 
-    await startRun(c, run.id, {
+    await startWithPlanApproval(c, run, {
       decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(chainPlan(run.goal)) },
       testExecutorTransport: cancelDuringN1,
     });
@@ -158,7 +191,7 @@ describe("cancelRun — mid-execution (not just from draft)", () => {
       return "stub output";
     };
 
-    await startRun(c, run.id, {
+    await startWithPlanApproval(c, run, {
       decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(chainPlan(run.goal)) },
       testExecutorTransport: pauseDuringN1,
     });
@@ -178,7 +211,7 @@ describe("full lifecycle cross-check", () => {
   it("rebuildRun and getRunState agree on a completed run, and listRuns reflects it", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a pipeline");
-    await startRun(c, run.id, {
+    await startWithPlanApproval(c, run, {
       decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(chainPlan(run.goal)) },
       testExecutorTransport: (async () => "stub output") as AgentExecutor,
     });
@@ -359,6 +392,50 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 60, 
   return last;
 }
 
+async function approveSpawnedPlan(server: ServerHandle, runId: string): Promise<void> {
+  const state = await poll(
+    async () => (await httpRequest(server.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
+    (s) => s?.run?.status === "waiting_for_approval"
+  );
+  const executionId = state.run.executionId as string;
+  const decisionsDir = join(server.aegisRoot, "projects", PROJECT, "decisions");
+  const approvalsDir = join(server.aegisRoot, "projects", PROJECT, "approvals");
+  const decision = JSON.parse(readFileSync(join(decisionsDir, `${executionId}.json`), "utf8")) as {
+    planHash: string;
+    decisionId: string;
+  };
+  mkdirSync(approvalsDir, { recursive: true });
+  writeFileSync(
+    join(approvalsDir, `${executionId}.json`),
+    JSON.stringify({
+      decision: "go",
+      source: "test",
+      decidedAt: new Date().toISOString(),
+      planHash: decision.planHash,
+      decisionId: decision.decisionId,
+    }),
+    { flag: "wx" }
+  );
+}
+
+function resumeSpawnedRun(server: ServerHandle, runId: string, goal: string): void {
+  execFileSync(process.execPath, [SERVER_BIN.replace("aegis-dashboard.js", "aegis.js"), "run", runId, "--project", PROJECT], {
+    cwd: server.tmpDir,
+    env: {
+      ...process.env,
+      AEGIS_ROOT: server.aegisRoot,
+      AEGIS_HMAC_SECRET: HMAC_SECRET,
+      AEGIS_EXECUTOR: approvedStubExecutor(),
+      ANTHROPIC_API_KEY: "test-key",
+      NODE_OPTIONS: `--require ${FETCH_STUB}`,
+      AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify(chainPlan(goal)),
+      PATH: pathWithoutClaude(),
+    },
+    encoding: "utf8",
+    timeout: 30000,
+  });
+}
+
 describe("dashboard run API — corrupt cache degrades gracefully (not a 500 crash)", () => {
   let server: ServerHandle | null = null;
   afterEach(() => {
@@ -441,6 +518,9 @@ describe("dashboard-spawned run — full lifecycle to a real 'completed' termina
     expect(create.status).toBe(201);
     const runId = (create.json as Record<string, unknown>).run_id as string;
 
+    await approveSpawnedPlan(server, runId);
+    resumeSpawnedRun(server, runId, "ship the widget");
+
     const final = await poll(
       async () => (await httpRequest(server!.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
       (s) => s?.run?.status === "completed" || s?.run?.status === "failed" || s?.run?.status === "cancelled"
@@ -495,6 +575,9 @@ describe("dashboard-spawned run — full lifecycle to a real 'completed' termina
     });
     expect(confirm.status).toBe(200);
     expect((confirm.json as Record<string, unknown>).status).toBe("spec_confirmed");
+
+    await approveSpawnedPlan(server, runId);
+    resumeSpawnedRun(server, runId, "ship the widget");
 
     const final = await poll(
       async () => (await httpRequest(server!.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
@@ -551,16 +634,46 @@ describe("aegis run CLI — cross-process consistency", () => {
   });
 
   it("'aegis run --goal ... --skip-spec' drives a real spawned process to 'completed' end-to-end", () => {
-    const result = runCli(
+    const runnerEnv = {
+      ANTHROPIC_API_KEY: "test-key",
+      NODE_OPTIONS: `--require ${FETCH_STUB}`,
+      AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify(chainPlan("ship the widget")),
+      PATH: pathWithoutClaude(),
+      AEGIS_EXECUTOR: approvedStubExecutor(),
+    };
+    const pending = runCli(
       ["run", "--goal", "ship the widget", "--skip-spec", "--autonomy", "guarded"],
-      {
-        ANTHROPIC_API_KEY: "test-key",
-        NODE_OPTIONS: `--require ${FETCH_STUB}`,
-        AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify(chainPlan("ship the widget")),
-        PATH: pathWithoutClaude(),
-        AEGIS_EXECUTOR: approvedStubExecutor(),
-      }
+      runnerEnv
     );
+    expect(pending.code).toBe(0);
+    const pendingParsed = JSON.parse(pending.stdout);
+    expect(pendingParsed.run.status).toBe("waiting_for_approval");
+    const runId = pendingParsed.run.id as string;
+    const executionId = pendingParsed.run.executionId as string;
+    const stateRoot = join(dir, ".aegis");
+    const decisionsDir = [
+      join(stateRoot, "decisions"),
+      join(stateRoot, "projects", "default", "decisions"),
+    ].find((candidate) => existsSync(join(candidate, `${executionId}.json`))) as string;
+    const decision = JSON.parse(readFileSync(join(decisionsDir, `${executionId}.json`), "utf8")) as {
+      planHash: string;
+      decisionId: string;
+    };
+    const approvalsDir = join(decisionsDir, "..", "approvals");
+    mkdirSync(approvalsDir, { recursive: true });
+    writeFileSync(
+      join(approvalsDir, `${executionId}.json`),
+      JSON.stringify({
+        decision: "go",
+        source: "test",
+        decidedAt: new Date().toISOString(),
+        planHash: decision.planHash,
+        decisionId: decision.decisionId,
+      }),
+      { flag: "wx" }
+    );
+
+    const result = runCli(["run", runId], runnerEnv);
     expect(result.code).toBe(0);
     const parsed = JSON.parse(result.stdout);
     expect(parsed.run.status).toBe("completed");
