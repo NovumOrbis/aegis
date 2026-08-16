@@ -37,7 +37,12 @@ export const NODE_TYPE_TIER: Record<string, string> = CANONICAL_NODE_TYPE_TIER a
  */
 export const MODEL_RANK: Record<string, number> = CANONICAL_MODEL_RANK as Record<string, number>;
 
-const TIER_BY_RANK: Record<number, string> = { 1: "haiku", 2: "sonnet", 3: "opus" };
+const TIER_BY_RANK: Record<number, string> = Object.fromEntries(
+  Object.entries(CANONICAL_MODEL_RANK).map(([tier, rank]) => [rank, tier]),
+);
+
+const CANONICAL_RANK_MIN = Math.min(...Object.values(CANONICAL_MODEL_RANK));
+const CANONICAL_RANK_MAX = Math.max(...Object.values(CANONICAL_MODEL_RANK));
 
 export const BRIDGE_DEFAULT_TIER = "sonnet";
 
@@ -101,8 +106,8 @@ export function clampToAllowed(model: string, allowed?: string[]): string {
 function biasNodeTypeTier(tier: string, strategy: ModelStrategy): string {
   const r = rankOf(tier);
   if (r === 0) return tier;
-  if (strategy === "cost-optimized") return TIER_BY_RANK[Math.max(1, r - 1)]!;
-  if (strategy === "quality-first") return TIER_BY_RANK[Math.min(3, r + 1)]!;
+  if (strategy === "cost-optimized") return TIER_BY_RANK[Math.max(CANONICAL_RANK_MIN, r - 1)]!;
+  if (strategy === "quality-first") return TIER_BY_RANK[Math.min(CANONICAL_RANK_MAX, r + 1)]!;
   return tier; // intelligent / fixed — no bias
 }
 

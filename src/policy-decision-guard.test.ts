@@ -551,3 +551,122 @@ describe("transitive capability closure for Bash (ADR-003 U026)", () => {
     expect(filterToolsByResolution(["Bash"], r)).toEqual([]);
   });
 });
+
+// ─── P3-D-R1 Region R-C — isWellFormedNodePolicy carrier validation ───────────
+
+describe("P3-D-R1 R-C — isWellFormedNodePolicy: present-only carrier validation", () => {
+  it("absent assignment: well-formed (T14 backward compatibility)", () => {
+    // Pre-P3-D-R1 carrier-less record remains well-formed — no new refusal
+    expect(isWellFormedNodePolicy(nodePolicy("n1"))).toBe(true);
+  });
+
+  it("well-formed assignment {engaged:false, reasonCodes:[]} is accepted", () => {
+    const np = nodePolicy("n1", { assignment: { engaged: false, reasonCodes: [] } });
+    expect(isWellFormedNodePolicy(np)).toBe(true);
+  });
+
+  it("well-formed assignment {engaged:true, reasonCodes:['plan_hint_honored']} is accepted", () => {
+    const np = nodePolicy("n1", { assignment: { engaged: true, reasonCodes: ["plan_hint_honored"] } });
+    expect(isWellFormedNodePolicy(np)).toBe(true);
+  });
+
+  it("assignment.engaged must be boolean — non-boolean is rejected", () => {
+    const np = { ...nodePolicy("n1"), assignment: { engaged: "yes", reasonCodes: [] } };
+    expect(isWellFormedNodePolicy(np)).toBe(false);
+  });
+
+  it("assignment.reasonCodes must be array — object is rejected", () => {
+    const np = { ...nodePolicy("n1"), assignment: { engaged: false, reasonCodes: {} } };
+    expect(isWellFormedNodePolicy(np)).toBe(false);
+  });
+
+  it("assignment.reasonCodes elements must be strings — number element rejected", () => {
+    const np = { ...nodePolicy("n1"), assignment: { engaged: true, reasonCodes: [1, 2] } };
+    expect(isWellFormedNodePolicy(np)).toBe(false);
+  });
+
+  it("assignment must be a plain object — array carrier is rejected", () => {
+    const np = { ...nodePolicy("n1"), assignment: [] };
+    expect(isWellFormedNodePolicy(np)).toBe(false);
+  });
+
+  it("null assignment is rejected (only undefined/absent is allowed for backward compat)", () => {
+    const np = { ...nodePolicy("n1"), assignment: null };
+    expect(isWellFormedNodePolicy(np)).toBe(false);
+  });
+});
+
+// ─── P3-D-R1 Region R-D — computeDecisionId carrier participation ─────────────
+
+describe("P3-D-R1 R-D — computeDecisionId: assignment carrier participates in decision hash", () => {
+  let rdDir: string;
+  beforeEach(() => { rdDir = mkdtempSync(join(tmpdir(), "aegis-rd-")); mkdirSync(join(rdDir, "decisions")); });
+  afterEach(() => { rmSync(rdDir, { recursive: true, force: true }); });
+
+  const RD_ROOT = "/tmp/test-rd";
+
+  function makeDecision(np: NodePolicy): ExecutableDecision {
+    return {
+      executionId: EXEC,
+      riskLevel: "L2",
+      autoExecute: true,
+      maxConcurrency: 3,
+      nodes: { n1: np },
+      requireExecutionApproval: false,
+      executor: "claude",
+      approvedExecutor: APPROVED_EXECUTOR,
+      rationale: "r-d test",
+      decidedAt: new Date().toISOString(),
+      projectIdentity: { name: "test", canonicalRoot: RD_ROOT },
+      policySource: { path: join(RD_ROOT, "policy.json"), present: false, sha256: null, signature: "absent" },
+      providerEndpoints: {},
+    };
+  }
+
+  it("changing engaged from false to true changes decisionId", () => {
+    const id1 = computeDecisionId(makeDecision(nodePolicy("n1", { assignment: { engaged: false, reasonCodes: [] } })));
+    const id2 = computeDecisionId(makeDecision(nodePolicy("n1", { assignment: { engaged: true, reasonCodes: [] } })));
+    expect(id1).not.toBe(id2);
+  });
+
+  it("changing reasonCodes content changes decisionId", () => {
+    const id1 = computeDecisionId(makeDecision(nodePolicy("n1", { assignment: { engaged: true, reasonCodes: [] } })));
+    const id2 = computeDecisionId(makeDecision(nodePolicy("n1", { assignment: { engaged: true, reasonCodes: ["plan_hint_honored"] } })));
+    expect(id1).not.toBe(id2);
+  });
+
+  it("reordering reasonCodes changes decisionId — order is semantic", () => {
+    const id1 = computeDecisionId(makeDecision(nodePolicy("n1", { assignment: { engaged: true, reasonCodes: ["node_type_default", "risk_floor_raised"] } })));
+    const id2 = computeDecisionId(makeDecision(nodePolicy("n1", { assignment: { engaged: true, reasonCodes: ["risk_floor_raised", "node_type_default"] } })));
+    expect(id1).not.toBe(id2);
+  });
+
+  it("absent assignment produces a different hash than present carrier", () => {
+    const id1 = computeDecisionId(makeDecision(nodePolicy("n1")));
+    const id2 = computeDecisionId(makeDecision(nodePolicy("n1", { assignment: { engaged: false, reasonCodes: [] } })));
+    expect(id1).not.toBe(id2);
+  });
+
+  it("T9/T10 integration: tampering persisted carrier fails requireDecisionId", () => {
+    // Build and persist a decision with the carrier, tamper engaged, verify rejection
+    const np = nodePolicy("n1", { assignment: { engaged: true, reasonCodes: ["plan_hint_honored"] } });
+    const dec = makeDecision(np);
+    const planHash = computePlanHash({ nodes: [{ id: "n1" }] })!;
+    const dPath = join(rdDir, "decisions", `${EXEC}.json`);
+    saveDecision(dPath, dec, { planHash });
+
+    const raw = JSON.parse(readFileSync(dPath, "utf8")) as Record<string, unknown>;
+    const nodes = raw.nodes as Record<string, Record<string, unknown>>;
+    const a = nodes["n1"]!.assignment as Record<string, unknown>;
+    a.engaged = false; // tamper
+    writeFileSync(dPath, JSON.stringify(raw));
+
+    const r = loadBoundDecision(dPath, {
+      executionId: EXEC, planHash, requireDecisionId: true,
+      maxAgeMs: 24 * 60 * 60 * 1000,
+      requiredNodeIds: ["n1"], canonicalRoot: RD_ROOT,
+    });
+    expect(r.ok).toBe(false);
+    expect((r as { code: string }).code).toBe("decision_identity_mismatch");
+  });
+});

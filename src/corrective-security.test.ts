@@ -726,7 +726,12 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
         l2Plan,
         {
           modelTierByRisk: { L2: "opus" },      // sets np.model = "opus" for L2 nodes
-          modelTierMap: { opus: "org-approved-opus-v9" }, // maps tier to custom modelId
+          // P3-C/D2: a pin must be an exact approved-catalog identity. Retargeted
+          // from "org-approved-opus-v9" to the legacy opus record, which is a real
+          // catalog model, is opus-tier (consistent with the pin), and is NOT
+          // CANONICAL_DEFAULT_MODEL_IDS.opus ("claude-opus-4-8") — so the
+          // divergence branch this test exists to cover is still exercised.
+          modelTierMap: { opus: "claude-opus-4-6" }, // maps tier to a diverging catalog modelId
         },
         undefined,
         { projectIdentity, policySource }
@@ -737,7 +742,7 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
     // Verify the decision producer set np.model (tier) and np.modelId (from tierMap).
     const np = decision.nodes["n1"]!;
     expect(np.model).toBe("opus");                      // tier set by modelTierByRisk
-    expect(np.modelId).toBe("org-approved-opus-v9");    // concrete id from modelTierMap
+    expect(np.modelId).toBe("claude-opus-4-6");         // concrete id from modelTierMap
 
     await executeNode({
       // Use the decision's own executionId so the binding check passes.
@@ -748,7 +753,7 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
 
     // R-1: executor received np.modelId, NOT the tier's default (claude-opus-4-8).
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.model).toBe("org-approved-opus-v9");
+    expect(calls[0]!.model).toBe("claude-opus-4-6");
     expect(calls[0]!.model).not.toBe("claude-opus-4-8");
   });
 

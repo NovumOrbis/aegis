@@ -564,3 +564,34 @@ describe("evaluatePolicy — autonomy integration", () => {
     expect(a.modelTier).toBe(b.modelTier);
   });
 });
+
+// ─── P3-E: floor comparison uses canonical rank authority ────────────────────
+
+describe("P3-E: modelTierByRisk floor comparison uses CANONICAL_MODEL_RANK", () => {
+  it("haiku override below sonnet floor (L2) is ignored", () => {
+    const policyPath = writePolicy({ modelTierByRisk: { L2: "haiku" } });
+    const p = plan({ nodes: [{ id: "n1", name: "Impl", description: "impl", type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 1000 }] });
+    const result = evaluatePolicy(p, undefined, policyPath);
+    expect(result.nodes["n1"]!.modelTier).not.toBe("haiku");
+  });
+
+  it("opus override above sonnet floor (L2) is accepted", () => {
+    const policyPath = writePolicy({ modelTierByRisk: { L2: "opus" } });
+    const p = plan({ nodes: [{ id: "n1", name: "Impl", description: "impl", type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 1000 }] });
+    const result = evaluatePolicy(p, undefined, policyPath);
+    expect(result.nodes["n1"]!.modelTier).toBe("opus");
+  });
+
+  it("sonnet override at sonnet floor (L3) is accepted (not a downgrade)", () => {
+    const policyPath = writePolicy({ modelTierByRisk: { L3: "sonnet" } });
+    const p = plan({ nodes: [{ id: "n1", name: "Impl", description: "impl", type: "implement", depends_on: [], risk_level: "L3", estimated_tokens: 1000 }] });
+    const result = evaluatePolicy(p, undefined, policyPath);
+    expect(result.nodes["n1"]!.modelTier).toBe("sonnet");
+  });
+
+  function writePolicy(content: Record<string, unknown>): string {
+    const path = join(TMP, "policy.json");
+    writeFileSync(path, JSON.stringify(content));
+    return path;
+  }
+});

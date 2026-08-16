@@ -10,6 +10,7 @@ import {
   resolveModelForProvider,
   getProviderForHarness,
 } from "./provider-registry.js";
+import { CANONICAL_MODEL_IDS, STATIC_CATALOG_SOURCE } from "./model-intelligence/index.js";
 
 // ─── getProvider ────────────────────────────────────────────────────────────
 
@@ -129,6 +130,17 @@ describe("resolveModelForProvider", () => {
 
   it("returns null for an unknown provider", () => {
     expect(resolveModelForProvider("opus", "nonsense")).toBeNull();
+  });
+
+  it("does not reconcile the provider haiku spelling with the static catalog id", () => {
+    const providerId = resolveModelForProvider("haiku", "anthropic")?.id;
+    const catalogId = STATIC_CATALOG_SOURCE.models().find(
+      (model) => model.tier === "haiku",
+    )?.modelId;
+
+    expect(providerId).toBe("claude-haiku-4-5");
+    expect(catalogId).toBe(CANONICAL_MODEL_IDS.haiku);
+    expect(providerId).not.toBe(catalogId);
   });
 });
 

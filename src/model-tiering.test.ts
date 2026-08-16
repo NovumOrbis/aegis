@@ -34,6 +34,51 @@ describe("nodeTypeTier", () => {
   });
 });
 
+// ─── P3-E: AM-20 rank authority consolidation ──────────────────────────────────
+
+describe("P3-E: TIER_BY_RANK is derived from CANONICAL_MODEL_RANK", () => {
+  it("biasNodeTypeTier cost-optimized: every tier biases down (bounded)", () => {
+    expect(resolveNodeModel({ nodeType: "implement", riskLevel: "L1", strategy: "cost-optimized" }).model).toBe("haiku");
+    expect(resolveNodeModel({ nodeType: "research", riskLevel: "L1", strategy: "cost-optimized" }).model).toBe("sonnet");
+  });
+
+  it("biasNodeTypeTier quality-first: every tier biases up (bounded)", () => {
+    expect(resolveNodeModel({ nodeType: "implement", riskLevel: "L1", strategy: "quality-first" }).model).toBe("opus");
+    expect(resolveNodeModel({ nodeType: "research", riskLevel: "L1", strategy: "quality-first" }).model).toBe("opus");
+  });
+
+  it("biasNodeTypeTier is unchanged for all 12 (tier × strategy) pairs", () => {
+    const tiers = ["haiku", "sonnet", "opus"] as const;
+    const strategies = ["intelligent", "cost-optimized", "quality-first", "fixed"] as const;
+    const expected: Record<string, string> = {
+      "haiku:intelligent": "haiku",
+      "haiku:cost-optimized": "haiku",
+      "haiku:quality-first": "sonnet",
+      "haiku:fixed": "haiku",
+      "sonnet:intelligent": "sonnet",
+      "sonnet:cost-optimized": "haiku",
+      "sonnet:quality-first": "opus",
+      "sonnet:fixed": "sonnet",
+      "opus:intelligent": "opus",
+      "opus:cost-optimized": "sonnet",
+      "opus:quality-first": "opus",
+      "opus:fixed": "opus",
+    };
+    for (const tier of tiers) {
+      for (const strategy of strategies) {
+        const nodeType = tier === "opus" ? "research" : tier === "sonnet" ? "implement" : "deliver";
+        const actual = resolveNodeModel({
+          nodeType,
+          riskLevel: "L1",
+          strategy,
+        });
+        const key = `${nodeTypeTier(nodeType)}:${strategy}`;
+        expect(actual.model).toBe(expected[key]);
+      }
+    }
+  });
+});
+
 // ─── enforceFloor ─────────────────────────────────────────────────────────────
 
 describe("enforceFloor", () => {

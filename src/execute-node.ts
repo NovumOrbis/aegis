@@ -43,6 +43,7 @@ import { buildNodeContext } from "./node-context.js";
 import { omnigentConfigFromEnv } from "./omnigent-executor.js";
 import { computeCostSummary } from "./cost-summary.js";
 import { type PolicyConfig, type PolicyDecision, type NodePolicy } from "./policy-gate.js";
+import { APPROVED_RUNTIME_CLASS, DEFAULT_INVOCATION_PROFILE_ID } from "./assignment/index.js";
 import { deriveOperations, HARD_FLOOR_OPS } from "./autonomy.js";
 import {
   computePlanHash,
@@ -896,6 +897,17 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
       provider_base_url: endpoint?.baseUrl ?? null,
       plan_hash: planHashForAudit,
     } : {}),
+    // ── P3-D additive ──
+    invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
+    runtime_class: APPROVED_RUNTIME_CLASS,
+    // P3-D-R1: verbatim projection from authoritative NodePolicy carrier.
+    // Three-state contract: engaged/not-engaged emit both fields; unavailable omits both.
+    ...(params.enforcePolicy && enforcedNp?.assignment !== undefined
+      ? {
+          assignment_engaged: enforcedNp.assignment.engaged,
+          assignment_reason_codes: enforcedNp.assignment.reasonCodes,
+        }
+      : {}),
   });
 
   let result: SubAgentResult;

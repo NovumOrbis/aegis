@@ -559,53 +559,129 @@ describe("T13: NODE_TYPE_TIER is a canonical projection (topology test)", () => 
 });
 
 // ─── T14: Digest covers all P2 canonical facts ────────────────────────────────
+//
+// Previous tests were self-confirming: they built altPayload from the CANONICAL_*
+// constants directly in test code, bypassing the production canonicalJson path.
+// A stub returning {} for canonicalProjections would have passed all three.
+//
+// The hardened tests below parse the REAL canonicalJson output and assert its
+// projections deep-equal the exported CANONICAL_* constants. Any divergence between
+// what the function emits and the canonical source of truth fails immediately.
 
 describe("T14: digest covers P2 canonical projections", () => {
-  it("digest changes when a canonical default model id changes", () => {
-    const altDefaults = { ...CANONICAL_DEFAULT_MODEL_IDS, haiku: "claude-haiku-HYPOTHETICAL" };
-    const origPayload = canonicalJson(CATALOG_ID, CATALOG_VERSION, CATALOG_SOURCE_VERIFIED_ON, PRICING_EXTERNAL_VERIFIED_ON, STATIC_MODEL_CATALOG.models);
-    // Manually build alt payload with altered defaults to verify inclusion
-    const altPayload = JSON.stringify({
-      ...JSON.parse(origPayload) as object,
-      canonicalProjections: {
-        defaultModelIds: Object.fromEntries(Object.entries(altDefaults).sort()),
-        modelRank: Object.fromEntries(Object.entries(CANONICAL_MODEL_RANK).sort()),
-        nodeTypeTier: Object.fromEntries(Object.entries(CANONICAL_NODE_TYPE_TIER).sort()),
-      },
-    });
-    const origDigest = createHash("sha256").update(origPayload).digest("hex");
-    const altDigest = createHash("sha256").update(altPayload).digest("hex");
-    expect(altDigest).not.toBe(origDigest);
+  // Parse the real production canonicalJson output. Called per test so each is
+  // independent; the function is deterministic so multiple calls are safe.
+  type ParsedPayload = {
+    canonicalProjections: {
+      defaultModelIds: Record<string, string>;
+      modelRank: Record<string, number>;
+      nodeTypeTier: Record<string, string>;
+    };
+    [key: string]: unknown;
+  };
+  function parseRealPayload(): ParsedPayload {
+    const raw = canonicalJson(
+      CATALOG_ID,
+      CATALOG_VERSION,
+      CATALOG_SOURCE_VERIFIED_ON,
+      PRICING_EXTERNAL_VERIFIED_ON,
+      STATIC_MODEL_CATALOG.models,
+    );
+    return JSON.parse(raw) as ParsedPayload;
+  }
+
+  // A. Value-linkage — defaultModelIds
+  // Fails if canonicalJson emits {}, stale literals, or omits any key.
+  it("value-linkage: emitted defaultModelIds deep-equals CANONICAL_DEFAULT_MODEL_IDS", () => {
+    const { canonicalProjections } = parseRealPayload();
+    expect(canonicalProjections.defaultModelIds).toEqual(CANONICAL_DEFAULT_MODEL_IDS);
   });
 
-  it("digest changes when a canonical rank changes", () => {
-    const origPayload = canonicalJson(CATALOG_ID, CATALOG_VERSION, CATALOG_SOURCE_VERIFIED_ON, PRICING_EXTERNAL_VERIFIED_ON, STATIC_MODEL_CATALOG.models);
-    const altPayload = JSON.stringify({
-      ...JSON.parse(origPayload) as object,
-      canonicalProjections: {
-        defaultModelIds: Object.fromEntries(Object.entries(CANONICAL_DEFAULT_MODEL_IDS).sort()),
-        modelRank: { haiku: 1, sonnet: 2, opus: 99 }, // altered
-        nodeTypeTier: Object.fromEntries(Object.entries(CANONICAL_NODE_TYPE_TIER).sort()),
-      },
-    });
-    const origDigest = createHash("sha256").update(origPayload).digest("hex");
-    const altDigest = createHash("sha256").update(altPayload).digest("hex");
-    expect(altDigest).not.toBe(origDigest);
+  // B. Value-linkage — modelRank
+  it("value-linkage: emitted modelRank deep-equals CANONICAL_MODEL_RANK", () => {
+    const { canonicalProjections } = parseRealPayload();
+    expect(canonicalProjections.modelRank).toEqual(CANONICAL_MODEL_RANK);
   });
 
-  it("digest changes when a node-type tier changes", () => {
-    const origPayload = canonicalJson(CATALOG_ID, CATALOG_VERSION, CATALOG_SOURCE_VERIFIED_ON, PRICING_EXTERNAL_VERIFIED_ON, STATIC_MODEL_CATALOG.models);
-    const altPayload = JSON.stringify({
-      ...JSON.parse(origPayload) as object,
+  // C. Value-linkage — nodeTypeTier
+  it("value-linkage: emitted nodeTypeTier deep-equals CANONICAL_NODE_TYPE_TIER", () => {
+    const { canonicalProjections } = parseRealPayload();
+    expect(canonicalProjections.nodeTypeTier).toEqual(CANONICAL_NODE_TYPE_TIER);
+  });
+
+  // D. Non-emptiness — the {} stub passes toBeDefined() at line 165-173 but fails here.
+  it("non-emptiness: all canonical projections have at least one key", () => {
+    const { canonicalProjections } = parseRealPayload();
+    expect(Object.keys(canonicalProjections.defaultModelIds).length).toBeGreaterThan(0);
+    expect(Object.keys(canonicalProjections.modelRank).length).toBeGreaterThan(0);
+    expect(Object.keys(canonicalProjections.nodeTypeTier).length).toBeGreaterThan(0);
+  });
+
+  // E. Key completeness — a partial projection that deep-equals on a subset fails here.
+  it("key-completeness: emitted projection key sets exactly match canonical exported key sets", () => {
+    const { canonicalProjections } = parseRealPayload();
+    expect(new Set(Object.keys(canonicalProjections.defaultModelIds))).toEqual(
+      new Set(Object.keys(CANONICAL_DEFAULT_MODEL_IDS)),
+    );
+    expect(new Set(Object.keys(canonicalProjections.modelRank))).toEqual(
+      new Set(Object.keys(CANONICAL_MODEL_RANK)),
+    );
+    expect(new Set(Object.keys(canonicalProjections.nodeTypeTier))).toEqual(
+      new Set(Object.keys(CANONICAL_NODE_TYPE_TIER)),
+    );
+  });
+
+  // F. Real-path mutation sensitivity — round-trip the REAL payload, mutate one value,
+  // assert the digest changes, AND confirm the pre-mutation value was the canonical
+  // constant (so the chain is closed: real function → canonical value → digest).
+  it("real-path mutation sensitivity: mutating one projection value in the real output changes the digest", () => {
+    const raw = canonicalJson(
+      CATALOG_ID,
+      CATALOG_VERSION,
+      CATALOG_SOURCE_VERIFIED_ON,
+      PRICING_EXTERNAL_VERIFIED_ON,
+      STATIC_MODEL_CATALOG.models,
+    );
+    const origDigest = createHash("sha256").update(raw).digest("hex");
+    const parsed = JSON.parse(raw) as ParsedPayload;
+
+    // Confirm the real output carries the canonical haiku default (value-linkage for the mutated key).
+    expect(parsed.canonicalProjections.defaultModelIds["haiku"]).toBe(CANONICAL_DEFAULT_MODEL_IDS.haiku);
+
+    // Mutate one value in the parsed real output and re-serialize.
+    const alt = JSON.stringify({
+      ...parsed,
       canonicalProjections: {
-        defaultModelIds: Object.fromEntries(Object.entries(CANONICAL_DEFAULT_MODEL_IDS).sort()),
-        modelRank: Object.fromEntries(Object.entries(CANONICAL_MODEL_RANK).sort()),
-        nodeTypeTier: { ...CANONICAL_NODE_TYPE_TIER, research: "haiku" }, // altered
+        ...parsed.canonicalProjections,
+        defaultModelIds: {
+          ...parsed.canonicalProjections.defaultModelIds,
+          haiku: "claude-haiku-MUTATION-SENTINEL",
+        },
       },
     });
-    const origDigest = createHash("sha256").update(origPayload).digest("hex");
-    const altDigest = createHash("sha256").update(altPayload).digest("hex");
+    const altDigest = createHash("sha256").update(alt).digest("hex");
+
+    // The mutation is visible in the digest.
     expect(altDigest).not.toBe(origDigest);
+    // The sentinel is definitively different from the canonical constant.
+    expect("claude-haiku-MUTATION-SENTINEL").not.toBe(CANONICAL_DEFAULT_MODEL_IDS.haiku);
+  });
+
+  // G. Ordering stability — projection keys are emitted in code-unit (codeUnitCompare) order.
+  // Bare .sort() is locale-sensitive for non-ASCII; asserting the intended comparator
+  // explicitly prevents a future locale-aware sort from silently changing the digest.
+  it("ordering-stability: projection keys are emitted in code-unit order", () => {
+    const { canonicalProjections } = parseRealPayload();
+    const codeUnitSorted = (keys: string[]): string[] =>
+      [...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+    const defaultKeys = Object.keys(canonicalProjections.defaultModelIds);
+    const rankKeys = Object.keys(canonicalProjections.modelRank);
+    const tierKeys = Object.keys(canonicalProjections.nodeTypeTier);
+
+    expect(defaultKeys).toEqual(codeUnitSorted(defaultKeys));
+    expect(rankKeys).toEqual(codeUnitSorted(rankKeys));
+    expect(tierKeys).toEqual(codeUnitSorted(tierKeys));
   });
 });
 
@@ -630,5 +706,34 @@ describe("T22: runtimeClasses provenance (regression against drift)", () => {
         (model.runtimeClasses as string[]).push("extra");
       }).toThrow(TypeError);
     }
+  });
+});
+
+// ─── P3-E: AM-20 ordinal contract ────────────────────────────────────────────
+
+describe("P3-E: AM-20 ordinal contract — exact V0 compatibility values", () => {
+  it("CANONICAL_MODEL_RANK has exactly haiku=1, sonnet=2, opus=3", () => {
+    expect(CANONICAL_MODEL_RANK["haiku"]).toBe(1);
+    expect(CANONICAL_MODEL_RANK["sonnet"]).toBe(2);
+    expect(CANONICAL_MODEL_RANK["opus"]).toBe(3);
+  });
+
+  it("CANONICAL_MODEL_RANK contains exactly three entries", () => {
+    expect(Object.keys(CANONICAL_MODEL_RANK).sort()).toEqual(["haiku", "opus", "sonnet"]);
+  });
+
+  it("MODEL_RANK re-export carries the exact canonical ordinals", async () => {
+    const { MODEL_RANK } = await import("../model-tiering.js");
+    expect(MODEL_RANK["haiku"]).toBe(1);
+    expect(MODEL_RANK["sonnet"]).toBe(2);
+    expect(MODEL_RANK["opus"]).toBe(3);
+  });
+
+  it("a rank swap (haiku/sonnet) would change ordering", () => {
+    const real = CANONICAL_MODEL_RANK;
+    expect(real["haiku"]! < real["sonnet"]!).toBe(true);
+    expect(real["sonnet"]! < real["opus"]!).toBe(true);
+    const mutant = { haiku: 2, sonnet: 1, opus: 3 };
+    expect(mutant.haiku < mutant.sonnet).toBe(false);
   });
 });

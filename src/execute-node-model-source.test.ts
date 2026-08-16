@@ -20,6 +20,7 @@ import type { AgentExecutor, ExecutorResult } from "./subagent-bridge.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
 import type { PolicyDecision, NodePolicy, ExecutableDecision } from "./policy-gate.js";
 import { resolveLocalExecutorIdentity } from "./executor-identity.js";
+import { DEFAULT_INVOCATION_PROFILE_ID, APPROVED_RUNTIME_CLASS } from "./assignment/index.js";
 
 /** C3: every executable decision must name an approved executor. Node's own
  * binary is a stable, real, absolute executable — no fixture file to manage. */
@@ -128,5 +129,83 @@ describe("M1 — model resolved from PolicyDecision, not re-derived", () => {
     const started = events().find((e) => e.event === "NODE_STARTED");
     expect(started?.["model_source"]).toBe("decision");
     expect(started?.["model_tier"]).toBe("opus");
+  });
+});
+
+// ─── P3-D additive — NODE_STARTED carries assignment evidence fields ──────────
+
+describe("P3-D — NODE_STARTED carries P3-D evidence fields", () => {
+  it("emits invocation_profile_id = DEFAULT_INVOCATION_PROFILE_ID", async () => {
+    await executeNode({
+      plan: plan(node()), nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
+      executor: stubExecutor(), omnigentActive: false,
+    });
+    const started = events().find((e) => e.event === "NODE_STARTED");
+    expect(started?.["invocation_profile_id"]).toBe(DEFAULT_INVOCATION_PROFILE_ID);
+  });
+
+  it("emits runtime_class = APPROVED_RUNTIME_CLASS", async () => {
+    await executeNode({
+      plan: plan(node()), nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
+      executor: stubExecutor(), omnigentActive: false,
+    });
+    const started = events().find((e) => e.event === "NODE_STARTED");
+    expect(started?.["runtime_class"]).toBe(APPROVED_RUNTIME_CLASS);
+  });
+
+  it("omits assignment_engaged on the non-enforcement legacy path", async () => {
+    await executeNode({
+      plan: plan(node()), nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
+      executor: stubExecutor(), omnigentActive: false,
+      // No policyConfig with modelStrategy/modelOverrides/allowedModels, no model_hint
+    });
+    const started = events().find((e) => e.event === "NODE_STARTED");
+    expect(started?.["assignment_engaged"]).toBeUndefined();
+  });
+
+  it("omits assignment_engaged when model_hint is set on the node (unenforced)", async () => {
+    await executeNode({
+      plan: plan(node({ model_hint: "sonnet" })), nodeId: "n1", executionId: EXEC,
+      auditLog, outputsDir,
+      executor: stubExecutor(), omnigentActive: false,
+    });
+    const started = events().find((e) => e.event === "NODE_STARTED");
+    expect(started?.["assignment_engaged"]).toBeUndefined();
+  });
+
+  it("omits assignment_engaged when modelStrategy is set in policyConfig (unenforced)", async () => {
+    await executeNode({
+      plan: plan(node()), nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
+      executor: stubExecutor(), omnigentActive: false,
+      policyConfig: { modelStrategy: "quality-first" },
+    });
+    const started = events().find((e) => e.event === "NODE_STARTED");
+    expect(started?.["assignment_engaged"]).toBeUndefined();
+  });
+
+  it("omits assignment_reason_codes on the non-enforcement legacy path", async () => {
+    await executeNode({
+      plan: plan(node()), nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
+      executor: stubExecutor(), omnigentActive: false,
+    });
+    const started = events().find((e) => e.event === "NODE_STARTED");
+    expect(started?.["assignment_reason_codes"]).toBeUndefined();
+  });
+
+  it("P3-D fields do not duplicate existing model/model_tier/model_source/harness fields", async () => {
+    await executeNode({
+      plan: plan(node()), nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
+      executor: stubExecutor(), omnigentActive: false,
+    });
+    const started = events().find((e) => e.event === "NODE_STARTED")!;
+    const keys = Object.keys(started);
+    const fieldCounts: Record<string, number> = {};
+    for (const k of keys) {
+      fieldCounts[k] = (fieldCounts[k] ?? 0) + 1;
+    }
+    expect(fieldCounts["model"]).toBe(1);
+    expect(fieldCounts["model_tier"]).toBe(1);
+    expect(fieldCounts["model_source"]).toBe(1);
+    expect(fieldCounts["harness"]).toBe(1);
   });
 });

@@ -165,6 +165,15 @@ export function isWellFormedNodePolicy(v: unknown): v is NodePolicy {
   if (!("provider" in v) || (v.provider !== null && typeof v.provider !== "string")) return false;
   // CS-04: modelId is mandatory (non-empty string)
   if (typeof v.modelId !== "string" || v.modelId.length === 0) return false;
+  // P3-D-R1: present-only carrier validation. Absent = pre-P3-D-R1 record, still valid.
+  if ("assignment" in v && v.assignment !== undefined) {
+    const a = v.assignment;
+    if (typeof a !== "object" || a === null || Array.isArray(a)) return false;
+    const aObj = a as Record<string, unknown>;
+    if (typeof aObj.engaged !== "boolean") return false;
+    if (!Array.isArray(aObj.reasonCodes)) return false;
+    if (!(aObj.reasonCodes as unknown[]).every(r => typeof r === "string")) return false;
+  }
   return isWellFormedProvenance(v.provenance);
 }
 
@@ -217,6 +226,9 @@ export function computeDecisionId(decision: PolicyDecision): string {
           n.provider,     // CS-04: new mandatory field (null for anthropic-native)
           n.modelId,      // CS-04: new mandatory field
           Object.fromEntries(Object.entries(n.provenance).sort(([a], [b]) => a.localeCompare(b))),
+          // P3-D-R1: assignment evidence participates in integrity. Order of reasonCodes
+          // is semantic and must not be sorted. null for pre-P3-D-R1 carrier-less records.
+          n.assignment ? [n.assignment.engaged, [...n.assignment.reasonCodes]] : null,
         ];
       }),
   };

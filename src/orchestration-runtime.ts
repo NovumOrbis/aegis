@@ -75,6 +75,7 @@ import { evaluateSpecTrigger } from "./spec-trigger.js";
 import { refineSpec, type SpecAgentOptions } from "./spec-agent.js";
 import { isCapabilityEnabled } from "./capability-profile.js";
 import { isValidExecutionId } from "./execution-id.js";
+import { STATIC_CATALOG_SOURCE } from "./model-intelligence/index.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -472,6 +473,7 @@ async function decomposeAndPolicy(
     rebuildRun(ctx, run.id);
     return requireRun(ctx, run.id);
   }
+  const _catalogIdentity = STATIC_CATALOG_SOURCE.identity();
   log.append("POLICY_DECISION", executionId, {
     risk_level: decision.riskLevel,
     auto_execute: decision.autoExecute,
@@ -479,6 +481,11 @@ async function decomposeAndPolicy(
     require_execution_approval: decision.requireExecutionApproval,
     rationale: decision.rationale,
     nodes: decision.nodes,
+    // ── P3-D additive ──
+    catalog_id: _catalogIdentity.catalogId,
+    catalog_version: _catalogIdentity.catalogVersion,
+    catalog_digest: _catalogIdentity.digest,
+    catalog_verified_on: _catalogIdentity.verifiedOn,
   });
 
   if (options.requirePlanApproval === false) {

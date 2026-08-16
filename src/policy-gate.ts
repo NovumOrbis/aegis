@@ -18,7 +18,7 @@ import { dirname, join } from "path";
 import type { DAGPlan, DAGNode, RiskLevel } from "./decomposer.js";
 import type { PatternStore } from "./pattern-store.js";
 import { resolveHmacSecret } from "./audit-log.js";
-import { resolveNodeModel, type ModelStrategy } from "./model-tiering.js";
+import { type ModelStrategy } from "./model-tiering.js";
 import { resolveHarnessWithFallback, DEFAULT_HARNESS } from "./harness-registry.js";
 import { type AutonomyConfig, sanitizeAutonomyConfig, shouldPause } from "./autonomy.js";
 import { getProvider, getProviderForHarness, detectAvailableProviders, resolveModelForProvider, type ModelTier as ProviderModelTier } from "./provider-registry.js";
@@ -26,6 +26,13 @@ import { omnigentConfigFromEnv } from "./omnigent-executor.js";
 import type { LocalExecutorIdentity } from "./executor-identity.js";
 import { assertWithinProject, resolveCanonicalRoot, getAegisRoot, type ProjectIdentity, ProjectBoundaryError } from "./project-context.js";
 import { DEFAULT_MODEL_IDS } from "./model-selection.js";
+import { CANONICAL_MODEL_RANK } from "./model-intelligence/index.js";
+import type { AssignmentReasonCode } from "./assignment/index.js";
+// P3-C: Assignment V0 binding. Import only — the semantics live in the three
+// authorized regions below (modelTierMap validation, the selectionEngaged
+// block, and the concrete modelId resolution).
+// P3-D-R1: type-only import for evidence carrier.
+import { assign, isApprovedCatalogModelId, isAssignmentFailure, type AssignmentResult } from "./assignment/index.js";
 
 // ─── Shared types ────────────────────────────────────────────────────────────
 
@@ -141,6 +148,21 @@ export type PolicyProvenance =
   | "node_type"
   | "plan_hint";
 
+/**
+ * P3-D-R1: Assignment V0 evidence carried from the authoritative PolicyGate
+ * decision to the audit layer.
+ *
+ * DESCRIPTIVE PROVENANCE ONLY — never read back as model-selection authority,
+ * tier input, capability input, approval input, routing input, or executor
+ * identity input. Immutable after the policy decision.
+ */
+export interface NodeAssignmentEvidence {
+  /** Exact live `selectionEngaged` value at the authoritative decision. */
+  readonly engaged: boolean;
+  /** Exact ordered `AssignmentResult.reasonCodes`; `[]` when not engaged. */
+  readonly reasonCodes: readonly AssignmentReasonCode[];
+}
+
 export interface NodePolicy {
   nodeId: string;
   nodeType: string;
@@ -172,6 +194,12 @@ export interface NodePolicy {
    */
   modelId: string;
   provenance: Partial<Record<Capability | "approval" | "modelTier", PolicyProvenance>>;
+  /**
+   * P3-D-R1 assignment evidence — optional only for backward compatibility with
+   * pre-P3-D-R1 persisted decisions. Every NodePolicy produced by evaluateNode
+   * at or after P3-D-R1 includes this carrier. Never read as authority.
+   */
+  assignment?: NodeAssignmentEvidence;
 }
 
 export interface PolicyDecision {
@@ -646,8 +674,25 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
       for (const tier of VALID_MODEL_TIERS) {
         if (!(tier in v)) continue;
         const mv = v[tier];
-        if (typeof mv === "string" && mv.length > 0) map[tier] = mv;
-        else warnInvalid(`modelTierMap.${tier} must be a non-empty string (got ${JSON.stringify(mv)})`);
+        if (typeof mv !== "string" || mv.length === 0) {
+          warnInvalid(`modelTierMap.${tier} must be a non-empty string (got ${JSON.stringify(mv)})`);
+          continue;
+        }
+        // D2: a policy pin may constrain, pin, or narrow the eligible model, but
+        // a bare non-empty string must never mint a trusted executable identity.
+        // The pin is RETAINED even when it fails this check, so the
+        // authoritative assignment-time check below fails closed
+        // (UNKNOWN_POLICY_MODEL) rather than silently falling back to
+        // DEFAULT_MODEL_IDS. This warning is the early, readable diagnostic.
+        // Not warnInvalid(): that wording says the value is ignored and defaults
+        // are used, and neither is true here — the pin is kept precisely so it
+        // cannot be defaulted away.
+        if (!isApprovedCatalogModelId(mv)) {
+          process.stderr.write(
+            `[aegis] policy: modelTierMap.${tier} pins ${JSON.stringify(mv)}, which is not an approved catalog model id — it is NOT ignored; assignment will fail closed with UNKNOWN_POLICY_MODEL\n`
+          );
+        }
+        map[tier] = mv;
       }
       if (Object.keys(map).length > 0) config.modelTierMap = map;
     } else {
@@ -1048,7 +1093,7 @@ function evaluateNode(
       // a tampered or careless config could silently route an L2/L3 node to a
       // weaker model than its risk level requires.
       const floor = riskTierFloor(node.risk_level as "L1" | "L2" | "L3");
-      if (MODEL_TIER_RANK[override] < MODEL_TIER_RANK[floor]) {
+      if (CANONICAL_MODEL_RANK[override]! < CANONICAL_MODEL_RANK[floor]!) {
         warnings.push(`Node ${node.id}: modelTierByRisk override "${override}" for ${node.risk_level} is below the risk floor "${floor}" — ignoring, using baseline "${baseline.modelTier}".`);
       } else {
         modelTier = override;
@@ -1061,33 +1106,69 @@ function evaluateNode(
   // v4.2 intelligent model selection (design §D.4). Engaged only when the
   // operator opted in (a selection config field) or the Plan Agent supplied a
   // per-node model_hint — otherwise the legacy tier above is preserved exactly,
-  // so pre-v4.2 plans and tests are unaffected. When engaged, resolveNodeModel
-  // runs the full precedence (user/policy → floor → hint → node-type → default)
-  // and the risk floor still raises (never lowers) the result.
+  // so pre-v4.2 plans and tests are unaffected. When engaged, Assignment V0
+  // (P3-C) runs the full precedence (user/policy → floor → hint → node-type →
+  // default) and the risk floor still raises (never lowers) the result.
   const selectionEngaged =
     config.modelStrategy !== undefined ||
     config.modelOverrides !== undefined ||
     config.allowedModels !== undefined ||
     node.model_hint !== undefined;
+  // P3-C: inside this block (and only inside it) Assignment V0 replaces the bare
+  // resolveNodeModel call. The gate condition above is byte-identical, so a plan
+  // with no strategy, overrides, allow-list or hint still takes the legacy path
+  // untouched. The AssignmentResult captured here is the SINGLE final assignment
+  // authority: its modelId is bound verbatim at the concrete-id resolution
+  // below, never re-derived from the tier a second time.
+  let assignment: AssignmentResult | null = null;
   if (selectionEngaged) {
-    const res = resolveNodeModel({
-      nodeType: node.type,
-      riskLevel: node.risk_level,
-      policyOverride: config.modelOverrides?.[node.type],
-      planHint: node.model_hint,
-      strategy: config.modelStrategy ?? "intelligent",
-      l4Floor: l4ModelFloor,
-      allowedModels: config.allowedModels,
-    });
-    modelTier = res.model as ModelTier;
+    const outcome = assign(
+      {
+        nodeId: node.id,
+        nodeType: node.type,
+        riskLevel: node.risk_level,
+        role: "task_executor",
+        // MODEL capabilities, never policy permissions. allowShell/allowFileWrite/
+        // allowNetwork/allowGitOps are statements about what the NODE may do and
+        // must never be read as what a model can do.
+        requiredCapabilities: [],
+        planHint: node.model_hint,
+      },
+      {
+        // The local is declared ModelTier but policy validation admits only
+        // "opus" | "sonnet" (default "opus"), so this narrows without changing
+        // the value; anything else would fail closed by raising to "opus".
+        l4ModelFloor: l4ModelFloor === "sonnet" ? "sonnet" : "opus",
+        // Spread-if-present: under exactOptionalPropertyTypes an explicit
+        // `undefined` is not the same as an absent field, and the engine reads
+        // absence as "not configured".
+        ...(config.modelStrategy !== undefined ? { modelStrategy: config.modelStrategy } : {}),
+        ...(config.modelOverrides !== undefined ? { modelOverrides: config.modelOverrides } : {}),
+        ...(config.allowedModels !== undefined ? { allowedModels: config.allowedModels } : {}),
+        ...(config.modelTierMap !== undefined ? { modelTierMap: config.modelTierMap } : {}),
+        // modelTierByRisk is deliberately NOT forwarded: on the pre-P3 engaged
+        // path its effect was overwritten at exactly this point, and preserving
+        // that behavior outranks tidying it. Its non-engaged handling above is
+        // unchanged.
+      },
+    );
+    // Fail closed at approval time, matching the existing hard-error contract at
+    // the concrete-id resolution below. No soft fallback on the failure path.
+    if (isAssignmentFailure(outcome)) {
+      throw new Error(
+        `policy-gate: assignment failed for node "${node.id}" (${outcome.failureCode}): ${outcome.failureReason}`
+      );
+    }
+    assignment = outcome;
+    modelTier = outcome.modelTier;
     // A soft node-type/default fallback stays advisory (model left unset, like
     // today); any firmer choice — hint, policy override, floor, or an L4 node —
     // becomes a hard `model` so it actually drives execution.
     model =
-      res.source === "node_type" || res.source === "default"
-        ? (node.risk_level === "L4" ? (res.model as ModelTier) : undefined)
-        : (res.model as ModelTier);
-    provenance.modelTier = modelSourceToProvenance(res.source);
+      outcome.modelSource === "node_type" || outcome.modelSource === "default"
+        ? (node.risk_level === "L4" ? outcome.modelTier : undefined)
+        : outcome.modelTier;
+    provenance.modelTier = modelSourceToProvenance(outcome.modelSource);
   }
 
   // Harness selection (§15.7 + v4.2 §D.3 + CS-04): an explicit policy override
@@ -1151,9 +1232,26 @@ function evaluateNode(
       );
     }
     modelId = spec.id;
+  } else if (assignment !== null) {
+    // P3-C: Assignment V0 engaged and succeeded. Its selected catalog identity IS
+    // the assignment authority — binding it verbatim is what keeps exactly one
+    // final authority. Re-resolving the tier here would recreate the two-authority
+    // architecture D1 rejects. The engine has already enforced the approved
+    // runtime class, the risk floor, and D2 on any modelTierMap pin.
+    modelId = assignment.modelId;
   } else {
-    // Anthropic-native (claude harness): check modelTierMap first, then DEFAULT_MODEL_IDS.
-    modelId = config.modelTierMap?.[modelTier as ModelTier] ?? DEFAULT_MODEL_IDS[modelTier as keyof typeof DEFAULT_MODEL_IDS];
+    // Anthropic-native (claude harness), assignment not engaged: check
+    // modelTierMap first, then DEFAULT_MODEL_IDS.
+    // D2: a pin may constrain or narrow, but an id that is not an exact approved
+    // catalog identity must not become a trusted executable identity. Fail
+    // closed — never a silent fallback to DEFAULT_MODEL_IDS.
+    const pinned = config.modelTierMap?.[modelTier as ModelTier];
+    if (pinned !== undefined && !isApprovedCatalogModelId(pinned)) {
+      throw new Error(
+        `policy-gate: assignment failed for node "${node.id}" (UNKNOWN_POLICY_MODEL): modelTierMap."${modelTier}" pins "${pinned}", which is not an exact approved catalog model identity`
+      );
+    }
+    modelId = pinned ?? DEFAULT_MODEL_IDS[modelTier as keyof typeof DEFAULT_MODEL_IDS];
     if (!modelId) {
       throw new Error(
         `policy-gate: no model id for tier "${modelTier}" — cannot produce a complete executor identity`
@@ -1176,6 +1274,12 @@ function evaluateNode(
     provider,
     modelId,
     provenance,
+    // P3-D-R1: authoritative assignment evidence carried from the decision.
+    // Source: exact live selectionEngaged and AssignmentResult.reasonCodes.
+    assignment: {
+      engaged: selectionEngaged,
+      reasonCodes: assignment !== null ? assignment.reasonCodes : [],
+    },
   };
 }
 
@@ -1194,7 +1298,7 @@ function modelSourceToProvenance(
   }
 }
 
-const MODEL_TIER_RANK: Record<ModelTier, number> = { haiku: 0, sonnet: 1, opus: 2 };
+
 
 /** Minimum model tier permitted for a non-L4 risk level. L1 has no floor (any tier). */
 function riskTierFloor(level: "L1" | "L2" | "L3"): ModelTier {

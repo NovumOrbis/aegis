@@ -188,6 +188,21 @@ export interface NodeStartedFields {
   model_source?: "policy" | "learned" | "hint" | "default";
   /** Which executor backend ran this node (§15 Omnigent integration). */
   executor_type?: "claude" | "omnigent";
+  // ── P3-D additive ──
+  /** V0 invocation-profile identity (always DEFAULT_INVOCATION_PROFILE_ID in Alpha). */
+  invocation_profile_id?: string;
+  /** True when Assignment V0 engaged; false when not engaged; omitted when unavailable. */
+  assignment_engaged?: boolean;
+  /**
+   * Ordered reason codes from the Assignment V0 engine.
+   * Exact authoritative codes when engaged (may be non-empty).
+   * Exact `[]` when authoritatively not engaged.
+   * Field omitted when assignment evidence is unavailable (unenforced path or
+   * pre-P3-D-R1 carrier-less decision). Never use `[]` to mean unavailable.
+   */
+  assignment_reason_codes?: readonly string[];
+  /** Approved runtime class; always "claude" in Alpha. */
+  runtime_class?: string;
 }
 
 export interface NodeCompletedFields {
