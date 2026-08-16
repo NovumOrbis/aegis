@@ -312,9 +312,10 @@ describe("audit pipeline — acceptance", () => {
 //
 // A 401/403 from the judge call is a deterministic entitlement denial — the
 // key cannot use the reviewer model, so the reviewer never saw the output.
-// That must degrade exactly like the no-key skip (no AUDIT_FAIL, no score
-// impact, consistency still runs) but leave a visible AUDIT_SKIPPED marker.
-// Every other failure (parse error, 5xx, timeout) stays fail-closed per P1.
+// That must remain score-neutral but be recorded as an explicit UNVERIFIED
+// state. The decision-optional bridge keeps its no-judge path outside the
+// governed producer scope; the post-wave producer owns the required no-key
+// event.
 
 function throwingJudge(err: unknown): AuditJudge {
   return (async () => { throw err; }) as AuditJudge;
@@ -331,7 +332,7 @@ function singleNodePlan(): DAGPlan {
 }
 
 describe("audit pipeline — judge unavailability classification (F6)", () => {
-  it("HTTP 403 → skip-equivalent: no AUDIT_FAIL, AUDIT_SKIPPED marker, consistency still runs, node passes", async () => {
+  it("HTTP 403 → UNVERIFIED: no AUDIT_FAIL, marker, consistency still runs, node passes", async () => {
     const { events, log } = captureLog();
     const bridge = new SubAgentBridge(EXEC_ID, {
       executor: makeExecutor(GOOD_RESEARCH),
@@ -345,19 +346,21 @@ describe("audit pipeline — judge unavailability classification (F6)", () => {
       EXEC_ID,
     );
 
-    // Mirrors the no-key result shape: judge layer did not run.
+    // The call was attempted but did not conclude a review.
     expect(r.audit.passed).toBe(true);
     expect(r.audit.judge).toBeUndefined();
-    expect(r.audit.layersRun).toEqual(["static", "consistency"]);
+    expect(r.audit.layersRun).toEqual(["static", "llm_judge", "consistency"]);
     expect(r.audit.remediation).toBeUndefined();
 
-    // No failure recorded; the skip is marked visibly instead.
+    // No failure recorded; the unverified outcome is marked visibly instead.
     expect(events.some(e => e.event === "AUDIT_FAIL")).toBe(false);
-    const skipped = events.find(e => e.event === "AUDIT_SKIPPED");
-    expect(skipped).toBeDefined();
-    expect(skipped!["audit_layer"]).toBe("llm_judge");
-    expect(skipped!["http_status"]).toBe(403);
-    expect(String(skipped!["reason"])).toContain("HTTP 403");
+    const unverified = events.find(e => e.event === "AUDIT_UNVERIFIED");
+    expect(unverified).toBeDefined();
+    expect(unverified!["audit_layer"]).toBe("llm_judge");
+    expect(unverified!["verification_state"]).toBe("UNVERIFIED");
+    expect(unverified!["reason_code"]).toBe("reviewer_forbidden");
+    expect(unverified!["http_status"]).toBe(403);
+    expect(String(unverified!["reason"])).toContain("HTTP 403");
 
     // Consistency layer still ran and passed.
     const consistencyPass = events.find(
@@ -366,7 +369,7 @@ describe("audit pipeline — judge unavailability classification (F6)", () => {
     expect(consistencyPass).toBeDefined();
   });
 
-  it("HTTP 401 → same skip-equivalent path as 403", async () => {
+  it("HTTP 401 → same UNVERIFIED path as 403", async () => {
     const { events, log } = captureLog();
     const bridge = new SubAgentBridge(EXEC_ID, {
       executor: makeExecutor(GOOD_RESEARCH),
@@ -383,12 +386,13 @@ describe("audit pipeline — judge unavailability classification (F6)", () => {
     expect(r.audit.passed).toBe(true);
     expect(r.audit.judge).toBeUndefined();
     expect(events.some(e => e.event === "AUDIT_FAIL")).toBe(false);
-    const skipped = events.find(e => e.event === "AUDIT_SKIPPED");
-    expect(skipped!["http_status"]).toBe(401);
+    const unverified = events.find(e => e.event === "AUDIT_UNVERIFIED");
+    expect(unverified!["reason_code"]).toBe("reviewer_unauthorized");
+    expect(unverified!["http_status"]).toBe(401);
   });
 
-  it("the AUDIT_SKIPPED marker distinguishes 403-skip from the silent no-key skip", async () => {
-    // No-key path: judge is undefined → layer skipped with NO marker event.
+  it("the AUDIT_UNVERIFIED marker distinguishes 403 from the decision-optional no-judge path", async () => {
+    // No-key path without a governed decision: no L2 obligation is present.
     const noKey = captureLog();
     const noKeyBridge = new SubAgentBridge(EXEC_ID, {
       executor: makeExecutor(GOOD_RESEARCH),
@@ -406,9 +410,9 @@ describe("audit pipeline — judge unavailability classification (F6)", () => {
     } finally {
       if (savedKey !== undefined) process.env["ANTHROPIC_API_KEY"] = savedKey;
     }
-    expect(noKey.events.some(e => e.event === "AUDIT_SKIPPED")).toBe(false);
+    expect(noKey.events.some(e => e.event === "AUDIT_UNVERIFIED")).toBe(false);
 
-    // 403 path: same score-neutral skip, but WITH the marker.
+    // 403 path: score-neutral, but WITH the explicit marker.
     const denied = captureLog();
     const deniedBridge = new SubAgentBridge(EXEC_ID, {
       executor: makeExecutor(GOOD_RESEARCH),
@@ -420,7 +424,7 @@ describe("audit pipeline — judge unavailability classification (F6)", () => {
       { nodeId: "n1", nodeName: "R", nodeType: "research", description: "research" },
       EXEC_ID,
     );
-    expect(denied.events.some(e => e.event === "AUDIT_SKIPPED")).toBe(true);
+    expect(denied.events.some(e => e.event === "AUDIT_UNVERIFIED")).toBe(true);
   });
 
   it("emits a loud stderr operator warning, once per bridge instance across multiple nodes", async () => {

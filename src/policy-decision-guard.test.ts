@@ -670,3 +670,59 @@ describe("P3-D-R1 R-D — computeDecisionId: assignment carrier participates in 
     expect((r as { code: string }).code).toBe("decision_identity_mismatch");
   });
 });
+
+// ─── P4-A additive governed reviewer carrier coverage ───────────────────────
+
+describe("P4-A — reviewerAssignment present-only validation", () => {
+  const valid = {
+    role: "audit_judge" as const,
+    modelId: "claude-sonnet-4-6",
+    modelTier: "sonnet" as const,
+    runtimeClass: "claude" as const,
+    invocationProfileId: "aegis:invocation-profile:default@v1",
+  };
+
+  it("accepts an absent pre-P4 carrier and an exact present carrier", () => {
+    expect(isWellFormedNodePolicy(nodePolicy("n1"))).toBe(true);
+    expect(isWellFormedNodePolicy(nodePolicy("n1", { reviewerAssignment: valid }))).toBe(true);
+  });
+
+  it.each([
+    null,
+    undefined,
+    [],
+    { ...valid, role: "task_executor" },
+    { ...valid, modelId: "" },
+    { ...valid, modelTier: "unknown" },
+    { ...valid, runtimeClass: "other" },
+    { ...valid, invocationProfileId: "" },
+  ])("rejects malformed present carrier %#", (reviewerAssignment) => {
+    expect(isWellFormedNodePolicy({ ...nodePolicy("n1"), reviewerAssignment })).toBe(false);
+  });
+});
+
+describe("P4-A — reviewerAssignment conditional decision-id append", () => {
+  const carrier = {
+    role: "audit_judge" as const,
+    modelId: "claude-sonnet-4-6",
+    modelTier: "sonnet" as const,
+    runtimeClass: "claude" as const,
+    invocationProfileId: "aegis:invocation-profile:default@v1",
+  };
+
+  it("changes identity for carrier insertion, removal, or field substitution", () => {
+    const absent = decision({ nodes: { n1: nodePolicy("n1") } });
+    const present = decision({ nodes: { n1: nodePolicy("n1", { reviewerAssignment: carrier }) } });
+    expect(computeDecisionId(absent)).not.toBe(computeDecisionId(present));
+    for (const changed of [
+      { ...carrier, role: "task_reviewer" as const },
+      { ...carrier, modelId: "claude-opus-4-6" },
+      { ...carrier, modelTier: "opus" as const },
+      { ...carrier, runtimeClass: "other" as "claude" },
+      { ...carrier, invocationProfileId: "profile:other" },
+    ]) {
+      const mutated = decision({ nodes: { n1: nodePolicy("n1", { reviewerAssignment: changed }) } });
+      expect(computeDecisionId(mutated)).not.toBe(computeDecisionId(present));
+    }
+  });
+});

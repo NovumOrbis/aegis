@@ -27,11 +27,14 @@ function failFetch(status: number): typeof fetch {
 describe("runLlmJudge", () => {
   it("throws when ANTHROPIC_API_KEY not set", async () => {
     const orig = process.env["ANTHROPIC_API_KEY"];
+    const origToken = process.env["ANTHROPIC_AUTH_TOKEN"];
     delete process.env["ANTHROPIC_API_KEY"];
+    delete process.env["ANTHROPIC_AUTH_TOKEN"];
     try {
       await expect(runLlmJudge("research", "task", "output", {})).rejects.toThrow("ANTHROPIC_API_KEY");
     } finally {
       if (orig !== undefined) process.env["ANTHROPIC_API_KEY"] = orig;
+      if (origToken !== undefined) process.env["ANTHROPIC_AUTH_TOKEN"] = origToken;
     }
   });
 
@@ -128,7 +131,7 @@ describe("runLlmJudge", () => {
 // ─── runAdversarialReview ─────────────────────────────────────────────────────
 
 describe("runAdversarialReview", () => {
-  it("uses haiku when writer was sonnet", async () => {
+  it("uses the approved haiku reviewer identity without consulting the writer model", async () => {
     let capturedModel = "";
     const captureFetch: typeof fetch = async (url, init) => {
       const body = JSON.parse((init?.body as string) ?? "{}") as { model: string };
@@ -144,14 +147,17 @@ describe("runAdversarialReview", () => {
       } as unknown as Response;
     };
 
-    await runAdversarialReview("research", "task", "output", "claude-sonnet-4-6", {
-      apiKey: "key",
-      fetcher: captureFetch,
-    });
+    await runAdversarialReview("research", "task", "output", {
+      policyDecisionId: "decision-1",
+      reviewerAssignment: {
+        role: "audit_judge", modelId: "claude-haiku-4-5-20251001",
+        modelTier: "haiku", runtimeClass: "claude", invocationProfileId: "profile-1",
+      },
+    }, "decision-1", { apiKey: "key", fetcher: captureFetch });
     expect(capturedModel).toContain("haiku");
   });
 
-  it("uses sonnet when writer was haiku", async () => {
+  it("uses the approved sonnet reviewer identity without consulting the writer model", async () => {
     let capturedModel = "";
     const captureFetch: typeof fetch = async (url, init) => {
       const body = JSON.parse((init?.body as string) ?? "{}") as { model: string };
@@ -167,14 +173,17 @@ describe("runAdversarialReview", () => {
       } as unknown as Response;
     };
 
-    await runAdversarialReview("research", "task", "output", "claude-haiku-4-5-20251001", {
-      apiKey: "key",
-      fetcher: captureFetch,
-    });
+    await runAdversarialReview("research", "task", "output", {
+      policyDecisionId: "decision-2",
+      reviewerAssignment: {
+        role: "audit_judge", modelId: "claude-sonnet-4-6",
+        modelTier: "sonnet", runtimeClass: "claude", invocationProfileId: "profile-1",
+      },
+    }, "decision-2", { apiKey: "key", fetcher: captureFetch });
     expect(capturedModel).toContain("sonnet");
   });
 
-  it("respects explicit reviewerModel override", async () => {
+  it("refuses an explicit reviewerModel override on the governed path", async () => {
     let capturedModel = "";
     const captureFetch: typeof fetch = async (url, init) => {
       const body = JSON.parse((init?.body as string) ?? "{}") as { model: string };
@@ -190,11 +199,15 @@ describe("runAdversarialReview", () => {
       } as unknown as Response;
     };
 
-    await runAdversarialReview("research", "task", "output", "claude-sonnet-4-6", {
-      apiKey: "key",
-      reviewerModel: "claude-opus-4-8",
-      fetcher: captureFetch,
-    });
-    expect(capturedModel).toBe("claude-opus-4-8");
+    await expect(runAdversarialReview("research", "task", "output", {
+      policyDecisionId: "decision-3",
+      reviewerAssignment: {
+        role: "audit_judge", modelId: "claude-sonnet-4-6",
+        modelTier: "sonnet", runtimeClass: "claude", invocationProfileId: "profile-1",
+      },
+    }, "decision-3", {
+      apiKey: "key", reviewerModel: "claude-opus-4-8", fetcher: captureFetch,
+    })).rejects.toThrow("decision_identity_mismatch");
+    expect(capturedModel).toBe("");
   });
 });

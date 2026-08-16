@@ -8,6 +8,11 @@
  */
 
 import type { NodeType } from "./decomposer.js";
+import { resolveAnthropicBaseUrl, resolveAnthropicKey } from "./env-config.js";
+import {
+  validateReviewerAuthority,
+  type GovernedReviewerAuthority,
+} from "./reviewer-assignment.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -33,14 +38,21 @@ export interface JudgeReport {
   scores: JudgeScores;
   issues: JudgeIssue[];
   summary: string;
+  /** @deprecated Compatibility alias; use reviewer_model_id_invoked. */
   reviewerModel: string;
+  reviewer_model_id_attempted?: string;
+  reviewer_model_id_invoked?: string;
+  provider_reported_model_id?: string;
 }
 
 export interface JudgeOptions {
   reviewerModel?: string;
   apiKey?: string;
+  baseUrl?: string;
   passThreshold?: number;
   fetcher?: typeof fetch;
+  governedAuthority?: GovernedReviewerAuthority;
+  policyDecisionId?: string;
 }
 
 /**
@@ -95,14 +107,32 @@ export async function runLlmJudge(
   output: string,
   options: JudgeOptions = {}
 ): Promise<JudgeReport> {
-  const apiKey = options.apiKey ?? process.env["ANTHROPIC_API_KEY"];
+  const apiKey = options.apiKey ?? resolveAnthropicKey();
   if (!apiKey) throw new Error("ANTHROPIC_API_KEY not set");
 
-  const reviewerModel = options.reviewerModel ?? "claude-haiku-4-5-20251001";
+  let reviewerModel: string;
+  if (options.governedAuthority !== undefined) {
+    const validation = validateReviewerAuthority(
+      options.governedAuthority,
+      options.policyDecisionId ?? "",
+    );
+    if (!validation.ok) {
+      throw new Error(`${validation.code}: ${validation.reason}`);
+    }
+    reviewerModel = validation.authority.reviewerAssignment.modelId;
+    if (options.reviewerModel !== undefined && options.reviewerModel !== reviewerModel) {
+      throw new Error("decision_identity_mismatch: downstream reviewer model override refused");
+    }
+  } else {
+    // Legacy, unenforced library calls retain their historical convenience.
+    // This value is never consulted by the governed orchestration path.
+    reviewerModel = options.reviewerModel ?? "claude-haiku-4-5-20251001";
+  }
   const passThreshold = options.passThreshold ?? 70;
   const doFetch = options.fetcher ?? fetch;
+  const baseUrl = (options.baseUrl ?? resolveAnthropicBaseUrl()).replace(/\/$/, "");
 
-  const response = await doFetch("https://api.anthropic.com/v1/messages", {
+  const response = await doFetch(`${baseUrl}/v1/messages`, {
     method: "POST",
     headers: {
       "x-api-key": apiKey,
@@ -126,16 +156,20 @@ export async function runLlmJudge(
 
   const data = await response.json() as {
     content: Array<{ type: string; text: string }>;
+    model?: unknown;
   };
   const text = data.content.find(c => c.type === "text")?.text ?? "";
+  const providerReportedModelId =
+    typeof data.model === "string" && data.model.length > 0 ? data.model : undefined;
 
-  return parseJudgeResponse(text, reviewerModel, passThreshold);
+  return parseJudgeResponse(text, reviewerModel, passThreshold, providerReportedModelId);
 }
 
 function parseJudgeResponse(
   text: string,
   reviewerModel: string,
-  passThreshold: number
+  passThreshold: number,
+  providerReportedModelId?: string,
 ): JudgeReport {
   let parsed: {
     scores: JudgeScores;
@@ -159,25 +193,54 @@ function parseJudgeResponse(
     issues: parsed.issues,
     summary: parsed.summary,
     reviewerModel,
+    reviewer_model_id_attempted: reviewerModel,
+    reviewer_model_id_invoked: reviewerModel,
+    ...(providerReportedModelId !== undefined
+      ? { provider_reported_model_id: providerReportedModelId }
+      : {}),
   };
 }
 
 // ─── Exported helpers ─────────────────────────────────────────────────────────
 
-/** Run a second independent review with a different model (P6 — cross-model). */
+/** Governed overload: consumes the exact PolicyGate-bound reviewer identity. */
+export function runAdversarialReview(
+  nodeType: NodeType,
+  taskDescription: string,
+  output: string,
+  authority: GovernedReviewerAuthority,
+  policyDecisionId: string,
+  options?: JudgeOptions,
+): Promise<JudgeReport>;
+/** Legacy overload: the supplied model is explicit; no writer heuristic applies. */
+export function runAdversarialReview(
+  nodeType: NodeType,
+  taskDescription: string,
+  output: string,
+  reviewerModel: string,
+  options?: JudgeOptions,
+): Promise<JudgeReport>;
 export async function runAdversarialReview(
   nodeType: NodeType,
   taskDescription: string,
   output: string,
-  writerModel: string,
-  options: JudgeOptions = {}
+  authorityOrReviewerModel: GovernedReviewerAuthority | string,
+  policyDecisionIdOrOptions: string | JudgeOptions = {},
+  governedOptions: JudgeOptions = {},
 ): Promise<JudgeReport> {
-  // Default adversarial reviewer: if writer was Sonnet, review with Haiku (and vice-versa)
-  const adversarialModel = writerModel.includes("haiku")
-    ? "claude-sonnet-4-6"
-    : "claude-haiku-4-5-20251001";
+  if (typeof authorityOrReviewerModel === "string") {
+    const options = typeof policyDecisionIdOrOptions === "string" ? {} : policyDecisionIdOrOptions;
+    return runLlmJudge(nodeType, taskDescription, output, {
+      ...options,
+      reviewerModel: options.reviewerModel ?? authorityOrReviewerModel,
+    });
+  }
+  if (typeof policyDecisionIdOrOptions !== "string") {
+    throw new Error("decision_identity_mismatch: governed reviewer call has no policy_decision_id");
+  }
   return runLlmJudge(nodeType, taskDescription, output, {
-    ...options,
-    reviewerModel: options.reviewerModel ?? adversarialModel,
+    ...governedOptions,
+    governedAuthority: authorityOrReviewerModel,
+    policyDecisionId: policyDecisionIdOrOptions,
   });
 }

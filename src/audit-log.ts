@@ -76,7 +76,8 @@ export type EventType =
   | "SCHEDULE_DECISION"
   | "AUDIT_PASS"
   | "AUDIT_FAIL"
-  | "AUDIT_SKIPPED"         // a layer could not run (observability, F6): e.g. judge model access denied (401/403). NOT a quality verdict — scorers must not count it as pass or fail.
+  | "AUDIT_UNVERIFIED"      // a required Layer-2 review did not conclude; not a quality verdict.
+  | "AUDIT_SKIPPED"         // verification was not owed (policy or static precondition). NOT a quality verdict.
   | "STRATEGY_ADAPTED"
   | "EXECUTION_COMPLETED"
   | "ABORTED"

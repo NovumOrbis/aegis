@@ -55,6 +55,7 @@ import {
   canonicalExecutorIdentityMaterial,
   validateExecutorIdentity,
 } from "./executor-identity.js";
+import { APPROVED_RUNTIME_CLASS } from "./assignment/types.js";
 
 /** Why a node's authority was refused. */
 export type DenyCode =
@@ -66,6 +67,7 @@ export type DenyCode =
   | "decision_stale"
   | "decision_unreadable"
   | "decision_identity_mismatch"
+  | "reviewer_assignment_malformed"
   | "project_mismatch"
   | "decision_incomplete"
   | "executor_mismatch"
@@ -174,6 +176,17 @@ export function isWellFormedNodePolicy(v: unknown): v is NodePolicy {
     if (!Array.isArray(aObj.reasonCodes)) return false;
     if (!(aObj.reasonCodes as unknown[]).every(r => typeof r === "string")) return false;
   }
+  // P4-A: present-only governed reviewer authority. Absence preserves
+  // compatibility with pre-P4 decisions; explicit undefined/null is invalid.
+  if ("reviewerAssignment" in v) {
+    const reviewer = v.reviewerAssignment;
+    if (!isRecord(reviewer)) return false;
+    if (reviewer.role !== "task_reviewer" && reviewer.role !== "audit_judge") return false;
+    if (typeof reviewer.modelId !== "string" || reviewer.modelId.length === 0) return false;
+    if (typeof reviewer.modelTier !== "string" || !MODEL_TIERS.has(reviewer.modelTier)) return false;
+    if (reviewer.runtimeClass !== APPROVED_RUNTIME_CLASS) return false;
+    if (typeof reviewer.invocationProfileId !== "string" || reviewer.invocationProfileId.length === 0) return false;
+  }
   return isWellFormedProvenance(v.provenance);
 }
 
@@ -229,6 +242,17 @@ export function computeDecisionId(decision: PolicyDecision): string {
           // P3-D-R1: assignment evidence participates in integrity. Order of reasonCodes
           // is semantic and must not be sorted. null for pre-P3-D-R1 carrier-less records.
           n.assignment ? [n.assignment.engaged, [...n.assignment.reasonCodes]] : null,
+          // P4-A: conditional append preserves byte-identical pre-P4 material
+          // when the governed reviewer carrier is absent.
+          ...(n.reviewerAssignment
+            ? [[
+                n.reviewerAssignment.role,
+                n.reviewerAssignment.modelId,
+                n.reviewerAssignment.modelTier,
+                n.reviewerAssignment.runtimeClass,
+                n.reviewerAssignment.invocationProfileId,
+              ]]
+            : []),
         ];
       }),
   };

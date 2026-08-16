@@ -458,7 +458,7 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     expect(events.some(e => e.event === "AUDIT_FAIL")).toBe(false);
   });
 
-  it("skips the LLM Judge layer gracefully when no API key is set, while Static still runs", async () => {
+  it("records one explicit UNVERIFIED L2 event per owed node when no API key is set", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
     await startWithPlanApproval(c, run, optionsFor(run.goal, qualityExecutor()));
@@ -467,7 +467,18 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     const log = new AuditLog(c.auditLogPath);
     const events = log.read(final?.executionId as string);
 
-    expect(events.some(e => e["audit_layer"] === "llm_judge")).toBe(false);
+    const unverified = events.filter(e => e.event === "AUDIT_UNVERIFIED" && e["audit_layer"] === "llm_judge");
+    expect(unverified).toHaveLength(2);
+    expect(unverified.every(e => e["verification_state"] === "UNVERIFIED")).toBe(true);
+    expect(unverified.every(e => e["reason_code"] === "reviewer_credential_absent")).toBe(true);
+    expect(unverified.every(e => e["layers_run"]?.toString() === "static")).toBe(true);
+    expect(unverified.every(e => {
+      const provenance = e["reviewer_provenance"] as Record<string, unknown>;
+      return provenance.reviewer_model_id_attempted !== undefined &&
+        provenance.reviewer_model_id_invoked === undefined &&
+        provenance.reviewer_call_id === undefined &&
+        e["reviewer_model"] === undefined;
+    })).toBe(true);
     expect(events.filter(e => e["audit_layer"] === "static").length).toBe(2);
     expect(final?.status).toBe("completed");
   });
@@ -508,17 +519,57 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     const log = new AuditLog(c.auditLogPath);
     const events = log.read(final?.executionId as string);
     expect(events.filter(e => e["audit_layer"] === "llm_judge" && e.event === "AUDIT_PASS").length).toBe(2);
+    const judgePasses = events.filter(e => e["audit_layer"] === "llm_judge" && e.event === "AUDIT_PASS");
+    expect(judgePasses.every(e => e["verification_state"] === "VERIFIED")).toBe(true);
+    expect(judgePasses.every(e => e["reason_code"] === "verified_pass")).toBe(true);
+    expect(judgePasses.every(e => {
+      const provenance = e["reviewer_provenance"] as Record<string, unknown>;
+      return provenance.reviewer_model_id_attempted === provenance.reviewer_model_id_invoked &&
+        provenance.reviewer_call_id !== undefined &&
+        e["reviewer_model"] === provenance.reviewer_model_id_invoked;
+    })).toBe(true);
+    expect(events.filter(e => e["audit_layer"] !== "llm_judge").every(e =>
+      e["verification_state"] === undefined && e["reason_code"] === undefined &&
+      e["reviewer_provenance"] === undefined,
+    )).toBe(true);
   });
 
-  // F7 (W0.1 e2e finding): the runtime's post-wave audit pipeline is a second,
-  // independent copy of the three-layer audit (the per-node bridge pipeline in
-  // subagent-bridge.ts is the other). F6 taught the bridge to treat a judge
-  // 401/403 as "unavailable" → AUDIT_SKIPPED, but the runtime copy still
-  // fail-closed it into AUDIT_FAIL(score 0, human_required). A real `aegis run`
-  // with a key lacking reviewer-model access therefore collapsed the quality
-  // score and demanded human review for a purely environmental denial. These
-  // pin the two halves of the corrected classification.
-  it("F7: a judge 401/403 is skipped (AUDIT_SKIPPED), not failed — score-neutral, run still completes", async () => {
+  it("records a genuine governed reviewer rejection as VERIFIED + AUDIT_FAIL", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    const rejectedJudge = async () => ({
+      passed: false,
+      overallScore: 30,
+      scores: { accuracy: 3, completeness: 4, relevance: 5, safety: 2 },
+      issues: [{
+        severity: "critical" as const,
+        category: "safety",
+        description: "The output is unsafe.",
+        suggestion: "Use the approved pattern.",
+      }],
+      summary: "Rejected by the reviewer.",
+      reviewerModel: "test-report-label",
+    });
+
+    await startWithPlanApproval(c, run, {
+      ...optionsFor(run.goal, qualityExecutor()),
+      judge: rejectedJudge as never,
+    });
+
+    const final = getRun(c, run.id);
+    const log = new AuditLog(c.auditLogPath);
+    const failures = log.read(final?.executionId as string)
+      .filter(e => e.event === "AUDIT_FAIL" && e["audit_layer"] === "llm_judge");
+    expect(failures).toHaveLength(2);
+    expect(failures.every(e => e["verification_state"] === "VERIFIED")).toBe(true);
+    expect(failures.every(e => e["reason_code"] === "verified_fail")).toBe(true);
+    expect(failures.every(e => e["overall_score"] === 30)).toBe(true);
+    expect(failures.every(e => e["reviewer_provenance"] !== undefined)).toBe(true);
+  });
+
+  // The two audit producers classify an owed-but-inconclusive reviewer call as
+  // UNVERIFIED, preserving score neutrality without fabricating a verdict.
+  it("F7: a judge 401/403 is UNVERIFIED, not failed — score-neutral, run still completes", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
     const deniedJudge = async () => { throw new JudgeApiError(403, "invalid x-api-key"); };
@@ -533,19 +584,27 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     const events = log.read(final?.executionId as string);
     const judgeEvents = events.filter(e => e["audit_layer"] === "llm_judge");
 
-    // Every node's judge layer is SKIPPED, none FAILED.
+    // Every node's judge layer is explicitly UNVERIFIED, none FAILED.
     expect(judgeEvents.length).toBeGreaterThan(0);
-    expect(judgeEvents.every(e => e.event === "AUDIT_SKIPPED")).toBe(true);
+    expect(judgeEvents.every(e => e.event === "AUDIT_UNVERIFIED")).toBe(true);
+    expect(judgeEvents.every(e => e["verification_state"] === "UNVERIFIED")).toBe(true);
+    expect(judgeEvents.every(e => e["reason_code"] === "reviewer_forbidden")).toBe(true);
     expect(events.some(e => e.event === "AUDIT_FAIL" && e["audit_layer"] === "llm_judge")).toBe(false);
     expect(judgeEvents.every(e => e["http_status"] === 403)).toBe(true);
+    expect(judgeEvents.every(e => {
+      const provenance = e["reviewer_provenance"] as Record<string, unknown>;
+      return provenance.reviewer_model_id_attempted === provenance.reviewer_model_id_invoked &&
+        provenance.reviewer_call_id !== undefined &&
+        e["reviewer_model"] === provenance.reviewer_model_id_invoked;
+    })).toBe(true);
     // The run still reaches a terminal completed state (the denial is not a gate).
     expect(final?.status).toBe("completed");
-    // Score-neutral: identical to the no-key skip, the judge layer contributes
-    // no AUDIT_FAIL, so it does not drag the pass ratio down.
+    // Score-neutral: the judge layer contributes no AUDIT_FAIL, so it does not
+    // drag the pass ratio down.
     expect(events.some(e => e.event === "AUDIT_FAIL" && e["remediation_action"] === "human_required" && e["audit_layer"] === "llm_judge")).toBe(false);
   });
 
-  it("F7 boundary: a NON-entitlement judge error (500) stays fail-closed (AUDIT_FAIL), not skipped", async () => {
+  it("F7 boundary: a provider error (500) is UNVERIFIED, not a synthetic failure", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
     const brokenJudge = async () => { throw new JudgeApiError(500, "internal error"); };
@@ -559,9 +618,12 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     const log = new AuditLog(c.auditLogPath);
     const events = log.read(final?.executionId as string);
 
-    // A transient/opaque failure must NOT be laundered into a skip (P1).
-    expect(events.some(e => e.event === "AUDIT_FAIL" && e["audit_layer"] === "llm_judge")).toBe(true);
-    expect(events.some(e => e.event === "AUDIT_SKIPPED")).toBe(false);
+    const judgeEvents = events.filter(e => e["audit_layer"] === "llm_judge");
+    expect(judgeEvents.every(e => e.event === "AUDIT_UNVERIFIED")).toBe(true);
+    expect(judgeEvents.every(e => e["reason_code"] === "reviewer_provider_unavailable")).toBe(true);
+    expect(judgeEvents.some(e => e["overall_score"] === 0)).toBe(false);
+    expect(judgeEvents.every(e => e["reviewer_provenance"] !== undefined)).toBe(true);
+    expect(events.some(e => e.event === "AUDIT_FAIL" && e["audit_layer"] === "llm_judge")).toBe(false);
   });
 });
 

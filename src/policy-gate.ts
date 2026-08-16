@@ -27,12 +27,17 @@ import type { LocalExecutorIdentity } from "./executor-identity.js";
 import { assertWithinProject, resolveCanonicalRoot, getAegisRoot, type ProjectIdentity, ProjectBoundaryError } from "./project-context.js";
 import { DEFAULT_MODEL_IDS } from "./model-selection.js";
 import { CANONICAL_MODEL_RANK } from "./model-intelligence/index.js";
-import type { AssignmentReasonCode } from "./assignment/index.js";
+import {
+  APPROVED_RUNTIME_CLASS,
+  DEFAULT_INVOCATION_PROFILE_ID,
+  type AssignmentReasonCode,
+} from "./assignment/index.js";
 // P3-C: Assignment V0 binding. Import only — the semantics live in the three
 // authorized regions below (modelTierMap validation, the selectionEngaged
 // block, and the concrete modelId resolution).
 // P3-D-R1: type-only import for evidence carrier.
 import { assign, isApprovedCatalogModelId, isAssignmentFailure, type AssignmentResult } from "./assignment/index.js";
+import { bindReviewerAssignment, type ReviewerAssignment } from "./reviewer-assignment.js";
 
 // ─── Shared types ────────────────────────────────────────────────────────────
 
@@ -200,6 +205,11 @@ export interface NodePolicy {
    * at or after P3-D-R1 includes this carrier. Never read as authority.
    */
   assignment?: NodeAssignmentEvidence;
+  /**
+   * Governed reviewer authority resolved by PolicyGate. Optional only for
+   * backward compatibility with persisted pre-P4 decisions.
+   */
+  reviewerAssignment?: ReviewerAssignment;
 }
 
 export interface PolicyDecision {
@@ -1121,37 +1131,36 @@ function evaluateNode(
   // authority: its modelId is bound verbatim at the concrete-id resolution
   // below, never re-derived from the tier a second time.
   let assignment: AssignmentResult | null = null;
+  let reviewerAssignmentResult: AssignmentResult | null = null;
   if (selectionEngaged) {
-    const outcome = assign(
-      {
-        nodeId: node.id,
-        nodeType: node.type,
-        riskLevel: node.risk_level,
-        role: "task_executor",
-        // MODEL capabilities, never policy permissions. allowShell/allowFileWrite/
-        // allowNetwork/allowGitOps are statements about what the NODE may do and
-        // must never be read as what a model can do.
-        requiredCapabilities: [],
-        planHint: node.model_hint,
-      },
-      {
-        // The local is declared ModelTier but policy validation admits only
-        // "opus" | "sonnet" (default "opus"), so this narrows without changing
-        // the value; anything else would fail closed by raising to "opus".
-        l4ModelFloor: l4ModelFloor === "sonnet" ? "sonnet" : "opus",
-        // Spread-if-present: under exactOptionalPropertyTypes an explicit
-        // `undefined` is not the same as an absent field, and the engine reads
-        // absence as "not configured".
-        ...(config.modelStrategy !== undefined ? { modelStrategy: config.modelStrategy } : {}),
-        ...(config.modelOverrides !== undefined ? { modelOverrides: config.modelOverrides } : {}),
-        ...(config.allowedModels !== undefined ? { allowedModels: config.allowedModels } : {}),
-        ...(config.modelTierMap !== undefined ? { modelTierMap: config.modelTierMap } : {}),
-        // modelTierByRisk is deliberately NOT forwarded: on the pre-P3 engaged
-        // path its effect was overwritten at exactly this point, and preserving
-        // that behavior outranks tidying it. Its non-engaged handling above is
-        // unchanged.
-      },
-    );
+    const assignmentProfile = {
+      nodeId: node.id,
+      nodeType: node.type,
+      riskLevel: node.risk_level,
+      // MODEL capabilities, never policy permissions. allowShell/allowFileWrite/
+      // allowNetwork/allowGitOps are statements about what the NODE may do and
+      // must never be read as what a model can do.
+      requiredCapabilities: [],
+      planHint: node.model_hint,
+    } as const;
+    const assignmentPolicy: Parameters<typeof assign>[1] = {
+      // The local is declared ModelTier but policy validation admits only
+      // "opus" | "sonnet" (default "opus"), so this narrows without changing
+      // the value; anything else would fail closed by raising to "opus".
+      l4ModelFloor: l4ModelFloor === "sonnet" ? "sonnet" : "opus",
+      // Spread-if-present: under exactOptionalPropertyTypes an explicit
+      // `undefined` is not the same as an absent field, and the engine reads
+      // absence as "not configured".
+      ...(config.modelStrategy !== undefined ? { modelStrategy: config.modelStrategy } : {}),
+      ...(config.modelOverrides !== undefined ? { modelOverrides: config.modelOverrides } : {}),
+      ...(config.allowedModels !== undefined ? { allowedModels: config.allowedModels } : {}),
+      ...(config.modelTierMap !== undefined ? { modelTierMap: config.modelTierMap } : {}),
+      // modelTierByRisk is deliberately NOT forwarded: on the pre-P3 engaged
+      // path its effect was overwritten at exactly this point, and preserving
+      // that behavior outranks tidying it. Its non-engaged handling above is
+      // unchanged.
+    };
+    const outcome = assign({ ...assignmentProfile, role: "task_executor" }, assignmentPolicy);
     // Fail closed at approval time, matching the existing hard-error contract at
     // the concrete-id resolution below. No soft fallback on the failure path.
     if (isAssignmentFailure(outcome)) {
@@ -1160,6 +1169,19 @@ function evaluateNode(
       );
     }
     assignment = outcome;
+    const reviewerOutcome = assign(
+      { ...assignmentProfile, role: "audit_judge" },
+      assignmentPolicy,
+    );
+    if (isAssignmentFailure(reviewerOutcome)) {
+      throw new Error(
+        `policy-gate: reviewer assignment failed for node "${node.id}" (${reviewerOutcome.failureCode}): ${reviewerOutcome.failureReason}`
+      );
+    }
+    if (reviewerOutcome.role !== "audit_judge") {
+      throw new Error(`policy-gate: reviewer assignment returned unexpected role "${reviewerOutcome.role}"`);
+    }
+    reviewerAssignmentResult = reviewerOutcome;
     modelTier = outcome.modelTier;
     // A soft node-type/default fallback stays advisory (model left unset, like
     // today); any firmer choice — hint, policy override, floor, or an L4 node —
@@ -1259,6 +1281,20 @@ function evaluateNode(
     }
   }
 
+  const reviewerAssignment = reviewerAssignmentResult !== null
+    ? bindReviewerAssignment("audit_judge", {
+        modelId: reviewerAssignmentResult.modelId,
+        modelTier: reviewerAssignmentResult.modelTier,
+        runtimeClass: reviewerAssignmentResult.runtimeClass,
+        invocationProfileId: reviewerAssignmentResult.invocationProfileId,
+      })
+    : bindReviewerAssignment("audit_judge", {
+        modelId,
+        modelTier,
+        runtimeClass: APPROVED_RUNTIME_CLASS,
+        invocationProfileId: DEFAULT_INVOCATION_PROFILE_ID,
+      });
+
   return {
     nodeId: node.id,
     nodeType: node.type,
@@ -1280,6 +1316,7 @@ function evaluateNode(
       engaged: selectionEngaged,
       reasonCodes: assignment !== null ? assignment.reasonCodes : [],
     },
+    reviewerAssignment,
   };
 }
 

@@ -200,13 +200,14 @@ function toTier(model: string | undefined): string | undefined {
 
 /**
  * execute-node defers the real three-layer audit to the skill's separate
- * post-wave audit pass (SKILL Step 6/7). So we inject a trivial passing judge to
- * keep the bridge from making a real adversarial-review LLM call here — the
- * static layer still runs but writes nothing (no auditLog is given to the bridge).
+ * post-wave audit pass (SKILL Step 6/7). So we inject an inert judge to keep
+ * the bridge from making a real adversarial-review LLM call here — the static
+ * layer still runs but writes nothing (no auditLog is given to the bridge).
+ * Its non-finite score is intentionally unusable as a candidate score.
  */
 const deferredJudge: AuditJudge = async () => ({
   passed: true,
-  overallScore: 100,
+  overallScore: Number.NaN,
   scores: { accuracy: 10, completeness: 10, relevance: 10, safety: 10 },
   issues: [],
   summary: "deferred to the skill's separate audit pass",

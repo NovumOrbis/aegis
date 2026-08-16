@@ -41,6 +41,7 @@ import { adaptStrategy, applyAdaptedStrategy, type AdaptedStrategy } from "./str
 import { assertCapabilityEnabled, isCapabilityEnabled } from "./capability-profile.js";
 import type { NodeType, DAGPlan, DAGNode } from "./decomposer.js";
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
+import { isReviewerAssignment, type GovernedReviewerAuthority } from "./reviewer-assignment.js";
 import {
   effectiveNodePolicy,
   filterToolsByResolution,
@@ -1183,9 +1184,10 @@ export class SubAgentBridge {
   }
 
   /**
-   * debate: adversarial rounds (propose → critique → defend). The critic runs on
-   * a DIFFERENT model than the drafter (P6 cross-model review). The terminal
-   * synthesizer is the merge step (mergeStrategy), not a round.
+   * debate: adversarial rounds (propose → critique → defend). The critic is a
+   * distinct declarative role; its executable model is the node model already
+   * resolved by the governing path. The terminal synthesizer is the merge step
+   * (mergeStrategy), not a round.
    */
   private async runDebate(
     node: DAGNode,
@@ -1212,8 +1214,10 @@ export class SubAgentBridge {
         ? `${this.buildHandoff(prev, plan.handoff)}\n\nAs the ${sub.role}: ${sub.description}`
         : sub.description;
 
-      // P6: the critic must not share the drafter's model.
-      const roundModel = sub.role === "critic" ? this.crossModel(model) : model;
+      // P6's independent-critic preference is a declarative plan signal only.
+      // The executable identity remains the model already resolved for this
+      // node. A critic must never derive a second model after PolicyGate.
+      const roundModel = model;
 
       const out = await this.dispatchRound(node.id, node.type, sub, r, plan.rounds, prompt, tools, roundModel, executor, executionId);
       usedTokens += out.tokensUsed;
@@ -1556,11 +1560,6 @@ export class SubAgentBridge {
     return text.length <= MAX ? text : `${text.slice(0, MAX)}\n…[summarized: ${text.length} chars total]`;
   }
 
-  /** Pick a reviewer model distinct from the writer model (P6). */
-  private crossModel(model: string): string {
-    return model.includes("haiku") ? "claude-sonnet-4-6" : "claude-haiku-4-5-20251001";
-  }
-
   /**
    * Pick the executor backing a sub-agent call (design §15.6). When an Omnigent
    * backend is configured and `executorMode` permits ("omnigent" or "auto"), it
@@ -1614,9 +1613,10 @@ export class SubAgentBridge {
       ? aggregatorModel
       : model;
 
+    const scorer = this.buildVoteScorer(spec);
     return mergeOutputs(inputs, plan.mergeStrategy, {
       executor,
-      ...(this.buildVoteScorer(spec) !== undefined ? { scorer: this.buildVoteScorer(spec) } : {}),
+      ...(scorer !== undefined ? { scorer } : {}),
       nodeType: spec.nodeType,
       taskDescription: spec.description,
       model: mergeModel,
@@ -1624,14 +1624,13 @@ export class SubAgentBridge {
     });
   }
 
-  /** Build a vote scorer from the configured judge, or undefined when none. */
-  private buildVoteScorer(spec: SubAgentSpec): CandidateScorer | undefined {
-    const judge = this.judge;
-    if (!judge) return undefined;
-    return async (candidate: SubAgentOutput): Promise<number> => {
-      const report = await judge(spec.nodeType, spec.description, candidate.output);
-      return report.overallScore;
-    };
+  /**
+   * The audit judge is not a candidate selector. No implicit adapter is
+   * allowed: vote therefore receives no scorer unless an authorized scorer is
+   * supplied through the merge contract itself, and merge-agent fails closed.
+   */
+  private buildVoteScorer(_spec: SubAgentSpec): CandidateScorer | undefined {
+    return undefined;
   }
 
   /**
@@ -1825,11 +1824,43 @@ export class SubAgentBridge {
         // consistency. Unlike the silent no-key skip, this is marked in the
         // audit log so an operator can tell "key lacks model access" apart
         // from "no key configured".
-        this.auditLog?.append("AUDIT_SKIPPED", executionId, {
+        layersRun.push("llm_judge");
+        const reviewerAssignment = this.decision
+          ? (() => {
+              const resolution = resolveNodePolicy(this.decision!, spec.nodeId, spec.nodeType);
+              return resolution.status === "granted" ? resolution.policy.reviewerAssignment : undefined;
+            })()
+          : undefined;
+        const reviewerCallId = `rc_${createHash("sha256")
+          .update(`${executionId}:${spec.nodeId}:${Date.now()}:${process.hrtime.bigint()}`)
+          .digest("hex")
+          .slice(0, 24)}`;
+        this.auditLog?.append("AUDIT_UNVERIFIED", executionId, {
           node_id: spec.nodeId,
           audit_layer: "llm_judge",
+          verification_state: "UNVERIFIED",
+          reason_code: invocation.status === 401 ? "reviewer_unauthorized" : "reviewer_forbidden",
           reason: `LLM Judge unavailable: HTTP ${invocation.status} (key lacks access to the reviewer model)`,
           http_status: invocation.status,
+          required_layers: this.plan
+            ? ["static", "llm_judge", "consistency"]
+            : ["static", "llm_judge"],
+          layers_run: [...layersRun],
+          ...(reviewerAssignment !== undefined
+            ? {
+                reviewer_model: reviewerAssignment.modelId,
+                reviewer_provenance: {
+                  reviewer_role: reviewerAssignment.role,
+                  reviewer_model_id_attempted: reviewerAssignment.modelId,
+                  reviewer_model_id_invoked: reviewerAssignment.modelId,
+                  reviewer_call_id: reviewerCallId,
+                  reviewer_runtime_class: reviewerAssignment.runtimeClass,
+                  reviewer_invocation_profile_id: reviewerAssignment.invocationProfileId,
+                  policy_decision_id: (this.decision as PolicyDecision & { decisionId?: string }).decisionId,
+                  independent_review_suitable: "UNKNOWN",
+                },
+              }
+            : {}),
         });
         this.warnJudgeUnavailableOnce(invocation.status);
       } else {
@@ -1955,14 +1986,50 @@ export class SubAgentBridge {
   }
 
   /**
-   * Real cross-model judge (P6) — used only when ANTHROPIC_API_KEY is present.
-   * Without a key, the LLM Judge layer is skipped rather than throwing.
-   */
+   * Build the default judge only from an already-bound reviewer identity.
+   *
+   * A bridge is also a supported library/test surface, so a missing decision
+   * must remain a real no-judge state. The decision id is required because the
+   * governed reviewer overload validates that the identity belongs to the
+   * exact approved decision. Since this bridge does not carry a node id, use a
+   * default judge only when every covered node has the same valid reviewer
+   * assignment; otherwise remain unavailable rather than guessing which node
+  * authority applies.
+  */
   private buildDefaultJudge(): AuditJudge | undefined {
+    // Availability is an environment check only; the environment never
+    // selects or names the reviewer model.
     if (!process.env["ANTHROPIC_API_KEY"]) return undefined;
-    const writerModel = this.model;
+
+    const decision = this.decision as (PolicyDecision & { decisionId?: unknown }) | undefined;
+    if (decision === undefined || typeof decision.decisionId !== "string" || decision.decisionId.length === 0) {
+      return undefined;
+    }
+
+    const assignments = Object.values(decision.nodes).map(policy => policy.reviewerAssignment);
+    const validAssignments = assignments.filter(isReviewerAssignment);
+    if (validAssignments.length === 0 || validAssignments.length !== assignments.length) {
+      return undefined;
+    }
+
+    const first = validAssignments[0]!;
+    if (validAssignments.some(assignment =>
+      assignment.role !== first.role ||
+      assignment.modelId !== first.modelId ||
+      assignment.modelTier !== first.modelTier ||
+      assignment.runtimeClass !== first.runtimeClass ||
+      assignment.invocationProfileId !== first.invocationProfileId
+    )) {
+      return undefined;
+    }
+
+    const policyDecisionId = decision.decisionId;
+    const authority: GovernedReviewerAuthority = {
+      policyDecisionId,
+      reviewerAssignment: first,
+    };
     return (nodeType, taskDescription, output) =>
-      runAdversarialReview(nodeType, taskDescription, output, writerModel);
+      runAdversarialReview(nodeType, taskDescription, output, authority, policyDecisionId);
   }
 
   /** Read saved output for a node, refusing to read through a symlink. */

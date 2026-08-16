@@ -28,6 +28,7 @@
  */
 
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from "fs";
+import { randomUUID } from "crypto";
 import { join } from "path";
 import { verifyPolicySource } from "./policy-source-verify.js";
 import { AuditLog, newExecutionId, type AuditEvent } from "./audit-log.js";
@@ -42,14 +43,14 @@ import {
 } from "./decision-store.js";
 import { dagFromPlanGraph, planGraphFromDAG, blankNodeExecutionState, type HumanGate, type NodeExecutionState, type PlanGraph } from "./plan-graph.js";
 import { decomposeTask, type DAGPlan, type DecomposerOptions } from "./decomposer.js";
-import { evaluatePolicyWithConfig, loadPolicyForDecision } from "./policy-gate.js";
+import { evaluatePolicyWithConfig, loadPolicyForDecision, type PolicyDecision } from "./policy-gate.js";
 import { executeNode, finalizeCost, type ExecuteNodeResult } from "./execute-node.js";
 import type { AgentExecutor, AuditJudge } from "./subagent-bridge.js";
 import type { ProjectContext } from "./project-context.js";
 import { Scheduler } from "./scheduler.js";
 import { resolveAnthropicKey } from "./env-config.js";
 import { runStaticAudit } from "./static-audit.js";
-import { runAdversarialReview, JudgeApiError, type JudgeIssue } from "./llm-judge.js";
+import { runAdversarialReview, JudgeApiError } from "./llm-judge.js";
 import { checkConsistency, type NodeOutput } from "./consistency-checker.js";
 import { remediate } from "./remediation.js";
 import {
@@ -76,6 +77,7 @@ import { refineSpec, type SpecAgentOptions } from "./spec-agent.js";
 import { isCapabilityEnabled } from "./capability-profile.js";
 import { isValidExecutionId } from "./execution-id.js";
 import { STATIC_CATALOG_SOURCE } from "./model-intelligence/index.js";
+import { isReviewerAssignment } from "./reviewer-assignment.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -547,13 +549,16 @@ async function runPostWaveAudit(
   log: AuditLog,
   dag: DAGPlan,
   nodeResults: Map<string, { outputPath: string; modelId: string }>,
+  decision: PolicyDecision,
+  policyDecisionId: string,
   options: OrchestrationRuntimeOptions
 ): Promise<void> {
   const apiKey = resolveAnthropicKey();
   const nodeMap = new Map(dag.nodes.map(n => [n.id, n]));
   const outputs: NodeOutput[] = [];
+  const requiredLayers = ["static", "llm_judge", "consistency"] as const;
 
-  for (const [nodeId, { outputPath, modelId }] of nodeResults) {
+  for (const [nodeId, { outputPath }] of nodeResults) {
     const node = nodeMap.get(nodeId);
     if (!node) continue;
 
@@ -578,6 +583,15 @@ async function runPostWaveAudit(
         remediation_action: remediation.action,
         remediation_reason: remediation.reason,
       });
+      log.append("AUDIT_SKIPPED", executionId, {
+        node_id: nodeId,
+        audit_layer: "llm_judge",
+        verification_state: "SKIPPED",
+        reason_code: "precondition_failed_static",
+        reason: "static audit precondition failed; Layer-2 verification was not owed",
+        required_layers: ["static", "consistency"],
+        layers_run: ["static"],
+      });
       continue; // short-circuit, matching the per-node bridge pipeline
     }
     log.append("AUDIT_PASS", executionId, {
@@ -587,63 +601,174 @@ async function runPostWaveAudit(
       checks_failed: [],
     });
 
-    // ── Layer 2: LLM Judge — skip gracefully when no key/stub is available ─
-    const judgeFn: AuditJudge | undefined =
-      options.judge ??
+    // ── Layer 2: LLM Judge — every owed scope gets one state-bearing event ─
+    const approvedReviewer = decision.nodes[nodeId]?.reviewerAssignment;
+    const reviewerAssignment = isReviewerAssignment(approvedReviewer) ? approvedReviewer : undefined;
+    const reviewerFailure = approvedReviewer === undefined
+      ? "reviewer_assignment_absent"
+      : "reviewer_assignment_malformed";
+
+    const appendUnverified = (
+      reasonCode:
+        | "reviewer_assignment_absent"
+        | "reviewer_assignment_malformed"
+        | "reviewer_credential_absent"
+        | "reviewer_unauthorized"
+        | "reviewer_forbidden"
+        | "reviewer_provider_unavailable"
+        | "reviewer_network_error"
+        | "reviewer_timeout"
+        | "reviewer_invalid_response"
+        | "reviewer_exception"
+        | "reviewer_identity_divergence",
+      reason: string,
+      optionsForEvent: {
+        http_status?: number;
+        invoked?: boolean;
+        providerReportedModelId?: string;
+        reviewerCallId?: string;
+      } = {},
+    ): void => {
+      const invoked = optionsForEvent.invoked === true;
+      const provenance = reviewerAssignment !== undefined
+        ? {
+            reviewer_role: reviewerAssignment.role,
+            ...(reviewerAssignment.modelId.length > 0 ? { reviewer_model_id_attempted: reviewerAssignment.modelId } : {}),
+            ...(invoked ? { reviewer_model_id_invoked: reviewerAssignment.modelId } : {}),
+            ...(optionsForEvent.providerReportedModelId !== undefined
+              ? { provider_reported_model_id: optionsForEvent.providerReportedModelId }
+              : {}),
+            ...(invoked
+              ? { reviewer_call_id: optionsForEvent.reviewerCallId ?? `rc_${randomUUID()}` }
+              : {}),
+            reviewer_runtime_class: reviewerAssignment.runtimeClass,
+            reviewer_invocation_profile_id: reviewerAssignment.invocationProfileId,
+            policy_decision_id: policyDecisionId,
+            independent_review_suitable: "UNKNOWN",
+          }
+        : undefined;
+      log.append("AUDIT_UNVERIFIED", executionId, {
+        node_id: nodeId,
+        audit_layer: "llm_judge",
+        verification_state: "UNVERIFIED",
+        reason_code: reasonCode,
+        reason,
+        required_layers: [...requiredLayers],
+        layers_run: invoked ? ["static", "llm_judge"] : ["static"],
+        ...(optionsForEvent.http_status !== undefined ? { http_status: optionsForEvent.http_status } : {}),
+        ...(provenance !== undefined ? { reviewer_provenance: provenance } : {}),
+        ...(invoked && reviewerAssignment !== undefined ? { reviewer_model: reviewerAssignment.modelId } : {}),
+      });
+    };
+
+    if (reviewerAssignment === undefined) {
+      appendUnverified(
+        reviewerFailure,
+        reviewerFailure === "reviewer_assignment_absent"
+          ? "governed reviewer assignment is absent"
+          : "governed reviewer assignment is malformed",
+      );
+      continue;
+    }
+
+    const judgeFn: AuditJudge | undefined = options.judge ??
       (apiKey
         ? (nodeType, taskDescription, out) =>
-            runAdversarialReview(nodeType, taskDescription, out, modelId, { apiKey })
+            runAdversarialReview(
+              nodeType,
+              taskDescription,
+              out,
+              { policyDecisionId, reviewerAssignment },
+              policyDecisionId,
+              { apiKey },
+            )
         : undefined);
 
-    if (judgeFn) {
-      let judge;
-      try {
-        judge = await judgeFn(node.type, node.description, output);
-      } catch (err) {
-        // F6/F7: a deterministic entitlement denial (401/403) means the
-        // reviewer key can never see this output — informationally identical
-        // to "no key configured", so degrade the SAME way the per-node bridge
-        // pipeline does (subagent-bridge.ts invokeJudge): skip the layer
-        // (no pass, no fail, score-neutral — the quality scorer counts only
-        // AUDIT_PASS/AUDIT_FAIL) and continue, marking it in the log so an
-        // operator can tell "key lacks model access" apart from "no key".
-        // Any OTHER judge error stays fail-closed (P1) below.
-        if (err instanceof JudgeApiError && (err.status === 401 || err.status === 403)) {
-          log.append("AUDIT_SKIPPED", executionId, {
-            node_id: nodeId,
-            audit_layer: "llm_judge",
-            reason: `LLM Judge unavailable: HTTP ${err.status} (key lacks access to the reviewer model)`,
-            http_status: err.status,
-          });
-          warnJudgeUnavailableOnce(err.status);
-          continue; // skip llm_judge for this node; on to the next node
+    if (!judgeFn) {
+      appendUnverified(
+        "reviewer_credential_absent",
+        "no reviewer credential configured",
+      );
+      continue;
+    }
+
+    const reviewerCallId = `rc_${randomUUID()}`;
+    let judge;
+    try {
+      judge = await judgeFn(node.type, node.description, output);
+    } catch (err) {
+      const status = err instanceof JudgeApiError ? err.status : undefined;
+      let reasonCode:
+        | "reviewer_unauthorized"
+        | "reviewer_forbidden"
+        | "reviewer_provider_unavailable"
+        | "reviewer_network_error"
+        | "reviewer_timeout"
+        | "reviewer_invalid_response"
+        | "reviewer_exception" = "reviewer_exception";
+      if (status === 401) reasonCode = "reviewer_unauthorized";
+      else if (status === 403) reasonCode = "reviewer_forbidden";
+      else if (status !== undefined && status >= 500 && status <= 599) reasonCode = "reviewer_provider_unavailable";
+      else {
+        const message = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        if (message.includes("timeout") || message.includes("timed out") || message.includes("abort")) {
+          reasonCode = "reviewer_timeout";
+        } else if (message.includes("network") || message.includes("fetch failed") || message.includes("connection") || message.includes("dns") || message.includes("tls")) {
+          reasonCode = "reviewer_network_error";
+        } else if (message.includes("invalid") || message.includes("json") || message.includes("response") || status !== undefined) {
+          reasonCode = "reviewer_invalid_response";
         }
-        const msg = err instanceof Error ? err.message : String(err);
-        const issue: JudgeIssue = {
-          severity: "major",
-          category: "other",
-          description: msg,
-          suggestion: "Investigate LLM Judge failure.",
-        };
-        judge = {
-          passed: false,
-          overallScore: 0,
-          scores: { accuracy: 0, completeness: 0, relevance: 0, safety: 0 },
-          issues: [issue],
-          summary: `LLM Judge error: ${msg}`,
-          reviewerModel: "unavailable",
-        };
       }
+      const reason = status === 401 || status === 403
+        ? `LLM Judge unavailable: HTTP ${status} (key lacks access to the reviewer model)`
+        : reasonCode === "reviewer_provider_unavailable"
+          ? "LLM Judge provider unavailable"
+          : reasonCode === "reviewer_network_error"
+            ? "LLM Judge network error"
+            : reasonCode === "reviewer_timeout"
+              ? "LLM Judge timed out"
+              : reasonCode === "reviewer_invalid_response"
+                ? "LLM Judge returned an invalid response"
+                : "LLM Judge raised an unexpected exception";
+      appendUnverified(reasonCode, reason, {
+        ...(status === undefined ? {} : { http_status: status }),
+        invoked: true,
+        reviewerCallId,
+      });
+      if (status === 401 || status === 403) warnJudgeUnavailableOnce(status);
+      continue;
+    }
+
+    const invokedModel = reviewerAssignment.modelId;
+    const providerReportedModelId = typeof judge.provider_reported_model_id === "string" && judge.provider_reported_model_id.length > 0
+      ? judge.provider_reported_model_id
+      : undefined;
+    const reviewerProvenance = {
+      reviewer_role: reviewerAssignment.role,
+      reviewer_model_id_attempted: reviewerAssignment.modelId,
+      reviewer_model_id_invoked: invokedModel,
+      ...(providerReportedModelId !== undefined ? { provider_reported_model_id: providerReportedModelId } : {}),
+      reviewer_call_id: reviewerCallId,
+      reviewer_runtime_class: reviewerAssignment.runtimeClass,
+      reviewer_invocation_profile_id: reviewerAssignment.invocationProfileId,
+      policy_decision_id: policyDecisionId,
+      independent_review_suitable: "UNKNOWN",
+    };
       if (!judge.passed) {
         const remediation = remediate(nodeId, node.type, output, judge.issues, [], []);
         log.append("AUDIT_FAIL", executionId, {
           node_id: nodeId,
           audit_layer: "llm_judge",
           overall_score: judge.overallScore,
-          reviewer_model: judge.reviewerModel,
+          reviewer_model: invokedModel,
           issues: judge.issues,
           remediation_action: remediation.action,
           remediation_reason: remediation.reason,
+          verification_state: "VERIFIED",
+          reason_code: "verified_fail",
+          required_layers: [...requiredLayers],
+          layers_run: ["static", "llm_judge"],
+          reviewer_provenance: reviewerProvenance,
         });
         continue;
       }
@@ -651,9 +776,13 @@ async function runPostWaveAudit(
         node_id: nodeId,
         audit_layer: "llm_judge",
         overall_score: judge.overallScore,
-        reviewer_model: judge.reviewerModel,
+        reviewer_model: invokedModel,
+        verification_state: "VERIFIED",
+        reason_code: "verified_pass",
+        required_layers: [...requiredLayers],
+        layers_run: ["static", "llm_judge"],
+        reviewer_provenance: reviewerProvenance,
       });
-    }
   }
 
   // ── Layer 3: Consistency — whole-execution, cross-node (deterministic) ───
@@ -813,7 +942,15 @@ async function runWaves(
   }
 
   finalizeCost(executionId, log);
-  await runPostWaveAudit(executionId, log, dag, nodeResults, options);
+  await runPostWaveAudit(
+    executionId,
+    log,
+    dag,
+    nodeResults,
+    decision,
+    loadedDecision.decisionId,
+    options,
+  );
   const status = sched.getStatus();
   log.append("EXECUTION_COMPLETED", executionId, {
     total_tokens: 0,

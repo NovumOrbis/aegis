@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { mergeOutputs, MERGE_SEPARATOR, type SubAgentOutput } from "./merge-agent.js";
+import { mergeOutputs, MERGE_SEPARATOR, type CandidateScorer, type SubAgentOutput } from "./merge-agent.js";
+import type { AuditJudge } from "./subagent-bridge.js";
 import type { ExecutorResult } from "./subagent-bridge.js";
 
 function out(subId: string, output: string, extra: Partial<SubAgentOutput> = {}): SubAgentOutput {
@@ -105,6 +106,14 @@ describe("mergeOutputs — synthesize", () => {
 });
 
 describe("mergeOutputs — vote", () => {
+  it("keeps AuditJudge and CandidateScorer non-convertible at compile time", () => {
+    const judge = undefined as unknown as AuditJudge;
+    // @ts-expect-error AuditJudge evaluates an artifact; it cannot score a merge candidate.
+    const scorer: CandidateScorer = judge;
+    void scorer;
+    expect(true).toBe(true);
+  });
+
   it("picks the highest-scoring candidate", async () => {
     const scorer = (c: SubAgentOutput): number =>
       c.subId === "b" ? 90 : c.subId === "c" ? 50 : 10;
@@ -147,6 +156,13 @@ describe("mergeOutputs — vote", () => {
   it("throws when no scorer is provided", async () => {
     await expect(
       mergeOutputs([out("a", "x")], "vote"),
-    ).rejects.toThrow(/scorer/);
+    ).rejects.toThrow(/authorized CandidateScorer/);
+  });
+
+  it("rejects a malformed runtime scorer instead of selecting the first candidate", async () => {
+    const malformed = (() => ({ passed: true, overallScore: 100 })) as unknown as CandidateScorer;
+    await expect(
+      mergeOutputs([out("a", "FIRST"), out("b", "SECOND")], "vote", { scorer: malformed }),
+    ).rejects.toThrow(/invalid score/);
   });
 });

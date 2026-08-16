@@ -244,29 +244,31 @@ describe("executePlan — debate", () => {
     expect(result.output).toContain("SYNTHESIS");
   });
 
-  it("runs the critic round on a different model than the drafter (P6)", async () => {
+  it("does not derive an ungoverned critic model after node resolution (P6)", async () => {
     const { fn, calls } = recordingExecutor([PASS, PASS, PASS, PASS]);
     const bridge = new SubAgentBridge(EXEC_ID, { executor: fn, model: "claude-sonnet-4-6" });
     const { node: n, plan } = debateNode();
 
     await bridge.executePlan(n, plan, EXEC_ID);
 
-    // Round 1 = defender (drafter model), round 2 = critic (cross-model).
+    // Round 1 = defender (drafter model), round 2 = critic. Both consume the
+    // already-resolved node model; no post-hoc concrete model is manufactured.
     const drafterModel = calls[0]!.model;
     const criticModel = calls[1]!.model;
-    expect(criticModel).not.toBe(drafterModel);
+    expect(criticModel).toBe(drafterModel);
   });
 });
 
 // ─── vote merge ───────────────────────────────────────────────────────────────
 
 describe("executePlan — vote merge", () => {
-  it("picks the highest-scoring candidate via the injected judge", async () => {
+  it("fails closed when only an injected AuditJudge is available", async () => {
     const { fn } = recordingExecutor([
       "Candidate A — reviewed src/x.ts, no issues found, short-ish but valid output here.",
       "Candidate B — reviewed src/x.ts thoroughly, no issues found, the clearly better and longer answer.",
     ]);
-    // Judge scores by output length → candidate B wins.
+    // An AuditJudge is a quality reviewer, not a CandidateScorer. P4-D must
+    // not adapt it into task-selection authority.
     const judge: AuditJudge = async (_t, _d, output) => ({
       passed: true,
       overallScore: output.length,
@@ -292,8 +294,7 @@ describe("executePlan — vote merge", () => {
     const plan = buildNodeExecutionPlan(n);
     expect(plan.mergeStrategy).toBe("vote");
 
-    const result = await bridge.executePlan(n, plan, EXEC_ID);
-    expect(result.output).toContain("Candidate B");
+    await expect(bridge.executePlan(n, plan, EXEC_ID)).rejects.toThrow(/authorized CandidateScorer/);
   });
 });
 

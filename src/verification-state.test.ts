@@ -1,0 +1,169 @@
+import { describe, expect, it } from "vitest";
+import {
+  MAX_UNVERIFIED_SCORE,
+  PERSISTED_VERIFICATION_STATES,
+  READ_SIDE_VERIFICATION_STATES,
+  VERIFICATION_REASON_CODES,
+  applyVerificationCap,
+  badgeEligibility,
+  deriveExecutionVerification,
+  deriveNodeVerification,
+  isLearningEligible,
+  type VerificationEvidence,
+} from "./verification-state.js";
+
+const layer2 = (fields: Record<string, unknown>): VerificationEvidence => ({
+  event: "AUDIT_PASS",
+  audit_layer: "llm_judge",
+  node_id: "n1",
+  ...fields,
+});
+
+const required = { requiredLayers: ["static", "llm_judge"] as const, postP4: true };
+
+describe("P4-B verification-state authority", () => {
+  it("freezes persisted/read-side states and all 16 reason codes", () => {
+    expect(PERSISTED_VERIFICATION_STATES).toEqual(["VERIFIED", "UNVERIFIED", "SKIPPED"]);
+    expect(READ_SIDE_VERIFICATION_STATES).toEqual(["UNKNOWN_LEGACY"]);
+    expect(VERIFICATION_REASON_CODES).toHaveLength(16);
+    expect(new Set(VERIFICATION_REASON_CODES).size).toBe(16);
+  });
+
+  it("derives VERIFIED for both governed pass and governed fail", () => {
+    const pass = deriveNodeVerification({ nodeId: "n1", ...required, events: [
+      { event: "AUDIT_PASS", audit_layer: "static", node_id: "n1" },
+      layer2({ verification_state: "VERIFIED", verification_reason_code: "verified_pass" }),
+    ] });
+    const fail = deriveNodeVerification({ nodeId: "n1", ...required, events: [
+      { event: "AUDIT_PASS", audit_layer: "static", node_id: "n1" },
+      { ...layer2({}), event: "AUDIT_FAIL", verification_state: "VERIFIED", verification_reason_code: "verified_fail" },
+    ] });
+    expect(pass.state).toBe("VERIFIED");
+    expect(pass.reasonCode).toBe("verified_pass");
+    expect(fail.state).toBe("VERIFIED");
+    expect(fail.reasonCode).toBe("verified_fail");
+  });
+
+  it.each([
+    ["reviewer_credential_absent", "credential absent"],
+    ["reviewer_unauthorized", 401],
+    ["reviewer_forbidden", 403],
+    ["reviewer_provider_unavailable", 503],
+    ["reviewer_network_error", "network error"],
+    ["reviewer_timeout", "timeout"],
+    ["reviewer_invalid_response", "invalid response"],
+    ["reviewer_exception", "exception"],
+  ] as const)("classifies %s as UNVERIFIED", (reason, marker) => {
+    const fields = typeof marker === "number" ? { http_status: marker } : { reason_code: reason, message: marker };
+    const result = deriveNodeVerification({ nodeId: "n1", ...required, events: [layer2({ ...fields, verification_state: "UNVERIFIED" })] });
+    expect(result.state).toBe("UNVERIFIED");
+    expect(result.reasonCode).toBe(reason);
+  });
+
+  it.each([
+    "reviewer_assignment_absent",
+    "reviewer_assignment_malformed",
+    "reviewer_identity_divergence",
+  ] as const)("covers %s", (reason) => {
+    const event = reason === "reviewer_identity_divergence"
+      ? layer2({ verification_state: "UNVERIFIED", verification_reason_code: reason, identity_divergence: true })
+      : layer2({ verification_state: "UNVERIFIED", verification_reason_code: reason });
+    const result = deriveNodeVerification({ nodeId: "n1", ...required, events: [event] });
+    expect(result.state).toBe("UNVERIFIED");
+    expect(result.reasonCode).toBe(reason);
+  });
+
+  it("derives SKIPPED for policy and static-precondition skips", () => {
+    const policy = deriveNodeVerification({ nodeId: "n1", layer2Required: false, postP4: true, events: [
+      layer2({ event: "AUDIT_SKIPPED", verification_state: "SKIPPED", verification_reason_code: "policy_layer2_not_required" }),
+    ] });
+    const staticPrecondition = deriveNodeVerification({ nodeId: "n1", ...required, events: [
+      { event: "AUDIT_FAIL", audit_layer: "static", node_id: "n1" },
+    ] });
+    expect(policy.state).toBe("SKIPPED");
+    expect(policy.reasonCode).toBe("policy_layer2_not_required");
+    expect(staticPrecondition.state).toBe("SKIPPED");
+    expect(staticPrecondition.reasonCode).toBe("precondition_failed_static");
+  });
+
+  it("keeps operational failures distinct from SKIPPED", () => {
+    const result = deriveNodeVerification({ nodeId: "n1", ...required, events: [
+      layer2({ event: "AUDIT_SKIPPED", http_status: 401, verification_state: "UNVERIFIED", verification_reason_code: "reviewer_unauthorized" }),
+    ] });
+    expect(result.state).toBe("UNVERIFIED");
+    expect(result.reasonCode).toBe("reviewer_unauthorized");
+  });
+
+  it("requires a Layer-2 terminal record for completeness", () => {
+    const result = deriveNodeVerification({ nodeId: "n1", ...required, events: [
+      { event: "AUDIT_PASS", audit_layer: "static", node_id: "n1" },
+    ] });
+    expect(result.state).toBe("UNVERIFIED");
+    expect(result.complete).toBe(false);
+    expect(result.requiredLayers).toEqual(["static", "llm_judge"]);
+    expect(result.layersRun).toEqual(["static"]);
+  });
+
+  it("treats static and consistency events as evidence, not verification state", () => {
+    const result = deriveNodeVerification({ nodeId: "n1", events: [
+      { event: "AUDIT_PASS", audit_layer: "static", node_id: "n1" },
+      { event: "AUDIT_PASS", audit_layer: "consistency", node_id: "*" },
+    ] });
+    expect(result.state).toBe("UNKNOWN_LEGACY");
+    expect(result.reasonCode).toBe("legacy_no_evidence");
+    expect(result.layersRun).toEqual(["static", "consistency"]);
+  });
+
+  it("does not retroactively promote historical llm_judge PASS evidence", () => {
+    const result = deriveNodeVerification({ nodeId: "n1", events: [
+      { event: "AUDIT_PASS", audit_layer: "llm_judge", node_id: "n1" },
+    ] });
+    expect(result.state).toBe("UNKNOWN_LEGACY");
+    expect(result.reasonCode).toBe("legacy_no_evidence");
+  });
+
+  it("rolls up an unverified node as absorbing", () => {
+    const verified = deriveNodeVerification({ nodeId: "n1", ...required, events: [layer2({ verification_state: "VERIFIED", verification_reason_code: "verified_pass" })] });
+    const unverified = deriveNodeVerification({ nodeId: "n2", ...required, events: [] });
+    const execution = deriveExecutionVerification([verified, unverified]);
+    expect(execution.state).toBe("UNVERIFIED");
+    expect(execution.reasonCode).toBe("reviewer_assignment_absent");
+  });
+
+  it("rolls up mixed VERIFIED/SKIPPED scopes as VERIFIED", () => {
+    const verified = deriveNodeVerification({ nodeId: "n1", ...required, events: [layer2({ verification_state: "VERIFIED", verification_reason_code: "verified_fail" })] });
+    const skipped = deriveNodeVerification({ nodeId: "n2", layer2Required: false, postP4: true, events: [] });
+    const execution = deriveExecutionVerification([verified, skipped]);
+    expect(skipped.state).toBe("SKIPPED");
+    expect(execution.state).toBe("VERIFIED");
+  });
+
+  it("keeps mixed legacy/post-P4 evidence from satisfying the new obligation", () => {
+    const legacy = deriveNodeVerification({ nodeId: "n1", events: [
+      { event: "AUDIT_PASS", audit_layer: "llm_judge", node_id: "n1" },
+    ] });
+    const owed = deriveNodeVerification({ nodeId: "n2", ...required, events: [] });
+    const execution = deriveExecutionVerification([legacy, owed]);
+    expect(execution.state).toBe("UNVERIFIED");
+    expect(execution.nodeResults[0]!.state).toBe("UNKNOWN_LEGACY");
+  });
+
+  it("caps only UNVERIFIED and leaves SKIPPED/legacy unchanged", () => {
+    expect(MAX_UNVERIFIED_SCORE).toBe(89);
+    expect(applyVerificationCap(100, "UNVERIFIED")).toBeLessThanOrEqual(89);
+    expect(applyVerificationCap(100, "VERIFIED")).toBe(100);
+    expect(applyVerificationCap(100, "SKIPPED")).toBe(100);
+    expect(applyVerificationCap(100, "UNKNOWN_LEGACY")).toBe(100);
+  });
+
+  it("returns semantic badge and learning eligibility", () => {
+    expect(badgeEligibility("UNVERIFIED")).toEqual({ maxBadge: "Gold", allowVerifiedWording: false });
+    expect(badgeEligibility("VERIFIED")).toEqual({ maxBadge: "Platinum", allowVerifiedWording: true });
+    expect(badgeEligibility("SKIPPED")).toEqual({ maxBadge: "Platinum", allowVerifiedWording: false });
+    expect(badgeEligibility("UNKNOWN_LEGACY")).toEqual({ maxBadge: "Platinum", allowVerifiedWording: false });
+    expect(isLearningEligible("VERIFIED")).toBe(true);
+    expect(isLearningEligible("SKIPPED")).toBe(true);
+    expect(isLearningEligible("UNVERIFIED")).toBe(false);
+    expect(isLearningEligible("UNKNOWN_LEGACY")).toBe(false);
+  });
+});

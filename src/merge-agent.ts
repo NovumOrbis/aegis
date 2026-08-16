@@ -22,8 +22,17 @@ export interface SubAgentOutput {
   tokensUsed?: number | undefined;
 }
 
-/** Scores a candidate 0–100 for the `vote` strategy (higher = better). */
-export type CandidateScorer = (candidate: SubAgentOutput) => Promise<number> | number;
+/**
+ * Scores a merge candidate for the `vote` strategy (higher = better).
+ *
+ * This is deliberately a candidate-selection contract. It is not compatible
+ * with the AuditJudge contract, which evaluates a finished artifact and
+ * returns a JudgeReport. The bridge must receive a CandidateScorer directly;
+ * an AuditJudge is never adapted here.
+ */
+export interface CandidateScorer {
+  (candidate: SubAgentOutput): Promise<number> | number;
+}
 
 export interface MergeOptions {
   /** Required for `synthesize`: the agent that produces the unified artifact. */
@@ -118,8 +127,8 @@ function buildSynthesizePrompt(outputs: SubAgentOutput[], options?: MergeOptions
 /** vote: pick the highest-scoring candidate; earliest wins ties. */
 async function vote(outputs: SubAgentOutput[], options?: MergeOptions): Promise<string> {
   const scorer = options?.scorer;
-  if (!scorer) {
-    throw new Error('mergeOutputs: the "vote" strategy requires options.scorer');
+  if (typeof scorer !== "function") {
+    throw new Error('mergeOutputs: the "vote" strategy requires an authorized CandidateScorer');
   }
   if (outputs.length === 0) return "";
 
@@ -127,7 +136,12 @@ async function vote(outputs: SubAgentOutput[], options?: MergeOptions): Promise<
   let bestScore = -Infinity;
 
   for (const candidate of outputs) {
-    const score = await scorer(candidate);
+    const score: unknown = await scorer(candidate);
+    if (typeof score !== "number" || !Number.isFinite(score)) {
+      throw new Error(
+        'mergeOutputs: the "vote" strategy received an invalid score from its CandidateScorer'
+      );
+    }
     // Strict `>` keeps the earliest candidate on a tie.
     if (score > bestScore) {
       bestScore = score;
