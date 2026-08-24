@@ -238,6 +238,38 @@ describe("aegis-dashboard server", () => {
     expect(plan?.goal).toBe("Deploy search service");
   });
 
+  it("GET /state keeps a completed owed-L2 node visibly UNVERIFIED", async () => {
+    server = await spawnServer(TEST_EXEC_ID, [
+      { event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "Truthful audit", risk_level: "L2", node_count: 2, nodes: ["n1", "n2"] },
+      { event: "NODE_STARTED", seq: 2, ts: "2026-01-01T00:00:01Z", node_id: "n1", node_name: "Step one", node_type: "implement", model: "claude-sonnet-4-6" },
+      { event: "NODE_COMPLETED", seq: 3, ts: "2026-01-01T00:00:02Z", node_id: "n1", status: "success", tokens_used: 100 },
+      { event: "AUDIT_PASS", seq: 4, ts: "2026-01-01T00:00:03Z", node_id: "n1", audit_layer: "static", required_layers: ["static", "llm_judge"] },
+      { event: "AUDIT_UNVERIFIED", seq: 5, ts: "2026-01-01T00:00:04Z", node_id: "n1", audit_layer: "llm_judge", verification_state: "UNVERIFIED", reason_code: "reviewer_credential_absent", required_layers: ["static", "llm_judge"], layers_run: ["static", "llm_judge"] },
+      { event: "EXECUTION_COMPLETED", seq: 6, ts: "2026-01-01T00:00:05Z", nodes_completed: 1, nodes_failed: 0 },
+    ]);
+    const resp = await httpRequest(server.url + "/state");
+    const json = resp.json as Record<string, any>;
+    expect(json.nodes.n1.status).toBe("COMPLETED");
+    expect(json.nodes.n1.audit.llm_judge.verificationState).toBe("UNVERIFIED");
+    expect(json.nodes.n1.audit.llm_judge.reasonCode).toBe("reviewer_credential_absent");
+  });
+
+  it("GET /state keeps an intentional Layer-2 skip distinct", async () => {
+    const executionId = "exec_dash_skip";
+    server = await spawnServer(executionId, [
+      { event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "Skipped audit", risk_level: "L2", node_count: 2, nodes: ["n1", "n2"] },
+      { event: "NODE_STARTED", seq: 2, ts: "2026-01-01T00:00:01Z", node_id: "n1", node_name: "Step one", node_type: "implement", model: "claude-sonnet-4-6" },
+      { event: "NODE_COMPLETED", seq: 3, ts: "2026-01-01T00:00:02Z", node_id: "n1", status: "success", tokens_used: 100 },
+      { event: "AUDIT_PASS", seq: 4, ts: "2026-01-01T00:00:03Z", node_id: "n1", audit_layer: "static", required_layers: ["static", "llm_judge"] },
+      { event: "AUDIT_SKIPPED", seq: 5, ts: "2026-01-01T00:00:04Z", node_id: "n1", audit_layer: "llm_judge", verification_state: "SKIPPED", reason_code: "policy_layer2_not_required", required_layers: ["static", "llm_judge"], layers_run: ["static", "llm_judge"] },
+      { event: "EXECUTION_COMPLETED", seq: 6, ts: "2026-01-01T00:00:05Z", nodes_completed: 1, nodes_failed: 0 },
+    ]);
+    const resp = await httpRequest(server.url + "/state");
+    const json = resp.json as Record<string, any>;
+    expect(json.nodes.n1.audit.llm_judge.verificationState).toBe("SKIPPED");
+    expect(json.nodes.n1.audit.llm_judge.reasonCode).toBe("policy_layer2_not_required");
+  });
+
   // ── 6. POST /approve returns 400 for wrong executionId ───────────────────
   it("POST /approve returns 400 for wrong executionId", async () => {
     server = await spawnServer(TEST_EXEC_ID, []);

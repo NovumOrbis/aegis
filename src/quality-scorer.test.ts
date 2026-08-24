@@ -1,7 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { QualityScorer } from "./quality-scorer.js";
+import { BADGE_THRESHOLDS, QualityScorer } from "./quality-scorer.js";
 import type { AuditEvent, AuditLog } from "./audit-log.js";
 import type { DAGPlan } from "./decomposer.js";
+import { deriveExecutionVerification, MAX_UNVERIFIED_SCORE, type VerificationEvidence } from "./verification-state.js";
+import { BADGE_THRESHOLDS as SHARED_BADGE_THRESHOLDS } from "./quality-thresholds.js";
 
 const PLAN: DAGPlan = {
   goal: "test",
@@ -61,6 +63,8 @@ function makeBasicEvents(execId: string, n1Pass: boolean, n2Pass: boolean): Audi
       node_id: "n1",
       checks_passed: n1Pass ? ["a", "b"] : [],
       checks_failed: n1Pass ? [] : ["x"],
+      verification_state: "VERIFIED",
+      reason_code: n1Pass ? "verified_pass" : "verified_fail",
     },
     {
       ts: "2026-01-01T10:00:08Z",
@@ -89,6 +93,8 @@ function makeBasicEvents(execId: string, n1Pass: boolean, n2Pass: boolean): Audi
       node_id: "n2",
       checks_passed: n2Pass ? ["a", "b"] : [],
       checks_failed: n2Pass ? [] : ["y"],
+      verification_state: "VERIFIED",
+      reason_code: n2Pass ? "verified_pass" : "verified_fail",
     },
     {
       ts: "2026-01-01T10:00:20Z",
@@ -102,14 +108,28 @@ function makeBasicEvents(execId: string, n1Pass: boolean, n2Pass: boolean): Audi
   ];
 }
 
+describe("quality/verification module graph", () => {
+  it("loads Authority 1 synchronously through the pure threshold leaf", () => {
+    expect(BADGE_THRESHOLDS).toBe(SHARED_BADGE_THRESHOLDS);
+    expect(MAX_UNVERIFIED_SCORE).toBe(SHARED_BADGE_THRESHOLDS.Platinum - 1);
+  });
+});
+
 describe("QualityScorer.scoreExecution", () => {
   it("returns a valid badge for all-pass execution", () => {
-    const log = makeMockLog(makeBasicEvents("exec_123", true, true));
+    const events = makeBasicEvents("exec_123", true, true);
+    const log = makeMockLog(events);
     const scorer = new QualityScorer(log);
     const report = scorer.scoreExecution("exec_123", PLAN);
+    const authority = deriveExecutionVerification({
+      events: events as readonly VerificationEvidence[],
+      requiredNodeIds: PLAN.nodes.map((node) => node.id),
+    });
     expect(["Platinum", "Gold", "Silver", "Bronze"]).toContain(report.badge);
     expect(report.overallScore).toBeGreaterThanOrEqual(0);
     expect(report.overallScore).toBeLessThanOrEqual(100);
+    expect(report.verificationState).toBe(authority.state);
+    expect(report.reasonCode).toBe(authority.reasonCode);
   });
 
   it("returns a valid badge for partial-pass execution", () => {

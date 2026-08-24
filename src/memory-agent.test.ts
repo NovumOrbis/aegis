@@ -180,7 +180,13 @@ describe("extractMemoryFromExecution", () => {
     const log = makeLog();
     const plan = makePlan();
     log.append("AUDIT_PASS", "exec1", { audit_layer: "static" });
-    log.append("AUDIT_PASS", "exec1", { audit_layer: "llm_judge" });
+    log.append("AUDIT_PASS", "exec1", {
+      audit_layer: "llm_judge",
+      verification_state: "VERIFIED",
+      reason_code: "verified_pass",
+      required_layers: ["static", "llm_judge"],
+      layers_run: ["static", "llm_judge"],
+    });
     const ctx = contextForProject("widget", ROOT);
     const result = await extractMemoryFromExecution("exec1", log, plan, ctx);
     expect(result.projectCandidates.successPatterns).toEqual([

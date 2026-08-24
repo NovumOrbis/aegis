@@ -15,9 +15,20 @@
  * lower, so 0.50 may serve better there; the value is exposed as a constant.
  */
 
-import { scoreExecution } from "./quality-scorer.js";
+import { BADGE_THRESHOLDS, scoreExecution, type QualityScore } from "./quality-scorer.js";
 import type { AuditLog } from "./audit-log.js";
 import type { DAGPlan, RiskLevel } from "./decomposer.js";
+import { isLearningEligible } from "./verification-state.js";
+
+/**
+ * Admission predicate for newly durable learned patterns. The caller retains
+ * the existing Gold threshold; Authority 1 owns the verification-state rule.
+ */
+export function isPatternExtractionEligible(
+  quality: Pick<QualityScore, "score" | "verificationState">,
+): boolean {
+  return quality.score >= BADGE_THRESHOLDS.Gold && isLearningEligible(quality.verificationState);
+}
 
 // ─── Tunables ─────────────────────────────────────────────────────────────────
 

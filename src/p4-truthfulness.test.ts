@@ -6,6 +6,11 @@ import {
 } from "./subagent-bridge.js";
 import { JudgeApiError, type JudgeReport } from "./llm-judge.js";
 import { type PolicyDecision } from "./policy-gate.js";
+import { buildCanvasState } from "./canvas-state.js";
+import { buildDashboardState } from "./dashboard-state.js";
+import { scoreExecution } from "./quality-scorer.js";
+import type { AuditEvent, AuditLog } from "./audit-log.js";
+import { deriveExecutionVerification, type VerificationEvidence } from "./verification-state.js";
 
 const EXECUTION_ID = "exec_p4c_truth";
 const GOOD_OUTPUT =
@@ -148,5 +153,180 @@ describe("P4-C truthfulness and conditional provenance", () => {
       expect(event).not.toHaveProperty("reason_code");
       expect(event).not.toHaveProperty("reviewer_provenance");
     }
+  });
+});
+
+function projectionEvent(
+  seq: number,
+  event: AuditEvent["event"],
+  fields: Record<string, unknown> = {},
+): AuditEvent {
+  return {
+    ts: `2026-08-17T00:00:${String(seq).padStart(2, "0")}Z`,
+    event,
+    execution_id: "exec_p4f_projection",
+    hmac: `h${seq}`,
+    seq,
+    ...fields,
+  };
+}
+
+function projectionEvents(kind: "unverified" | "empty"): AuditEvent[] {
+  const base = [
+    projectionEvent(1, "PLAN_CREATED", { goal: "projection", risk_level: "L2", node_count: 1, nodes: ["n1"] }),
+    projectionEvent(2, "NODE_COMPLETED", { node_id: "n1", tokens_used: 100 }),
+  ];
+  if (kind === "empty") return [...base, projectionEvent(3, "EXECUTION_COMPLETED")];
+  return [
+    ...base,
+    projectionEvent(3, "AUDIT_PASS", { node_id: "n1", audit_layer: "static" }),
+    projectionEvent(4, "AUDIT_UNVERIFIED", {
+      node_id: "n1",
+      audit_layer: "llm_judge",
+      verification_state: "UNVERIFIED",
+      reason_code: "reviewer_credential_absent",
+      required_layers: ["static", "llm_judge", "consistency"],
+      layers_run: ["static"],
+    }),
+    projectionEvent(5, "AUDIT_PASS", { node_id: "*", audit_layer: "consistency" }),
+    projectionEvent(6, "EXECUTION_COMPLETED"),
+  ];
+}
+
+function projectionLog(events: AuditEvent[]): AuditLog {
+  return {
+    read: (executionId?: string) => executionId
+      ? events.filter((event) => event.execution_id === executionId)
+      : events,
+  } as unknown as AuditLog;
+}
+
+function authorityResult(events: AuditEvent[]) {
+  return deriveExecutionVerification({
+    events: events as readonly VerificationEvidence[],
+    requiredNodeIds: ["n1"],
+  });
+}
+
+function projectionCase(
+  kind: "verified_pass" | "verified_fail" | "unverified" | "skipped" | "legacy" | "owed",
+): AuditEvent[] {
+  const base = projectionEvent(1, "PLAN_CREATED", {
+    goal: "authority matrix",
+    risk_level: "L2",
+    node_count: 1,
+    nodes: ["n1"],
+  });
+
+  if (kind === "legacy") return [base, projectionEvent(2, "EXECUTION_COMPLETED")];
+  if (kind === "owed") {
+    return [
+      base,
+      projectionEvent(2, "AUDIT_PASS", {
+        node_id: "n1",
+        audit_layer: "static",
+        required_layers: ["static", "llm_judge"],
+      }),
+      projectionEvent(3, "EXECUTION_COMPLETED"),
+    ];
+  }
+
+  const fields = kind === "verified_pass"
+    ? { verification_state: "VERIFIED", reason_code: "verified_pass" }
+    : kind === "verified_fail"
+      ? { verification_state: "VERIFIED", reason_code: "verified_fail" }
+      : kind === "unverified"
+        ? {
+            verification_state: "UNVERIFIED",
+            reason_code: "reviewer_credential_absent",
+            required_layers: ["static", "llm_judge"],
+          }
+        : { verification_state: "SKIPPED", reason_code: "policy_layer2_not_required" };
+  const event = kind === "verified_fail"
+    ? "AUDIT_FAIL"
+    : kind === "unverified"
+      ? "AUDIT_UNVERIFIED"
+      : kind === "skipped"
+        ? "AUDIT_SKIPPED"
+        : "AUDIT_PASS";
+  return [
+    base,
+    projectionEvent(2, event, { node_id: "n1", audit_layer: "llm_judge", ...fields }),
+    projectionEvent(3, "EXECUTION_COMPLETED"),
+  ];
+}
+
+describe("P4-F projection convergence", () => {
+  it("caps UNVERIFIED below Platinum in all three projections", () => {
+    const events = projectionEvents("unverified");
+    const quality = scoreExecution("exec_p4f_projection", projectionLog(events));
+    const canvas = buildCanvasState(events, "p4f").executions[0]!;
+    const dashboard = buildDashboardState(events, {
+      badge: {
+        badge: "Platinum",
+        score: 100,
+        auditPassRate: 1,
+        remediationCount: 0,
+        humanInterventions: 0,
+        costVariance: 0,
+      },
+    });
+
+    expect(quality.verificationState).toBe("UNVERIFIED");
+    expect(quality.score).toBe(89);
+    expect(quality.badge).toBe("Gold");
+    expect(canvas).toMatchObject({ qualityScore: 89, badge: "Gold", verificationState: "UNVERIFIED" });
+    expect(dashboard.badge).toMatchObject({ score: 89, badge: "Gold", verificationState: "UNVERIFIED" });
+  });
+
+  it("uses the pessimistic no-evidence default consistently", () => {
+    const events = projectionEvents("empty");
+    const quality = scoreExecution("exec_p4f_projection", projectionLog(events));
+    const canvas = buildCanvasState(events, "p4f").executions[0]!;
+    const dashboard = buildDashboardState(events, {
+      badge: {
+        badge: quality.badge,
+        score: quality.score,
+        auditPassRate: quality.auditPassRate,
+        remediationCount: quality.remediationCount,
+        humanInterventions: quality.humanInterventions,
+        costVariance: quality.costVariance,
+      },
+    });
+
+    expect(quality.verificationState).toBe("UNKNOWN_LEGACY");
+    expect([quality.score, canvas.qualityScore, dashboard.badge?.score]).toEqual([50, 50, 50]);
+    expect([quality.badge, canvas.badge, dashboard.badge?.badge]).toEqual(["Bronze", "Bronze", "Bronze"]);
+  });
+
+  it.each([
+    "verified_pass",
+    "verified_fail",
+    "unverified",
+    "skipped",
+    "legacy",
+    "owed",
+  ] as const)("projects the Authority 1 result for %s", (kind) => {
+    const events = projectionCase(kind);
+    const authority = authorityResult(events);
+    const quality = scoreExecution("exec_p4f_projection", projectionLog(events));
+    const canvas = buildCanvasState(events, "p4f").executions[0]!;
+    const dashboard = buildDashboardState(events, {
+      badge: {
+        badge: quality.badge,
+        score: quality.score,
+        auditPassRate: quality.auditPassRate,
+        remediationCount: quality.remediationCount,
+        humanInterventions: quality.humanInterventions,
+        costVariance: quality.costVariance,
+      },
+    });
+
+    expect(quality.verificationState).toBe(authority.state);
+    expect(quality.reasonCode).toBe(authority.reasonCode);
+    expect(canvas.verificationState).toBe(authority.state);
+    expect(canvas.reasonCode).toBe(authority.reasonCode);
+    expect(dashboard.badge?.verificationState).toBe(authority.state);
+    expect(dashboard.badge?.reasonCode).toBe(authority.reasonCode);
   });
 });

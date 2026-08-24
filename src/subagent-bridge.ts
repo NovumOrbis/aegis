@@ -34,8 +34,9 @@ import {
 import { remediate, type RemediationDecision } from "./remediation.js";
 import { CostLedger } from "./cost-ledger.js";
 import { scoreExecution, BADGE_THRESHOLDS, type QualityScore } from "./quality-scorer.js";
-import { extractPattern } from "./pattern-extractor.js";
+import { extractPattern, isPatternExtractionEligible } from "./pattern-extractor.js";
 import { PatternStore, extractKeywords, type SaveResult, type SplitPattern } from "./pattern-store.js";
+import { isLearningEligible } from "./verification-state.js";
 import { scoreAlignment } from "./alignment-scorer.js";
 import { adaptStrategy, applyAdaptedStrategy, type AdaptedStrategy } from "./strategy-adapter.js";
 import { assertCapabilityEnabled, isCapabilityEnabled } from "./capability-profile.js";
@@ -1658,7 +1659,11 @@ export class SubAgentBridge {
     const alignment = scoreAlignment(subAgentOutputs);
     const quality = scoreExecution(executionId, this.auditLog);
 
-    if (alignment.score < 80 || quality.score < BADGE_THRESHOLDS.Gold) return;
+    if (
+      alignment.score < 80 ||
+      quality.score < BADGE_THRESHOLDS.Gold ||
+      !isLearningEligible(quality.verificationState)
+    ) return;
 
     const pattern: SplitPattern = {
       type: "split_pattern",
@@ -1759,7 +1764,11 @@ export class SubAgentBridge {
     const score = scoreExecution(executionId, log);
 
     // P4: learn from Gold-or-better runs only.
-    if (score.score >= BADGE_THRESHOLDS.Gold && this.plan && this.patternStore) {
+    if (
+      isPatternExtractionEligible(score) &&
+      this.plan &&
+      this.patternStore
+    ) {
       const pattern = extractPattern(executionId, log, this.plan);
       const result = this.patternStore.save(pattern);
       return { executionId, score, learned: true, action: result.action };
@@ -1769,7 +1778,10 @@ export class SubAgentBridge {
     // streak so any previously-applied approval downgrade reverts (P4).
     let adaptationReset = false;
     if (this.plan && this.patternStore) {
-      adaptationReset = this.patternStore.resetAdaptation(this.plan.goal);
+      const existing = this.patternStore.findLearnedPattern(this.plan.goal);
+      if (existing && existing.pattern.reuseCount > 0) {
+        adaptationReset = this.patternStore.resetAdaptation(this.plan.goal);
+      }
     }
 
     return { executionId, score, learned: false, adaptationReset };

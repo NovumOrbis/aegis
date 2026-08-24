@@ -58,7 +58,12 @@ function aborted(execId: string, ts: string): AuditEvent {
 }
 
 function auditPass(execId: string, ts: string): AuditEvent {
-  return ev(execId, "AUDIT_PASS", ts, { node_id: "n1", audit_layer: "static" });
+  return ev(execId, "AUDIT_PASS", ts, {
+    node_id: "n1",
+    audit_layer: "static",
+    verification_state: "VERIFIED",
+    reason_code: "verified_pass",
+  });
 }
 
 function auditFail(execId: string, ts: string, fields: Record<string, unknown> = {}): AuditEvent {

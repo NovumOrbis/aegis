@@ -321,6 +321,8 @@ async function cmdQualityScore(engine, args, ctx) {
     remediation_count: result.remediationCount,
     human_interventions: result.humanInterventions,
     cost_variance: Math.round(result.costVariance * 100) + "%",
+    verification_state: result.verificationState,
+    reason_code: result.reasonCode,
     summary: `${icon} ${result.badge} — ${result.score}/100`,
   });
 }

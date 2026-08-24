@@ -300,6 +300,57 @@ describe("buildDashboardState", () => {
     });
   });
 
+  it("P4-F exposes AUDIT_UNVERIFIED and AUDIT_SKIPPED in the layer state and SSE patch", () => {
+    const unverified = makeEvent({
+      event: "AUDIT_UNVERIFIED",
+      seq: 2,
+      node_id: "n1",
+      audit_layer: "llm_judge",
+      verification_state: "UNVERIFIED",
+      reason_code: "reviewer_credential_absent",
+    });
+    const skipped = makeEvent({
+      event: "AUDIT_SKIPPED",
+      seq: 4,
+      node_id: "n2",
+      audit_layer: "llm_judge",
+      verification_state: "SKIPPED",
+      reason_code: "policy_layer2_not_required",
+    });
+    const events = [
+      makeEvent({ event: "NODE_STARTED", seq: 1, node_id: "n1" }),
+      unverified,
+      makeEvent({ event: "NODE_STARTED", seq: 3, node_id: "n2" }),
+      skipped,
+    ];
+    const state = buildDashboardState(events);
+
+    expect(state.nodes.n1!.audit.llm_judge).toMatchObject({
+      passed: null,
+      verificationState: "UNVERIFIED",
+      reasonCode: "reviewer_credential_absent",
+    });
+    expect(state.nodes.n2!.audit.llm_judge).toMatchObject({
+      passed: null,
+      verificationState: "SKIPPED",
+      reasonCode: "policy_layer2_not_required",
+    });
+
+    const previousUnverified = buildDashboardState([events[0]!]);
+    const unverifiedMessages = toSseMessages(unverified, previousUnverified, buildDashboardState(events.slice(0, 2)));
+    expect(unverifiedMessages).toEqual(expect.arrayContaining([{ type: "event", event: unverified }]));
+    const unverifiedPatch = unverifiedMessages.find((message) => message.type === "patch");
+    expect(unverifiedPatch && unverifiedPatch.type === "patch" ? unverifiedPatch.node.audit : undefined)
+      .toMatchObject({ llm_judge: { verificationState: "UNVERIFIED", passed: null } });
+
+    const previousSkipped = buildDashboardState(events.slice(0, 3));
+    const skippedMessages = toSseMessages(skipped, previousSkipped, state);
+    expect(skippedMessages).toEqual(expect.arrayContaining([{ type: "event", event: skipped }]));
+    const skippedPatch = skippedMessages.find((message) => message.type === "patch");
+    expect(skippedPatch && skippedPatch.type === "patch" ? skippedPatch.node.audit : undefined)
+      .toMatchObject({ llm_judge: { verificationState: "SKIPPED", passed: null } });
+  });
+
   it("10. AUDIT_FAIL sets remediationAction", () => {
     const events = [
       makeEvent({
@@ -547,7 +598,11 @@ describe("buildDashboardState", () => {
       costVariance: 0.05,
     };
     const state = buildDashboardState([], { badge });
-    expect(state.badge).toEqual(badge);
+    expect(state.badge).toMatchObject({
+      ...badge,
+      verificationState: "UNKNOWN_LEGACY",
+      reasonCode: "legacy_no_evidence",
+    });
   });
 
   it("lastSeq is the highest seq seen in events", () => {
@@ -951,7 +1006,7 @@ describe("buildDashboardState — v4.6 execution checkpoints", () => {
     expect(cp.afterNodeId).toBe("n1");
     expect(cp.nodesCompleted).toBe(1);
     expect(cp.createdAt).toBe("2026-01-01T00:00:00Z");
-    expect(cp.qualityScore).toBe(100); // no audit events → auditPassRate 1
+    expect(cp.qualityScore).toBe(50); // no audit events → pessimistic auditPassRate 0
   });
 
   it("nodesCompleted increments across multiple completions, each with a distinct checkpointId", () => {

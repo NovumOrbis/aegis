@@ -65,6 +65,12 @@ describe("scoreExecution — badge tiers", () => {
     const events = [
       ev(1, "PLAN_CREATED", { goal: "g", risk_level: "L1", node_count: 2, nodes: ["n1", "n2"] }),
       ...passes("n1", "n2"),
+      ev(19, "AUDIT_PASS", {
+        node_id: "n1",
+        audit_layer: "llm_judge",
+        verification_state: "VERIFIED",
+        reason_code: "verified_pass",
+      }),
       ev(20, "EXECUTION_COMPLETED"),
     ];
     const result = scoreExecution("exec_q", makeMockLog(events));

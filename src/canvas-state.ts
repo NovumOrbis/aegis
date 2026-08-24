@@ -8,6 +8,15 @@
  */
 
 import type { AuditEvent, RiskLevel } from "./audit-log.js";
+import {
+  applyVerificationCap,
+  badgeEligibility,
+  deriveExecutionVerification,
+  isLearningEligible,
+  type VerificationEvidence,
+  type VerificationReasonCode,
+  type VerificationState,
+} from "./verification-state.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -23,6 +32,8 @@ export interface ExecutionSummary {
   durationSeconds: number;
   qualityScore: number;
   badge: string;
+  verificationState: VerificationState;
+  reasonCode: VerificationReasonCode;
   startedAt: string;
   completedAt?: string;
   status: ExecutionStatus;
@@ -50,14 +61,26 @@ const DEFAULT_RATE_PER_1K = 0.003;
 
 const GOLD_THRESHOLD = 75;
 
-function badgeFromScore(score: number): string {
-  if (score >= 90) return "Platinum";
-  if (score >= 75) return "Gold";
+function badgeFromScore(score: number, state: VerificationState): string {
+  const maxBadge = badgeEligibility(state).maxBadge;
+  if (score >= 90 && maxBadge === "Platinum") return "Platinum";
+  if (score >= 75 && (maxBadge === "Platinum" || maxBadge === "Gold")) return "Gold";
   if (score >= 60) return "Silver";
   return "Bronze";
 }
 
-function computeQualityScore(events: AuditEvent[]): { score: number; badge: string } {
+function authorityForEvents(events: readonly AuditEvent[]) {
+  return deriveExecutionVerification({
+    events: events as readonly VerificationEvidence[],
+  });
+}
+
+function computeQualityScore(events: AuditEvent[]): {
+  score: number;
+  badge: string;
+  verificationState: VerificationState;
+  reasonCode: VerificationReasonCode;
+} {
   let auditPass = 0;
   let auditFail = 0;
   let remediationCount = 0;
@@ -85,7 +108,7 @@ function computeQualityScore(events: AuditEvent[]): { score: number; badge: stri
   }
 
   const totalAuditEvents = auditPass + auditFail;
-  const auditPassRate = totalAuditEvents > 0 ? auditPass / totalAuditEvents : 1;
+  const auditPassRate = totalAuditEvents > 0 ? auditPass / totalAuditEvents : 0;
   const costVariance = estimatedTokens > 0
     ? Math.abs(actualTokens - estimatedTokens) / estimatedTokens
     : 0;
@@ -96,9 +119,18 @@ function computeQualityScore(events: AuditEvent[]): { score: number; badge: stri
     remediationCount * 5 -
     humanInterventions * 10 -
     costVariance * 20;
-  const score = Math.round(Math.max(0, Math.min(100, raw)));
+  const verification = authorityForEvents(events);
+  const score = applyVerificationCap(
+    Math.round(Math.max(0, Math.min(100, raw))),
+    verification.state,
+  );
 
-  return { score, badge: badgeFromScore(score) };
+  return {
+    score,
+    badge: badgeFromScore(score, verification.state),
+    verificationState: verification.state,
+    reasonCode: verification.reasonCode,
+  };
 }
 
 // ─── Helpers to pull typed fields from AuditEvent ────────────────────────────
@@ -267,10 +299,15 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
 
   let qualityScore = 0;
   let badge = "";
+  const authority = authorityForEvents(events);
+  let verificationState: VerificationState = authority.state;
+  let reasonCode: VerificationReasonCode = authority.reasonCode;
   if (status === "completed") {
     const computed = computeQualityScore(events);
     qualityScore = computed.score;
     badge = computed.badge;
+    verificationState = computed.verificationState;
+    reasonCode = computed.reasonCode;
   }
 
   // Prefer real measured dollars (COST_SUMMARY total, else summed per-node
@@ -298,6 +335,8 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
     durationSeconds,
     qualityScore,
     badge,
+    verificationState,
+    reasonCode,
     startedAt,
     ...(completedAt !== undefined ? { completedAt } : {}),
     status,
@@ -324,9 +363,11 @@ export function buildCanvasState(events: AuditEvent[], projectName: string): Can
     : 0;
 
   // Derived from events alone (no PatternStore access here, by design — this
-  // reducer stays pure/no-I/O): a completed run at Gold-or-better is exactly
-  // the condition subagent-bridge.ts uses to persist a learned pattern.
-  const patternsLearned = completed.filter((e) => e.qualityScore >= GOLD_THRESHOLD).length;
+  // reducer stays pure/no-I/O): a completed run at Gold-or-better with
+  // Authority-1 learning eligibility is the durable-learning condition.
+  const patternsLearned = completed.filter(
+    (e) => e.qualityScore >= GOLD_THRESHOLD && isLearningEligible(e.verificationState),
+  ).length;
 
   const running = executions.filter((e) => e.status === "running");
   let activeExecutionId: string | undefined;

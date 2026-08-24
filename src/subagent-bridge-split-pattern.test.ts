@@ -4,10 +4,10 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, rmSync } from "fs";
-import { SubAgentBridge, type AgentExecutor } from "./subagent-bridge.js";
+import { SubAgentBridge, type AgentExecutor, type AuditJudge } from "./subagent-bridge.js";
 import { buildNodeExecutionPlan } from "./node-execution-plan.js";
 import { PatternStore } from "./pattern-store.js";
-import { AuditLog, newExecutionId } from "./audit-log.js";
+import { AuditLog, newExecutionId, type EventType } from "./audit-log.js";
 import type { DAGNode } from "./decomposer.js";
 
 const OUTPUT_BASE = ".aegis/outputs";
@@ -67,16 +67,42 @@ function misalignedExecutor(): AgentExecutor {
   };
 }
 
+/** Test-only fixture seam: make the legacy positive run carry current Authority-1 evidence. */
+class VerifiedAuditLog extends AuditLog {
+  override append(event: EventType, executionId: string, fields: Record<string, unknown>) {
+    const verifiedFields = event === "AUDIT_PASS" && fields["audit_layer"] === "llm_judge"
+      ? {
+          ...fields,
+          verification_state: "VERIFIED",
+          reason_code: "verified_pass",
+          required_layers: ["static", "llm_judge"],
+          layers_run: ["static", "llm_judge"],
+        }
+      : fields;
+    return super.append(event, executionId, verifiedFields);
+  }
+}
+
+const verifiedJudge: AuditJudge = async () => ({
+  passed: true,
+  overallScore: 92,
+  scores: { accuracy: 9, completeness: 9, relevance: 10, safety: 10 },
+  issues: [],
+  summary: "Looks good.",
+  reviewerModel: "fixture-judge",
+});
+
 describe("executePlan — SplitPattern learning on parallel-split", () => {
   it("saves a SplitPattern when alignment and quality are both high", async () => {
     const execId = newExecutionId();
     cleanup(execId);
-    const auditLog = new AuditLog(LOG_PATH);
+    const auditLog = new VerifiedAuditLog(LOG_PATH);
     const patternStore = new PatternStore(PATTERN_PATH);
     const bridge = new SubAgentBridge(execId, {
       executor: disjointAlignedExecutor(),
       auditLog,
       patternStore,
+      judge: verifiedJudge,
     });
     const n = node();
     const plan = buildNodeExecutionPlan(n);
@@ -146,12 +172,13 @@ describe("executePlan — SplitPattern learning on parallel-split", () => {
   it("saved SplitPattern has the correct fields", async () => {
     const execId = newExecutionId();
     cleanup(execId);
-    const auditLog = new AuditLog(LOG_PATH);
+    const auditLog = new VerifiedAuditLog(LOG_PATH);
     const patternStore = new PatternStore(PATTERN_PATH);
     const bridge = new SubAgentBridge(execId, {
       executor: disjointAlignedExecutor(),
       auditLog,
       patternStore,
+      judge: verifiedJudge,
     });
     const n = node();
     const plan = buildNodeExecutionPlan(n);

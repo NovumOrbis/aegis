@@ -295,6 +295,8 @@ function buildCompletionPayload(
         work_tokens: workTokens,
         cost_usd: cost.total_cost_usd,
         quality_score: quality.score,
+        verification_state: quality.verificationState,
+        reason_code: quality.reasonCode,
         execution_id: executionId,
       },
     },

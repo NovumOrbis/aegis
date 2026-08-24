@@ -158,3 +158,57 @@ describe("aegis CLI: policy-eval", () => {
     expect(r.stderr).toMatch(/invalid DAG/);
   });
 });
+
+describe("aegis CLI: quality-score verification truthfulness", () => {
+  let dir: string;
+  let logPath: string;
+
+  beforeAll(() => {
+    execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "ignore" });
+  }, 120000);
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "aegis-cli-quality-"));
+    logPath = join(dir, "audit-log.jsonl");
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  function append(executionId: string, fields: Record<string, unknown>): void {
+    const result = runCli(["audit-append", JSON.stringify({ execution_id: executionId, ...fields })], logPath);
+    expect(result.code).toBe(0);
+  }
+
+  it.each([
+    ["VERIFIED", "verified_pass", "AUDIT_PASS"],
+    ["UNVERIFIED", "reviewer_credential_absent", "AUDIT_UNVERIFIED"],
+    ["SKIPPED", "policy_layer2_not_required", "AUDIT_SKIPPED"],
+    ["UNKNOWN_LEGACY", "legacy_no_evidence", "AUDIT_PASS"],
+  ] as const)("serializes %s state and reason from QualityScore", (state, reason, eventName) => {
+    const executionId = `exec_cli_${state.toLowerCase()}`;
+    append(executionId, { event: "PLAN_CREATED", goal: "quality fixture", risk_level: "L2", node_count: 1, nodes: ["n1"] });
+    append(executionId, { event: "AUDIT_PASS", node_id: "n1", audit_layer: "static" });
+    append(executionId, {
+      event: eventName,
+      node_id: "n1",
+      audit_layer: "llm_judge",
+      ...(state === "UNKNOWN_LEGACY"
+        ? { reviewer_model: "legacy-reviewer" }
+        : {
+            verification_state: state,
+            reason_code: reason,
+            required_layers: ["static", "llm_judge"],
+            layers_run: ["static", "llm_judge"],
+          }),
+    });
+    append(executionId, { event: "EXECUTION_COMPLETED", nodes_completed: 1, nodes_failed: 0 });
+
+    const result = runCli(["quality-score", executionId], logPath);
+    expect(result.code).toBe(0);
+    const json = JSON.parse(result.stdout) as Record<string, unknown>;
+    expect(json.verification_state).toBe(state);
+    expect(json.reason_code).toBe(reason);
+    expect(typeof json.score).toBe("number");
+    expect(typeof json.badge).toBe("string");
+    if (state === "UNVERIFIED") expect(json.badge).not.toBe("Platinum");
+  });
+});

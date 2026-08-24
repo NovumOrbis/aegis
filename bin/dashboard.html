@@ -1315,6 +1315,13 @@ function displayStatus(n) {
   if (n.status === 'RUNNING') return n.currentLayer ? 'auditing' : 'running';
   if (n.status === 'FAILED' || n.status === 'BLOCKED' || n.status === 'TIMED_OUT') return 'failed';
   if (n.status === 'COMPLETED') {
+    // Render the state already projected by dashboard-state; do not infer
+    // verification from score, badge, completion, or missing audit rows.
+    const layerState = n.audit && n.audit.llm_judge && n.audit.llm_judge.verificationState;
+    const executionState = state && state.badge && state.badge.verificationState;
+    const verificationState = layerState || executionState;
+    if (verificationState === 'UNVERIFIED' || verificationState === 'UNKNOWN_LEGACY') return 'unverified';
+    if (verificationState === 'SKIPPED') return 'skipped';
     const layers = ['static', 'llm_judge', 'consistency'];
     // A completed node is red only if a recorded audit layer actually failed;
     // otherwise it is done (green) — missing layers must not show as yellow.
@@ -1562,12 +1569,29 @@ function renderAuditDetail(nodeId) {
     const lr = n.audit && n.audit[layer];
     if (!lr) {
       const isCurrent = n.currentLayer === layer;
+      const missingLayerState = layer === 'llm_judge' && state && state.badge && state.badge.verificationState;
+      if (missingLayerState === 'UNVERIFIED') {
+        return `<div class="audit-layer-row auditing">
+          <span class="layer-name">${esc(layer)}</span>
+          <span class="audit-layer-detail">unverified</span>
+        </div>`;
+      }
+      if (missingLayerState === 'UNKNOWN_LEGACY') {
+        return `<div class="audit-layer-row pending">
+          <span class="layer-name">${esc(layer)}</span>
+          <span class="audit-layer-detail">unknown legacy</span>
+        </div>`;
+      }
       return `<div class="audit-layer-row ${isCurrent?'auditing':'pending'}">
         <span class="layer-name">${esc(layer)}</span>
         <span class="audit-layer-detail">${isCurrent ? '⏳ In progress…' : '—'}</span>
       </div>`;
     }
-    let detail = lr.passed ? '✓ Passed' : '✗ Failed';
+    let detail;
+    if (lr.verificationState === 'UNVERIFIED') detail = 'unverified';
+    else if (lr.verificationState === 'UNKNOWN_LEGACY') detail = 'unknown legacy';
+    else if (lr.verificationState === 'SKIPPED') detail = 'skipped';
+    else detail = lr.passed ? '✓ Passed' : '✗ Failed';
     if (lr.overallScore != null) detail += ` · Score: ${lr.overallScore}/100`;
     if (lr.subScores) {
       const ss = lr.subScores;
@@ -1578,7 +1602,12 @@ function renderAuditDetail(nodeId) {
     if (lr.checksFailed && lr.checksFailed.length) detail += ` · ✗ ${lr.checksFailed.join(',')}`;
     const remBadge = lr.remediationAction
       ? `<span class="remediation-badge ${lr.remediationAction}">${lr.remediationAction}</span>` : '';
-    return `<div class="audit-layer-row ${lr.passed?'pass':'fail'}">
+    const rowClass = lr.verificationState === 'UNVERIFIED'
+      ? 'auditing'
+      : lr.verificationState === 'UNKNOWN_LEGACY' || lr.verificationState === 'SKIPPED'
+        ? 'pending'
+        : lr.passed ? 'pass' : 'fail';
+    return `<div class="audit-layer-row ${rowClass}">
       <span class="layer-name">${esc(layer)}</span>
       <span class="audit-layer-detail">${esc(detail)} ${remBadge}</span>
     </div>`;

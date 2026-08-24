@@ -8,6 +8,15 @@
 import type { AuditEvent, RiskLevel } from "./audit-log.js";
 import type { PolicyDecision, NodePolicy, ModelSource, ModelTier } from "./policy-gate.js";
 import { computeParallelGroups, type NodeReplayState } from "./replay-engine.js";
+import {
+  applyVerificationCap,
+  badgeEligibility,
+  deriveExecutionVerification,
+  deriveNodeVerification,
+  type VerificationEvidence,
+  type VerificationReasonCode,
+  type VerificationState,
+} from "./verification-state.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -30,7 +39,10 @@ export interface CostBreakdownEntry {
 
 export interface LayerResult {
   layer: "static" | "llm_judge" | "consistency";
-  passed: boolean;
+  /** `null` is used for AUDIT_UNVERIFIED/AUDIT_SKIPPED: neither is a verdict. */
+  passed: boolean | null;
+  verificationState?: VerificationState;
+  reasonCode?: VerificationReasonCode;
   overallScore?: number;
   subScores?: { accuracy: number; completeness: number; relevance: number; safety: number };
   reviewerModel?: string;
@@ -107,6 +119,8 @@ export interface QualityBadgeState {
   remediationCount: number;
   humanInterventions: number;
   costVariance: number;
+  verificationState?: VerificationState;
+  reasonCode?: VerificationReasonCode;
 }
 
 export interface PlanSummary {
@@ -474,6 +488,51 @@ function num(e: Ev, key: string): number {
   return typeof v === "number" ? v : 0;
 }
 
+function authorityForEvents(
+  events: readonly AuditEvent[],
+  requiredNodeIds?: readonly string[],
+) {
+  return deriveExecutionVerification({
+    events: events as readonly VerificationEvidence[],
+    ...(requiredNodeIds === undefined ? {} : { requiredNodeIds }),
+  });
+}
+
+function authorityForNode(
+  nodeId: string,
+  events: readonly AuditEvent[],
+) {
+  return deriveNodeVerification({
+    nodeId,
+    events: events as readonly VerificationEvidence[],
+  });
+}
+
+function badgeFromScore(score: number, state: VerificationState): QualityBadgeState["badge"] {
+  const maxBadge = badgeEligibility(state).maxBadge;
+  if (score >= 90 && maxBadge === "Platinum") return "Platinum";
+  if (score >= 75 && (maxBadge === "Platinum" || maxBadge === "Gold")) return "Gold";
+  if (score >= 60) return "Silver";
+  return "Bronze";
+}
+
+function capBadgeState(
+  badge: QualityBadgeState | null,
+  events: readonly AuditEvent[],
+  requiredNodeIds?: readonly string[],
+): QualityBadgeState | null {
+  if (badge === null) return null;
+  const verification = authorityForEvents(events, requiredNodeIds);
+  const score = applyVerificationCap(badge.score, verification.state);
+  return {
+    ...badge,
+    score,
+    badge: badgeFromScore(score, verification.state),
+    verificationState: verification.state,
+    reasonCode: verification.reasonCode,
+  };
+}
+
 function strArr(e: Ev, key: string): string[] {
   const v = e[key];
   return Array.isArray(v) ? (v as unknown[]).map(String) : [];
@@ -556,13 +615,14 @@ function checkpointQualityScore(events: AuditEvent[]): number {
   }
 
   const totalAuditEvents = auditPass + auditFail;
-  const auditPassRate = totalAuditEvents > 0 ? auditPass / totalAuditEvents : 1;
+  const auditPassRate = totalAuditEvents > 0 ? auditPass / totalAuditEvents : 0;
   const costVariance = estimatedTokens > 0
     ? Math.abs(actualTokens - estimatedTokens) / estimatedTokens
     : 0;
 
   const raw = 50 + auditPassRate * 50 - remediationCount * 5 - humanInterventions * 10 - costVariance * 20;
-  return Math.round(Math.max(0, Math.min(100, raw)));
+  const score = Math.round(Math.max(0, Math.min(100, raw)));
+  return applyVerificationCap(score, authorityForEvents(events).state);
 }
 
 // ─── buildDashboardState ──────────────────────────────────────────────────────
@@ -856,7 +916,9 @@ export function buildDashboardState(
       }
 
       case "AUDIT_PASS":
-      case "AUDIT_FAIL": {
+      case "AUDIT_FAIL":
+      case "AUDIT_UNVERIFIED":
+      case "AUDIT_SKIPPED": {
         const nodeId = str(e, "node_id");
         if (!nodeId) break;
 
@@ -874,12 +936,22 @@ export function buildDashboardState(
 
         node.currentLayer = auditLayer;
 
-        const passed = e.event === "AUDIT_PASS";
+        const passed = e.event === "AUDIT_PASS"
+          ? true
+          : e.event === "AUDIT_FAIL"
+            ? false
+            : null;
 
         const layerResult: LayerResult = {
           layer: auditLayer,
           passed,
         };
+
+        if (auditLayer === "llm_judge") {
+          const verification = authorityForNode(nodeId, events);
+          layerResult.verificationState = verification.state;
+          layerResult.reasonCode = verification.reasonCode;
+        }
 
         const overallScore = numOrUndef(e, "overall_score");
         if (overallScore !== undefined) layerResult.overallScore = overallScore;
@@ -1118,7 +1190,7 @@ export function buildDashboardState(
     waves: opts.waves ?? computeWaves(nodes),
     cost,
     approval: opts.approval ?? null,
-    badge: opts.badge ?? null,
+    badge: capBadgeState(opts.badge ?? null, events, opts.plan?.nodes.map((node) => node.id)),
     ...(autonomyLevel !== undefined ? { autonomyLevel } : {}),
     ...(latestDecision.size > 0 ? { pendingApprovals } : {}),
     ...(spec !== undefined ? { spec } : {}),
@@ -1147,6 +1219,8 @@ const NODE_EVENTS = new Set<string>([
   "NODE_RESUMED",
   "AUDIT_PASS",
   "AUDIT_FAIL",
+  "AUDIT_UNVERIFIED",
+  "AUDIT_SKIPPED",
 ]);
 
 export function toSseMessages(

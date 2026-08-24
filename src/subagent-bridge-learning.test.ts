@@ -73,9 +73,25 @@ function goldRun(execId: string): AuditEvent[] {
     ev(execId, 2, "NODE_STARTED", { node_id: "n1", node_type: "research", model: "claude-sonnet-4-6" }),
     ev(execId, 3, "NODE_COMPLETED", { node_id: "n1", tokens_used: 600, duration_seconds: 3 }),
     ev(execId, 4, "AUDIT_PASS", { node_id: "n1", audit_layer: "static" }),
-    ev(execId, 5, "NODE_STARTED", { node_id: "n2", node_type: "implement", model: "claude-sonnet-4-6" }),
-    ev(execId, 6, "NODE_COMPLETED", { node_id: "n2", tokens_used: 1400, duration_seconds: 7 }),
-    ev(execId, 7, "AUDIT_PASS", { node_id: "n2", audit_layer: "static" }),
+    ev(execId, 5, "AUDIT_PASS", {
+      node_id: "n1",
+      audit_layer: "llm_judge",
+      verification_state: "VERIFIED",
+      reason_code: "verified_pass",
+      required_layers: ["static", "llm_judge"],
+      layers_run: ["static", "llm_judge"],
+    }),
+    ev(execId, 6, "NODE_STARTED", { node_id: "n2", node_type: "implement", model: "claude-sonnet-4-6" }),
+    ev(execId, 7, "NODE_COMPLETED", { node_id: "n2", tokens_used: 1400, duration_seconds: 7 }),
+    ev(execId, 8, "AUDIT_PASS", { node_id: "n2", audit_layer: "static" }),
+    ev(execId, 9, "AUDIT_PASS", {
+      node_id: "n2",
+      audit_layer: "llm_judge",
+      verification_state: "VERIFIED",
+      reason_code: "verified_pass",
+      required_layers: ["static", "llm_judge"],
+      layers_run: ["static", "llm_judge"],
+    }),
   ];
 }
 

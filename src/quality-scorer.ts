@@ -6,19 +6,24 @@
  * Agent capability profiles: success rate and avg duration by task type.
  */
 
-import type { AuditLog } from "./audit-log.js";
+import type { AuditEvent, AuditLog } from "./audit-log.js";
 import type { DAGPlan } from "./decomposer.js";
+import type {
+  VerificationEvidence,
+  VerificationReasonCode,
+  VerificationState,
+} from "./verification-state.js";
+import {
+  applyVerificationCap,
+  badgeEligibility,
+  deriveExecutionVerification,
+} from "./verification-state.js";
+import { BADGE_THRESHOLDS } from "./quality-thresholds.js";
+export { BADGE_THRESHOLDS } from "./quality-thresholds.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
 export type QualityBadge = "Platinum" | "Gold" | "Silver" | "Bronze";
-
-/** Badge tier cutoffs (inclusive lower bound). */
-export const BADGE_THRESHOLDS = {
-  Platinum: 90,
-  Gold: 75,
-  Silver: 60,
-} as const;
 
 /**
  * Flat quality score computed by the standalone scoreExecution() function.
@@ -37,6 +42,19 @@ export interface QualityScore {
   /** Composite score 0–100. */
   score: number;
   badge: QualityBadge;
+  /** Read-side interpretation of the audit evidence for this execution. */
+  verificationState: VerificationState;
+  reasonCode: VerificationReasonCode;
+}
+
+function authorityForEvents(
+  events: readonly AuditEvent[],
+  requiredNodeIds?: readonly string[],
+) {
+  return deriveExecutionVerification({
+    events: events as readonly VerificationEvidence[],
+    ...(requiredNodeIds === undefined ? {} : { requiredNodeIds }),
+  });
 }
 
 // ─── Standalone scorer ────────────────────────────────────────────────────────
@@ -53,6 +71,7 @@ export interface QualityScore {
  */
 export function scoreExecution(executionId: string, log: AuditLog): QualityScore {
   const events = log.read(executionId);
+  const verification = authorityForEvents(events);
 
   let auditPass = 0;
   let auditFail = 0;
@@ -113,6 +132,7 @@ export function scoreExecution(executionId: string, log: AuditLog): QualityScore
   if (hasUnresolvedNodeFailure) {
     score = Math.min(score, BADGE_THRESHOLDS.Silver - 1);
   }
+  score = applyVerificationCap(score, verification.state);
 
   return {
     executionId,
@@ -121,7 +141,9 @@ export function scoreExecution(executionId: string, log: AuditLog): QualityScore
     humanInterventions,
     costVariance,
     score,
-    badge: badgeFromScore(score),
+    badge: badgeFromScore(score, verification.state),
+    verificationState: verification.state,
+    reasonCode: verification.reasonCode,
   };
 }
 
@@ -137,6 +159,8 @@ export interface QualityReport {
   executionId: string;
   overallScore: number;        // 0-100
   badge: QualityBadge;
+  verificationState: VerificationState;
+  reasonCode: VerificationReasonCode;
   scores: QualityScores;
   summary: string;
 }
@@ -163,6 +187,7 @@ export class QualityScorer {
   /** Score a single execution. */
   scoreExecution(executionId: string, plan: DAGPlan): QualityReport {
     const events = this.auditLog.read(executionId);
+    const verification = authorityForEvents(events, plan.nodes.map((node) => node.id));
 
     const nodes = new Map(plan.nodes.map(n => [n.id, n]));
     const nodeOutcomes = new Map<string, { passed: boolean; remediations: number; humanRequired: boolean; durationMs: number; tokensUsed: number }>();
@@ -241,13 +266,18 @@ export class QualityScorer {
       costDeviation,
     };
 
-    const overallScore = computeOverallScore(scores, nodeOutcomes.size);
-    const badge = badgeFromScore(overallScore);
+    const overallScore = applyVerificationCap(
+      computeOverallScore(scores, nodeOutcomes.size),
+      verification.state,
+    );
+    const badge = badgeFromScore(overallScore, verification.state);
 
     return {
       executionId,
       overallScore,
       badge,
+      verificationState: verification.state,
+      reasonCode: verification.reasonCode,
       scores,
       summary: `${badge} quality: ${overallScore}/100. Pass rate ${Math.round(auditPassRate * 100)}%, ${humanInterventions} human interventions.`,
     };
@@ -353,9 +383,10 @@ function computeOverallScore(scores: QualityScores, nodeCount: number): number {
   );
 }
 
-function badgeFromScore(score: number): QualityBadge {
-  if (score >= 90) return "Platinum";
-  if (score >= 75) return "Gold";
-  if (score >= 60) return "Silver";
+function badgeFromScore(score: number, state: VerificationState): QualityBadge {
+  const maxBadge = badgeEligibility(state).maxBadge;
+  if (score >= BADGE_THRESHOLDS.Platinum && maxBadge === "Platinum") return "Platinum";
+  if (score >= BADGE_THRESHOLDS.Gold && (maxBadge === "Platinum" || maxBadge === "Gold")) return "Gold";
+  if (score >= BADGE_THRESHOLDS.Silver) return "Silver";
   return "Bronze";
 }

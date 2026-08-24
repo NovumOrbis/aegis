@@ -21,6 +21,7 @@ import type { AuditLog } from "./audit-log.js";
 import type { DAGPlan } from "./decomposer.js";
 import type { ProjectContext } from "./project-context.js";
 import { scoreExecution } from "./quality-scorer.js";
+import { isLearningEligible } from "./verification-state.js";
 import type { Convention, Decision, PersonalMemory, ProjectMemory, SuccessPattern } from "./memory-types.js";
 
 // ─── Injectable LLM seam (mirrors spec-agent.ts's `runner`) ──────────────────
@@ -219,7 +220,7 @@ export async function extractMemoryFromExecution(
   const decisions = extractDecisionsFromText(decisionTexts);
 
   const successPatterns: SuccessPattern[] =
-    quality.score >= QUALITY_GATE_SCORE
+    quality.score >= QUALITY_GATE_SCORE && isLearningEligible(quality.verificationState)
       ? [{ patternId: `pat_${executionId}`, qualityScore: quality.score, usageCount: 1 }]
       : [];
 

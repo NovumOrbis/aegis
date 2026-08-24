@@ -5,7 +5,8 @@
  * audit logs, select reviewers, call providers, or mutate any consumer state.
  */
 
-import { BADGE_THRESHOLDS, type QualityBadge } from "./quality-scorer.js";
+import { BADGE_THRESHOLDS } from "./quality-thresholds.js";
+import type { QualityBadge } from "./quality-scorer.js";
 
 export const PERSISTED_VERIFICATION_STATES = [
   "VERIFIED",

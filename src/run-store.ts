@@ -18,6 +18,7 @@ import { scoreExecution } from "./quality-scorer.js";
 import type { CostSummaryFields } from "./audit-log.js";
 import type { PlanGraph } from "./plan-graph.js";
 import type { ProjectContext } from "./project-context.js";
+import type { VerificationReasonCode, VerificationState } from "./verification-state.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -72,8 +73,13 @@ export interface RunRecord {
   failureReason?: string;
   /** Final rollup, mirrored from the COST_SUMMARY event once finalize-cost runs. */
   cost?: CostSummaryFields;
-  /** Final quality score (0-100) + badge, mirrored from the audit log. */
-  quality?: { score: number; badge: "Platinum" | "Gold" | "Silver" | "Bronze" };
+  /** Final quality score + verification state, mirrored from the audit log. */
+  quality?: {
+    score: number;
+    badge: "Platinum" | "Gold" | "Silver" | "Bronze";
+    verificationState: VerificationState;
+    reasonCode: VerificationReasonCode;
+  };
   processInfo?: {
     pid?: number;
     executorType: "in_process" | "spawned";
@@ -355,7 +361,12 @@ export function rebuildRunReadOnly(ctx: ProjectContext, runId: string): RunRecor
 
   if (rebuilt.status === "completed") {
     const score = scoreExecution(cached.executionId, log);
-    rebuilt.quality = { score: score.score, badge: score.badge };
+    rebuilt.quality = {
+      score: score.score,
+      badge: score.badge,
+      verificationState: score.verificationState,
+      reasonCode: score.reasonCode,
+    };
   }
   const failureReason = deriveFailureReason(events, rebuilt.status);
   if (failureReason !== undefined) rebuilt.failureReason = failureReason;
@@ -396,7 +407,12 @@ export function rebuildRun(ctx: ProjectContext, runId: string): RunRecord | null
 
   if (rebuilt.status === "completed") {
     const score = scoreExecution(cached.executionId, log);
-    rebuilt.quality = { score: score.score, badge: score.badge };
+    rebuilt.quality = {
+      score: score.score,
+      badge: score.badge,
+      verificationState: score.verificationState,
+      reasonCode: score.reasonCode,
+    };
   }
   const failureReason = deriveFailureReason(events, rebuilt.status);
   if (failureReason !== undefined) rebuilt.failureReason = failureReason;

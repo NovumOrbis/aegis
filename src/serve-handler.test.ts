@@ -172,6 +172,8 @@ describe("serve — preset table + non-streaming happy path", () => {
     expect(u.aegis.orchestration_tokens).toBe(18); // 11 + 7 from the stub usage
     expect(typeof u.aegis.cost_usd).toBe("number");
     expect(typeof u.aegis.quality_score).toBe("number");
+    expect(["VERIFIED", "UNVERIFIED", "SKIPPED", "UNKNOWN_LEGACY"]).toContain(u.aegis.verification_state);
+    expect(typeof u.aegis.reason_code).toBe("string");
     expect(u.aegis.execution_id).toMatch(/^exec_/);
   });
 
@@ -442,6 +444,13 @@ describe("serve — async mode + poll route", () => {
       if (terminal) {
         expect(pj.completion).not.toBeNull();
         expect(pj.completion.choices[0].message.content).toContain("deliverable");
+        expect(pj.run.quality).toMatchObject({
+          verificationState: expect.any(String),
+          reasonCode: expect.any(String),
+        });
+        expect(pj.completion.usage.aegis.quality_score).toBe(pj.run.quality.score);
+        expect(pj.completion.usage.aegis.verification_state).toBe(pj.run.quality.verificationState);
+        expect(pj.completion.usage.aegis.reason_code).toBe(pj.run.quality.reasonCode);
       }
     }
     expect(terminal).toBe(true);

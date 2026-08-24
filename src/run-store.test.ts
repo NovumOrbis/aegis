@@ -12,6 +12,7 @@ import {
   getGraph,
   saveGraph,
   rebuildRun,
+  rebuildRunReadOnly,
   isValidGraphId,
   type RunConfig,
 } from "./run-store.js";
@@ -188,6 +189,51 @@ describe("rebuildRun", () => {
     expect(rebuilt?.cost?.total_cost_usd).toBe(0.01);
     expect(rebuilt?.quality?.score).toBeGreaterThanOrEqual(0);
     expect(rebuilt?.completedAt).toBeDefined();
+  });
+
+  it.each([
+    ["VERIFIED", "verified_pass", "AUDIT_PASS"],
+    ["UNVERIFIED", "reviewer_credential_absent", "AUDIT_UNVERIFIED"],
+    ["SKIPPED", "policy_layer2_not_required", "AUDIT_SKIPPED"],
+    ["UNKNOWN_LEGACY", "legacy_no_evidence", "AUDIT_PASS"],
+  ] as const)("materializes score state/reason for %s without widening RunStatus", (state, reason, layer2Event) => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig(), `quality-${state}`);
+    const executionId = `exec_run_quality_${state.toLowerCase()}`;
+    patchRun(c, run.id, { executionId, status: "running" });
+    const log = new AuditLog(c.auditLogPath);
+    log.append("PLAN_CREATED", executionId, {
+      goal: "quality fixture",
+      risk_level: "L2",
+      node_count: 1,
+      nodes: ["n1"],
+    });
+    log.append("AUDIT_PASS", executionId, { node_id: "n1", audit_layer: "static" });
+    log.append(layer2Event, executionId, {
+      node_id: "n1",
+      audit_layer: "llm_judge",
+      ...(state === "UNKNOWN_LEGACY"
+        ? { reviewer_model: "legacy-reviewer" }
+        : {
+            verification_state: state,
+            reason_code: reason,
+            required_layers: ["static", "llm_judge"],
+            layers_run: ["static", "llm_judge"],
+          }),
+    });
+    log.append("EXECUTION_COMPLETED", executionId, { nodes_completed: 1, nodes_failed: 0 });
+
+    const rebuilt = rebuildRun(c, run.id);
+    expect(rebuilt?.status).toBe("completed");
+    expect(rebuilt?.quality).toMatchObject({ verificationState: state, reasonCode: reason });
+    expect(typeof rebuilt?.quality?.score).toBe("number");
+    expect(typeof rebuilt?.quality?.badge).toBe("string");
+
+    // A read-only machine consumer receives the same additive fields through
+    // the second existing reconstruction site, without reading the log.
+    const readOnly = rebuildRunReadOnly(c, run.id);
+    expect(readOnly?.quality).toMatchObject({ verificationState: state, reasonCode: reason });
+    expect(readOnly?.status).toBe("completed");
   });
 
   it("derives 'cancelled' from an ABORTED event", () => {
