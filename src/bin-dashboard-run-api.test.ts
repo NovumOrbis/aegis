@@ -734,20 +734,38 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
 });
 
 describe("dashboard project switcher client contract", () => {
+  // The property under test is a race: after the operator switches project, a
+  // late callback from the PREVIOUS project's stream must not write into the
+  // new project's state. The client guards this with a monotonic epoch that
+  // every async callback captures and re-checks before it mutates state.
+  //
+  // These assertions target the V2 client (state → derive → render). They check
+  // the same invariant the previous assertions did, against the identifiers the
+  // current implementation actually uses.
   const html = readFileSync(join(__dirname, "../bin/dashboard.html"), "utf8");
 
-  it("captures projectEpoch when creating EventSource callbacks", () => {
-    expect(html).toContain("let projectEpoch = 0;");
-    expect(html).toContain("const epoch = projectEpoch;");
-    expect(html).toContain("if (epoch !== projectEpoch) return;");
+  it("captures the project epoch and re-checks it before applying async results", () => {
+    expect(html).toContain("projectEpoch");
+    // the epoch is captured into a local before any await
+    expect(html).toMatch(/const epoch = app\.projectEpoch;/);
+    // and re-checked afterwards, in more than one async path
+    const guards = html.match(/if\(epoch!==app\.projectEpoch\)\s*return;/g) || [];
+    expect(guards.length).toBeGreaterThanOrEqual(3);
   });
 
-  it("closes old streams and clears project-scoped state when switching projects", () => {
-    expect(html).toContain("function switchProject(projectToken)");
-    expect(html).toContain("activeProjectLegacy");
-    expect(html).toContain("projectEpoch++;");
-    expect(html).toContain("clearProjectScopedState();");
-    expect(html).toContain("disconnectCanvas();");
-    expect(html).toContain("disconnectDetail();");
+  it("bumps the epoch, closes both streams and clears scoped state on switch", () => {
+    expect(html).toContain("function switchProject(");
+    const fn = html.slice(html.indexOf("function switchProject("));
+    const body = fn.slice(0, fn.indexOf("\n}\n") + 2);
+    expect(body).toContain("app.projectEpoch++");
+    expect(body).toContain("disconnectCanvas()");
+    expect(body).toContain("disconnectRun()");
+    expect(body).toContain("clearProjectScopedState()");
+    // and scoped state really is emptied
+    const clear = html.slice(html.indexOf("function clearProjectScopedState("));
+    const clearBody = clear.slice(0, clear.indexOf("\n}\n") + 2);
+    for (const key of ["app.runs", "app.runDetail", "app.run ", "app.providers"]) {
+      expect(clearBody).toContain(key);
+    }
   });
 });

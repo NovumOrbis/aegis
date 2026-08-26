@@ -1,0 +1,443 @@
+/**
+ * ALPHA-C1 — Public Alpha truthfulness contract.
+ *
+ * These are static/textual contract assertions. They exist so a future change
+ * cannot silently re-introduce a claim that the Public Alpha product does not
+ * honor, and cannot re-surface a dashboard control that has no supported
+ * backing.
+ *
+ * The Public Alpha contract asserted here is:
+ *   CLI-first · local-first · single-operator · Claude Code CLI runtime only.
+ *
+ * Each `it` is labelled with its acceptance id (C1-01 … C1-10).
+ */
+import { describe, expect, it } from "vitest";
+import { execFileSync } from "child_process";
+import { readdirSync, readFileSync, statSync } from "fs";
+import { join } from "path";
+import { fileURLToPath } from "url";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const read = (rel: string): string => readFileSync(join(ROOT, rel), "utf8");
+
+const DASHBOARD = read("bin/dashboard.html");
+const README = read("README.md");
+const CHANGELOG = read("CHANGELOG.md");
+const ARCHITECTURE = read("docs/ARCHITECTURE.md");
+const ROADMAP = read("docs/ROADMAP.md");
+
+function collectSkillDocs(dir: string, prefix = "skills"): ReadonlyArray<readonly [string, string]> {
+  return readdirSync(dir).sort().flatMap((entry) => {
+    const absolute = join(dir, entry);
+    const relative = join(prefix, entry);
+    if (statSync(absolute).isDirectory()) return collectSkillDocs(absolute, relative);
+    return entry === "SKILL.md" ? [[relative, read(relative)] as const] : [];
+  });
+}
+
+const CURRENT_SKILLS = collectSkillDocs(join(ROOT, "skills"));
+
+/** Every currently-published doc surface C1 owns. */
+const CURRENT_DOCS: ReadonlyArray<readonly [string, string]> = [
+  ["README.md", README],
+  ["CHANGELOG.md", CHANGELOG],
+  ["docs/ARCHITECTURE.md", ARCHITECTURE],
+  ["docs/ROADMAP.md", ROADMAP],
+  ...CURRENT_SKILLS,
+];
+
+describe("C3-10 truthfulness sweep coverage includes shipped skills", () => {
+  it("discovers every shipped skills/**/SKILL.md surface", () => {
+    expect(CURRENT_SKILLS.length).toBeGreaterThan(0);
+    expect(CURRENT_SKILLS.map(([name]) => name)).toContain("skills/orchestrate/SKILL.md");
+  });
+});
+
+/** The dashboard's inline `<script>` bodies, concatenated. */
+const DASHBOARD_JS = [...DASHBOARD.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+  .map((m) => m[1] ?? "")
+  .join("\n");
+
+/** Markup only — the part of the page a user can see and click. */
+/**
+ * The region of a doc that speaks about the CURRENT product.
+ *
+ * ROADMAP.md's "Planned — Phase 3" section is explicitly future work and is
+ * banner-marked as unavailable, so claims there are checked by
+ * `roadmap marks its planned section as unavailable` instead of line-by-line.
+ */
+function productRegion(name: string, text: string): string {
+  if (name !== "docs/ROADMAP.md") return text;
+  const cut = text.indexOf("## Planned — Phase 3");
+  return cut < 0 ? text : text.slice(0, cut);
+}
+
+/** Lines i-3 … i+3 — a qualifier is accepted anywhere in the wrapped claim. */
+function claimWindow(lines: readonly string[], i: number): string {
+  return lines.slice(Math.max(0, i - 3), i + 4).join("\n");
+}
+
+const DASHBOARD_MARKUP = DASHBOARD.replace(/<script>[\s\S]*?<\/script>/g, "")
+  .replace(/<style>[\s\S]*?<\/style>/g, "");
+
+// ─── C1-01 ───────────────────────────────────────────────────────────────────
+
+describe("C1-01 dashboard does not present unsupported New Run as functional", () => {
+  it("has no New Run control, modal, or handler", () => {
+    expect(DASHBOARD_MARKUP).not.toMatch(/New Run/i);
+    expect(DASHBOARD).not.toContain('id="new-run-overlay"');
+    expect(DASHBOARD).not.toContain("openNewRunModal");
+    expect(DASHBOARD).not.toContain("startNewRun");
+  });
+
+  it("never calls the run-lifecycle endpoints from the browser", () => {
+    expect(DASHBOARD).not.toContain("'/api/run'");
+    expect(DASHBOARD).not.toContain("/api/run/");
+    expect(DASHBOARD).not.toContain("/spec-reply");
+    expect(DASHBOARD).not.toContain("/spec-confirm");
+  });
+
+  it("points the operator at the CLI instead", () => {
+    expect(DASHBOARD_MARKUP).toContain("Runs are CLI-only in Public Alpha");
+    expect(DASHBOARD_MARKUP).toContain("aegis run --goal");
+  });
+});
+
+// ─── C1-02 ───────────────────────────────────────────────────────────────────
+
+describe("C1-02 dashboard does not present a nonfunctional provider configuration path", () => {
+  it("has no Provider Settings page or provider form", () => {
+    expect(DASHBOARD_MARKUP).not.toMatch(/Provider Settings/i);
+    expect(DASHBOARD).not.toContain('id="provider-grid"');
+    expect(DASHBOARD).not.toContain('id="settings-page"');
+    expect(DASHBOARD).not.toContain("loadProviderSettings");
+    expect(DASHBOARD).not.toContain("saveProviderSettings");
+    expect(DASHBOARD).not.toContain("probeProvider");
+  });
+
+  it("never calls the provider settings endpoints from the browser", () => {
+    expect(DASHBOARD).not.toContain("/api/settings/providers");
+  });
+
+  it("disables the Settings rail entry rather than routing to a dead page", () => {
+    expect(DASHBOARD_MARKUP).toMatch(/<button[^>]*id="nav-settings"[^>]*disabled/);
+    expect(DASHBOARD).not.toContain("'#/settings'");
+    expect(DASHBOARD).not.toContain("showSettingsPage");
+  });
+});
+
+// ─── C1-03 ───────────────────────────────────────────────────────────────────
+
+describe("C1-03 dashboard still exposes the supported inspection surfaces", () => {
+  it("keeps the read-only inspection panels", () => {
+    for (const id of [
+      "exec-grid",          // canvas: every execution in the project
+      "policy-tbody",       // plan / policy table
+      "dag-svg",            // plan DAG
+      "audit-layers-list",  // three-layer audit detail
+      "cost-tracker",       // cost breakdown
+      "quality-badge",      // quality score
+      "checkpoint-panel",   // checkpoints as evidence
+      "timeline",           // audit event timeline
+      "node-output-stream", // live node output
+    ]) {
+      expect(DASHBOARD, `missing inspection surface #${id}`).toContain(`id="${id}"`);
+    }
+  });
+
+  it("keeps the read-only data sources", () => {
+    for (const route of ["/api/projects", "/api/canvas", "/api/plan", "/healthz"]) {
+      expect(DASHBOARD).toContain(route);
+    }
+    expect(DASHBOARD).toContain("EventSource");
+  });
+
+  it("issues no state-changing request of any kind", () => {
+    const mutating = [...DASHBOARD_JS.matchAll(/fetch\([\s\S]{0,300}?\)/g)]
+      .map((m) => m[0])
+      .filter((call) => /method\s*:\s*['"](POST|PUT|PATCH|DELETE)['"]/i.test(call));
+    expect(mutating).toEqual([]);
+  });
+
+  it("presents no execution-control or plan-write affordance", () => {
+    for (const gone of [
+      "sendApproval",
+      "sendNodeControl",
+      "pauseSelectedNode",
+      "resumeSelectedNode",
+      "resumeFromCheckpoint",
+      "dagSaveChanges",
+      "dagValidateRemote",
+      "toggleDagEditMode",
+    ]) {
+      expect(DASHBOARD, `${gone} must not survive`).not.toContain(gone);
+    }
+  });
+
+  it("labels the surviving surfaces truthfully", () => {
+    expect(DASHBOARD_MARKUP).toContain("Plan approval is CLI-only in Public Alpha");
+    expect(DASHBOARD_MARKUP).toContain("Resume is not available in Public Alpha");
+    expect(DASHBOARD_MARKUP).toContain("Read-only in Public Alpha");
+  });
+});
+
+// ─── C1-04 ───────────────────────────────────────────────────────────────────
+
+describe("C1-04 verification vocabulary remains truthful", () => {
+  it("keeps the three persisted states and the read-side legacy state", () => {
+    for (const state of ["UNVERIFIED", "SKIPPED", "UNKNOWN_LEGACY"]) {
+      expect(DASHBOARD).toContain(state);
+    }
+    expect(README).toContain("`VERIFIED`");
+    expect(README).toContain("`UNVERIFIED`");
+    expect(README).toContain("`SKIPPED`");
+    expect(README).toContain("UNKNOWN_LEGACY");
+  });
+
+  it("renders the projected verification state instead of inferring it", () => {
+    expect(DASHBOARD).toContain("verificationState");
+    expect(DASHBOARD).toContain(
+      "do not infer\n    // verification from score, badge, completion, or missing audit rows.",
+    );
+  });
+
+  it("never equates VERIFIED with reviewer approval", () => {
+    for (const [name, text] of CURRENT_DOCS) {
+      expect(text, `${name} must not equate VERIFIED with approval`).not.toMatch(
+        /VERIFIED[^.\n]{0,40}(reviewer approved|approved by the reviewer|means approved)/i,
+      );
+    }
+    expect(README).toContain("verified_pass");
+    expect(README).toContain("verified_fail");
+    expect(README).toMatch(/VERIFIED[^\n]*means \*reviewed\*, \*\*not\*\* \*approved\*/);
+  });
+});
+
+// ─── C1-05 ───────────────────────────────────────────────────────────────────
+
+describe("C1-05 README states the Claude Code CLI requirement truthfully", () => {
+  it("marks the Claude Code CLI as required, not optional", () => {
+    expect(README).toMatch(/\*\*Claude Code CLI\*\*[^\n]*\*\*required\*\*/);
+    expect(README).not.toMatch(/\(Optional\) Claude Code CLI/);
+  });
+
+  it("does not offer an HTTP-API execution fallback", () => {
+    expect(README).not.toMatch(/direct HTTP API executor is\s*\n?\s*the fallback/);
+    expect(README).not.toMatch(/no claude CLI required/i);
+    expect(README).toMatch(
+      /there is no\s*\n?\s*supported HTTP-API or alternative-provider execution path in this Alpha/,
+    );
+  });
+
+  it("requires runtime/auth configuration before a real run and promises no fixture fallback", () => {
+    expect(README).toMatch(/authenticated/i);
+    expect(README).toMatch(/fails closed/i);
+    expect(README).toMatch(/never falls back to a fixture, mock, or\s*\n?\s*recorded executor/);
+  });
+
+  it("states that independent review can fail closed", () => {
+    expect(README).toContain("Independent review can fail closed");
+    expect(README).toMatch(/does \*\*not\*\* fall back\s*\n?to self-review/);
+    expect(README).toContain(
+      "independent review is required, but the current\nmodel constraints do not leave an eligible reviewer",
+    );
+  });
+
+  it("documents the build step the CLI actually needs", () => {
+    expect(README).toMatch(/npm run build\s+# required/);
+  });
+});
+
+// ─── C1-06 ───────────────────────────────────────────────────────────────────
+
+describe("C1-06 README Quick Start includes plan approval", () => {
+  it("documents the goal → plan → human approval → execution sequence", () => {
+    const quickStart = README.slice(
+      README.indexOf("## Quick Start"),
+      README.indexOf("## Execution runtime"),
+    );
+    expect(quickStart).toContain("Approve the plan (required)");
+    expect(quickStart).toContain("aegis await-approval");
+    expect(quickStart).toContain("waiting_for_approval");
+    expect(quickStart).toMatch(/advances the run to its \*\*next gate\*\*, not to completion/);
+  });
+
+  it("keeps spec confirmation and plan approval as two separate gates", () => {
+    expect(README).toMatch(/spec confirmation decides \*\*what\*\* is\s*\n?built, plan approval decides \*\*how\*\*/);
+  });
+
+  it("does not claim the dashboard can create or approve a run", () => {
+    expect(README).toContain(
+      "It does not create runs,\n  approve plans, edit plans, control execution, or configure providers.",
+    );
+  });
+
+  it("does not imply a public clone is available", () => {
+    expect(README).not.toContain("git clone https://github.com/NovumOrbis/aegis");
+  });
+});
+
+// ─── C1-07 ───────────────────────────────────────────────────────────────────
+
+describe("C1-07 no multi-provider execution claim remains in current docs", () => {
+  /** Provider names may appear as catalog/metadata knowledge, never as a supported runtime. */
+  it("makes no unqualified multi-provider execution claim", () => {
+    for (const [name, text] of CURRENT_DOCS) {
+      expect(text, `${name}`).not.toMatch(
+        /\*\*Multi-Provider Support\*\* — Anthropic, OpenAI, DeepSeek, Ollama/,
+      );
+      expect(text, `${name}`).not.toMatch(/switchable per node/);
+    }
+  });
+
+  it("qualifies every surviving provider mention", () => {
+    const providerRe = /(OpenAI|DeepSeek|Ollama)/g;
+    for (const [name, text] of CURRENT_DOCS) {
+      const lines = productRegion(name, text).split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i] ?? "";
+        if (!providerRe.test(line)) continue;
+        providerRe.lastIndex = 0;
+        const window = claimWindow(lines, i);
+        expect(
+          /not in Public Alpha|NOT AVAILABLE IN PUBLIC ALPHA|not available|Claude Code CLI only|fails closed|Planned|roadmap|OpenAI-compatible API server|OpenAI protocol|OpenAI-Compatible API Server|OpenAI Chat Completions/i.test(
+            window,
+          ),
+          `${name}:${i + 1} has an unqualified provider claim: ${line.trim()}`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("marks the roadmap's planned section as unavailable", () => {
+    const planned = ROADMAP.slice(ROADMAP.indexOf("## Planned — Phase 3"));
+    expect(planned).toMatch(
+      /\*\*planned work, not available in Public Alpha\*\*/,
+    );
+    expect(planned).toContain("Nothing below describes a capability you can use today.");
+  });
+
+  it("states the single executable runtime explicitly", () => {
+    expect(README).toMatch(/Public Alpha executes on the Claude Code CLI only/);
+    expect(ARCHITECTURE).toMatch(/Public Alpha\s*\n?>\s*executes on the Claude Code CLI only/);
+  });
+});
+
+// ─── C1-08 ───────────────────────────────────────────────────────────────────
+
+describe("C1-08 no current-Alpha checkpoint/MoA/resume claim remains", () => {
+  const CAPABILITY_CLAIMS = [
+    /checkpoint recovery/i,
+    /Checkpoint & Resume/i,
+    /Mixture-of-Agents/i,
+    /\bMoA\b/,
+    /recursive orchestration/i,
+  ];
+
+  it("qualifies every capability claim", () => {
+    for (const [name, text] of CURRENT_DOCS) {
+      const lines = productRegion(name, text).split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i] ?? "";
+        if (!CAPABILITY_CLAIMS.some((re) => re.test(line))) continue;
+        const window = claimWindow(lines, i);
+        expect(
+          /not in Public Alpha|NOT AVAILABLE IN PUBLIC ALPHA|Not available|not available|capability disabled|disabled|Planned|roadmap|evidence only/i.test(
+            window,
+          ),
+          `${name}:${i + 1} has an unqualified capability claim: ${line.trim()}`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("names the disabled capabilities in the README", () => {
+    const table = README.slice(README.indexOf("## Not available in Public Alpha"));
+    for (const claim of [
+      "Multi-provider execution",
+      "Remote execution",
+      "Checkpoint resume",
+      "Automatic retry",
+      "MoA",
+      "Recursive orchestration",
+    ]) {
+      expect(table).toContain(claim);
+    }
+  });
+
+  it("does not describe the HTTP surface as a remote execution path", () => {
+    expect(README).toMatch(
+      /The dashboard's HTTP surface serves inspection and status only; it is not an alternative execution path/,
+    );
+  });
+});
+
+// ─── C1-09 ───────────────────────────────────────────────────────────────────
+
+describe("C1-09 docs/verification/** is byte-identical to the base", () => {
+  /** Recorded from an earlier base commit. */
+  const FROZEN: Readonly<Record<string, string>> = {
+    "F5-cancel-chain-break-investigation.md":
+      "f4fcd67544a94cf28e106d9119fe83dfd46b026708dc56d83ab9582051aef400",
+    "F5-lock-hardening-audit.md":
+      "504058e86e7fbc57741550bbbb5f629f4fdaf6d2f26ee182fbcbd2971b25fde5",
+    "F6-judge-degradation-investigation.md":
+      "0bd6ddc1660e9f32a9855fd406ca9c5210562b31a9b3a1603026f73c151facdd",
+    "W0.1-report.md":
+      "55506ebcf705f6022ede360f31e3c65f6b3e1a6eb588a1a249cb98d7289d9f84",
+    "capability-enforcement.md":
+      "16273beccad51a2838339d74b1780af852e8a96364ac912e46c04b9559c79bc5",
+    "full-roadmap-and-execution-readiness-audit-2026-07.md":
+      "2ff5be020cde3f9391b43490fa424f24c17953f5f1e7aa6d5a4ee03f3a086cc5",
+    "hd-b2-1-residual-ratification.md":
+      "3049dadc3dcc6c4c17e379dba31f240b3b6ca34a4dd52436062396bdef440ad3",
+    "p0-b1-pr15-decomposition-manifest.md":
+      "691148ff2c0c8d52f55b0dfb04075feb6a362deb4d75aacac70e6f198c0d0d0e",
+    "p0-b1-s1-v2-traceability-matrix.md":
+      "9847374709a5c55222b1a41bf5cce9d7c13c1faeacec27404b13bef041568213",
+    "p0-r5-privacy-rewrite-receipt.md":
+      "1db414d7f738b180150fb53f6341149baae03b95a673c9a186a7492a2f59e3a3",
+    "phase-0-closure-audit-protocol.md":
+      "2e4de54cb9d8424c50c0336e5d8deeef063b264c8ca82f872bfc29a72b0c382e",
+    "platform-capability-record.md":
+      "227c035688240fd669d359ba4263e0a0409eaaf7cb476f41996ec1d23ad15977",
+    "s1-v2-remediation-findings.md":
+      "7afce4d9adad081c18107c825b1f5459ec11afc99edce3971d9e319cd491213a",
+    "w2.7-completion-gap-audit.md":
+      "8f7d127425a449fa6a51007c90ad0b81ebab3f0077051b2fc70cc46a1ecd9431",
+  };
+
+  function sha256(path: string): string {
+    return execFileSync("shasum", ["-a", "256", path], { encoding: "utf8" }).split(" ")[0] ?? "";
+  }
+
+  it("contains exactly the frozen file set", () => {
+    const dir = join(ROOT, "docs", "verification");
+    const present = readdirSync(dir)
+      .filter((f) => statSync(join(dir, f)).isFile())
+      .sort();
+    expect(present).toEqual(Object.keys(FROZEN).sort());
+  });
+
+  it("leaves every historical receipt unmodified", () => {
+    for (const [file, digest] of Object.entries(FROZEN)) {
+      expect(sha256(join(ROOT, "docs", "verification", file)), `${file} was modified`).toBe(digest);
+    }
+  });
+});
+
+// ─── C1-10 ───────────────────────────────────────────────────────────────────
+
+describe("C1-10 the private historical repo is not described as already-public Alpha", () => {
+  it("states the publication boundary in the README", () => {
+    expect(README).toContain("## Publication status");
+    expect(README).toMatch(/\*\*private development repository\*\*/);
+    expect(README).toMatch(/It is not the public\s*\n?distribution surface, and it is not published/);
+    expect(README).toMatch(/privacy-clean history/);
+  });
+
+  it("does not present a public clone or install command", () => {
+    expect(README).not.toMatch(/git clone [^\n]*github\.com/);
+    expect(README).not.toMatch(/npm install -g aegis\b/);
+  });
+});

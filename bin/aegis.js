@@ -25,7 +25,7 @@ import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile, doctor] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -61,6 +61,7 @@ async function loadEngine() {
       import("../dist/execution-id.js"),
       import("../dist/platform-capabilities.js"),
       import("../dist/capability-profile.js"),
+      import("../dist/doctor.js"),
     ]);
     return {
       ...executionIdMod,
@@ -73,6 +74,7 @@ async function loadEngine() {
       ...specState, ...specTrigger, ...specAgent, ...decisionStore,
       ...memoryStore, ...memoryAgent, ...memoryContext,
       ...orchestrationRuntime, ...runStore, ...planGraph, ...platformCapabilities, ...capabilityProfile,
+      ...doctor,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -239,6 +241,14 @@ async function cmdCapabilityRecord(engine, args, ctx) {
   engine.assertCapabilityRecordBinding(record, root, "cli-capability-record");
   if (args.includes("--json")) out(record);
   else process.stdout.write(engine.formatCapabilityRecord(record) + "\n");
+}
+
+/** doctor — read-only first-run readiness for the supported Public Alpha runtime. */
+async function cmdDoctor(engine, args, ctx) {
+  if (args.length > 0) fail("doctor does not accept arguments");
+  const report = engine.runDoctor(ctx);
+  process.stdout.write(engine.formatDoctorReport(report) + "\n");
+  if (report.status === "BLOCKED") process.exitCode = 1;
 }
 
 /** pattern-lookup <keywords...> [--risk L2] — find similar past executions. */
@@ -462,11 +472,10 @@ async function cmdCostSummary(engine, args, ctx) {
 
 /**
  * execute-node <node_id> --plan <plan.yml> [--model M] [--exec ID] — forced-spawn
- * one node (v4.2 §B; v5.0 adds Claude API fallback). Resolves the node's model
+ * one node (v4.2 §B). Resolves the node's model
  * (resolveNodeModel precedence) and harness (registry), reads dependency outputs
  * for cold-start context, spawns a sub-agent via:
- *   1. Claude CLI (claude -p --output-format json) if available
- *   2. Claude API (HTTP POST to /v1/messages) if CLI unavailable but ANTHROPIC_API_KEY set
+ * The supported CLI path uses the approved local Claude Code CLI identity.
  * Captures measured tokens, computes cost, writes NODE_STARTED / NODE_COMPLETED.
  * Prints a JSON result the conductor skill reads. Tests inject a stub executor.
  */
@@ -770,11 +779,11 @@ async function cmdServe(_engine, args, ctx) {
 }
 
 /**
- * await-approval <execution_id> — block until a Go/Abort decision is made.
+ * await-approval <execution_id> — block until a terminal Go/Abort decision is made.
  *
  * Resolves via whichever fires first:
  *   (A) stdin: user types "go" or "abort" and presses Enter
- *   (B) file:  .aegis/approvals/<exec>.json appears (written by the dashboard)
+ *   (B) an already-bound approval file appears
  *
  * On resolve: writes the approval file (O_EXCL, first-writer-wins), prints
  * { decision, source } as JSON, exits 0.
@@ -880,7 +889,6 @@ async function cmdAwaitApproval(engine, args, ctx) {
   if (process.stdin.isTTY || process.env.AEGIS_AWAIT_STDIN !== "0") {
     process.stderr.write(`⏳ Waiting for approval (exec: ${executionId})\n`);
     process.stderr.write(`   Type "go" to proceed or "abort" to cancel, then press Enter.\n`);
-    process.stderr.write(`   (Or click Go/Abort in the dashboard if it's open.)\n`);
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", (chunk) => {
       const line = chunk.trim().toLowerCase();
@@ -904,8 +912,8 @@ async function cmdAwaitApproval(engine, args, ctx) {
  * (hard-floor ops are listed SEPARATELY and never batched, design §5.3). With
  * a --decision it applies the decision: records the scoped approvals to the
  * ledger and writes a BATCH_APPROVAL audit event plus one AUTONOMY_DECISION per
- * batched node. Without --decision it just prints the pending batch for a caller
- * (the skill / dashboard) to resolve.
+ * batched node. Without --decision it just prints the pending batch for a
+ * caller to resolve.
  */
 async function cmdBatchApprove(engine, args, ctx) {
   const executionId = args[0];
@@ -1040,7 +1048,8 @@ async function cmdAutonomyStatus(engine, args, ctx) {
 }
 
 /**
- * resume <execution_id> [--budget N] — list or continue checkpointed nodes (§14).
+ * resume <execution_id> [--budget N] — list checkpoint evidence; continuation
+ * is capability-disabled in Public Alpha (§14).
  *
  * Without --budget, lists every checkpoint for the execution (node, strategy,
  * completed/pending rounds, tokens used, reason, age, staleness). With
@@ -1735,12 +1744,13 @@ Commands:
   autonomy-status <exec_id>       show the autonomy level + nodes pending approval
   audit-append <event.json>       append one HMAC-chained event to the audit log
   capability-record [root]       probe and render the eight-row §7 filesystem record (--json)
+  doctor                          read-only first-run readiness for Public Alpha (local Claude CLI)
   pattern-lookup <keywords>       query the pattern store (--risk L2)
   pattern share <pattern-id>      promote a project pattern into the shared store
   cost-summary <execution_id>     human-readable per-model/harness cost breakdown (--json)
   finalize-cost <execution_id>    roll up NODE_COMPLETED into a COST_SUMMARY event (v4.2 §C)
   execute-node <node_id>          forced-spawn one node (--plan, --model, --exec, --workspace); JSON result
-                                   (CLI executor preferred; falls back to direct Claude API via ANTHROPIC_API_KEY)
+                                   (approved local Claude Code CLI executor; no API fallback)
   workspace create <exec_id>      create an isolated worktree/dir (--target, --in-place)
   workspace list <exec_id>        show the workspace path for an execution
   workspace clean <exec_id>       remove the workspace (--force)
@@ -1752,8 +1762,8 @@ Commands:
   policy-sign [policy.json]       write policy.json.sig so PolicyGate trusts the file
   dashboard [--exec <id>]         launch dashboard: canvas of all executions, or one (v4.1.0)
   serve [--port 8088]             OpenAI-compatible API server on 127.0.0.1
-  await-approval <exec_id>        block until Go/Abort decision (terminal or dashboard)
-  resume <exec_id> [--budget N]   list, or continue, checkpointed nodes (§14)
+  await-approval <exec_id>        block until Go/Abort decision in terminal
+  resume <exec_id>                list checkpoint evidence; continuation disabled in Public Alpha
   spec <goal>                     start spec refinement (--exec, --max-rounds N, --spec/--no-spec)
   spec-advance <exec_id>          recompute convergence verdict + next phase (v4.3)
   spec-status <exec_id>           print the current spec, phase, open questions + transcript
@@ -1801,6 +1811,7 @@ async function main() {
     case "autonomy-status": return cmdAutonomyStatus(engine, args, ctx);
     case "audit-append": return cmdAuditAppend(engine, args, ctx);
     case "capability-record": return cmdCapabilityRecord(engine, args, ctx);
+    case "doctor": return cmdDoctor(engine, args, ctx);
     case "pattern-lookup": return cmdPatternLookup(engine, args, ctx);
     case "pattern": return cmdPattern(engine, args, ctx);
     case "cost-summary": return cmdCostSummary(engine, args, ctx);

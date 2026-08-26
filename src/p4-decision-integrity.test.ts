@@ -109,7 +109,7 @@ function preP4DecisionId(value: ExecutableDecision & { planHash: string }): stri
 }
 
 describe("P4-A PolicyDecision reviewer integrity", () => {
-  it("T-A-03/T-A-06 binds the PolicyGate result without a writer-model heuristic", () => {
+  it("T-A-03/T-A-06 binds the PolicyGate result to an independent governed reviewer", () => {
     const plan: DAGPlan = {
       goal: "implement",
       risk_level: "L2",
@@ -121,8 +121,9 @@ describe("P4-A PolicyDecision reviewer integrity", () => {
     const result = evaluatePolicyWithConfig(plan, { modelStrategy: "intelligent" });
     const policy = result.nodes.n1!;
     expect(policy.reviewerAssignment?.role).toBe("audit_judge");
-    expect(policy.reviewerAssignment?.modelId).toBe(policy.modelId);
-    expect(policy.reviewerAssignment?.modelTier).toBe(policy.modelTier);
+    expect(policy.reviewerAssignment?.modelId).not.toBe(policy.modelId);
+    expect(policy.reviewerAssignment?.modelTier).toBe("opus");
+    expect(policy.reviewerAssignment?.runtimeClass).toBe("claude");
   });
 
   it("T-A-09 detects reviewer model substitution", () => {

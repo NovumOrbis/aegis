@@ -248,6 +248,17 @@ export type SseMessage =
   | { type: "snapshot"; state: DashboardState }
   | { type: "event"; event: AuditEvent }
   | { type: "patch"; nodeId: string; node: Partial<DashboardNodeState>; cost?: CostState; currentNode?: string | null; progress?: NodeProgressEntry }
+  /**
+   * R2: the run's governance phase changed.
+   *
+   * `phase` used to reach a client ONLY in the opening snapshot, so a browser
+   * that was already watching a run never learned that the plan gate had closed:
+   * the projection said "executing" while the page still said "Awaiting your
+   * decision" and still offered Authorise. Every phase transition is now
+   * transmitted, so the surface follows the audit log rather than the state it
+   * happened to connect on.
+   */
+  | { type: "phase"; phase: DashboardPhase }
   | { type: "approval"; approval: ApprovalRecord }
   | { type: "quality"; badge: QualityBadgeState }
   | { type: "checkpoints"; checkpoints: ExecutionCheckpoint[] }
@@ -689,6 +700,8 @@ export function buildDashboardState(
   let lastSeq = 0;
   let hasAborted = false;
   let hasCompleted = false;
+  let hasExecutionStarted = false;
+  let planGateOutcome: "pending" | "approved" | "rejected" | null = null;
   let updatedAt = new Date().toISOString();
 
   // v4.4 autonomy: track the latest AUTONOMY_DECISION per node + the latest level.
@@ -1003,6 +1016,21 @@ export function buildDashboardState(
         break;
       }
 
+      case "EXECUTION_STARTED": {
+        hasExecutionStarted = true;
+        break;
+      }
+
+      case "SCHEDULE_DECISION": {
+        if (str(e, "gate") === "plan_approval") {
+          const outcome = str(e, "outcome");
+          if (outcome === "pending") planGateOutcome = "pending";
+          else if (outcome === "approved") planGateOutcome = "approved";
+          else if (outcome === "rejected") planGateOutcome = "rejected";
+        }
+        break;
+      }
+
       case "COST_SUMMARY": {
         costSummary = readCostSummary(e);
         break;
@@ -1115,15 +1143,33 @@ export function buildDashboardState(
   }
 
   // ── Derive phase ──
+  //
+  // Governance truth comes from the audit log, which is what the orchestration
+  // runtime actually writes, rather than from the presence of an approval file
+  // on disk. `EXECUTION_STARTED` is the runtime's authoritative "the plan gate
+  // was cleared and effectful execution began" boundary; before this, a run
+  // that had already failed could still be projected as `review`, because the
+  // approval file is written by a different surface and is absent in
+  // canvas-mode detail entirely.
+  //
+  // Any node that has left PENDING is also proof that execution began: a run
+  // whose tasks are failed or blocked is not awaiting a plan decision. This
+  // covers histories written before EXECUTION_STARTED existed.
+  const anyNodeLeftPending = Object.values(nodes).some((n) => n.status !== "PENDING");
 
   let phase: DashboardPhase;
-  if (opts.approval?.decision === "abort") {
+  if (opts.approval?.decision === "abort" || planGateOutcome === "rejected") {
     phase = "aborted";
   } else if (hasAborted) {
     phase = "aborted";
   } else if (hasCompleted) {
     phase = "complete";
-  } else if (opts.approval?.decision === "go") {
+  } else if (
+    hasExecutionStarted ||
+    planGateOutcome === "approved" ||
+    anyNodeLeftPending ||
+    opts.approval?.decision === "go"
+  ) {
     phase = "executing";
   } else {
     phase = "review";
@@ -1229,6 +1275,14 @@ export function toSseMessages(
   nextState: DashboardState
 ): SseMessage[] {
   const messages: SseMessage[] = [{ type: "event", event }];
+
+  // R2: a phase transition is governance truth and must reach every watching
+  // client, not only the ones that connect after it. EXECUTION_STARTED is the
+  // case that matters most — it closes the plan gate before any node starts, so
+  // there is no node patch to ride along with.
+  if (prevState.phase !== nextState.phase) {
+    messages.push({ type: "phase", phase: nextState.phase });
+  }
 
   if (NODE_EVENTS.has(event.event)) {
     const nodeId = (event as Ev)["node_id"];

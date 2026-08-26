@@ -29,14 +29,19 @@ import { DEFAULT_MODEL_IDS } from "./model-selection.js";
 import { CANONICAL_MODEL_RANK } from "./model-intelligence/index.js";
 import {
   APPROVED_RUNTIME_CLASS,
-  DEFAULT_INVOCATION_PROFILE_ID,
   type AssignmentReasonCode,
 } from "./assignment/index.js";
 // P3-C: Assignment V0 binding. Import only — the semantics live in the three
 // authorized regions below (modelTierMap validation, the selectionEngaged
 // block, and the concrete modelId resolution).
 // P3-D-R1: type-only import for evidence carrier.
-import { assign, isApprovedCatalogModelId, isAssignmentFailure, type AssignmentResult } from "./assignment/index.js";
+import {
+  assign,
+  enumerateCandidates,
+  isApprovedCatalogModelId,
+  isAssignmentFailure,
+  type AssignmentResult,
+} from "./assignment/index.js";
 import { bindReviewerAssignment, type ReviewerAssignment } from "./reviewer-assignment.js";
 
 // ─── Shared types ────────────────────────────────────────────────────────────
@@ -1115,51 +1120,58 @@ function evaluateNode(
 
   // v4.2 intelligent model selection (design §D.4). Engaged only when the
   // operator opted in (a selection config field) or the Plan Agent supplied a
-  // per-node model_hint — otherwise the legacy tier above is preserved exactly,
-  // so pre-v4.2 plans and tests are unaffected. When engaged, Assignment V0
-  // (P3-C) runs the full precedence (user/policy → floor → hint → node-type →
-  // default) and the risk floor still raises (never lowers) the result.
+  // per-node model_hint — otherwise the legacy writer tier above is preserved
+  // exactly, so pre-v4.2 plans and tests are unaffected. When engaged,
+  // Assignment V0 (P3-C) runs the full precedence (user/policy → floor → hint
+  // → node-type → default) and the risk floor still raises (never lowers) the
+  // result.
   const selectionEngaged =
     config.modelStrategy !== undefined ||
     config.modelOverrides !== undefined ||
     config.allowedModels !== undefined ||
     node.model_hint !== undefined;
   // P3-C: inside this block (and only inside it) Assignment V0 replaces the bare
-  // resolveNodeModel call. The gate condition above is byte-identical, so a plan
-  // with no strategy, overrides, allow-list or hint still takes the legacy path
-  // untouched. The AssignmentResult captured here is the SINGLE final assignment
-  // authority: its modelId is bound verbatim at the concrete-id resolution
-  // below, never re-derived from the tier a second time.
+  // resolveNodeModel call for the writer. The gate condition above is
+  // byte-identical, so a plan with no strategy, overrides, allow-list or hint
+  // still takes the legacy writer path untouched. The AssignmentResult captured
+  // here is the SINGLE final writer assignment authority: its modelId is bound
+  // verbatim at the concrete-id resolution below, never re-derived from the
+  // tier a second time.
+  //
+  // Reviewer derivation is deliberately not nested in this gate. The reviewer
+  // is a separate governed role and must be derived from the same ordinary
+  // assignment/catalog authority even when the writer remains on the legacy
+  // path. It is bound only after the writer's concrete identity is known, so
+  // the independence predicate compares exact model identities.
+  const assignmentProfile = {
+    nodeId: node.id,
+    nodeType: node.type,
+    riskLevel: node.risk_level,
+    // MODEL capabilities, never policy permissions. allowShell/allowFileWrite/
+    // allowNetwork/allowGitOps are statements about what the NODE may do and
+    // must never be read as what a model can do.
+    requiredCapabilities: [],
+    planHint: node.model_hint,
+  } as const;
+  const assignmentPolicy: NonNullable<Parameters<typeof assign>[1]> = {
+    // The local is declared ModelTier but policy validation admits only
+    // "opus" | "sonnet" (default "opus"), so this narrows without changing
+    // the value; anything else would fail closed by raising to "opus".
+    l4ModelFloor: l4ModelFloor === "sonnet" ? "sonnet" : "opus",
+    // Spread-if-present: under exactOptionalPropertyTypes an explicit
+    // `undefined` is not the same as an absent field, and the engine reads
+    // absence as "not configured".
+    ...(config.modelStrategy !== undefined ? { modelStrategy: config.modelStrategy } : {}),
+    ...(config.modelOverrides !== undefined ? { modelOverrides: config.modelOverrides } : {}),
+    ...(config.allowedModels !== undefined ? { allowedModels: config.allowedModels } : {}),
+    ...(config.modelTierMap !== undefined ? { modelTierMap: config.modelTierMap } : {}),
+    // modelTierByRisk is deliberately NOT forwarded: on the pre-P3 engaged
+    // path its effect was overwritten at exactly this point, and preserving
+    // that behavior outranks tidying it. Its non-engaged handling above is
+    // unchanged.
+  };
   let assignment: AssignmentResult | null = null;
-  let reviewerAssignmentResult: AssignmentResult | null = null;
   if (selectionEngaged) {
-    const assignmentProfile = {
-      nodeId: node.id,
-      nodeType: node.type,
-      riskLevel: node.risk_level,
-      // MODEL capabilities, never policy permissions. allowShell/allowFileWrite/
-      // allowNetwork/allowGitOps are statements about what the NODE may do and
-      // must never be read as what a model can do.
-      requiredCapabilities: [],
-      planHint: node.model_hint,
-    } as const;
-    const assignmentPolicy: Parameters<typeof assign>[1] = {
-      // The local is declared ModelTier but policy validation admits only
-      // "opus" | "sonnet" (default "opus"), so this narrows without changing
-      // the value; anything else would fail closed by raising to "opus".
-      l4ModelFloor: l4ModelFloor === "sonnet" ? "sonnet" : "opus",
-      // Spread-if-present: under exactOptionalPropertyTypes an explicit
-      // `undefined` is not the same as an absent field, and the engine reads
-      // absence as "not configured".
-      ...(config.modelStrategy !== undefined ? { modelStrategy: config.modelStrategy } : {}),
-      ...(config.modelOverrides !== undefined ? { modelOverrides: config.modelOverrides } : {}),
-      ...(config.allowedModels !== undefined ? { allowedModels: config.allowedModels } : {}),
-      ...(config.modelTierMap !== undefined ? { modelTierMap: config.modelTierMap } : {}),
-      // modelTierByRisk is deliberately NOT forwarded: on the pre-P3 engaged
-      // path its effect was overwritten at exactly this point, and preserving
-      // that behavior outranks tidying it. Its non-engaged handling above is
-      // unchanged.
-    };
     const outcome = assign({ ...assignmentProfile, role: "task_executor" }, assignmentPolicy);
     // Fail closed at approval time, matching the existing hard-error contract at
     // the concrete-id resolution below. No soft fallback on the failure path.
@@ -1169,19 +1181,6 @@ function evaluateNode(
       );
     }
     assignment = outcome;
-    const reviewerOutcome = assign(
-      { ...assignmentProfile, role: "audit_judge" },
-      assignmentPolicy,
-    );
-    if (isAssignmentFailure(reviewerOutcome)) {
-      throw new Error(
-        `policy-gate: reviewer assignment failed for node "${node.id}" (${reviewerOutcome.failureCode}): ${reviewerOutcome.failureReason}`
-      );
-    }
-    if (reviewerOutcome.role !== "audit_judge") {
-      throw new Error(`policy-gate: reviewer assignment returned unexpected role "${reviewerOutcome.role}"`);
-    }
-    reviewerAssignmentResult = reviewerOutcome;
     modelTier = outcome.modelTier;
     // A soft node-type/default fallback stays advisory (model left unset, like
     // today); any firmer choice — hint, policy override, floor, or an L4 node —
@@ -1281,18 +1280,20 @@ function evaluateNode(
     }
   }
 
-  const reviewerAssignment = reviewerAssignmentResult !== null
-    ? bindReviewerAssignment("audit_judge", {
+  // The current Alpha reviewer runtime is the governed Claude assignment
+  // catalog. A non-Claude writer route is outside this default reviewer
+  // derivation path and therefore remains fail-closed without a fabricated
+  // carrier.
+  const reviewerAssignmentResult = provider === null && harness === DEFAULT_HARNESS
+    ? deriveIndependentReviewerAssignment(assignmentProfile, assignmentPolicy, modelId)
+    : null;
+  const reviewerAssignment = reviewerAssignmentResult === null
+    ? undefined
+    : bindReviewerAssignment("audit_judge", {
         modelId: reviewerAssignmentResult.modelId,
         modelTier: reviewerAssignmentResult.modelTier,
         runtimeClass: reviewerAssignmentResult.runtimeClass,
         invocationProfileId: reviewerAssignmentResult.invocationProfileId,
-      })
-    : bindReviewerAssignment("audit_judge", {
-        modelId,
-        modelTier,
-        runtimeClass: APPROVED_RUNTIME_CLASS,
-        invocationProfileId: DEFAULT_INVOCATION_PROFILE_ID,
       });
 
   return {
@@ -1316,8 +1317,64 @@ function evaluateNode(
       engaged: selectionEngaged,
       reasonCodes: assignment !== null ? assignment.reasonCodes : [],
     },
-    reviewerAssignment,
+    ...(reviewerAssignment === undefined ? {} : { reviewerAssignment }),
   };
+}
+
+/**
+ * Derive one governed reviewer identity without creating a second assignment
+ * authority. The reviewer uses the existing canonical `review` task-type
+ * defaults, the same policy/risk/runtime gates, and an exact writer-model
+ * exclusion. If the preferred reviewer is the writer, a same-tier catalog
+ * alternative is tried through `assign` with an exact catalog pin. No model,
+ * runtime, or invocation profile identity is invented here.
+ */
+function deriveIndependentReviewerAssignment(
+  assignmentProfile: Omit<Parameters<typeof assign>[0], "role">,
+  assignmentPolicy: NonNullable<Parameters<typeof assign>[1]>,
+  writerModelId: string,
+): AssignmentResult | null {
+  const { planHint: _writerPlanHint, ...reviewerBase } = assignmentProfile;
+  const reviewerProfile = {
+    ...reviewerBase,
+    nodeType: "review",
+    role: "audit_judge",
+  } as const;
+  const preferred = assign(reviewerProfile, assignmentPolicy);
+  if (isAssignmentFailure(preferred)) {
+    throw new Error(
+      `policy-gate: reviewer assignment failed for node "${assignmentProfile.nodeId}" (${preferred.failureCode}): ${preferred.failureReason}`
+    );
+  }
+  if (preferred.role !== "audit_judge") {
+    throw new Error(`policy-gate: reviewer assignment returned unexpected role "${preferred.role}"`);
+  }
+  if (preferred.modelId !== writerModelId) return preferred;
+
+  // An explicit tier pin is already an operator constraint. Replacing it with
+  // another model would weaken that policy, so same-model pinned outcomes have
+  // no valid independent candidate.
+  if (assignmentPolicy.modelTierMap?.[preferred.modelTier] !== undefined) return null;
+
+  const alternatives = enumerateCandidates().filter((candidate) =>
+    candidate.runtimeClasses.includes(APPROVED_RUNTIME_CLASS) &&
+    candidate.modelTier === preferred.modelTier &&
+    candidate.modelId !== writerModelId,
+  );
+  for (const candidate of alternatives) {
+    const alternativePolicy: NonNullable<Parameters<typeof assign>[1]> = {
+      ...assignmentPolicy,
+      modelTierMap: {
+        ...(assignmentPolicy.modelTierMap ?? {}),
+        [preferred.modelTier]: candidate.modelId,
+      },
+    };
+    const alternative = assign(reviewerProfile, alternativePolicy);
+    if (!isAssignmentFailure(alternative) && alternative.modelId !== writerModelId) {
+      return alternative;
+    }
+  }
+  return null;
 }
 
 // ─── Model tier floor (F02) ──────────────────────────────────────────────────

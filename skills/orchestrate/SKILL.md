@@ -165,7 +165,7 @@ Validation rules:
 
 ---
 
-## Step 3.5 — PolicyGate evaluation, dashboard launch, and approval (v3.0.0/v3.1.0)
+## Step 3.5 — PolicyGate evaluation, CLI approval, and dashboard inspection (v3.0.0/v3.1.0)
 
 Before showing the plan, run the deterministic PolicyGate over
 `.aegis/current-plan.yml`. This is the only source of truth for what each node
@@ -188,11 +188,11 @@ n1    research    L2    sonnet   network                no
 n2    deliver     L4    opus     write, gitOps           YES
 ```
 
-**Dashboard (v3.1.0) — preferred approval surface:**
+**Dashboard (v3.1.0) — inspection, status, and evidence only:**
 
-After `policy-eval`, launch the real-time dashboard in the background. The
-dashboard renders the `PolicyDecision` as a graphical review gate (D5), streams
-live execution progress, and lets the user click **Go** or **Abort**:
+The dashboard may be launched after `policy-eval` to inspect the policy,
+execution status, and evidence. It does not create runs, approve plans, edit
+plans, control execution, or configure providers:
 
 ```bash
 # Launch dashboard (background, self-terminating on EXECUTION_COMPLETED)
@@ -208,20 +208,17 @@ Print the URL for the user:
 
 On macOS, best-effort open the browser (`open http://127.0.0.1:7432`; ignore failures).
 
-If the dashboard cannot start (`AEGIS_NO_DASHBOARD=1`, all ports busy, or the
-CLI prints an error), skip and fall back to the CLI table + prompt below.
+The dashboard is optional and its availability does not affect approval. The
+supported approval path is the governed CLI path below.
 
-**Await the decision (both paths at once):**
+**Approve the plan in the CLI (required):**
 
 ```bash
 node bin/aegis.js await-approval <exec_id>
 ```
 
-This command blocks and resolves from whichever fires first:
-- **(A)** The user clicks **Go**/**Abort** in the dashboard → dashboard writes
-  `.aegis/approvals/<exec_id>.json` → `await-approval` detects the file
-- **(B)** The user types `go` or `abort` in the terminal → `await-approval`
-  writes the file itself (O_EXCL, first-writer-wins)
+This command blocks until the user types `go` or `abort` in the terminal. It
+writes the bound approval file itself (O_EXCL, first-writer-wins).
 
 On resolve, `await-approval` prints `{ decision, source }` as JSON. Proceed
 based on `decision`:
@@ -229,7 +226,7 @@ based on `decision`:
 - **"abort"** → write ABORTED event, stop
 - **"go"** → proceed to Step 5, carrying the `PolicyDecision` forward
 
-**CLI fallback** (when dashboard is unavailable): show the plan table and ask:
+Before or while waiting, show the plan table and ask:
 > "Does this plan look right? Type **go** to execute, **edit** to modify
 > `.aegis/current-plan.yml` and reload, or **abort** to cancel."
 
@@ -387,60 +384,14 @@ On stall (> 10 min): ask user to retry / skip / abort.
 
 ### Running inside Claude Code sessions
 
-`execute-node` uses an intelligent executor strategy (v5.0):
+Public Alpha supports the governed local Claude Code CLI executor only. Run
+`execute-node` from an environment where `claude -p` is available and let the
+command enforce the approved executor policy. The audit trail records the
+executor used by the governed command.
 
-1. **Claude CLI** (`claude -p`) — preferred if available
-2. **Claude API** — fallback if CLI unavailable but `ANTHROPIC_API_KEY` is set
-3. Error if neither is available
-
-The CLI is **not available on PATH** inside a Claude Code REPL session, so you
-likely need the API fallback. To enable it, ensure `ANTHROPIC_API_KEY` is set
-in your environment. When orchestrating from inside Claude Code, you have these options:
-
-**Option A (preferred for CI/headless, v5.0):** Set `ANTHROPIC_API_KEY` and use
-`execute-node` normally. The executor will fall back from CLI → API automatically.
-No code changes needed; the audit trail logs which executor ran (`executor_type`
-field in `NODE_STARTED`).
-
-**Option B (inside Claude Code without API key):** Open a terminal outside Claude
-Code and run `aegis execute-node` commands directly. The `claude` binary is on PATH
-in a normal terminal if Claude Code is installed.
-
-**Option C (manual execution):** Use the Agent tool directly for each node
-and manually write audit events. This preserves the HMAC chain (P4) and gives
-you full control over model assignment:
-
-```typescript
-// 1. Write NODE_STARTED
-node bin/aegis.js audit-append '{"event":"NODE_STARTED","execution_id":"<id>",
-  "fields":{"node_id":"n1","node_name":"...","node_type":"research","model":"sonnet"}}'
-
-// 2. Spawn sub-agent with the node's context prompt
-//    Use the Agent tool with the context prompt built from dependency outputs
-
-// 3. Write NODE_COMPLETED with measured tokens
-node bin/aegis.js audit-append '{"event":"NODE_COMPLETED","execution_id":"<id>",
-  "fields":{"node_id":"n1","node_name":"...","status":"completed",
-  "tokens_used":12345,"input_tokens":6000,"output_tokens":6345,
-  "tokens_estimated":false,"model":"claude-sonnet-4-6","cost_usd":0.037}}'
-
-// 4. Save output to outputs/<execution_id>/<node_id>/<node_id>.txt for
-//    downstream dependency context. Outputs are execution- AND node-scoped
-//    (ADR-003 U044), so a concurrent run cannot overwrite this node's file.
-```
-
-The key differences from `execute-node`:
-- Model assignment is **manual** — you choose the model per node instead of
-  `resolveNodeModel` doing it. Follow the same precedence.
-- Token tracking is **self-reported** — use the usage data from the Agent tool
-  result. This is still measured, not estimated.
-- Audit events are **hand-written** — use `audit-append` for NODE_STARTED,
-  NODE_COMPLETED, AUDIT_PASS, etc. Same HMAC chain, same format.
-- The three-layer audit pipeline (Step 7) still runs normally — just trigger
-  it after each wave by running static checks and spawning a review agent.
-
-When `execute-node` detects it's running inside Claude Code, it prints a
-specific error message with this guidance.
+If the local Claude Code CLI is unavailable or unauthenticated, fail closed and
+report the readiness error. Do not substitute another executor, make a direct
+HTTP request, or hand-write node lifecycle events.
 
 ---
 

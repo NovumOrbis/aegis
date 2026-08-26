@@ -362,8 +362,17 @@ describe("aegis-dashboard server", () => {
     if (nodes?.n1) {
       expect(nodes.n1.status).toBe("RUNNING");
     }
-    // Phase should be review (no approval yet)
-    expect(json.phase).toBe("review");
+    // Governance Contract Corrective: a run whose node has STARTED is executing,
+    // not awaiting a plan decision. `phase` previously derived from the presence
+    // of an approval FILE, so this asserted "review" for a run that was already
+    // running — the same defect that let a failed+blocked run render an approval
+    // gate. It now derives from the runtime's own audit events (EXECUTION_STARTED
+    // / SCHEDULE_DECISION), with "a node left PENDING" as the pre-EXECUTION_STARTED
+    // fallback. See src/governance-contract-corrective.test.ts (STATUS-01).
+    //
+    // This also tightens the CS-07 approval guard rather than loosening it:
+    // /challenge and /approve both refuse unless phase === "review".
+    expect(json.phase).toBe("executing");
   });
 
   // ── 12. GET /state shows phase "executing" after "go" approval ────────────

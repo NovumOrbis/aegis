@@ -69,6 +69,31 @@ const BROWSER_IDLE_GRACE_MS = (() => {
   return Number.isFinite(n) && n > 0 ? n : 30_000;
 })();
 const HEARTBEAT_INTERVAL_MS = 30_000;
+/**
+ * How often the LogTailer reconciles its consumed byte offset against the file
+ * size, independently of the filesystem watcher.
+ *
+ * `fs.watch` can establish successfully and then never fire — under a sandboxed
+ * process, several network/virtualised filesystems, and some container bind
+ * mounts. The existing try/catch only falls back when `fs.watch` THROWS, so a
+ * silent watcher left the tailer with no liveness mechanism at all and every
+ * downstream consumer frozen until the dashboard was restarted. Reconciliation
+ * compares the only two facts that matter (consumed offset vs file size), so it
+ * converges on exactly the canonical bytes the watcher missed and on nothing
+ * else. Test-only override, not a documented CLI knob.
+ */
+const TAILER_RECONCILE_MS = (() => {
+  const raw = process.env.AEGIS_TAILER_RECONCILE_MS;
+  if (raw === undefined) return 1_000;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 1_000;
+})();
+/**
+ * Test-only: skip `fs.watch` entirely, so the reconciliation path can be
+ * exercised across the real transport boundary rather than asserted on source
+ * text. Mirrors the AEGIS_BROWSER_IDLE_GRACE_MS convention above.
+ */
+const TAILER_DISABLE_WATCH = process.env.AEGIS_TAILER_DISABLE_WATCH === "1";
 
 const AUDIT_LOG_PATH = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
 const APPROVALS_DIR = process.env.AEGIS_APPROVALS_DIR ?? ".aegis/approvals";
@@ -245,9 +270,9 @@ const DECISIONS_DIR = process.env["AEGIS_DECISIONS_DIR"] ?? ".aegis/decisions";
  * avoid following a symlink planted in the decisions directory. Returns null when
  * no record exists or the file is unreadable.
  */
-function loadDecisionRecord(execId) {
+function loadDecisionRecordFrom(decisionsDir, execId) {
   assertValidDashboardExecutionId(execId, "loadDecisionRecord");
-  const filePath = path.join(DECISIONS_DIR, `${execId}.json`);
+  const filePath = path.join(decisionsDir, `${execId}.json`);
   let fd;
   try {
     fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
@@ -263,6 +288,16 @@ function loadDecisionRecord(execId) {
   }
 }
 
+/**
+ * Startup-scoped convenience wrapper. Governance MUTATION surfaces must not use
+ * this — they resolve the decisions directory from the request's project
+ * context, because the project the operator is viewing is not necessarily the
+ * project the server was started on (R2 P1-B).
+ */
+function loadDecisionRecord(execId) {
+  return loadDecisionRecordFrom(DECISIONS_DIR, execId);
+}
+
 // ─── One-time approval challenge (CS-07) ──────────────────────────────────────
 const CHALLENGES_DIR = process.env["AEGIS_CHALLENGES_DIR"] ?? ".aegis/challenges";
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
@@ -271,12 +306,21 @@ function isValidChallengeId(id) {
   return typeof id === "string" && /^[0-9a-f]{64}$/.test(id);
 }
 
-function issueApprovalChallenge(execId, planHash, decisionId, action) {
+/**
+ * `project` (R2 P1-B): an execution id is unique within a project, not across
+ * them, so the governance object this challenge authorises is
+ * (project, execId, planHash, decisionId). The challenge STORE stays global —
+ * ids are 32 random bytes, so co-location is not a collision or leak risk — but
+ * the record must name its project so a challenge issued while viewing Beta can
+ * never be redeemed against Alpha.
+ */
+function issueApprovalChallenge(execId, planHash, decisionId, action, project) {
   assertValidDashboardExecutionId(execId, "issueApprovalChallenge");
   fs.mkdirSync(CHALLENGES_DIR, { recursive: true });
   const challengeId = randomBytes(32).toString("hex");
   const record = {
     challengeId, execId,
+    project: project ?? PROJECT_NAME,
     nodeId: "plan_review_gate",
     planHash, decisionId,
     sessionFingerprint: SESSION_FINGERPRINT,
@@ -515,6 +559,9 @@ class LogTailer {
     this.byteOffset = 0;
     this.debounceTimer = null;
     this.watcher = null;
+    this.reconcileTimer = null;
+    /** Re-entrancy guard — see _readFromOffset. */
+    this._reading = false;
   }
 
   start() {
@@ -522,19 +569,40 @@ class LogTailer {
     this._readFromOffset(0, true);
 
     // Watch for changes
-    try {
-      this.watcher = fs.watch(this.filePath, () => this._scheduleRead());
-    } catch {
-      // Fallback to polling (e.g., some Linux filesystems or WSL)
-      this.watcher = fs.watchFile(this.filePath, { interval: 200 }, () => this._scheduleRead());
-      this._usingWatchFile = true;
+    if (!TAILER_DISABLE_WATCH) {
+      try {
+        this.watcher = fs.watch(this.filePath, () => this._scheduleRead());
+      } catch {
+        // Fallback to polling (e.g., some Linux filesystems or WSL)
+        this.watcher = fs.watchFile(this.filePath, { interval: 200 }, () => this._scheduleRead());
+        this._usingWatchFile = true;
+      }
     }
+
+    // RECONCILIATION — runs whether or not the watcher is healthy.
+    //
+    // A watcher that establishes and then stays silent used to leave the whole
+    // downstream chain (executions map → projection → SSE → open browser)
+    // frozen until the dashboard was restarted. This re-enters the same
+    // offset-vs-size comparison the watcher would have triggered, so canonical
+    // runtime truth converges on its own without a manual reload. When the
+    // watcher IS healthy this finds `fileSize <= byteOffset` and returns having
+    // emitted nothing.
+    this.reconcileTimer = setInterval(() => {
+      this._readFromOffset(this.byteOffset, false);
+    }, TAILER_RECONCILE_MS);
+    // Never hold the process open for reconciliation alone.
+    if (typeof this.reconcileTimer.unref === "function") this.reconcileTimer.unref();
   }
 
   stop() {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+    if (this.reconcileTimer) {
+      clearInterval(this.reconcileTimer);
+      this.reconcileTimer = null;
     }
     if (this.watcher) {
       if (this._usingWatchFile) {
@@ -556,6 +624,13 @@ class LogTailer {
 
   _readFromOffset(offset, isInitial) {
     if (!fs.existsSync(this.filePath)) return;
+    // The watcher and the reconciliation timer are two entry points into the
+    // same read. The body is fully synchronous and advances `byteOffset` before
+    // it calls `onEvents`, so Node cannot interleave them and duplicates are
+    // already impossible; this guard makes that invariant explicit and keeps it
+    // true if `onEvents` ever becomes asynchronous.
+    if (this._reading) return;
+    this._reading = true;
 
     try {
       const stat = fs.statSync(this.filePath);
@@ -616,6 +691,8 @@ class LogTailer {
       }
     } catch (err) {
       process.stderr.write(`[aegis-dashboard] LogTailer error: ${err?.message ?? err}\n`);
+    } finally {
+      this._reading = false;
     }
   }
 }
@@ -778,6 +855,85 @@ function createRunApi(engine) {
 
   function ctxForRequest(parsedUrl, res) {
     return resolveProjectRequest(projectQueryValue(parsedUrl), res);
+  }
+
+  /**
+   * Hand a persisted plan-approval decision back to the orchestration runtime
+   * (R2 P1-A).
+   *
+   * Writing the approval broker file is NOT the same as resuming the runtime.
+   * `startRun` reads the broker exactly once and then RETURNS at the gate
+   * (`orchestration-runtime.ts:864` → `if (run.status !== "running") return;`),
+   * so the `aegis run` child the dashboard spawned has already exited by the
+   * time the operator decides. Nothing polls the broker afterwards.
+   *
+   * The resume path is not new. `handleSpecConfirm` below already uses it for
+   * the other human gate: resolve the gate through the runtime, then let a
+   * fresh child pick the run back up. This is the same two steps.
+   *
+   * `decision: "proceed"` means "resolve this gate from its persisted record",
+   * NOT "approve" — `resolveGate` routes it to `resolvePlanApproval`, which
+   * re-reads the broker and re-validates planHash + decisionId against the
+   * run's current PlanGraph before emitting either SCHEDULE_DECISION approved +
+   * EXECUTION_STARTED or SCHEDULE_DECISION rejected + ABORTED. So GO and
+   * DECLINE take one identical path and the RUNTIME, not the dashboard, decides
+   * which. The dashboard never emits a governance event itself.
+   *
+   * Returns a truthful report; it never claims a resume it did not observe.
+   */
+  async function resumePlanGate(projectName, executionId) {
+    if (projectName !== undefined) {
+      const validation = validateProjectName(projectName);
+      if (!validation.valid) return { resumed: false, reason: "invalid_project" };
+    }
+    let ctx;
+    let spawnProject;
+    try {
+      const legacyDefault = projectName === "default" && isLegacyLayout(getAegisRoot());
+      ctx = projectName === undefined || legacyDefault
+        ? resolveProject({})
+        : resolveProject({ project: projectName });
+      spawnProject = legacyDefault ? undefined : projectName;
+    } catch (err) {
+      return { resumed: false, reason: "project_unresolvable", message: err?.message ?? String(err) };
+    }
+
+    let run;
+    try {
+      run = listRuns(ctx).find((r) => r.executionId === executionId);
+    } catch (err) {
+      return { resumed: false, reason: "run_lookup_failed", message: err?.message ?? String(err) };
+    }
+    // Legitimate: CLI-driven and fixture executions exist in the audit log with
+    // no RunRecord. The broker file is the whole contract for those (that is
+    // what `aegis await-approval` consumes), so this is not an error — but the
+    // caller must not report a runtime resume that did not happen.
+    if (!run) return { resumed: false, reason: "no_run_for_execution", project: ctx.name };
+    if (run.status !== "waiting_for_approval") {
+      return { resumed: false, reason: "gate_not_live", project: ctx.name, runId: run.id, status: run.status };
+    }
+
+    try {
+      await resolveGate(ctx, { gateId: "plan_approval", runId: run.id, decision: "proceed" });
+    } catch (err) {
+      return {
+        resumed: false, reason: "gate_resolution_failed", project: ctx.name,
+        runId: run.id, message: err?.message ?? String(err),
+      };
+    }
+
+    const after = getRun(ctx, run.id);
+    const status = after?.status ?? "unknown";
+    // The runtime re-read the broker and did not consume it — e.g. the approval
+    // was written to a directory this context does not resolve to. Say so
+    // rather than reporting success.
+    if (status === "waiting_for_approval") {
+      return { resumed: false, reason: "runtime_did_not_consume_approval", project: ctx.name, runId: run.id, status };
+    }
+    // Only an APPROVED gate reaches "running"; a rejection is already terminal
+    // and needs no executor.
+    if (status === "running") spawnRunner(ctx, run.id, spawnProject);
+    return { resumed: true, project: ctx.name, runId: run.id, status };
   }
 
   function runBelongsToContext(run, ctx) {
@@ -1221,6 +1377,68 @@ function createRunApi(engine) {
     });
   }
 
+  /**
+   * GET /api/execution/:executionId/plan
+   *
+   * The canonical, run-scoped plan for one execution.
+   *
+   * `GET /api/plan` reads `.aegis/current-plan.yml`, a single PROCESS-GLOBAL file
+   * with no run identity — two executions share it and the last writer wins. Any
+   * run-specific surface (Plan, Dependencies, Approval) that reads it can show
+   * another run's tasks. This endpoint instead resolves the plan the way the
+   * orchestration runtime does: run.graphId → the run's own PlanGraph.
+   */
+  function handleExecutionPlan(req, res, executionId, parsedUrl) {
+    if (denyIfCrossOrigin(req, res)) return;
+    const resolved = ctxForRequest(parsedUrl, res);
+    if (!resolved) return;
+    const { ctx } = resolved;
+
+    const run = listRuns(ctx).find((r) => r.executionId === executionId);
+    if (!run) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        error: "no_run_for_execution",
+        executionId,
+        message: "No run in this project owns that execution id, so it has no run-scoped plan.",
+      }));
+      return;
+    }
+    if (run.graphId === undefined) {
+      // Legitimate: the run has not been decomposed yet (draft / spec_refining).
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        executionId, runId: run.id, runStatus: run.status, graph: null, plan: null,
+        reason: "plan_not_created_yet",
+      }));
+      return;
+    }
+    let graph = null;
+    try {
+      graph = getRunState(ctx, run.id).graph;
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "plan_read_failed", message: err?.message ?? String(err) }));
+      return;
+    }
+    if (!graph) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        executionId, runId: run.id, runStatus: run.status, graph: null, plan: null,
+        reason: "plan_graph_unresolvable",
+      }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      executionId,
+      runId: run.id,
+      runStatus: run.status,
+      graphId: graph.id,
+      graph,
+    }));
+  }
+
   return {
     handleListProjects,
     handleCreateRun,
@@ -1230,6 +1448,8 @@ function createRunApi(engine) {
     handleSpecReply,
     handleSpecConfirm,
     handleRunStream,
+    handleExecutionPlan,
+    resumePlanGate,
   };
 }
 
@@ -1239,6 +1459,17 @@ function createRunApi(engine) {
  * the caller's own route chain continues to its 404 fallthrough.
  */
 function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
+  const execPlanMatch = pathname.match(/^\/api\/execution\/([^/]+)\/plan$/);
+  if (execPlanMatch && method === "GET") {
+    const rawExecId = decodeURIComponent(execPlanMatch[1]);
+    if (!isValidDashboardExecutionId(rawExecId)) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_execution_id" }));
+      return true;
+    }
+    runApi.handleExecutionPlan(req, res, rawExecId, parsedUrl);
+    return true;
+  }
   if (pathname === "/api/projects" && method === "GET") {
     runApi.handleListProjects(req, res);
     return true;
@@ -2510,6 +2741,13 @@ async function runDetailMode(engine) {
       return;
     }
 
+    // ── GET /api/execution/:id/plan → the run-scoped canonical plan ──
+    // Declared before the generic /api/execution/:id route below, which would
+    // otherwise consume "<id>/plan" as an execution id.
+    if (method === "GET" && /^\/api\/execution\/[^/]+\/plan$/.test(pathname)) {
+      if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
+    }
+
     // ── v4.9: GET /api/plan, POST /api/plan, POST /api/plan/validate ──
     const planApiMatch = pathname.match(/^\/api\/plan(?:\/(validate))?$/);
     if (planApiMatch) {
@@ -2570,7 +2808,9 @@ async function runDetailMode(engine) {
         }
         let challenge;
         try {
-          challenge = issueApprovalChallenge(executionId, decisionRecord.planHash, decisionRecord.decisionId, action);
+          challenge = issueApprovalChallenge(
+            executionId, decisionRecord.planHash, decisionRecord.decisionId, action, PROJECT_NAME
+          );
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "challenge_issuance_failed", message: err?.message ?? String(err) }));
@@ -2699,16 +2939,36 @@ async function runDetailMode(engine) {
           return;
         }
 
-        if (result.accepted) {
+        if (!result.accepted) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "already_decided", existing: result.record }));
+          return;
+        }
+
+        // R2 P1-A: same runtime hand-back as canvas mode. Detail mode serves a
+        // single execution from the startup project, so the gate is resolved in
+        // the active context. An execution with no RunRecord (CLI or fixture
+        // driven) reports `no_run_for_execution` and keeps the pre-existing
+        // broker-only contract — it does not claim a resume that did not occur.
+        runApi.resumePlanGate(undefined, executionId).then((resume) => {
           approval = result.record;
           rebuildState();
           broadcastRaw({ type: "approval", approval: result.record });
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ accepted: true, decision: result.record.decision, source: result.record.source }));
-        } else {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "already_decided", existing: result.record }));
-        }
+          res.end(JSON.stringify({
+            accepted: true, decision: result.record.decision,
+            source: result.record.source, runtime: resume,
+          }));
+        }).catch((err) => {
+          approval = result.record;
+          rebuildState();
+          broadcastRaw({ type: "approval", approval: result.record });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            accepted: true, decision: result.record.decision, source: result.record.source,
+            runtime: { resumed: false, reason: "resume_threw", message: err?.message ?? String(err) },
+          }));
+        });
       });
       return;
     }
@@ -2974,10 +3234,42 @@ async function runCanvasMode(engine) {
     }
   }
 
+  /**
+   * Do two paths name the same audit log?
+   *
+   * `path.resolve` is lexical, so it calls one file two different things
+   * whenever a symlinked ancestor is involved — `/var/...` vs `/private/var/...`
+   * on macOS, and any deployment whose root is reached through a link. That
+   * answer decides `selection.active`, and an inactive selection is never added
+   * to `detailClients`: the browser gets its opening snapshot and then never
+   * another frame, while the header still says "Live". Comparing the real paths
+   * when both exist makes identity a property of the file rather than of the
+   * spelling. `path.resolve` remains the answer when a path does not exist yet.
+   */
   function samePath(a, b) {
-    return path.resolve(a) === path.resolve(b);
+    const canonical = (p) => {
+      const resolved = path.resolve(p);
+      try { return fs.realpathSync(resolved); } catch { return resolved; }
+    };
+    return canonical(a) === canonical(b);
   }
 
+  /**
+   * The project a request is acting on.
+   *
+   * R2 P1-B: this now also carries `approvalsDir` / `decisionsDir`, because the
+   * governance MUTATION surfaces (challenge, approve) must resolve their
+   * objects from the request's project — not from the process's startup
+   * configuration. Read surfaces already resolved per-request; mutation did
+   * not, which is why selecting Beta in the UI produced Beta reads and Alpha
+   * writes.
+   *
+   * When the request names the project this server was started on (`active`),
+   * the startup directories are kept, so an explicitly configured deployment
+   * (AEGIS_APPROVALS_DIR / AEGIS_DECISIONS_DIR) keeps working exactly as
+   * before. `aegis dashboard` sets those from the startup project's own
+   * context, so the two agree in the shipped product.
+   */
   function resolveCanvasProject(parsedUrl, res) {
     const projectName = projectQueryValue(parsedUrl);
     if (projectName !== undefined) {
@@ -2988,14 +3280,25 @@ async function runCanvasMode(engine) {
       }
     }
     if (projectName === undefined) {
-      return { name: PROJECT_NAME, auditLogPath: AUDIT_LOG_PATH, active: true };
+      return {
+        name: PROJECT_NAME,
+        auditLogPath: AUDIT_LOG_PATH,
+        approvalsDir: APPROVALS_DIR,
+        decisionsDir: DECISIONS_DIR,
+        projectParam: undefined,
+        active: true,
+      };
     }
     const legacyDefault = projectName === "default" && isLegacyLayout(getAegisRoot());
     const ctx = legacyDefault ? resolveProject({}) : resolveProject({ project: projectName });
+    const active = samePath(ctx.auditLogPath, AUDIT_LOG_PATH);
     return {
       name: ctx.name,
-      auditLogPath: ctx.auditLogPath,
-      active: samePath(ctx.auditLogPath, AUDIT_LOG_PATH),
+      auditLogPath: active ? AUDIT_LOG_PATH : ctx.auditLogPath,
+      approvalsDir: active ? APPROVALS_DIR : ctx.approvalsDir,
+      decisionsDir: active ? DECISIONS_DIR : ctx.decisionsDir,
+      projectParam: legacyDefault ? undefined : projectName,
+      active,
     };
   }
 
@@ -3383,6 +3686,13 @@ async function runCanvasMode(engine) {
       return;
     }
 
+    // ── GET /api/execution/:id/plan → the run-scoped canonical plan ──
+    // Declared before the generic /api/execution/:id route below, which would
+    // otherwise consume "<id>/plan" as an execution id.
+    if (method === "GET" && /^\/api\/execution\/[^/]+\/plan$/.test(pathname)) {
+      if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
+    }
+
     // ── GET /api/execution/:id → DashboardState JSON for one execution ──
     if (method === "GET" && pathname.startsWith("/api/execution/")) {
       if (denyIfCrossOrigin(req, res)) return;
@@ -3496,14 +3806,21 @@ async function runCanvasMode(engine) {
         res.end(JSON.stringify({ error: "invalid_execution_id" }));
         return;
       }
-      if (!executionsMap.has(execId)) {
+      // R2 P1-B: resolve the execution in the project the operator is VIEWING.
+      // `executionsMap` only ever holds the startup project's executions, so it
+      // answered 404 for every other project the UI can select.
+      const chSel = resolveCanvasProject(parsedUrl, res);
+      if (!chSel) return;
+      const chExecEvents = executionEventsForProject(chSel, execId);
+      if (chExecEvents.length === 0) {
         res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "execution_not_found", executionId: execId }));
+        res.end(JSON.stringify({ error: "execution_not_found", executionId: execId, project: chSel.name }));
         return;
       }
-      const chExecEvents = executionsMap.get(execId) ?? [];
       const chHasNodeStarted = chExecEvents.some((e) => e.event === "NODE_STARTED");
-      const chDs = detailState.get(execId);
+      const chDs = chSel.active
+        ? detailState.get(execId) ?? buildDashboardState(chExecEvents, { executionId: execId })
+        : buildDashboardState(chExecEvents, { executionId: execId });
       if (chHasNodeStarted || !chDs || chDs.phase !== "review") {
         res.writeHead(409, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "not_waiting_for_approval", phase: chDs ? chDs.phase : "unknown" }));
@@ -3522,15 +3839,17 @@ async function runCanvasMode(engine) {
           res.end(JSON.stringify({ error: "invalid_action", allowed: ["go", "abort"] }));
           return;
         }
-        const decisionRecord = loadDecisionRecord(execId);
+        const decisionRecord = loadDecisionRecordFrom(chSel.decisionsDir, execId);
         if (!decisionRecord) {
           res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "decision_record_not_found", executionId: execId }));
+          res.end(JSON.stringify({ error: "decision_record_not_found", executionId: execId, project: chSel.name }));
           return;
         }
         let challenge;
         try {
-          challenge = issueApprovalChallenge(execId, decisionRecord.planHash, decisionRecord.decisionId, action);
+          challenge = issueApprovalChallenge(
+            execId, decisionRecord.planHash, decisionRecord.decisionId, action, chSel.name
+          );
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "challenge_issuance_failed", message: err?.message ?? String(err) }));
@@ -3569,17 +3888,23 @@ async function runCanvasMode(engine) {
           return;
         }
 
-        // CS-07: execution must exist.
-        if (!executionsMap.has(reqExecId)) {
+        // R2 P1-B: the approval acts on the project the operator is VIEWING.
+        const apSel = resolveCanvasProject(parsedUrl, res);
+        if (!apSel) return;
+
+        // CS-07: execution must exist — in that project.
+        const execEvents = executionEventsForProject(apSel, reqExecId);
+        if (execEvents.length === 0) {
           res.writeHead(404, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "execution_not_found", executionId: reqExecId }));
+          res.end(JSON.stringify({ error: "execution_not_found", executionId: reqExecId, project: apSel.name }));
           return;
         }
 
         // CS-07: execution must be in review phase.
-        const execEvents = executionsMap.get(reqExecId) ?? [];
         const hasNodeStarted = execEvents.some((e) => e.event === "NODE_STARTED");
-        const ds = detailState.get(reqExecId);
+        const ds = apSel.active
+          ? detailState.get(reqExecId) ?? buildDashboardState(execEvents, { executionId: reqExecId })
+          : buildDashboardState(execEvents, { executionId: reqExecId });
         if (hasNodeStarted || !ds || ds.phase !== "review") {
           res.writeHead(409, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "not_waiting_for_approval", phase: ds ? ds.phase : "unknown" }));
@@ -3624,6 +3949,15 @@ async function runCanvasMode(engine) {
           return;
         }
 
+        // R2 P1-B: an execution id is unique within a project, not across them.
+        // A challenge issued while viewing one project may never be redeemed
+        // against another, even when both carry the same execution id.
+        if ((challenge.project ?? PROJECT_NAME) !== apSel.name) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_project_mismatch" }));
+          return;
+        }
+
         if (Date.now() - new Date(challenge.issuedAt).getTime() > CHALLENGE_TTL_MS) {
           res.writeHead(409, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "challenge_expired" }));
@@ -3637,10 +3971,10 @@ async function runCanvasMode(engine) {
         }
 
         // CS-07: load decision record and verify challenge planHash/decisionId match.
-        const decisionRecord = loadDecisionRecord(reqExecId);
+        const decisionRecord = loadDecisionRecordFrom(apSel.decisionsDir, reqExecId);
         if (!decisionRecord) {
           res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "decision_record_not_found", executionId: reqExecId }));
+          res.end(JSON.stringify({ error: "decision_record_not_found", executionId: reqExecId, project: apSel.name }));
           return;
         }
 
@@ -3654,7 +3988,7 @@ async function runCanvasMode(engine) {
 
         let result;
         try {
-          result = writeApproval(APPROVALS_DIR, reqExecId, decision, "dashboard", {
+          result = writeApproval(apSel.approvalsDir, reqExecId, decision, "dashboard", {
             decisionId: decisionRecord.decisionId,
             planHash: decisionRecord.planHash,
             operator_fingerprint: SESSION_FINGERPRINT,
@@ -3665,14 +3999,37 @@ async function runCanvasMode(engine) {
           return;
         }
 
-        if (result.accepted) {
-          broadcastDetail(reqExecId, [{ type: "approval", approval: result.record }], undefined);
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ accepted: true, decision: result.record.decision, source: result.record.source }));
-        } else {
+        if (!result.accepted) {
           res.writeHead(409, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "already_decided", existing: result.record }));
+          return;
         }
+
+        // R2 P1-A: writing the broker file is not resuming the runtime. Hand
+        // the decision back to the orchestration runtime, which re-validates
+        // the binding and emits the authoritative SCHEDULE_DECISION /
+        // EXECUTION_STARTED. Both GO and DECLINE go through here.
+        runApi.resumePlanGate(apSel.projectParam, reqExecId).then((resume) => {
+          broadcastDetail(reqExecId, [{ type: "approval", approval: result.record }], undefined);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            accepted: true,
+            decision: result.record.decision,
+            source: result.record.source,
+            project: apSel.name,
+            runtime: resume,
+          }));
+        }).catch((err) => {
+          broadcastDetail(reqExecId, [{ type: "approval", approval: result.record }], undefined);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            accepted: true,
+            decision: result.record.decision,
+            source: result.record.source,
+            project: apSel.name,
+            runtime: { resumed: false, reason: "resume_threw", message: err?.message ?? String(err) },
+          }));
+        });
       });
       return;
     }

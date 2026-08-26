@@ -8,25 +8,48 @@ confirmed spec into a DAG of right-sized sub-agent tasks, and executes them
 under a transparent, tamper-evident audit pipeline — instead of one long,
 unauditable chat turn.
 
+## Public Alpha scope
+
+Aegis is in **Public Alpha**. The Alpha is **CLI-first, local-first, and
+single-operator**:
+
+- runs are created and driven from the `aegis` CLI;
+- node execution runs through the **Claude Code CLI** on this machine — that is
+  the only executable runtime in this Alpha;
+- the dashboard is an **inspection surface** (run state, plan, DAG, evidence,
+  verification state, quality, audit trail, cost). It does not create runs,
+  approve plans, edit plans, control execution, or configure providers.
+
+Not available in Public Alpha: multi-provider execution (OpenAI / DeepSeek /
+Ollama / any OpenAI-compatible API), remote execution, checkpoint resume,
+automatic retry, MoA (Mixture-of-Agents), and recursive orchestration.
+
 ## Quick Start
+
+> Aegis is not yet published. There is no public clone URL — obtain the
+> repository through whatever access you have been granted, then run the steps
+> below from its root.
 
 ### Requirements
 
 - Node.js 18+
+- **Claude Code CLI** (`npm install -g @anthropic-ai/claude-code`) — **required**.
+  Node execution runs through the approved local `claude` binary; there is no
+  supported HTTP-API or alternative-provider execution path in this Alpha.
 - **`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`** — required for spec
-  refinement and task decomposition (both call the Anthropic API directly;
-  there is no CLI-only fallback for these two stages)
-- (Optional) Claude Code CLI (`npm install -g @anthropic-ai/claude-code`) to
-  use the CLI executor for node execution; the direct HTTP API executor is
-  the fallback when the CLI isn't installed
+  refinement and task decomposition (both call the Anthropic API directly), and
+  for the cross-model LLM Judge audit layer.
+- Your Claude Code CLI runtime must already be authenticated. Configure runtime
+  and auth **before** starting a real run; Aegis fails closed with an actionable
+  error when they are absent, and never falls back to a fixture, mock, or
+  recorded executor.
 
-### 1. Clone and install
+### 1. Install and build
 
 ```bash
-git clone https://github.com/NovumOrbis/aegis
-cd aegis
 npm install
-npm link  # or use: node bin/aegis.js
+npm run build   # required — the CLI loads compiled output from dist/
+npm link        # or use: node bin/aegis.js
 ```
 
 ### 2. Set your API key
@@ -36,16 +59,36 @@ export ANTHROPIC_API_KEY=sk-ant-...
 # or: export ANTHROPIC_AUTH_TOKEN=...
 ```
 
-### 3. Run a task
+### 3. Start a run
 
 ```bash
 aegis run --goal "Build a TypeScript URL parser with Zod validation"
 ```
 
-This drives the full pipeline: spec refinement → decomposition → policy
-evaluation → execution with real-time progress → audit → cost summary.
+`aegis run` advances the run to its **next gate**, not to completion. It does
+spec refinement, decomposition and policy evaluation, then stops at the
+human plan-approval gate. The JSON it prints carries `status:
+"waiting_for_approval"` and the `executionId` you need for the next step.
 
-### 4. View results
+### 4. Approve the plan (required)
+
+Execution does not begin until a human approves the plan. Approval is a
+separate gate from spec confirmation: spec confirmation decides **what** is
+built, plan approval decides **how** — and at what cost.
+
+```bash
+aegis await-approval <execution_id>
+```
+
+Type `go` to proceed or `abort` to cancel.
+
+### 5. Continue the run
+
+```bash
+aegis run <run_id>
+```
+
+### 6. View results
 
 Check `.aegis/projects/<name>/` for:
 
@@ -53,16 +96,46 @@ Check `.aegis/projects/<name>/` for:
 - Audit log in `audit-log.jsonl`
 - Cost breakdown in the final `COST_SUMMARY` event
 
-## Executor Resolution
+Optionally open the read-only dashboard:
 
-When you run `aegis run`, node execution picks an executor in this order:
+```bash
+aegis dashboard --exec <execution_id>
+```
 
-1. `AEGIS_EXECUTOR` env var (path to an alternative `claude` binary)
-2. Claude Code CLI (if available on `PATH`)
-3. Direct HTTP API (if `ANTHROPIC_API_KEY` is set)
+## Execution runtime
 
-If none of the above are available, execution fails with a clear error
-naming the missing dependency.
+Node execution is performed by the **Claude Code CLI** binary that was captured
+and approved when the run's policy decision was made. The approved executor
+identity is authority: the binary is re-verified before the run starts and
+again immediately before each spawn, and a mismatch fails closed. There is no
+PATH re-resolution, no substitution, and no HTTP-API or alternative-provider
+fallback on this path.
+
+## Independent review can fail closed
+
+When governed Layer-2 review is owed for a node, Aegis requires a reviewer that
+is genuinely independent of the writer. If your `allowedModels` / model-tier
+constraints leave no eligible independent reviewer, Aegis does **not** fall back
+to self-review — the node is reported as `UNVERIFIED` rather than claimed as
+reviewed.
+
+The user-facing meaning is: *independent review is required, but the current
+model constraints do not leave an eligible reviewer.*
+
+## Verification state
+
+Every node carries one of three persisted verification states:
+
+| State | Meaning |
+|---|---|
+| `VERIFIED` | Layer-2 review actually ran and concluded with a well-formed report. This covers **both** `verified_pass` and `verified_fail` — `VERIFIED` means *reviewed*, **not** *approved*. |
+| `UNVERIFIED` | Layer-2 was owed but did not conclude (no eligible reviewer, missing credential, provider error, malformed report, …). |
+| `SKIPPED` | Layer-2 was not owed for this node, or a precondition failed before it could be owed. |
+
+`UNKNOWN_LEGACY` is a read-side-only state for historical logs written before
+this contract; it is never persisted.
+
+Verification state is never inferred from a numeric score or a quality badge.
 
 ## Advanced: Manual Stepped Flow
 
@@ -80,9 +153,9 @@ aegis execute-node n2 --project myapp
 aegis finalize-cost --project myapp
 ```
 
-This is the legacy stepwise approach — still fully supported, but manual.
-Most users should use `aegis run` (see Quick Start above) for the full
-automated flow.
+This is the legacy stepwise approach — still supported, but manual, and it
+bypasses the run-level plan-approval gate that `aegis run` enforces. Most
+users should use `aegis run` (see Quick Start above).
 
 ## Configuration
 
@@ -100,7 +173,7 @@ automated flow.
 - `.aegis/projects/` — per-project execution state, memory, audit logs
 - `src/` — source code (TypeScript)
 - `bin/` — CLI (`aegis`) + Dashboard server (`aegis-dashboard`)
-- `bin/dashboard.html` — single-file dashboard UI
+- `bin/dashboard.html` — single-file dashboard UI (read-only inspection)
 - `skills/` — skill definitions for the orchestrate workflow
 - `docs/` — architecture, design, external references
 
@@ -113,15 +186,40 @@ automated flow.
   all token usage measured, never estimated.
 - **Three-Layer Audit** — static checks, cross-model LLM judge, consistency
   checker, short-circuiting on the first failure.
-- **Multi-Provider Support** — Anthropic, OpenAI, DeepSeek, Ollama, or any
-  OpenAI-compatible API, switchable per node.
-- **Real-Time Dashboard** — live token progress, streaming output,
-  pause/resume, checkpoint recovery, interactive DAG editor.
+- **Runtime-Neutral Architecture** — orchestration is written against one
+  `AgentExecutor` interface, and the model catalog carries metadata for
+  providers beyond Anthropic. Knowing about a provider is not the same as
+  executing on one: **Public Alpha executes on the Claude Code CLI only.**
+- **Read-Only Dashboard** — live token progress, streaming output, DAG view,
+  audit layers, verification state, cost breakdown. Inspection only; runs are
+  created, approved and controlled from the CLI.
 - **Cost Tracking** — 100% measured, by-model and by-provider breakdown.
 - **Memory System** — project and personal memory, learns conventions and
   successful patterns from past runs.
 - **Tamper-Evident Audit Log** — every event HMAC-chained; tamper detection
   is mathematical, not trust-based.
+
+## Not available in Public Alpha
+
+These appear in the roadmap, in older changelog entries, or as architectural
+substrate. None of them is available to you in this Alpha:
+
+| Not available | Why |
+|---|---|
+| Multi-provider execution (OpenAI, DeepSeek, Ollama, OpenAI-compatible APIs) | An approved policy decision cannot carry a non-Claude executor; it fails closed at approval and again at execution. |
+| Direct HTTP-API execution / "no CLI required" | The enforced execution path constructs the executor from the approved local Claude Code CLI identity. There is no API fallback on that path. |
+| Remote execution | Disabled. The dashboard's HTTP surface serves inspection and status only; it is not an alternative execution path. |
+| Checkpoint resume / execution resume | Disabled by a compile-time capability profile. Checkpoints are listed as evidence only. |
+| Automatic retry | Not implemented as a product behavior. |
+| MoA (Mixture-of-Agents) | Disabled by the same capability profile; it cannot be opted into. |
+| Recursive orchestration | Not part of the Alpha surface. |
+| Dashboard run creation, plan approval, plan editing, execution control, provider configuration | CLI-only in Public Alpha. |
+
+## Publication status
+
+This repository is a **private development repository**. It is not the public
+distribution surface, and it is not published. Public Alpha distribution will
+use a separate, privacy-clean history when publication mechanics are ready.
 
 ## License
 
