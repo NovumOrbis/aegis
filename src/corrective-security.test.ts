@@ -44,6 +44,7 @@ import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
 import type { NodeExecutionPlan } from "./node-execution-plan.js";
 import { resolveLocalExecutorIdentity } from "./executor-identity.js";
+import { CANONICAL_MODEL_IDS } from "./model-intelligence/index.js";
 import { attachApprovedExecutor } from "./decision-store.js";
 import type { ExecutableDecision } from "./policy-gate.js";
 
@@ -923,7 +924,7 @@ describe("R-5 — model identity assertion: single-node execute path", () => {
     // All three: decision.nodes[n1].modelId, executor call arg, NODE_STARTED.model must match.
     const log = realAuditLog(canonicalDir);
     const { executor, calls } = recordingExecutor();
-    const approvedModelId = "org-approved-opus-v9";
+    const approvedModelId = CANONICAL_MODEL_IDS.opusPrimary;
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
     const decision = makeDecisionForRoot(
       nodePolicy({ modelId: approvedModelId, modelTier: "opus", model: "opus" }),

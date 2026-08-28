@@ -88,6 +88,11 @@ export class ParseError extends Error {
 }
 
 export interface DecomposerOptions {
+  /**
+   * Legacy/test/library compatibility options. Integrated Alpha Plan calls
+   * enter through orchestration-runtime's governed adapter boundary instead of
+   * using this transport configuration.
+   */
   model?: string;
   apiKey?: string;
   savePath?: string;
@@ -97,7 +102,7 @@ export interface DecomposerOptions {
    * loopback HTTP server instead of hitting the real API.
    */
   baseUrl?: string;
-  /** Inject a custom fetcher for testing */
+  /** Inject a custom fetcher for legacy/library tests only. */
   fetcher?: typeof fetch;
 }
 
@@ -537,10 +542,30 @@ function finishNode(p: Partial<DAGNode>): DAGNode {
 
 // ─── LLM decomposition ──────────────────────────────────────────────────────
 
+/**
+ * Parse and validate one Plan Agent text result. The integrated Alpha runtime
+ * supplies text from HarnessAdapterRegistry; this function owns only the
+ * existing DAG output contract and never performs transport or selection.
+ */
+export function parsePlanAgentOutput(text: string): DAGPlan {
+  let plan: DAGPlan;
+  try {
+    plan = JSON.parse(text) as DAGPlan;
+  } catch {
+    throw new Error(`Failed to parse DAG JSON from model response: ${text.slice(0, 300)}`);
+  }
+
+  const v = validateDAG(plan);
+  if (!v.valid) throw new Error(`Invalid DAG returned by model: ${v.errors.join("; ")}`);
+  return plan;
+}
+
 export async function decomposeTask(
   goal: string,
   options: DecomposerOptions = {}
 ): Promise<DAGPlan> {
+  // LEGACY_TEST_LIBRARY_ONLY: integrated CLI, run, and Serve Plan callers use
+  // invokeGovernedPlan() and never reach this direct provider transport.
   const apiKey = options.apiKey ?? resolveAnthropicKey();
   if (!apiKey) throw new Error("ANTHROPIC_API_KEY not set");
 
@@ -573,15 +598,7 @@ export async function decomposeTask(
   };
   const text = data.content.find(c => c.type === "text")?.text ?? "";
 
-  let plan: DAGPlan;
-  try {
-    plan = JSON.parse(text) as DAGPlan;
-  } catch {
-    throw new Error(`Failed to parse DAG JSON from model response: ${text.slice(0, 300)}`);
-  }
-
-  const v = validateDAG(plan);
-  if (!v.valid) throw new Error(`Invalid DAG returned by model: ${v.errors.join("; ")}`);
+  const plan = parsePlanAgentOutput(text);
 
   if (options.savePath) savePlanToYaml(plan, options.savePath);
 

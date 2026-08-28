@@ -1295,6 +1295,7 @@ async function cmdDecompose(engine, args, ctx) {
   const goalArg = flagValue(args, "--goal");
 
   let goal;
+  let confirmedSpec;
   if (fromSpecId) {
     const state = engine.loadSpecState(ctx, fromSpecId);
     if (!state) fail(`no spec found for execution ${fromSpecId}`);
@@ -1302,6 +1303,7 @@ async function cmdDecompose(engine, args, ctx) {
       fail(`spec for ${fromSpecId} is not confirmed yet — run \`aegis spec-confirm ${fromSpecId}\` first`);
     }
     goal = state.spec.refinedGoal;
+    confirmedSpec = state.spec;
   } else if (goalArg) {
     goal = goalArg;
   } else {
@@ -1312,7 +1314,11 @@ async function cmdDecompose(engine, args, ctx) {
 
   let plan;
   try {
-    plan = await engine.decomposeTask(goal);
+    const governed = await engine.invokeGovernedPlan(ctx, {
+      goal,
+      ...(confirmedSpec !== undefined ? { confirmedSpec } : {}),
+    });
+    plan = governed.plan;
   } catch (err) {
     fail(`decompose failed: ${err?.message ?? err}`);
   }
@@ -1384,9 +1390,28 @@ async function cmdRun(engine, args, ctx) {
 
   // H3-1: validate runId from CLI arg before startRun uses it as a path.
   if (runId && !VALID_RUN_ID_RE.test(runId)) fail(`invalid run_id: ${runId}`);
+
   // CS-03 §6: pass policyConfigPath so orchestration-runtime uses loadPolicyForDecision.
   const runOptions = {};
+  // D1-L1: dashboard child context is passed to the runtime; lifecycle
+  // transitions remain owned by orchestration-runtime.startRun().
+  if (!goal && process.env.AEGIS_DASHBOARD_TOKEN !== undefined) {
+    runOptions.dashboardInspectionChild = true;
+  }
   if (process.env.AEGIS_POLICY_CONFIG) runOptions.policyConfigPath = process.env.AEGIS_POLICY_CONFIG;
+  // Test-only role transport seam. The integrated production path never reads
+  // these variables; when a lifecycle fixture supplies them, the bounded
+  // HarnessAdapter call receives deterministic role text without restoring a
+  // direct HTTP fallback or requiring ANTHROPIC_API_KEY.
+  if (process.env.AEGIS_TEST_DECOMPOSE_STUB || process.env.AEGIS_TEST_SPEC_STUB) {
+    runOptions.testRoleTransport = async ({ authority }) => {
+      const raw = authority.role === "spec_agent"
+        ? process.env.AEGIS_TEST_SPEC_STUB
+        : process.env.AEGIS_TEST_DECOMPOSE_STUB;
+      if (!raw) throw new Error(`missing test stub for ${authority.role}`);
+      return raw;
+    };
+  }
   await engine.startRun(ctx, runId, runOptions);
   out(engine.getRunState(ctx, runId));
 }

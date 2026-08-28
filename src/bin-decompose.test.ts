@@ -1,8 +1,8 @@
 /**
  * `aegis decompose` CLI (fix/release-ux). Spawned against compiled dist/,
- * mirroring bin-spec.test.ts. A loopback HTTP server stands in for the
- * Anthropic API (via AEGIS_ANTHROPIC_BASE_URL) so no real network call is
- * made and the returned DAG JSON is fully controlled by the test.
+ * mirroring bin-spec.test.ts. The deterministic role transport is supplied
+ * through the existing test-only adapter seam; the loopback server remains in
+ * place as a tripwire proving no direct provider request is made.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { execFileSync, execFile } from "child_process";
@@ -54,6 +54,7 @@ describe("aegis CLI: decompose", () => {
   let server: Server;
   let baseUrl: string;
   let handler: Handler;
+  let requestCount: number;
 
   beforeAll(() => {
     execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "ignore" });
@@ -62,12 +63,14 @@ describe("aegis CLI: decompose", () => {
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), "aegis-decompose-root-"));
     logPath = join(dir, "audit-log.jsonl");
+    requestCount = 0;
 
     handler = (_req, res) => {
       res.statusCode = 404;
       res.end();
     };
     server = createServer((req, res) => {
+      requestCount += 1;
       const chunks: Buffer[] = [];
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => handler(req, res, Buffer.concat(chunks).toString("utf8")));
@@ -80,7 +83,9 @@ describe("aegis CLI: decompose", () => {
       AEGIS_ROOT: dir,
       AEGIS_AUDIT_LOG: logPath,
       AEGIS_ANTHROPIC_BASE_URL: baseUrl,
-      ANTHROPIC_API_KEY: "test-key",
+      AEGIS_EXECUTOR: process.execPath,
+      ANTHROPIC_API_KEY: "",
+      ANTHROPIC_AUTH_TOKEN: "",
     };
   });
 
@@ -90,6 +95,7 @@ describe("aegis CLI: decompose", () => {
   });
 
   function respondWithPlan(planObj: unknown): void {
+    env.AEGIS_TEST_DECOMPOSE_STUB = JSON.stringify(planObj);
     handler = (_req, res) => {
       res.statusCode = 200;
       res.setHeader("content-type", "application/json");
@@ -113,16 +119,11 @@ describe("aegis CLI: decompose", () => {
     expect(r.stdout).toContain("research-stack");
     expect(r.stdout).toContain("Next: aegis policy-eval");
     expect(existsSync(planPath)).toBe(true);
+    expect(requestCount).toBe(0);
   });
 
   it("2. decomposes from --from-spec using the confirmed spec's refinedGoal", async () => {
-    let receivedBody = "";
-    handler = (_req, res, body) => {
-      receivedBody = body;
-      res.statusCode = 200;
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ content: [{ type: "text", text: JSON.stringify(samplePlan("A REST Todo API")) }] }));
-    };
+    env.AEGIS_TEST_DECOMPOSE_STUB = JSON.stringify(samplePlan("A REST Todo API"));
     writeSpecFixture("exec_a", {
       goal: "build a todo thing", refinedGoal: "A REST Todo API",
       scope: { included: ["CRUD"], excluded: [] }, acceptanceCriteria: ["create todo"],
@@ -132,8 +133,9 @@ describe("aegis CLI: decompose", () => {
     const planPath = join(dir, "plan.yml");
     const r = await runCli(["decompose", "--from-spec", "exec_a", "--plan", planPath], env);
     expect(r.code).toBe(0);
-    expect(receivedBody).toContain("A REST Todo API");
     expect(existsSync(planPath)).toBe(true);
+    expect(readFileSync(planPath, "utf8")).toContain("A REST Todo API");
+    expect(requestCount).toBe(0);
   });
 
   it("3. saves the plan to .aegis/current-plan.yml by default", async () => {
@@ -143,6 +145,7 @@ describe("aegis CLI: decompose", () => {
       const r = await runCli(["decompose", "--goal", "build a Todo API"], env, cwd);
       expect(r.code).toBe(0);
       expect(existsSync(join(cwd, ".aegis", "current-plan.yml"))).toBe(true);
+      expect(requestCount).toBe(0);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }

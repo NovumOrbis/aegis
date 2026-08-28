@@ -31,6 +31,8 @@ import {
   type AuditJudge,
 } from "./subagent-bridge.js";
 import { makeClaudeApiExecutor } from "./claude-api-executor.js";
+import { ClaudeCodeAdapter, roleContextManifestDigest } from "./claude-code-adapter.js";
+import { getAlphaHarnessAdapterRegistry, HarnessAdapterRegistry } from "./harness-adapter.js";
 import { workspaceForNode } from "./worktree-manager.js";
 import { buildNodeExecutionPlan } from "./node-execution-plan.js";
 import { resolveNodeModel } from "./model-tiering.js";
@@ -55,6 +57,8 @@ import {
 import { effectiveNodePolicy, resolveNodePolicy, validateDecision } from "./policy-decision-guard.js";
 import { executionScopedOutputsDir } from "./output-paths.js";
 import { createHash } from "crypto";
+import { realpathSync } from "fs";
+import { resolve } from "path";
 import { isPreApproved, ledgerPath, loadLedger } from "./approval-ledger.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
 import type { AuditLog, CostSummaryFields } from "./audit-log.js";
@@ -63,10 +67,30 @@ import type { PatternStore } from "./pattern-store.js";
 import type { ProjectContext, ProjectIdentity } from "./project-context.js";
 import { verifyPolicySource } from "./policy-source-verify.js";
 import {
+  canonicalExecutorIdentityMaterial,
   validateExecutorIdentity,
   verifyLocalExecutorIdentity,
   type ExecutorIdentityVerification,
 } from "./executor-identity.js";
+import {
+  AgentInvocationError,
+  bindInvocationAuthorityFromSource,
+  CLAUDE_ADAPTER_ID,
+  catalogIdentityBinding,
+  computeAssignmentDigest,
+  createBoundedContext,
+  createToolCapabilityEnvelope,
+  createWorkingDirectoryAuthority,
+  invocationProvenanceFromResult,
+  sha256Json,
+  type AgentInvocation,
+  type InvocationAuthority,
+  type PolicySourceIdentity,
+  type ProjectIdentityBinding,
+  type ToolCapabilityEnvelope,
+  type WorkingDirectoryAuthority,
+  type WorkerInvocationInput,
+} from "./agent-invocation.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -310,6 +334,108 @@ function nodeHasApproval(approvalsDir: string | undefined, executionId: string, 
   if (!approvalsDir) return false;
   const ledger = loadLedger(ledgerPath(approvalsDir, executionId));
   return isPreApproved(ledger, { id: node.id, type: node.type }, executionId);
+}
+
+const WORKER_CONTEXT_MAX_BYTES = 512 * 1024;
+
+function workerProjectIdentityBinding(projectIdentity: ProjectIdentity): ProjectIdentityBinding {
+  return {
+    name: projectIdentity.name,
+    canonical_root: projectIdentity.canonicalRoot,
+    identity_digest: sha256Json({
+      name: projectIdentity.name,
+      canonical_root: projectIdentity.canonicalRoot,
+    }),
+  };
+}
+
+function workerPolicySourceIdentity(source: PolicyDecision["policySource"]): PolicySourceIdentity {
+  return {
+    path: source.path,
+    present: source.present,
+    sha256: source.sha256,
+    signature: source.signature,
+  };
+}
+
+function workerAssignmentDigest(nodePolicy: NodePolicy): string {
+  if (nodePolicy.harness !== "claude") {
+    throw new AgentInvocationError(
+      "NO_APPROVED_RUNTIME",
+      `worker assignment is bound to unsupported harness "${nodePolicy.harness}"`,
+    );
+  }
+  const catalog = catalogIdentityBinding();
+  return computeAssignmentDigest({
+    role: "task_executor",
+    harness_id: "claude",
+    model_id: nodePolicy.modelId,
+    model_tier: nodePolicy.modelTier,
+    invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
+    catalog,
+    reason_codes: nodePolicy.assignment?.reasonCodes ?? [],
+    applied_constraints: {
+      node_id: nodePolicy.nodeId,
+      node_type: nodePolicy.nodeType,
+      effective_risk: nodePolicy.effectiveRisk,
+      allow_file_write: nodePolicy.allowFileWrite,
+      allow_shell: nodePolicy.allowShell,
+      allow_network: nodePolicy.allowNetwork,
+      allow_git_ops: nodePolicy.allowGitOps,
+      require_human_approval: nodePolicy.requireHumanApproval,
+    },
+  });
+}
+
+function workerWorkingDirectory(
+  workspaceCwd: string | undefined,
+  projectIdentity: ProjectIdentity,
+): WorkingDirectoryAuthority {
+  // The worker receives an explicit, canonical cwd. Read-only workers use the
+  // already-running project process directory; file-writing workers use the
+  // existing workspaceForNode result. No role context is selected here.
+  const candidate = workspaceCwd ?? process.cwd();
+  const absolute = resolve(candidate);
+  let cwd = absolute;
+  try {
+    cwd = realpathSync(absolute);
+  } catch {
+    // The adapter will fail closed on an unavailable cwd. Keeping the bound
+    // absolute path preserves the actual error at the final authority check.
+  }
+  return createWorkingDirectoryAuthority({
+    kind: "worker_workspace",
+    cwd,
+    projectIdentityDigest: workerProjectIdentityBinding(projectIdentity).identity_digest,
+    contextManifestDigest: roleContextManifestDigest(cwd),
+    claudeMdPolicy: "explicit_worker_context",
+  });
+}
+
+function workerErrorProvenance(
+  authority: InvocationAuthority,
+  nodeId: string,
+  error: unknown,
+): Record<string, unknown> {
+  const invocationError = error instanceof AgentInvocationError ? error : undefined;
+  const invoked = invocationError?.model_id_invoked ?? null;
+  return {
+    role: authority.role,
+    invocation_authority_id: authority.invocation_authority_id,
+    harness_id_bound: authority.harness_id_bound,
+    harness_adapter_id: CLAUDE_ADAPTER_ID,
+    executor_identity_digest: sha256Json(canonicalExecutorIdentityMaterial(authority.approved_executor)),
+    model_id_bound: authority.model_id_bound,
+    model_id_attempted: invocationError?.model_id_attempted || authority.model_id_bound,
+    ...(invoked !== null ? { model_id_invoked: invoked } : {}),
+    invocation_profile_id: authority.invocation_profile_id,
+    invocation_call_id: authority.invocation_call_id,
+    run_id: authority.run_id,
+    execution_id: authority.execution_id,
+    node_id: nodeId,
+    outcome: "failed",
+    failure_code: invocationError?.code ?? "HARNESS_INVOCATION_FAILED",
+  };
 }
 
 /**
@@ -738,6 +864,8 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   let executorType = "unknown";
   /** C4 evidence: the verified identity behind an enforced execution. */
   let executorVerification: Extract<ExecutorIdentityVerification, { ok: true }> | undefined;
+  /** Additive evidence for every concrete worker child call in this node. */
+  let workerInvocationProvenance: Record<string, unknown>[] = [];
 
   let executorOverride: AgentExecutor | undefined;
   const enforcedIdentity =
@@ -768,6 +896,10 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
       });
       throw new Error(`execute-node: decision_incomplete — approved executor identity is malformed`);
     }
+    const boundDecision = enforcementDecision;
+    if (!boundDecision) {
+      throw new Error("execute-node: decision_incomplete — worker decision is absent");
+    }
     // ── C4 authority-layer gate ────────────────────────────────────────────
     // Verify the approved executable BEFORE `NODE_STARTED` is written, so a
     // node whose executor already fails identity never produces a start record
@@ -796,17 +928,124 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     }
     executorVerification = preflight;
 
-    executorOverride =
-      params.testExecutorTransport ??
-      makeClaudeCliExecutor({
-        // The approved identity drives the spawn: `runClaudeCli` revalidates it
-        // and targets `resolvedPath` directly. `bin` is redundant under
-        // enforcement but kept so the target is explicit at both layers.
-        bin: identity.identity.resolvedPath,
-        approvedExecutor: identity.identity,
-        expectedEnv: identity.identity.approvedEnv,
-        ...(workspaceCwd ? { cwd: workspaceCwd } : {}),
+    const workerDirectory = workerWorkingDirectory(workspaceCwd, params.projectIdentity!);
+    const workerRegistry = params.testExecutorTransport !== undefined
+      ? new HarnessAdapterRegistry({
+          claudeAdapter: new ClaudeCodeAdapter({ executor: params.testExecutorTransport }),
+        })
+      : getAlphaHarnessAdapterRegistry();
+    const workerPlanHash = computePlanHash(plan);
+    if (workerPlanHash === undefined) {
+      throw new Error("execute-node: cannot establish worker plan identity");
+    }
+    const decisionId = (enforcementDecision as PolicyDecision & { decisionId?: string }).decisionId;
+    if (!decisionId) {
+      throw new Error("execute-node: decision_incomplete — worker decisionId is absent");
+    }
+    const workerExpiresAt = new Date(Date.parse(boundDecision.decidedAt) + 24 * 60 * 60 * 1000).toISOString();
+    let workerCallCount = 0;
+    workerInvocationProvenance = [];
+    executorOverride = async (prompt, tools, model): Promise<import("./subagent-bridge.js").ExecutorResult> => {
+      if (model !== enforcedNp!.modelId) {
+        throw new AgentInvocationError(
+          "MODEL_ID_MISMATCH",
+          `worker bridge supplied model "${model}" but NodePolicy binds "${enforcedNp!.modelId}"`,
+          "",
+          "task_executor",
+          "claude",
+          model,
+          null,
+          false,
+        );
+      }
+      workerCallCount += 1;
+      const input: WorkerInvocationInput = {
+        kind: "worker_node_round",
+        node_id: node.id,
+        node_type: node.type,
+        node_description: node.description,
+        context_prompt: prompt,
+        round_index: workerCallCount,
+      };
+      const context = createBoundedContext({
+        node_id: node.id,
+        node_type: node.type,
+        execution_id: executionId,
+        context_prompt: prompt,
+      }, WORKER_CONTEXT_MAX_BYTES);
+      const deniedTools = ["Write", "Edit", "NotebookEdit", "Bash", "WebSearch", "WebFetch"]
+        .filter((tool) => !tools.includes(tool));
+      const toolEnvelope: ToolCapabilityEnvelope = createToolCapabilityEnvelope({
+        envelopeId: `aegis:worker:${node.id}:${workerCallCount}`,
+        allowedTools: tools,
+        disallowedTools: deniedTools,
+        network: enforcedNp!.allowNetwork ? "node_policy" : false,
+        fileWrite: enforcedNp!.allowFileWrite ? "node_policy" : false,
+        shell: enforcedNp!.allowShell ? "node_policy" : false,
+        gitOps: enforcedNp!.allowGitOps ? "node_policy" : false,
       });
+      const authority = bindInvocationAuthorityFromSource({
+        run_id: executionId,
+        execution_id: executionId,
+        role: "task_executor",
+        project_identity: workerProjectIdentityBinding(params.projectIdentity!),
+        policy_source_identity: workerPolicySourceIdentity(boundDecision.policySource),
+        catalog_identity: catalogIdentityBinding(),
+        assignment_digest: workerAssignmentDigest(enforcedNp!),
+        harness_id_bound: "claude",
+        model_id_bound: enforcedNp!.modelId,
+        model_tier_bound: enforcedNp!.modelTier,
+        invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
+        approved_executor: identity.identity,
+        source_binding: {
+          kind: "node_policy",
+          policy_decision_id: decisionId,
+          node_id: node.id,
+          plan_hash: workerPlanHash,
+          decision_id: decisionId,
+          call_index: 1,
+          max_calls: 1,
+        },
+        input,
+        context,
+        working_directory: workerDirectory,
+        tool_capability_envelope: toolEnvelope,
+        call_index: 1,
+        max_calls: 1,
+        expires_at: workerExpiresAt,
+      });
+      const request: AgentInvocation = {
+        authority,
+        input,
+        output_contract_id: "aegis.worker-output@existing",
+        bounded_context: authority.bounded_context,
+        tool_capability_envelope: authority.tool_capability_envelope,
+        working_directory_authority: authority.working_directory_authority,
+      };
+      try {
+        const invocationResult = await workerRegistry.invoke(request);
+        workerInvocationProvenance.push({
+          ...invocationProvenanceFromResult(authority, invocationResult, "completed"),
+          ...{
+            executor_identity_digest: sha256Json(canonicalExecutorIdentityMaterial(authority.approved_executor)),
+            node_id: node.id,
+          },
+        });
+        return {
+          output: invocationResult.output,
+          ...(invocationResult.token_data?.input_tokens !== undefined
+            ? { inputTokens: invocationResult.token_data.input_tokens }
+            : {}),
+          ...(invocationResult.token_data?.output_tokens !== undefined
+            ? { outputTokens: invocationResult.token_data.output_tokens }
+            : {}),
+          model: invocationResult.model_id_invoked ?? undefined,
+        };
+      } catch (error) {
+        workerInvocationProvenance.push(workerErrorProvenance(authority, node.id, error));
+        throw error;
+      }
+    };
     executorType = "cli";
   } else if (!executorOverride && params.executor) {
     executorOverride = params.executor;
@@ -930,7 +1169,18 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     }
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
-    auditLog.append("NODE_FAILED", executionId, { node_id: node.id, node_name: node.name, error });
+    auditLog.append("NODE_FAILED", executionId, {
+      node_id: node.id,
+      node_name: node.name,
+      error,
+      ...(workerInvocationProvenance.length > 0
+        ? {
+            invocation_provenance: workerInvocationProvenance.length === 1
+              ? workerInvocationProvenance[0]
+              : workerInvocationProvenance,
+          }
+        : {}),
+    });
     throw new Error(`execute-node: node ${node.id} failed: ${error}`);
   }
 
@@ -966,6 +1216,13 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
       approved_model_id: enforcedNp?.modelId ?? concreteModel,  // F-5
       provider_base_url: endpoint?.baseUrl ?? null,
     } : {}),
+    ...(workerInvocationProvenance.length > 0
+      ? {
+          invocation_provenance: workerInvocationProvenance.length === 1
+            ? workerInvocationProvenance[0]
+            : workerInvocationProvenance,
+        }
+      : {}),
   });
 
   return {

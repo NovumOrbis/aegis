@@ -51,6 +51,12 @@ export interface AssignmentPolicyConfig {
    * context. They are never converted into TaskProfile.requiredCapabilities.
    */
   readonly capabilities?: Readonly<Record<string, boolean>>;
+  /**
+   * Role-scoped fallback tier. This is fed into the same resolver precedence
+   * as a node-type default; it never bypasses risk floors, policy pins, or the
+   * static catalog.
+   */
+  readonly roleDefaultTier?: ModelTier;
 }
 
 export type AssignmentCatalog = ModelIntelligenceSource | StaticModelCatalog;
@@ -159,9 +165,15 @@ function policyTierFloor(profile: TaskProfile, config: AssignmentPolicyConfig): 
   const policyFloor = profile.riskLevel === "L4"
     ? undefined
     : config.modelTierByRisk?.[profile.riskLevel];
-  const floor = policyFloor && isModelTier(policyFloor)
+  let floor = policyFloor && isModelTier(policyFloor)
     ? enforceFloor(riskFloor, policyFloor)
     : riskFloor;
+  // A pre-graph role default is a minimum identity guarantee for that role,
+  // not a soft post-selection preference. Operator strategy/hints may raise it
+  // but can never lower (for example) Spec's canonical Opus default.
+  if (config.roleDefaultTier !== undefined && isModelTier(config.roleDefaultTier)) {
+    floor = enforceFloor(floor, config.roleDefaultTier) as ModelTier;
+  }
   return isModelTier(floor) ? floor : "opus";
 }
 
@@ -179,6 +191,7 @@ function resolveTier(profile: TaskProfile, config: AssignmentPolicyConfig): Tier
     policyOverride: config.modelOverrides?.[profile.nodeType],
     strategy: config.modelStrategy ?? "intelligent",
     l4Floor: "haiku",
+    ...(config.roleDefaultTier !== undefined ? { defaultTier: config.roleDefaultTier } : {}),
   });
   const resolved = resolveNodeModel({
     nodeType: profile.nodeType,
@@ -187,6 +200,7 @@ function resolveTier(profile: TaskProfile, config: AssignmentPolicyConfig): Tier
     policyOverride: config.modelOverrides?.[profile.nodeType],
     strategy: config.modelStrategy ?? "intelligent",
     l4Floor: configuredL4Floor,
+    ...(config.roleDefaultTier !== undefined ? { defaultTier: config.roleDefaultTier } : {}),
   });
 
   const sourceBeforePolicyFloor = isModelTier(unconstrained.model) ? unconstrained.model : floor;
@@ -318,16 +332,25 @@ function buildResult(
     nodeId: profile.nodeId,
     role: profile.role,
     runtimeClass: APPROVED_RUNTIME_CLASS,
+    harness_id: APPROVED_RUNTIME_CLASS,
     modelId: selected.modelId,
+    model_id: selected.modelId,
     modelTier,
+    model_tier: modelTier,
     invocationProfileId: DEFAULT_INVOCATION_PROFILE_ID,
+    invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
     catalogId: identity.catalogId,
     catalogVersion: identity.catalogVersion,
     catalogDigest: identity.digest,
+    catalog_id: identity.catalogId,
+    catalog_version: identity.catalogVersion,
+    catalog_digest: identity.digest,
     modelSource: resolution.modelSource,
     reasonCodes: [...reasonCodes],
+    reason_codes: [...reasonCodes],
     assignmentEngaged: true,
     appliedConstraints: constraintsFor(resolution, config),
+    applied_constraints: constraintsFor(resolution, config),
     consideredModelIds: candidates.map((candidate) => candidate.modelId),
   };
 }

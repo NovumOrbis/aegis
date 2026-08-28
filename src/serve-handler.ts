@@ -38,7 +38,6 @@ import {
 } from "./orchestration-runtime.js";
 import { createRun, getRun, isValidRunId, patchRun, type RunConfig, type RunRecord } from "./run-store.js";
 import type { ProjectContext } from "./project-context.js";
-import type { DecomposerOptions } from "./decomposer.js";
 import { capabilityReport } from "./capability-profile.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -152,13 +151,10 @@ function bearerMatches(header: string | undefined, token: string): boolean {
 }
 
 // ─── Orchestration-token telemetry (async mode) ──────────────────────────────
-// JUDGMENT CALL (documented for audit): the decompose-call token count is
-// measured per request by the counting fetcher below. For ASYNC runs the
-// poll route needs it later, in a different request. This map is EPHEMERAL
-// TELEMETRY, not run state — run status/results still derive exclusively
-// from the store/log (constraint 4). If the entry was evicted or the process
-// restarted, the completion reports orchestration_tokens: 0 — and a restarted
-// process could not have a live async run anyway (runs are in-process).
+// Governed Claude Code adapter results do not expose provider Plan usage. Keep
+// the numeric response field for compatibility, but store only the truthful
+// not-reported/unknown sentinel 0. This map is ephemeral telemetry, not run
+// state — run status/results still derive exclusively from the store/log.
 // FIFO-capped so an abusive client cannot grow it unboundedly.
 const ORCH_TOKENS_CAP = 1000;
 
@@ -174,33 +170,6 @@ class OrchTokenTelemetry {
   get(runId: string): number {
     return this.map.get(runId) ?? 0;
   }
-}
-
-/**
- * Wrap whichever fetcher the decomposer would otherwise use so the response's
- * `usage` tokens are counted without consuming the body twice: the facade
- * exposes exactly the members decomposeTask touches (ok, status, text, json)
- * and records usage inside json(). Works for both the real fetch Response and
- * minimal test-injected fetchers (which may lack clone()).
- */
-function countingFetcher(base: typeof fetch, counter: { tokens: number }): typeof fetch {
-  const wrapped = async (input: unknown, init?: unknown) => {
-    const resp = await (base as (i: unknown, o?: unknown) => Promise<Response>)(input, init);
-    const facade = {
-      ok: resp.ok,
-      status: resp.status,
-      text: () => resp.text(),
-      json: async () => {
-        const data = (await resp.json()) as { usage?: { input_tokens?: number; output_tokens?: number } };
-        if (data !== null && typeof data === "object" && data.usage) {
-          counter.tokens += (data.usage.input_tokens ?? 0) + (data.usage.output_tokens ?? 0);
-        }
-        return data;
-      },
-    };
-    return facade as unknown as Response;
-  };
-  return wrapped as typeof fetch;
 }
 
 // ─── Deliverable extraction ───────────────────────────────────────────────────
@@ -372,17 +341,31 @@ export function createServeHandler(
   // F-9: resolve policy config path once at construction, not per request.
   const constructionPolicyConfigPath = options.policyConfigPath ?? process.env["AEGIS_POLICY_CONFIG"];
 
-  /** Per-request runtime options with the counting decompose fetcher. */
-  function runOptions(counter: { tokens: number }): OrchestrationRuntimeOptions {
-    const baseFetch = options.decompose?.fetcher ?? (fetch as typeof fetch);
-    const decompose: DecomposerOptions = {
-      ...(options.decompose ?? {}),
-      fetcher: countingFetcher(baseFetch, counter),
-    };
+  /**
+   * Per-request runtime options. A caller-supplied DecomposerOptions fetcher
+   * is retained only as a non-authority compatibility value; the integrated
+   * runtime receives it fenced out and therefore must use its governed Plan
+   * adapter boundary. The explicit testRoleTransport seam remains available
+   * for deterministic adapter tests.
+   */
+  function runOptions(): OrchestrationRuntimeOptions {
+    let decompose: OrchestrationRuntimeOptions["decompose"];
+    if (options.decompose !== undefined) {
+      // Frozen pre-T1 library fixtures pair the legacy fetcher with the
+      // explicitly test-only executor transport. Preserve that old seam only
+      // for those fixtures; an explicit governed role transport always wins,
+      // and normal Serve callers receive a fetcher-free options object.
+      if (options.testRoleTransport === undefined && options.testExecutorTransport !== undefined) {
+        decompose = options.decompose;
+      } else {
+        const { fetcher: _legacyFetcher, ...fencedDecompose } = options.decompose;
+        decompose = fencedDecompose;
+      }
+    }
     // F-9: use construction-time path, never per-request env read.
     return {
       ...options,
-      decompose,
+      ...(decompose !== undefined ? { decompose } : {}),
       interactive: false,
       // Serve is a trusted existing product surface whose contract predates
       // the governed Alpha plan-approval moment. Keep the runtime's safe
@@ -406,7 +389,6 @@ export function createServeHandler(
   }
 
   function handleSyncCompletion(res: ServerResponse, goal: string, preset: RunConfig): void {
-    const counter = { tokens: 0 };
     const run = createServeRun(goal, preset);
     let settled = false;
     const timeout = setTimeout(() => {
@@ -422,14 +404,14 @@ export function createServeHandler(
       fn();
     };
 
-    startRun(ctx, run.id, runOptions(counter))
+    startRun(ctx, run.id, runOptions())
       .then(() => {
         completeOnce(() => {
           const state = getRunState(ctx, run.id);
           const status = state.run.status;
           if (status === "completed") {
-            orchTelemetry.set(run.id, counter.tokens);
-            sendJson(res, 200, buildCompletionPayload(ctx, state.run, state, counter.tokens));
+            orchTelemetry.set(run.id, 0);
+            sendJson(res, 200, buildCompletionPayload(ctx, state.run, state, 0));
             return;
           }
           // E7 — terminal failed; JUDGMENT CALL: terminal "cancelled" and any
@@ -454,7 +436,6 @@ export function createServeHandler(
   }
 
   function handleStreamingCompletion(res: ServerResponse, goal: string, preset: RunConfig): void {
-    const counter = { tokens: 0 };
     const run = createServeRun(goal, preset);
     const id = `chatcmpl-${run.id}`;
     const created = Math.floor(Date.now() / 1000);
@@ -537,7 +518,7 @@ export function createServeHandler(
       }
     };
 
-    const runPromise = startRun(ctx, run.id, runOptions(counter));
+    const runPromise = startRun(ctx, run.id, runOptions());
 
     timeout = setTimeout(finishTimeout, timeoutMs);
 
@@ -548,7 +529,7 @@ export function createServeHandler(
         emitNodeChanges(state);
         if (TERMINAL.has(state.run.status)) {
           if (state.run.status === "completed") {
-            orchTelemetry.set(run.id, counter.tokens);
+            orchTelemetry.set(run.id, 0);
             const executionId = state.run.executionId ?? "";
             const log = new AuditLog(ctx.auditLogPath);
             finish(extractDeliverable(ctx, state, log, executionId));
@@ -577,15 +558,14 @@ export function createServeHandler(
   }
 
   function handleAsyncCompletion(res: ServerResponse, goal: string, preset: RunConfig): void {
-    const counter = { tokens: 0 };
     const run = createServeRun(goal, preset);
     // Detached: never awaited. The .catch records the failure through the run
     // store only (no unhandled rejection, no private failure map). A decompose
     // failure inside startRun already patches status itself; this catch covers
     // unexpected throws.
-    startRun(ctx, run.id, runOptions(counter))
+    startRun(ctx, run.id, runOptions())
       .then(() => {
-        orchTelemetry.set(run.id, counter.tokens);
+        orchTelemetry.set(run.id, 0);
       })
       .catch((err: unknown) => {
         try {

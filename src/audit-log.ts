@@ -109,6 +109,7 @@ export type EventType =
   | "SPEC_REFINED"            // a round's answers were ingested → refined spec
   | "SPEC_CONFIRMED"          // user locked the spec (ground truth for the audit)
   | "SPEC_SKIPPED"            // refinement was not engaged (observability)
+  | "ROLE_INVOCATION_DECISION" // HMAC-covered PolicyGate role authority materialization
   // ── v4.6 execution-level checkpoint & resume (dashboard) ──
   | "EXECUTION_RESUMED"       // a whole DAG execution was resumed from a checkpoint
   // ── v0.4.1 orchestration runtime ──

@@ -138,6 +138,29 @@ export function defaultExecutorCommand(env: NodeJS.ProcessEnv = process.env): st
   return explicit && explicit.length > 0 ? explicit : "claude";
 }
 
+/**
+ * Capture the same approved local executor identity used by worker approval,
+ * for a pre-graph Spec/Plan role decision. This is a capture-only helper: it
+ * resolves the requested command once and never authorizes or dispatches it.
+ */
+export function captureApprovedLocalClaudeIdentity(options: {
+  command?: string;
+  approvedEnv?: ApprovedEnvSpec;
+  argv0?: string;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  now?: () => Date;
+} = {}): ReturnType<typeof resolveLocalExecutorIdentity> {
+  return resolveLocalExecutorIdentity({
+    command: options.command ?? defaultExecutorCommand(options.env ?? process.env),
+    ...(options.approvedEnv !== undefined ? { approvedEnv: options.approvedEnv } : {}),
+    ...(options.argv0 !== undefined ? { argv0: options.argv0 } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+    ...(options.now !== undefined ? { now: options.now } : {}),
+  });
+}
+
 /** Stamp all identity fields before a decision crosses an authority boundary. */
 export function stampDecision(decision: ExecutableDecision, planHash: string): PersistedPolicyDecision {
   // C3: an executable decision without a structurally valid executor identity

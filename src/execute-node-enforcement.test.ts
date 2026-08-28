@@ -119,6 +119,35 @@ async function runPersisted(executionPlan: DAGPlan, calls: Call[] = []): Promise
 // ─── C1: capability grants reach the spawned sub-agent ─────────────────────────
 
 describe("C1 — capability enforcement", () => {
+  it("routes an enforced worker through the Alpha adapter with truthful provenance", async () => {
+    const calls: Call[] = [];
+    await executeNode({
+      plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
+      nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+      testExecutorTransport: stubExecutor(calls), omnigentActive: false,
+      enforcePolicy: true,
+      decision: decision(nodePolicy({ allowShell: false, allowFileWrite: false })),
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
+    });
+
+    expect(calls[0]).toMatchObject({
+      model: "claude-sonnet-4-6",
+      tools: ["Read"],
+    });
+    const completed = events().find((event) => event.event === "NODE_COMPLETED");
+    const provenance = completed?.["invocation_provenance"] as Record<string, unknown>;
+    expect(provenance).toMatchObject({
+      role: "task_executor",
+      harness_id_bound: "claude",
+      harness_adapter_id: "claude-code-adapter@v1",
+      model_id_bound: "claude-sonnet-4-6",
+      model_id_attempted: "claude-sonnet-4-6",
+      model_id_invoked: "claude-sonnet-4-6",
+      outcome: "completed",
+    });
+    expect(provenance.executor_identity_digest).toMatch(/^[0-9a-f]{64}$/);
+  });
+
   it("filters the sub-agent's tools to the approved grants (no shell, no write)", async () => {
     const calls: Call[] = [];
     await executeNode({

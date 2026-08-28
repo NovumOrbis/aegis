@@ -1,11 +1,11 @@
 /**
  * W2.1 unit tests: createServeHandler invoked directly with mock req/res.
  * Every error-table row E1–E9, the preset table, usage math, streaming
- * sequence, async+poll, concurrency, and auth — all with injected
- * executor + decompose fetcher (zero real API calls).
+ * sequence, async+poll, concurrency, and auth — all with a deterministic
+ * governed Plan adapter transport (zero real API calls).
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { EventEmitter } from "events";
 import type { IncomingMessage, ServerResponse } from "http";
@@ -23,10 +23,13 @@ const SECRET = "serve-handler-test-secret";
 beforeEach(() => {
   if (existsSync(ROOT)) rmSync(ROOT, { recursive: true, force: true });
   process.env["AEGIS_HMAC_SECRET"] = SECRET;
+  vi.stubEnv("ANTHROPIC_API_KEY", "");
+  vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
   delete process.env["AEGIS_SERVE_TOKEN"];
 });
 afterEach(() => {
   if (existsSync(ROOT)) rmSync(ROOT, { recursive: true, force: true });
+  vi.unstubAllEnvs();
   delete process.env["AEGIS_HMAC_SECRET"];
   delete process.env["AEGIS_SERVE_TOKEN"];
 });
@@ -46,7 +49,7 @@ function samplePlan(goal: string): DAGPlan {
   };
 }
 
-/** Decompose fetcher that returns the plan AND a known usage payload (for orchestration_tokens). */
+/** Legacy fetcher retained for negative/compatibility coverage; it is not Plan authority. */
 function stubDecomposeFetcher(plan: DAGPlan, usage = { input_tokens: 11, output_tokens: 7 }): typeof fetch {
   return (async () =>
     new Response(
@@ -68,6 +71,10 @@ const TEST_SERVE_TOKEN = "test-serve-handler-token";
 function baseOptions(goal: string, extra: Partial<ServeOptions> = {}): ServeOptions {
   return {
     decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(samplePlan(goal)) },
+    testRoleTransport: async ({ authority }) => {
+      if (authority.role !== "plan_agent") throw new Error(`unexpected role ${authority.role}`);
+      return JSON.stringify(samplePlan(goal));
+    },
     testExecutorTransport: stubExecutor(),
     token: TEST_SERVE_TOKEN,
     ...extra,
@@ -161,7 +168,7 @@ describe("serve — preset table + non-streaming happy path", () => {
     });
   }
 
-  it("usage: work tokens from COST_SUMMARY, orchestration tokens from the decompose fetcher usage", async () => {
+  it("usage: work tokens from COST_SUMMARY, orchestration tokens stay truthful when Plan usage is not reported", async () => {
     const h = createServeHandler(ctx(), baseOptions("Build a thing"));
     const res = new MockRes();
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
@@ -169,7 +176,7 @@ describe("serve — preset table + non-streaming happy path", () => {
     const u = JSON.parse(cap.body).usage;
     expect(u.total_tokens).toBe(u.prompt_tokens + u.completion_tokens);
     expect(u.aegis.work_tokens).toBe(u.total_tokens);
-    expect(u.aegis.orchestration_tokens).toBe(18); // 11 + 7 from the stub usage
+    expect(u.aegis.orchestration_tokens).toBe(0); // governed adapter does not report provider usage
     expect(typeof u.aegis.cost_usd).toBe("number");
     expect(typeof u.aegis.quality_score).toBe("number");
     expect(["VERIFIED", "UNVERIFIED", "SKIPPED", "UNKNOWN_LEGACY"]).toContain(u.aegis.verification_state);
@@ -327,6 +334,26 @@ describe("serve — run failure (E7)", () => {
       JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "hi" }] }));
     expect(cap.status).toBe(500);
     expect(JSON.parse(cap.body).error.code).toBe("run_failed");
+  });
+
+  it("governed Plan adapter failure is fail-closed and never falls back to the injected fetcher", async () => {
+    let fetchCalls = 0;
+    const injectedFetcher = (async () => {
+      fetchCalls += 1;
+      return new Response("injected fetcher must not be used", { status: 200 });
+    }) as unknown as typeof fetch;
+    const h = createServeHandler(ctx(), {
+      decompose: { fetcher: injectedFetcher },
+      testRoleTransport: async () => { throw new Error("governed Plan adapter failed"); },
+      testExecutorTransport: stubExecutor(),
+      token: TEST_SERVE_TOKEN,
+    });
+    const res = new MockRes();
+    const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
+      JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "hi" }] }));
+    expect(cap.status).toBe(500);
+    expect(JSON.parse(cap.body).error.code).toBe("run_failed");
+    expect(fetchCalls).toBe(0);
   });
 });
 
@@ -576,14 +603,23 @@ describe("serve — adversarial edges", () => {
   });
 
   it("usage: orchestration_tokens is 0 when the decompose response carries no usage", async () => {
-    const noUsageFetcher = (async () =>
-      new Response(JSON.stringify({ content: [{ type: "text", text: JSON.stringify(samplePlan("g")) }] }), { status: 200 })) as unknown as typeof fetch;
-    const h = createServeHandler(ctx(), { decompose: { apiKey: "k", fetcher: noUsageFetcher }, testExecutorTransport: stubExecutor(), token: TEST_SERVE_TOKEN });
+    let fetchCalls = 0;
+    const noUsageFetcher = (async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ content: [{ type: "text", text: JSON.stringify(samplePlan("g")) }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const h = createServeHandler(ctx(), {
+      decompose: { apiKey: "k", fetcher: noUsageFetcher },
+      testRoleTransport: async () => JSON.stringify(samplePlan("g")),
+      testExecutorTransport: stubExecutor(),
+      token: TEST_SERVE_TOKEN,
+    });
     const res = new MockRes();
     const cap = await fire(h, new MockReq("POST", "/v1/chat/completions", jsonHeaders), res,
       JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "Build a thing" }] }));
     expect(cap.status).toBe(200);
     expect(JSON.parse(cap.body).usage.aegis.orchestration_tokens).toBe(0);
+    expect(fetchCalls).toBe(0);
   });
 
   it("async: two async requests return distinct run_ids and execution_ids", async () => {

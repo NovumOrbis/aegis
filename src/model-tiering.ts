@@ -129,6 +129,12 @@ export interface ResolveNodeModelOpts {
   l4Floor?: string;
   /** Hard allow-list; a resolved model outside it is clamped to the nearest allowed. */
   allowedModels?: string[] | undefined;
+  /**
+   * Assignment V0 role default. It occupies the same fallback position as a
+   * node-type default; it is not a second selector or a post-assignment
+   * override. Used only by the pre-graph Spec/Plan profiles.
+   */
+  defaultTier?: string | undefined;
 }
 
 /**
@@ -155,8 +161,12 @@ export function resolveNodeModel(opts: ResolveNodeModelOpts): { model: string; s
     suggested = opts.planHint;
     source = "plan_hint";
   } else {
-    const fallback = biasNodeTypeTier(nodeTypeTier(opts.nodeType), strategy);
-    if (NODE_TYPE_TIER[opts.nodeType] !== undefined) {
+    const hasRoleDefault = opts.defaultTier !== undefined;
+    const fallback = biasNodeTypeTier(
+      opts.defaultTier ?? nodeTypeTier(opts.nodeType),
+      strategy,
+    );
+    if (hasRoleDefault || NODE_TYPE_TIER[opts.nodeType] !== undefined) {
       suggested = fallback;
       source = "node_type";
     } else {

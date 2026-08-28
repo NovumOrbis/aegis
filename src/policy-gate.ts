@@ -26,7 +26,7 @@ import { omnigentConfigFromEnv } from "./omnigent-executor.js";
 import type { LocalExecutorIdentity } from "./executor-identity.js";
 import { assertWithinProject, resolveCanonicalRoot, getAegisRoot, type ProjectIdentity, ProjectBoundaryError } from "./project-context.js";
 import { DEFAULT_MODEL_IDS } from "./model-selection.js";
-import { CANONICAL_MODEL_RANK } from "./model-intelligence/index.js";
+import { CANONICAL_MODEL_RANK, STATIC_CATALOG_SOURCE } from "./model-intelligence/index.js";
 import {
   APPROVED_RUNTIME_CLASS,
   type AssignmentReasonCode,
@@ -41,8 +41,22 @@ import {
   isApprovedCatalogModelId,
   isAssignmentFailure,
   type AssignmentResult,
+  type AssignmentPolicyConfig,
 } from "./assignment/index.js";
 import { bindReviewerAssignment, type ReviewerAssignment } from "./reviewer-assignment.js";
+import {
+  CLAUDE_HARNESS_ID,
+  DEFAULT_INVOCATION_PROFILE_ID,
+  catalogIdentityBinding,
+  sealRoleInvocationDecision,
+  sha256Bytes,
+  sha256Json,
+  validateRoleInvocationDecision,
+  type AssignmentBinding,
+  type RoleInvocationDecision,
+} from "./agent-invocation.js";
+import { captureApprovedLocalClaudeIdentity } from "./decision-store.js";
+import type { ApprovedEnvSpec } from "./executor-identity.js";
 
 // ─── Shared types ────────────────────────────────────────────────────────────
 
@@ -116,6 +130,8 @@ export interface PolicyConfig {
    * (§5 of the design doc). Never overrides an L4 node's "claude" default.
    */
   providerStrategy?: ProviderStrategy;
+  /** Conservative pre-graph floor for Spec/Plan; defaults to L2 and may only raise. */
+  prePlanRiskFloor?: Extract<RiskLevel, "L2" | "L3" | "L4">;
 }
 
 export interface ProviderConfigEntry {
@@ -125,6 +141,36 @@ export interface ProviderConfigEntry {
 }
 
 export type ProviderStrategy = "cost-optimized" | "quality-first" | "local-first";
+
+/** Input owned by the orchestration runtime for one logical pre-graph role. */
+export interface PreGraphRoleInput {
+  readonly role: "spec_agent" | "plan_agent";
+  readonly runId: string;
+  readonly executionId: string;
+  readonly goal: string;
+  readonly transcript?: readonly Readonly<Record<string, unknown>>[];
+  readonly confirmedSpec?: Readonly<Record<string, unknown>>;
+  readonly round?: number;
+  readonly maxRounds?: number;
+}
+
+/** Capture-time seams for deterministic authority tests; production leaves them absent. */
+export interface RoleInvocationOptions {
+  readonly executorCommand?: string;
+  readonly approvedEnv?: ApprovedEnvSpec;
+  readonly argv0?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly cwd?: string;
+  readonly now?: () => Date;
+}
+
+/** Typed failure for a role decision that cannot become complete authority. */
+export class RoleInvocationPolicyError extends Error {
+  constructor(readonly code: "ASSIGNMENT_FAILED" | "NO_APPROVED_RUNTIME" | "AUTHORITY_MALFORMED", message: string) {
+    super(`policy-gate: ${code}: ${message}`);
+    this.name = "RoleInvocationPolicyError";
+  }
+}
 
 export const POLICY_DEFAULTS = {
   maxConcurrency: 3,
@@ -639,6 +685,15 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
     }
   }
 
+  if ("prePlanRiskFloor" in raw || "pre_plan_risk_floor" in raw) {
+    const v = raw.prePlanRiskFloor ?? raw.pre_plan_risk_floor;
+    if (v === "L2" || v === "L3" || v === "L4") {
+      config.prePlanRiskFloor = v;
+    } else {
+      warnInvalid(`prePlanRiskFloor must be "L2" | "L3" | "L4" (got ${JSON.stringify(v)})`);
+    }
+  }
+
   if ("executor" in raw) {
     const v = raw.executor;
     if (v === "claude" || v === "omnigent" || v === "auto") {
@@ -890,6 +945,275 @@ const APPROVAL_ONLY_FAILURE_TYPES = new Set(["static_audit", "consistency"]);
 function newExecutionId(): string {
   return `pol_${randomBytes(6).toString("hex")}`;
 }
+
+// ─── Pre-graph role authority (Public Alpha-D1) ─────────────────────────────
+
+const ROLE_PROFILE_VERSION = "aegis.task-profile.v1" as const;
+const ROLE_CONTEXT_MAX_BYTES = 128 * 1024;
+
+function projectIdentityBinding(projectIdentity: ProjectIdentity): {
+  name: string;
+  canonical_root: string;
+  identity_digest: string;
+} {
+  const binding = {
+    name: projectIdentity.name,
+    canonical_root: projectIdentity.canonicalRoot,
+  };
+  return { ...binding, identity_digest: sha256Json(binding) };
+}
+
+function policySourceIdentity(source: PolicySource): {
+  path: string;
+  present: boolean;
+  sha256: string | null;
+  signature: "verified" | "absent";
+} {
+  return {
+    path: source.path,
+    present: source.present,
+    sha256: source.sha256,
+    signature: source.signature,
+  };
+}
+
+function roleInputMaterial(input: PreGraphRoleInput): Record<string, unknown> {
+  return {
+    role: input.role,
+    run_id: input.runId,
+    execution_id: input.executionId,
+    goal: input.goal,
+    ...(input.transcript !== undefined ? { transcript: input.transcript } : {}),
+    ...(input.confirmedSpec !== undefined ? { confirmed_spec: input.confirmedSpec } : {}),
+    ...(input.round !== undefined ? { round: input.round } : {}),
+    ...(input.maxRounds !== undefined ? { max_rounds: input.maxRounds } : {}),
+  };
+}
+
+function prePlanRiskFloor(config: PolicyConfig): RiskLevel {
+  const configured = config.prePlanRiskFloor;
+  if (configured === "L3" || configured === "L4") return configured;
+  return "L2";
+}
+
+function roleDefaultTier(role: PreGraphRoleInput["role"]): ModelTier {
+  return role === "spec_agent" ? "opus" : "sonnet";
+}
+
+function roleGoalCharacteristics(
+  input: PreGraphRoleInput,
+): Readonly<Record<string, unknown>> {
+  const byteLength = Buffer.byteLength(input.goal, "utf8");
+  const explicitRiskMarker = /\b(?:L[1-4]|production|deploy|release|delete|secret|credential|migration|payment)\b/i.test(input.goal);
+  return {
+    goal_byte_length: byteLength,
+    goal_character_count: input.goal.length,
+    explicit_risk_marker: explicitRiskMarker,
+    confirmed_spec_present: input.confirmedSpec !== undefined,
+    transcript_entry_count: input.transcript?.length ?? 0,
+  };
+}
+
+/**
+ * Build the one Assignment V0 TaskProfile used by a pre-graph role. This is a
+ * projection only: no model, harness, provider, or executable is selected in
+ * this helper. Both the legacy camelCase fields and the canonical serialized
+ * aliases are populated so existing node callers remain source compatible.
+ */
+export function buildRoleTaskProfile(
+  roleInput: PreGraphRoleInput,
+  config: PolicyConfig,
+  projectIdentity: ProjectIdentity,
+  policySource: PolicySource,
+): Parameters<typeof assign>[0] {
+  const project = projectIdentityBinding(projectIdentity);
+  const catalog = catalogIdentityBinding();
+  const context = roleInputMaterial(roleInput);
+  const goalDigest = sha256Bytes(roleInput.goal);
+  const inputContextDigest = sha256Json(context);
+  const preRisk = prePlanRiskFloor(config);
+  const constraints: Record<string, unknown> = {
+    pre_plan_risk: preRisk,
+    role_default_tier: roleDefaultTier(roleInput.role),
+    enabled_harness_ids: [CLAUDE_HARNESS_ID],
+    invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
+    policy_source_path: policySource.path,
+    ...(config.modelTierMap !== undefined ? { model_tier_map: config.modelTierMap } : {}),
+    ...(config.allowedModels !== undefined ? { allowed_models: config.allowedModels } : {}),
+    ...(config.modelTierByRisk !== undefined ? { model_tier_by_risk: config.modelTierByRisk } : {}),
+  };
+  const characteristics = roleGoalCharacteristics(roleInput);
+  return {
+    nodeId: `${roleInput.role}:${roleInput.executionId}`,
+    nodeType: roleInput.role,
+    riskLevel: preRisk,
+    role: roleInput.role,
+    requiredCapabilities: [],
+    profileVersion: ROLE_PROFILE_VERSION,
+    scope: "pre_graph",
+    runId: roleInput.runId,
+    executionId: roleInput.executionId,
+    projectIdentity: project,
+    goalDigest,
+    inputContextDigest,
+    goalCharacteristics: characteristics,
+    prePlanRisk: preRisk,
+    desiredCapabilities: [],
+    independenceRequirement: "none",
+    operatorPolicyConstraints: constraints,
+    catalogIdentity: { ...catalog },
+    harnessHint: "claude",
+    profile_version: ROLE_PROFILE_VERSION,
+    run_id: roleInput.runId,
+    execution_id: roleInput.executionId,
+    project_identity: project,
+    goal_digest: goalDigest,
+    input_context_digest: inputContextDigest,
+    goal_characteristics: characteristics,
+    pre_plan_risk: preRisk,
+    required_capabilities: [],
+    desired_capabilities: [],
+    independence_requirement: "none",
+    operator_policy_constraints: constraints,
+    catalog_identity: { ...catalog },
+    invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
+    harness_hint: "claude",
+  };
+}
+
+function assignmentPolicyForRole(
+  role: PreGraphRoleInput["role"],
+  config: PolicyConfig,
+): AssignmentPolicyConfig {
+  const roleOverride = config.modelOverrides?.[role];
+  return {
+    l4ModelFloor: config.l4ModelFloor === "sonnet" ? "sonnet" : "opus",
+    roleDefaultTier: roleDefaultTier(role),
+    ...(config.modelTierByRisk !== undefined ? { modelTierByRisk: config.modelTierByRisk } : {}),
+    ...(config.modelStrategy !== undefined ? { modelStrategy: config.modelStrategy } : {}),
+    ...(roleOverride !== undefined ? { modelOverrides: { [role]: roleOverride } } : {}),
+    ...(config.allowedModels !== undefined ? { allowedModels: config.allowedModels } : {}),
+    ...(config.modelTierMap !== undefined ? { modelTierMap: config.modelTierMap } : {}),
+  };
+}
+
+function bindEnabledAlphaHarness(config: PolicyConfig): typeof CLAUDE_HARNESS_ID {
+  if (config.harness !== undefined && config.harness !== CLAUDE_HARNESS_ID) {
+    throw new RoleInvocationPolicyError(
+      "NO_APPROVED_RUNTIME",
+      `pre-graph role is pinned to unsupported harness "${config.harness}"`,
+    );
+  }
+  if (config.allowedHarnesses !== undefined && !config.allowedHarnesses.includes(CLAUDE_HARNESS_ID)) {
+    throw new RoleInvocationPolicyError(
+      "NO_APPROVED_RUNTIME",
+      "policy allowedHarnesses excludes the only enabled Alpha harness \"claude\"",
+    );
+  }
+  return CLAUDE_HARNESS_ID;
+}
+
+/**
+ * Sole PolicyGate producer for a complete Spec/Plan RoleInvocationDecision.
+ * The function is pure with respect to model/provider choice and performs no
+ * network or provider work; executable identity capture is the existing local
+ * approval substrate supplied by decision-store.
+ */
+export function evaluateRoleInvocation(
+  roleInput: PreGraphRoleInput,
+  config: PolicyConfig,
+  policySource: PolicySource,
+  projectIdentity: ProjectIdentity,
+  options: RoleInvocationOptions = {},
+): RoleInvocationDecision {
+  const profile = buildRoleTaskProfile(roleInput, config, projectIdentity, policySource);
+  const assignment = assign(profile, assignmentPolicyForRole(roleInput.role, config), STATIC_CATALOG_SOURCE);
+  if (isAssignmentFailure(assignment)) {
+    throw new RoleInvocationPolicyError(
+      "ASSIGNMENT_FAILED",
+      `role ${roleInput.role} for execution ${roleInput.executionId}: ${assignment.failureCode}: ${assignment.failureReason}`,
+    );
+  }
+
+  const harness = bindEnabledAlphaHarness(config);
+  if (assignment.runtimeClass !== harness || assignment.modelId.length === 0) {
+    throw new RoleInvocationPolicyError(
+      "NO_APPROVED_RUNTIME",
+      "Assignment did not return the exact enabled Alpha harness and model identity",
+    );
+  }
+
+  let approvedExecutor;
+  try {
+    approvedExecutor = captureApprovedLocalClaudeIdentity({
+      ...(options.executorCommand !== undefined ? { command: options.executorCommand } : {}),
+      ...(options.approvedEnv !== undefined ? { approvedEnv: options.approvedEnv } : {}),
+      ...(options.argv0 !== undefined ? { argv0: options.argv0 } : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    });
+  } catch (error) {
+    throw new RoleInvocationPolicyError(
+      "NO_APPROVED_RUNTIME",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+
+  const project = projectIdentityBinding(projectIdentity);
+  const catalog = catalogIdentityBinding();
+  const source = policySourceIdentity(policySource);
+  const inputContext = roleInputMaterial(roleInput);
+  const maxCalls = roleInput.role === "spec_agent"
+    ? Math.max(1, roleInput.maxRounds ?? 5)
+    : 1;
+  const issuedAt = (options.now?.() ?? new Date()).toISOString();
+  const expiresAt = new Date(Date.parse(issuedAt) + 24 * 60 * 60 * 1000).toISOString();
+  const assignmentBinding: AssignmentBinding = {
+    role: roleInput.role,
+    harness_id: harness,
+    model_id: assignment.modelId,
+    model_tier: assignment.modelTier,
+    invocation_profile_id: assignment.invocationProfileId,
+    catalog,
+    reason_codes: [...assignment.reasonCodes],
+    applied_constraints: assignment.applied_constraints ?? assignment.appliedConstraints,
+  };
+  const decision = sealRoleInvocationDecision({
+    run_id: roleInput.runId,
+    execution_id: roleInput.executionId,
+    role: roleInput.role,
+    project_identity: project,
+    input_digest: sha256Json(inputContext),
+    goal_digest: sha256Bytes(roleInput.goal),
+    pre_plan_risk: profile.prePlanRisk ?? profile.pre_plan_risk ?? "L2",
+    policy_source_identity: source,
+    catalog_identity: catalog,
+    assignment: assignmentBinding,
+    harness_id_bound: harness,
+    model_id_bound: assignment.modelId,
+    model_tier_bound: assignment.modelTier,
+    invocation_profile_id: assignment.invocationProfileId,
+    approved_executor: approvedExecutor,
+    issued_at: issuedAt,
+    expires_at: expiresAt,
+    call_cardinality: {
+      mode: maxCalls === 1 ? "single" : "bounded_sequence",
+      max_calls: maxCalls,
+      retry_allowed: false,
+      resume_allowed: false,
+      call_index: 0,
+    },
+  });
+  const validation = validateRoleInvocationDecision(decision, options.now?.() ?? new Date());
+  if (!validation.ok) {
+    throw new RoleInvocationPolicyError("AUTHORITY_MALFORMED", validation.reason);
+  }
+  return decision;
+}
+
+/** Explicit name for callers that want to emphasize the sealed output. */
+export const buildRoleInvocationDecision = evaluateRoleInvocation;
 
 /**
  * Evaluate PolicyGate from a policy config file at `configPath` (§D.4 model/harness resolution).

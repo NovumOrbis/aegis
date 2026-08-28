@@ -10,6 +10,7 @@
 import { resolveLocalExecutorIdentity, type LocalExecutorIdentity } from "./executor-identity.js";
 import { defaultExecutorCommand } from "./decision-store.js";
 import {
+  evaluateRoleInvocation,
   evaluatePolicyWithConfig,
   loadPolicyForDecision,
   type PolicyConfig,
@@ -23,6 +24,7 @@ import {
   enumerateCandidates,
   isApprovedCatalogModelId,
 } from "./assignment/index.js";
+import { enabledAlphaHarnessIds, getAlphaHarnessAdapterRegistry } from "./harness-adapter.js";
 
 export type DoctorStatus = "PASS" | "WARN" | "BLOCKED";
 
@@ -197,11 +199,49 @@ function localOnlyCheck(checks: DoctorCheck[]): void {
   });
 }
 
+function adapterRegistryCheck(checks: DoctorCheck[]): void {
+  const registry = getAlphaHarnessAdapterRegistry();
+  const enabled = [...enabledAlphaHarnessIds()];
+  const claude = registry.get("claude");
+  const exact = enabled.length === 1 && enabled[0] === "claude" &&
+    claude !== null &&
+    claude.identity.harness_id === "claude" &&
+    claude.identity.adapter_id === "claude-code-adapter@v1" &&
+    claude.capabilities.enabled === true;
+
+  if (!exact) {
+    checks.push({
+      id: "alpha-adapters",
+      status: "BLOCKED",
+      summary: `Alpha adapter registry is not the exact supported set (${enabled.join(", ") || "none"}).`,
+      action: "Enable only the supported Claude Code adapter before running Public Alpha.",
+    });
+    checks.push({
+      id: "unsupported-adapters",
+      status: "BLOCKED",
+      summary: "An unsupported adapter is enabled in the Alpha dispatch registry.",
+      action: "Remove unsupported adapter registrations; provider metadata is not an execution adapter.",
+    });
+    return;
+  }
+
+  checks.push({
+    id: "alpha-adapters",
+    status: "PASS",
+    summary: "Enabled Alpha adapters: claude / ClaudeCodeAdapter.",
+  });
+  checks.push({
+    id: "unsupported-adapters",
+    status: "PASS",
+    summary: "No unsupported adapter is enabled; provider metadata is not dispatch authority.",
+  });
+}
+
 function policyCheck(
   checks: DoctorCheck[],
   ctx: ProjectContext,
   dependencies: DoctorDependencies,
-): PolicyDecision | undefined {
+): { decision: PolicyDecision; config: PolicyConfig; policySource: PolicySource } | undefined {
   const loadPolicy = dependencies.loadPolicy ?? loadPolicyForDecision;
   const evaluatePolicy = dependencies.evaluatePolicy ?? evaluatePolicyWithConfig;
 
@@ -243,7 +283,7 @@ function policyCheck(
       projectIdentity: ctx.projectIdentity,
       policySource,
     });
-    return decision;
+    return { decision, config, policySource };
   } catch {
     checks.push({
       id: "assignment-policy",
@@ -255,6 +295,67 @@ function policyCheck(
   }
 }
 
+function roleAssignmentCheck(
+  checks: DoctorCheck[],
+  role: "spec_agent" | "plan_agent",
+  ctx: ProjectContext,
+  policy: { config: PolicyConfig; policySource: PolicySource } | undefined,
+  runtimeIdentity: LocalExecutorIdentity | undefined,
+): void {
+  const id = role === "spec_agent" ? "spec-assignment" : "plan-assignment";
+  const label = role === "spec_agent" ? "Spec" : "Plan";
+  if (policy === undefined) {
+    checks.push({
+      id,
+      status: "BLOCKED",
+      summary: `${label} Agent assignment cannot be checked because PolicyGate did not produce a trusted policy input.`,
+      action: `Repair the policy source before relying on ${label} Agent readiness.`,
+    });
+    return;
+  }
+  if (runtimeIdentity === undefined) {
+    checks.push({
+      id,
+      status: "BLOCKED",
+      summary: `${label} Agent assignment has no inspectable approved local Claude executable.`,
+      action: "Install or configure the supported Claude Code CLI, then run `aegis doctor` again.",
+    });
+    return;
+  }
+
+  try {
+    const decision = evaluateRoleInvocation(
+      {
+        role,
+        runId: "run_doctor_readiness",
+        executionId: "exec_doctor_readiness",
+        goal: "Public Alpha first-run readiness",
+        ...(role === "spec_agent" ? { maxRounds: 5 } : {}),
+      },
+      policy.config,
+      policy.policySource,
+      ctx.projectIdentity,
+      { executorCommand: runtimeIdentity.resolvedPath },
+    );
+    const supported = decision.harness_id_bound === "claude" &&
+      isApprovedCatalogModelId(decision.model_id_bound);
+    if (!supported) throw new Error("assignment is outside the enabled Alpha Claude catalog");
+    checks.push({
+      id,
+      status: "PASS",
+      summary: `${label} Agent assignment ready: ${decision.model_id_bound} via ${decision.harness_id_bound}, profile ${decision.invocation_profile_id}.`,
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    checks.push({
+      id,
+      status: "WARN",
+      summary: `${label} Agent assignment is not executable under the current PolicyGate constraints (${detail}).`,
+      action: `Review the ${label} Agent model, harness, catalog, and executable constraints.`,
+    });
+  }
+}
+
 function assignmentCheck(checks: DoctorCheck[], decision: PolicyDecision): PolicyDecision["nodes"][string] | undefined {
   const policy = decision.nodes[READINESS_NODE_ID];
   if (!policy) {
@@ -263,6 +364,12 @@ function assignmentCheck(checks: DoctorCheck[], decision: PolicyDecision): Polic
       status: "BLOCKED",
       summary: "PolicyGate returned no governed default writer assignment.",
       action: "Inspect the project policy and model catalog; Aegis will not infer a fallback writer.",
+    });
+    checks.push({
+      id: "worker-assignment",
+      status: "BLOCKED",
+      summary: "Worker assignment readiness is unavailable because PolicyGate returned no governed writer.",
+      action: "Inspect the project policy and model catalog; Aegis will not infer a fallback worker.",
     });
     return undefined;
   }
@@ -277,6 +384,12 @@ function assignmentCheck(checks: DoctorCheck[], decision: PolicyDecision): Polic
       summary: "The governed default writer is outside the supported local Claude runtime/catalog.",
       action: "Use a supported Claude harness and approved catalog model; remote/provider execution is not Alpha support.",
     });
+    checks.push({
+      id: "worker-assignment",
+      status: "BLOCKED",
+      summary: "The governed default worker is outside the supported local Claude runtime/catalog.",
+      action: "Use a supported Claude harness and approved catalog model; remote/provider execution is not Alpha support.",
+    });
     return undefined;
   }
 
@@ -284,6 +397,11 @@ function assignmentCheck(checks: DoctorCheck[], decision: PolicyDecision): Polic
     id: "writer-assignment",
     status: "PASS",
     summary: `Governed default writer: ${policy.modelId} via ${policy.harness}.`,
+  });
+  checks.push({
+    id: "worker-assignment",
+    status: "PASS",
+    summary: `Worker assignment ready: ${policy.modelId} via ${policy.harness}.`,
   });
   return policy;
 }
@@ -299,6 +417,11 @@ function reviewerCheck(
       status: "PASS",
       summary: "Layer 2 review is not owed by the current verifier policy; reviewer absence is non-blocking.",
     });
+    checks.push({
+      id: "audit-assignment",
+      status: "PASS",
+      summary: "Audit Judge assignment is not owed by the current verifier policy.",
+    });
     return;
   }
   const reviewer = writer?.reviewerAssignment;
@@ -308,6 +431,12 @@ function reviewerCheck(
       status: "BLOCKED",
       summary: "Layer 2 review is owed, but no independent executable reviewer survives the current policy/catalog constraints.",
       action: "Relax the relevant allowed-model or model-tier constraint so an independent approved Claude reviewer remains; do not enable self-review.",
+    });
+    checks.push({
+      id: "audit-assignment",
+      status: "BLOCKED",
+      summary: "Layer 2 review is owed, but no independent executable Audit Judge assignment survives policy/catalog constraints.",
+      action: "Adjust the existing model/tier constraints to leave an independent approved reviewer; self-review is not permitted.",
     });
     return;
   }
@@ -322,6 +451,12 @@ function reviewerCheck(
       summary: "Layer 2 review is owed, but the governed reviewer is not independently executable from the writer.",
       action: "Adjust the existing model/tier constraints to leave an independent approved reviewer; self-review is not permitted.",
     });
+    checks.push({
+      id: "audit-assignment",
+      status: "BLOCKED",
+      summary: "Layer 2 review is owed, but the governed Audit Judge is not independently executable from the writer.",
+      action: "Adjust the existing model/tier constraints to leave an independent approved reviewer; self-review is not permitted.",
+    });
     return;
   }
 
@@ -329,6 +464,11 @@ function reviewerCheck(
     id: "reviewer-assignment",
     status: "PASS",
     summary: `Independent governed reviewer: ${reviewer.modelId} via ${reviewer.runtimeClass}.`,
+  });
+  checks.push({
+    id: "audit-assignment",
+    status: "PASS",
+    summary: `Audit Judge assignment ready: ${reviewer.modelId} via ${reviewer.runtimeClass}.`,
   });
 }
 
@@ -339,12 +479,16 @@ export function runDoctor(ctx: ProjectContext, dependencies: DoctorDependencies 
   const selectedCommand = defaultExecutorCommand();
 
   localOnlyCheck(checks);
-  runtimeCheck(checks, dependencies.resolveRuntimeIdentity ?? (() =>
+  const runtimeIdentity = runtimeCheck(checks, dependencies.resolveRuntimeIdentity ?? (() =>
     resolveLocalExecutorIdentity({ command: selectedCommand })), selectedCommand);
   catalogCheck(checks);
   credentialCheck(checks, dependencies.credentialProbe ?? defaultCredentialProbe);
+  adapterRegistryCheck(checks);
 
-  const decision = policyCheck(checks, ctx, dependencies);
+  const policy = policyCheck(checks, ctx, dependencies);
+  const decision = policy?.decision;
+  roleAssignmentCheck(checks, "spec_agent", ctx, policy, runtimeIdentity);
+  roleAssignmentCheck(checks, "plan_agent", ctx, policy, runtimeIdentity);
   const writer = decision === undefined ? undefined : assignmentCheck(checks, decision);
 
   if (decision !== undefined) {

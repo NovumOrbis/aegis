@@ -97,6 +97,23 @@ afterEach(() => {
 });
 
 describe("Public Alpha readiness doctor", () => {
+  it("reports the exact enabled adapter and active Alpha role readiness", () => {
+    const report = baseReport();
+    const output = formatDoctorReport(report);
+
+    expect(check(report, "alpha-adapters")).toMatchObject({ status: "PASS" });
+    expect(check(report, "unsupported-adapters")).toMatchObject({ status: "PASS" });
+    expect(check(report, "spec-assignment")).toMatchObject({ status: "PASS" });
+    expect(check(report, "plan-assignment")).toMatchObject({ status: "PASS" });
+    expect(check(report, "worker-assignment")).toMatchObject({ status: "PASS" });
+    expect(check(report, "audit-assignment")).toMatchObject({ status: "PASS" });
+    expect(output).toContain("Enabled Alpha adapters: claude / ClaudeCodeAdapter.");
+    expect(output).toContain("Spec Agent assignment ready");
+    expect(output).toContain("Plan Agent assignment ready");
+    expect(output).toContain("Worker assignment ready");
+    expect(output).toContain("Audit Judge assignment ready");
+  });
+
   it("A2-02 blocks when the supported runtime is missing", () => {
     const report = baseReport({
       resolveRuntimeIdentity: () => {

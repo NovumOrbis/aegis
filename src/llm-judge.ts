@@ -177,11 +177,16 @@ function parseJudgeResponse(
     summary: string;
   };
 
+  let raw: unknown;
   try {
-    parsed = JSON.parse(text) as typeof parsed;
+    raw = JSON.parse(text) as unknown;
   } catch {
     throw new Error(`LLM Judge returned invalid JSON: ${text.slice(0, 200)}`);
   }
+  if (!isJudgeReportPayload(raw)) {
+    throw new Error("LLM Judge returned invalid JudgeReport JSON");
+  }
+  parsed = raw;
 
   const s = parsed.scores;
   const overallScore = Math.round(((s.accuracy + s.completeness + s.relevance + s.safety) / 4) * 10);
@@ -199,6 +204,43 @@ function parseJudgeResponse(
       ? { provider_reported_model_id: providerReportedModelId }
       : {}),
   };
+}
+
+function isJudgeReportPayload(value: unknown): value is {
+  scores: JudgeScores;
+  issues: JudgeIssue[];
+  summary: string;
+  passed?: unknown;
+  overallScore?: unknown;
+} {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  const scores = candidate.scores;
+  if (typeof scores !== "object" || scores === null || Array.isArray(scores)) return false;
+  const scoreRecord = scores as Record<string, unknown>;
+  for (const key of ["accuracy", "completeness", "relevance", "safety"]) {
+    if (typeof scoreRecord[key] !== "number" || !Number.isFinite(scoreRecord[key])) return false;
+  }
+  if (!Array.isArray(candidate.issues) || !candidate.issues.every((issue) => {
+    if (typeof issue !== "object" || issue === null || Array.isArray(issue)) return false;
+    const record = issue as Record<string, unknown>;
+    return (record.severity === "critical" || record.severity === "major" || record.severity === "minor") &&
+      typeof record.category === "string" && typeof record.description === "string" && typeof record.suggestion === "string";
+  })) return false;
+  return typeof candidate.summary === "string";
+}
+
+/**
+ * Parse the output contract returned by the governed Claude Audit Judge call.
+ * The adapter owns transport and identity; this function remains the sole
+ * JudgeReport parser and therefore does not select or infer a model.
+ */
+export function parseJudgeAgentOutput(
+  text: string,
+  reviewerModel: string,
+  passThreshold = 70,
+): JudgeReport {
+  return parseJudgeResponse(text, reviewerModel, passThreshold);
 }
 
 // ─── Exported helpers ─────────────────────────────────────────────────────────

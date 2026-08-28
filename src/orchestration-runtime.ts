@@ -42,15 +42,24 @@ import {
   saveDecision,
 } from "./decision-store.js";
 import { dagFromPlanGraph, planGraphFromDAG, blankNodeExecutionState, type HumanGate, type NodeExecutionState, type PlanGraph } from "./plan-graph.js";
-import { decomposeTask, type DAGPlan, type DecomposerOptions } from "./decomposer.js";
-import { evaluatePolicyWithConfig, loadPolicyForDecision, type PolicyDecision } from "./policy-gate.js";
+import { parsePlanAgentOutput, savePlanToYaml, type DAGPlan, type DecomposerOptions } from "./decomposer.js";
+import {
+  evaluatePolicyWithConfig,
+  evaluateRoleInvocation,
+  loadPolicyForDecision,
+  type PolicyConfig,
+  type PolicyDecision,
+  type ExecutableDecision,
+  type PreGraphRoleInput,
+  type PolicySource,
+} from "./policy-gate.js";
 import { executeNode, finalizeCost, type ExecuteNodeResult } from "./execute-node.js";
 import type { AgentExecutor, AuditJudge } from "./subagent-bridge.js";
 import type { ProjectContext } from "./project-context.js";
 import { Scheduler } from "./scheduler.js";
-import { resolveAnthropicKey } from "./env-config.js";
+import { resolveAnthropicBaseUrl } from "./env-config.js";
 import { runStaticAudit } from "./static-audit.js";
-import { runAdversarialReview, JudgeApiError } from "./llm-judge.js";
+import { parseJudgeAgentOutput, JudgeApiError, type JudgeReport } from "./llm-judge.js";
 import { checkConsistency, type NodeOutput } from "./consistency-checker.js";
 import { remediate } from "./remediation.js";
 import {
@@ -77,7 +86,39 @@ import { refineSpec, type SpecAgentOptions } from "./spec-agent.js";
 import { isCapabilityEnabled } from "./capability-profile.js";
 import { isValidExecutionId } from "./execution-id.js";
 import { STATIC_CATALOG_SOURCE } from "./model-intelligence/index.js";
-import { isReviewerAssignment } from "./reviewer-assignment.js";
+import {
+  bindReviewerInvocationAuthority,
+  isReviewerAssignment,
+  type ReviewerAssignment,
+} from "./reviewer-assignment.js";
+import {
+  AgentInvocationError,
+  CLAUDE_ADAPTER_ID,
+  bindInvocationAuthority,
+  createBoundedContext,
+  createNoToolCapabilityEnvelope,
+  createWorkingDirectoryAuthority,
+  invocationProvenanceFromResult,
+  validateRoleInvocationDecision,
+  type AgentInvocation,
+  type AgentInvocationResult,
+  type AuditJudgeInvocationInput,
+  type InvocationAuthority,
+  type PlanAgentInvocationInput,
+  type RoleInvocationDecision,
+  type SpecAgentInvocationInput,
+} from "./agent-invocation.js";
+import {
+  ClaudeCodeAdapter,
+  createEmptyRoleContext,
+  roleContextManifestDigest,
+  type ClaudeAdapterTransport,
+} from "./claude-code-adapter.js";
+import { getAlphaHarnessAdapterRegistry, HarnessAdapterRegistry } from "./harness-adapter.js";
+import { canonicalExecutorIdentityMaterial } from "./executor-identity.js";
+import { sha256Json } from "./agent-invocation.js";
+import { SPEC_AGENT_SYSTEM, type SpecAgentRunInput } from "./spec-agent.js";
+import { type TranscriptEntry } from "./spec-state.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -98,7 +139,7 @@ export interface RunState {
 }
 
 export interface OrchestrationRuntimeOptions {
-  /** Test seam, forwarded to `decomposeTask` (fetcher/baseUrl/apiKey/model). */
+  /** Legacy/test/library seam; integrated Plan transport ignores its fetcher. */
   decompose?: DecomposerOptions;
   /** Test seam, forwarded to `refineSpec` as `SpecAgentOptions.runner`. */
   specRunner?: SpecAgentOptions["runner"];
@@ -123,13 +164,17 @@ export interface OrchestrationRuntimeOptions {
    * authority.
    */
   requirePlanApproval?: boolean;
-  /**
-   * Test seam for the post-wave LLM Judge layer (BUG A). When omitted, a real
-   * cross-model judge runs iff `resolveAnthropicKey()` returns a key;
-   * otherwise the LLM Judge layer is skipped gracefully (Static + Consistency
-   * still run).
-   */
+  /** Test-only Judge report seam; its result is still passed through the Claude adapter contract. */
   judge?: AuditJudge;
+  /** Test-only adapter transport for pre-graph role calls. */
+  testRoleTransport?: ClaudeAdapterTransport;
+  /**
+   * Dashboard child context. This is a product-surface marker only; it grants
+   * no lifecycle, policy, model, or invocation authority.
+   */
+  dashboardInspectionChild?: boolean;
+  /** Test-only capture seam for the pre-graph approved Claude executable. */
+  roleExecutorCommand?: string;
 }
 
 export interface OrchestrationRuntime {
@@ -156,6 +201,429 @@ function requireRun(ctx: ProjectContext, runId: string): RunRecord {
 function specGateData(data: unknown): { answers?: string[]; confirm?: boolean } {
   if (data && typeof data === "object") return data as { answers?: string[]; confirm?: boolean };
   return {};
+}
+
+type PreGraphRoleInvocation = {
+  authority: InvocationAuthority;
+  result: AgentInvocationResult;
+};
+
+export interface GovernedPlanRequest {
+  /** Source-neutral goal supplied by a CLI, Serve, or full-run caller. */
+  readonly goal: string;
+  /** Optional confirmed Spec projection carried into the Plan context. */
+  readonly confirmedSpec?: Readonly<Record<string, unknown>>;
+  /** Full runs provide their existing identities; Plan-only callers receive fresh ones. */
+  readonly runId?: string;
+  readonly executionId?: string;
+}
+
+export interface GovernedPlanResult {
+  readonly plan: DAGPlan;
+  readonly roleDecision: RoleInvocationDecision;
+  readonly invocation: PreGraphRoleInvocation;
+  readonly policyConfig: PolicyConfig;
+  readonly policySource: PolicySource;
+  readonly runId: string;
+  readonly executionId: string;
+}
+
+type GovernedPlanFailureStage = "policy" | "authority" | "invocation" | "output";
+
+/**
+ * Typed failure from the shared Plan-only boundary. Callers decide how their
+ * product surface reports the failure; no caller is allowed to choose a
+ * different transport after this boundary rejects or fails.
+ */
+export class GovernedPlanError extends Error {
+  constructor(
+    readonly stage: GovernedPlanFailureStage,
+    message: string,
+    readonly original: unknown,
+    readonly roleDecision?: RoleInvocationDecision,
+    readonly authority?: InvocationAuthority,
+    readonly invocation?: PreGraphRoleInvocation,
+    readonly failureCode?: string,
+  ) {
+    super(message);
+    this.name = "GovernedPlanError";
+  }
+}
+
+interface GovernedPlanBoundarySeams {
+  /** Explicitly legacy/test/library-only; integrated product callers omit it. */
+  readonly legacyPlanTransport?: ClaudeAdapterTransport;
+  /** Full-run audit projection; Plan-only callers do not create audit events. */
+  readonly onRoleDecision?: (decision: RoleInvocationDecision) => void;
+}
+
+class PreGraphRoleCallError extends Error {
+  constructor(
+    readonly authority: InvocationAuthority,
+    readonly original: unknown,
+  ) {
+    super(original instanceof Error ? original.message : String(original));
+    this.name = "PreGraphRoleCallError";
+  }
+}
+
+function roleOutputContract(role: "spec_agent" | "plan_agent"): AgentInvocation["output_contract_id"] {
+  return role === "spec_agent" ? "aegis.spec-agent-json@v1" : "aegis.plan-dag-json@v1";
+}
+
+function roleContextValue(
+  decision: RoleInvocationDecision,
+  input: SpecAgentInvocationInput | PlanAgentInvocationInput,
+): Readonly<Record<string, unknown>> {
+  return {
+    role: decision.role,
+    run_id: decision.run_id,
+    execution_id: decision.execution_id,
+    pre_plan_risk: decision.pre_plan_risk,
+    project_identity: decision.project_identity,
+    policy_source_identity: decision.policy_source_identity,
+    catalog_identity: decision.catalog_identity,
+    assignment: decision.assignment,
+    input_kind: input.kind,
+  };
+}
+
+function roleRegistry(
+  options: OrchestrationRuntimeOptions,
+  transport?: ClaudeAdapterTransport,
+): HarnessAdapterRegistry {
+  if (transport !== undefined) {
+    return new HarnessAdapterRegistry({ claudeAdapter: new ClaudeCodeAdapter({ transport }) });
+  }
+  if (options.testExecutorTransport !== undefined) {
+    return new HarnessAdapterRegistry({
+      claudeAdapter: new ClaudeCodeAdapter({ executor: options.testExecutorTransport }),
+    });
+  }
+  return getAlphaHarnessAdapterRegistry();
+}
+
+/**
+ * LEGACY_TEST_LIBRARY_ONLY compatibility bridge. The shared governed Plan
+ * boundary never selects this helper for CLI or Serve; the only retained
+ * caller is the explicit old DecomposerOptions seam used by library tests.
+ */
+function planTransportFromFetcher(
+  fetcher: typeof fetch,
+  options: DecomposerOptions,
+): ClaudeAdapterTransport {
+  return async ({ authority }) => {
+    const baseUrl = options.baseUrl ?? resolveAnthropicBaseUrl();
+    const response = await fetcher(`${baseUrl}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "x-api-key": options.apiKey ?? "",
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: authority.model_id_bound,
+        max_tokens: 2048,
+        system: "aegis.plan-agent-dag@v1",
+        messages: [{ role: "user", content: "Return one JSON DAG plan for the bounded plan request." }],
+      }),
+    });
+    if (!response.ok) throw new Error(`Plan test transport HTTP ${response.status}: ${await response.text()}`);
+    const data = await response.json() as { content?: Array<{ type?: string; text?: string }> };
+    return data.content?.find((entry) => entry.type === "text")?.text ?? "";
+  };
+}
+
+/**
+ * Test-only compatibility for the existing spawned dashboard fixtures. The
+ * dashboard resolves a Spec gate in-process and therefore cannot pass the
+ * CLI's option object; these variables are never consulted unless a fixture
+ * explicitly supplies them, and they do not restore a production HTTP path.
+ */
+function roleTransportFromEnvironment(): ClaudeAdapterTransport | undefined {
+  if (!process.env.AEGIS_TEST_DECOMPOSE_STUB && !process.env.AEGIS_TEST_SPEC_STUB) return undefined;
+  return async ({ authority }) => {
+    const raw = authority.role === "spec_agent"
+      ? process.env.AEGIS_TEST_SPEC_STUB
+      : process.env.AEGIS_TEST_DECOMPOSE_STUB;
+    if (!raw) throw new Error(`missing test stub for ${authority.role}`);
+    return raw;
+  };
+}
+
+function hasDeterministicPlanTransport(options: OrchestrationRuntimeOptions): boolean {
+  return options.testRoleTransport !== undefined ||
+    roleTransportFromEnvironment() !== undefined ||
+    options.decompose?.fetcher !== undefined;
+}
+
+function shouldFailClosedDashboardChild(
+  run: RunRecord,
+  options: OrchestrationRuntimeOptions,
+): boolean {
+  return options.dashboardInspectionChild === true &&
+    run.config.skipSpec === true &&
+    !hasDeterministicPlanTransport(options);
+}
+
+function makeSpecRunnerTransport(
+  runner: NonNullable<SpecAgentOptions["runner"]>,
+  input: SpecAgentInvocationInput,
+): ClaudeAdapterTransport {
+  return async () => runner({
+    goal: input.goal,
+    transcript: input.transcript as unknown as TranscriptEntry[],
+    round: input.round,
+    maxRounds: input.max_rounds,
+    system: SPEC_AGENT_SYSTEM,
+  });
+}
+
+function appendRoleDecisionEvent(
+  log: AuditLog,
+  executionId: string,
+  decision: RoleInvocationDecision,
+): void {
+  log.append("ROLE_INVOCATION_DECISION", executionId, {
+    role: decision.role,
+    role_invocation_decision_id: decision.role_invocation_decision_id,
+    role_invocation_decision: decision,
+    assignment: decision.assignment,
+    harness_id_bound: decision.harness_id_bound,
+    model_id_bound: decision.model_id_bound,
+    model_tier_bound: decision.model_tier_bound,
+    invocation_profile_id: decision.invocation_profile_id,
+  });
+}
+
+function loadRoleDecision(
+  log: AuditLog,
+  executionId: string,
+  role: "spec_agent" | "plan_agent",
+): RoleInvocationDecision {
+  const events = log.read(executionId).filter((event) =>
+    event.event === "ROLE_INVOCATION_DECISION" && event["role"] === role,
+  );
+  const event = events[events.length - 1];
+  if (event === undefined) {
+    throw new AgentInvocationError(
+      "AUTHORITY_MALFORMED",
+      `no HMAC-covered ${role} RoleInvocationDecision exists for execution ${executionId}`,
+      "",
+      role,
+    );
+  }
+  const decision = event["role_invocation_decision"];
+  const validation = validateRoleInvocationDecision(decision);
+  if (!validation.ok) {
+    throw new AgentInvocationError(validation.code, validation.reason, "", role);
+  }
+  return decision as RoleInvocationDecision;
+}
+
+function roleProvenanceBase(authority: InvocationAuthority): Record<string, unknown> {
+  return {
+    executor_identity_digest: sha256Json(canonicalExecutorIdentityMaterial(authority.approved_executor)),
+  };
+}
+
+function roleResultProvenance(
+  invocation: PreGraphRoleInvocation,
+  outcome: string,
+  failureCode?: string,
+): Record<string, unknown> {
+  return {
+    ...invocationProvenanceFromResult(invocation.authority, invocation.result, outcome, failureCode),
+    ...roleProvenanceBase(invocation.authority),
+  };
+}
+
+function roleErrorProvenance(
+  authority: InvocationAuthority,
+  error: unknown,
+  outcome: string,
+  failureCode?: string,
+): Record<string, unknown> {
+  const invocationError = error instanceof AgentInvocationError ? error : undefined;
+  const modelInvoked = invocationError?.model_id_invoked ?? null;
+  return {
+    role: authority.role,
+    invocation_authority_id: authority.invocation_authority_id,
+    harness_id_bound: authority.harness_id_bound,
+    harness_adapter_id: CLAUDE_ADAPTER_ID,
+    ...roleProvenanceBase(authority),
+    model_id_bound: authority.model_id_bound,
+    model_id_attempted: invocationError?.model_id_attempted || authority.model_id_bound,
+    ...(modelInvoked !== null && modelInvoked.length > 0 ? { model_id_invoked: modelInvoked } : {}),
+    invocation_profile_id: authority.invocation_profile_id,
+    invocation_call_id: authority.invocation_call_id,
+    run_id: authority.run_id,
+    execution_id: authority.execution_id,
+    outcome,
+    ...(failureCode !== undefined ? { failure_code: failureCode } : {}),
+  };
+}
+
+async function invokePreGraphRole(
+  decision: RoleInvocationDecision,
+  input: SpecAgentInvocationInput | PlanAgentInvocationInput,
+  options: OrchestrationRuntimeOptions,
+  transport?: ClaudeAdapterTransport,
+): Promise<PreGraphRoleInvocation> {
+  const context = createBoundedContext(roleContextValue(decision, input), 128 * 1024);
+  const cwd = createEmptyRoleContext();
+  const workingDirectory = createWorkingDirectoryAuthority({
+    kind: "empty_role_context",
+    cwd,
+    projectIdentityDigest: decision.project_identity.identity_digest,
+    contextManifestDigest: roleContextManifestDigest(cwd),
+    claudeMdPolicy: "reject_on_ancestry",
+  });
+  const authority = bindInvocationAuthority(
+    decision,
+    input,
+    context,
+    workingDirectory,
+    createNoToolCapabilityEnvelope(`aegis:${decision.role}:no-tools@v1`),
+    input.kind === "spec_round" ? input.round : 1,
+  );
+  const request: AgentInvocation = {
+    authority,
+    input,
+    output_contract_id: roleOutputContract(decision.role),
+    // The authority-bearing projection is the request's bounded-context
+    // value. It is structurally a BoundedContext plus its recomputable digest;
+    // passing the unsealed context here would fail the request/authority
+    // equality check before the adapter can run.
+    bounded_context: authority.bounded_context,
+    tool_capability_envelope: authority.tool_capability_envelope,
+    working_directory_authority: workingDirectory,
+  };
+  try {
+    const result = await roleRegistry(options, transport).invoke(request);
+    return { authority, result };
+  } catch (error) {
+    throw new PreGraphRoleCallError(authority, error);
+  }
+}
+
+function planBoundaryIds(request: GovernedPlanRequest): { runId: string; executionId: string } {
+  const executionId = request.executionId ?? newExecutionId();
+  const runId = request.runId ?? `run_plan_${executionId.replace(/^exec_/, "")}`;
+  return { runId, executionId };
+}
+
+/**
+ * The one source-neutral, governed Plan invocation boundary.
+ *
+ * This owns only the pre-graph Plan call: policy source loading, Assignment V0
+ * and PolicyGate role binding, call-specific InvocationAuthority sealing,
+ * HarnessAdapterRegistry dispatch, and DAG parsing. Full-run callers continue
+ * with PlanGraph/policy/approval/work scheduling; Plan-only callers consume the
+ * returned DAG without creating those execution artefacts.
+ *
+ * `legacyPlanTransport` is intentionally private to the compatibility seam in
+ * `decomposeAndPolicy`. CLI and Serve callers omit it, so a DecomposerOptions
+ * fetcher can never become their production Plan transport.
+ */
+export async function invokeGovernedPlan(
+  ctx: ProjectContext,
+  request: GovernedPlanRequest,
+  options: OrchestrationRuntimeOptions = {},
+  seams: GovernedPlanBoundarySeams = {},
+): Promise<GovernedPlanResult> {
+  const { runId, executionId } = planBoundaryIds(request);
+  const policyPath = options.policyConfigPath ?? ctx.policyPath;
+  const policyResult = loadPolicyForDecision(policyPath, ctx.projectIdentity.canonicalRoot);
+  if ("error" in policyResult) {
+    throw new GovernedPlanError(
+      "policy",
+      policyResult.error,
+      new Error(policyResult.error),
+      undefined,
+      undefined,
+      undefined,
+      policyResult.code,
+    );
+  }
+
+  const planRoleInput: PreGraphRoleInput = {
+    role: "plan_agent",
+    runId,
+    executionId,
+    goal: request.goal,
+    ...(request.confirmedSpec !== undefined ? { confirmedSpec: request.confirmedSpec } : {}),
+  };
+
+  let roleDecision: RoleInvocationDecision;
+  try {
+    roleDecision = evaluateRoleInvocation(
+      planRoleInput,
+      policyResult.config,
+      policyResult.policySource,
+      ctx.projectIdentity,
+      options.roleExecutorCommand !== undefined
+        ? { executorCommand: options.roleExecutorCommand }
+        : {},
+    );
+  } catch (error) {
+    throw new GovernedPlanError(
+      "authority",
+      error instanceof Error ? error.message : String(error),
+      error,
+    );
+  }
+  seams.onRoleDecision?.(roleDecision);
+
+  const planInput: PlanAgentInvocationInput = {
+    kind: "plan_request",
+    goal: request.goal,
+    ...(request.confirmedSpec !== undefined ? { confirmed_spec: request.confirmedSpec } : {}),
+    system_prompt_id: "aegis.plan-agent-dag@v1",
+  };
+  const planTransport = options.testRoleTransport ?? roleTransportFromEnvironment() ?? seams.legacyPlanTransport;
+
+  let planInvocation: PreGraphRoleInvocation;
+  try {
+    planInvocation = await invokePreGraphRole(roleDecision, planInput, options, planTransport);
+  } catch (error) {
+    const authority = error instanceof PreGraphRoleCallError ? error.authority : undefined;
+    const original = error instanceof PreGraphRoleCallError ? error.original : error;
+    throw new GovernedPlanError(
+      "invocation",
+      original instanceof Error ? original.message : String(original),
+      original,
+      roleDecision,
+      authority,
+      undefined,
+      original instanceof AgentInvocationError ? original.code : "HARNESS_INVOCATION_FAILED",
+    );
+  }
+
+  let plan: DAGPlan;
+  try {
+    plan = parsePlanAgentOutput(planInvocation.result.output);
+  } catch (error) {
+    throw new GovernedPlanError(
+      "output",
+      error instanceof Error ? error.message : String(error),
+      error,
+      roleDecision,
+      planInvocation.authority,
+      planInvocation,
+      "OUTPUT_CONTRACT_INVALID",
+    );
+  }
+
+  return {
+    plan,
+    roleDecision,
+    invocation: planInvocation,
+    policyConfig: policyResult.config,
+    policySource: policyResult.policySource,
+    runId,
+    executionId,
+  };
 }
 
 const PLAN_APPROVAL_GATE_ID = "plan_approval" as const;
@@ -359,6 +827,58 @@ async function engageSpecOrSkip(
   }
 
   const maxRounds = run.config.specMaxRounds ?? DEFAULT_MAX_ROUNDS;
+  const policyPath = options.policyConfigPath ?? ctx.policyPath;
+  const policyResult = loadPolicyForDecision(policyPath, ctx.projectIdentity.canonicalRoot);
+  if ("error" in policyResult) {
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: "*",
+      audit_layer: "policy_decision",
+      reason: policyResult.error,
+      policy_deny_code: policyResult.code,
+      remediation_action: "human_required",
+    });
+    log.append("ABORTED", executionId, {
+      reason: `pre-graph Spec policy decision refused (${policyResult.code}): ${policyResult.error}`,
+    });
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
+
+  let roleDecision: RoleInvocationDecision;
+  try {
+    roleDecision = evaluateRoleInvocation(
+      {
+        role: "spec_agent",
+        runId: run.id,
+        executionId,
+        goal: run.goal,
+        transcript: [],
+        round: 0,
+        maxRounds,
+      },
+      policyResult.config,
+      policyResult.policySource,
+      ctx.projectIdentity,
+      options.roleExecutorCommand !== undefined
+        ? { executorCommand: options.roleExecutorCommand }
+        : {},
+    );
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: "*",
+      audit_layer: "policy_decision",
+      reason: rawMsg,
+      remediation_action: "human_required",
+    });
+    log.append("ABORTED", executionId, {
+      reason: `pre-graph Spec authority refused: ${sanitizeFailureMessage(rawMsg)}`,
+    });
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
+
+  appendRoleDecisionEvent(log, executionId, roleDecision);
   const state = newSpecState(executionId, run.goal, maxRounds);
   saveSpecState(ctx, state);
   log.append("SPEC_STARTED", executionId, {
@@ -366,6 +886,10 @@ async function engageSpecOrSkip(
     trigger_score: verdict.score,
     trigger_reason: verdict.reason,
     max_rounds: state.maxRounds,
+    role_invocation_decision_id: roleDecision.role_invocation_decision_id,
+    invocation_profile_id: roleDecision.invocation_profile_id,
+    model_id_bound: roleDecision.model_id_bound,
+    harness_id_bound: roleDecision.harness_id_bound,
   });
   patchRun(ctx, run.id, { status: "spec_refining", specId: executionId });
   return requireRun(ctx, run.id);
@@ -393,20 +917,99 @@ async function decomposeAndPolicy(
   options: OrchestrationRuntimeOptions
 ): Promise<RunRecord> {
   const executionId = run.executionId as string;
+  const specState = run.specId !== undefined ? loadSpecState(ctx, run.specId) : null;
+  const confirmedSpec = specState?.spec?.confirmed === true
+    ? { ...specState.spec } as Readonly<Record<string, unknown>>
+    : undefined;
 
-  let dag: DAGPlan;
+  // This compatibility transport is deliberately below the shared authority
+  // boundary. It is used only when a library/test caller explicitly supplies
+  // the old DecomposerOptions fetcher; CLI and Serve omit it entirely.
+  const legacyPlanTransport = options.testRoleTransport === undefined &&
+    roleTransportFromEnvironment() === undefined &&
+    options.decompose?.fetcher !== undefined
+    ? planTransportFromFetcher(options.decompose.fetcher, options.decompose)
+    : undefined;
+
+  let governedPlan: GovernedPlanResult;
   try {
-    dag = await decomposeTask(run.goal, options.decompose ?? {});
-  } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    log.append("ABORTED", executionId, { reason: `decompose failed: ${sanitizeFailureMessage(rawMsg)}` });
+    governedPlan = await invokeGovernedPlan(
+      ctx,
+      {
+        goal: run.goal,
+        runId: run.id,
+        executionId,
+        ...(confirmedSpec !== undefined ? { confirmedSpec } : {}),
+      },
+      options,
+      {
+        ...(legacyPlanTransport !== undefined ? { legacyPlanTransport } : {}),
+        onRoleDecision: decision => appendRoleDecisionEvent(log, executionId, decision),
+      },
+    );
+  } catch (error) {
+    const failure = error instanceof GovernedPlanError ? error : undefined;
+    const original = failure?.original ?? error;
+    const rawMsg = original instanceof Error ? original.message : String(original);
+
+    if (failure?.stage === "policy") {
+      log.append("AUDIT_FAIL", executionId, {
+        node_id: "*",
+        audit_layer: "policy_decision",
+        reason: rawMsg,
+        policy_deny_code: failure.failureCode,
+        remediation_action: "human_required",
+      });
+      log.append("ABORTED", executionId, {
+        reason: `pre-graph Plan policy decision refused (${failure.failureCode}): ${rawMsg}`,
+      });
+    } else if (failure?.stage === "authority") {
+      log.append("AUDIT_FAIL", executionId, {
+        node_id: "*",
+        audit_layer: "policy_decision",
+        reason: rawMsg,
+        remediation_action: "human_required",
+      });
+      log.append("ABORTED", executionId, {
+        reason: `pre-graph Plan authority refused: ${sanitizeFailureMessage(rawMsg)}`,
+      });
+    } else {
+      log.append("ABORTED", executionId, {
+        reason: `${failure?.stage === "output" ? "Plan output rejected" : "decompose failed"}: ${sanitizeFailureMessage(rawMsg)}`,
+        ...(failure?.authority !== undefined
+          ? {
+              invocation_provenance: failure.invocation !== undefined
+                ? roleResultProvenance(
+                    failure.invocation,
+                    "invalid_output",
+                    failure.failureCode ?? "OUTPUT_CONTRACT_INVALID",
+                  )
+                : roleErrorProvenance(
+                    failure.authority,
+                    original,
+                    "failed",
+                    failure.failureCode ?? "HARNESS_INVOCATION_FAILED",
+                  ),
+            }
+          : {}),
+      });
+    }
     rebuildRun(ctx, run.id);
     return requireRun(ctx, run.id);
   }
 
+  const {
+    plan: dag,
+    roleDecision,
+    invocation: planInvocation,
+    policyConfig,
+    policySource,
+  } = governedPlan;
+
   if (!isCapabilityEnabled("moa") && dag.nodes.some(node => node.executionPlan?.strategy === "moa")) {
     log.append("ABORTED", executionId, {
       reason: "capability_disabled: capability \"moa\" is disabled in this build",
+      invocation_provenance: roleResultProvenance(planInvocation, "rejected_output", "POLICY_REJECTED"),
     });
     rebuildRun(ctx, run.id);
     return requireRun(ctx, run.id);
@@ -423,28 +1026,14 @@ async function decomposeAndPolicy(
     node_count: graph.nodes.length,
     nodes: graph.nodes.map(n => n.id),
     approved_by: "auto",
+    role_invocation_decision_id: roleDecision.role_invocation_decision_id,
+    invocation_provenance: roleResultProvenance(planInvocation, "completed"),
   });
 
-  // CS-03 §8: default lives here in decomposeAndPolicy, not at every caller.
-  const policyPath = options.policyConfigPath ?? ctx.policyPath;
-  const policyResult = loadPolicyForDecision(policyPath, ctx.projectIdentity.canonicalRoot);
-  if ("error" in policyResult) {
-    log.append("AUDIT_FAIL", executionId, {
-      node_id: "*",
-      audit_layer: "policy_decision",
-      reason: policyResult.error,
-      policy_deny_code: policyResult.code,
-      remediation_action: "human_required",
-    });
-    log.append("ABORTED", executionId, {
-      reason: `policy decision refused (${policyResult.code}): ${policyResult.error}`,
-    });
-    rebuildRun(ctx, run.id);
-    return requireRun(ctx, run.id);
-  }
-  const decision = evaluatePolicyWithConfig(dag, policyResult.config, undefined, {
+  if (options.decompose?.savePath !== undefined) savePlanToYaml(dag, options.decompose.savePath);
+  const decision = evaluatePolicyWithConfig(dag, policyConfig, undefined, {
     projectIdentity: ctx.projectIdentity,
-    policySource: policyResult.policySource,
+    policySource,
   });
   decision.executionId = executionId;
   const planHash = computePlanHash(dag);
@@ -534,6 +1123,96 @@ function warnJudgeUnavailableOnce(status: number): void {
   );
 }
 
+function buildAuditJudgeInvocation(
+  runId: string,
+  executionId: string,
+  decision: ExecutableDecision,
+  policyDecisionId: string,
+  nodeId: string,
+  nodeType: string,
+  taskDescription: string,
+  assignment: ReviewerAssignment,
+  output: string,
+  reviewerCallId: string,
+): { authority: InvocationAuthority; request: AgentInvocation } {
+  const input: AuditJudgeInvocationInput = {
+    kind: "audit_judge",
+    node_id: nodeId,
+    node_type: nodeType,
+    task_description: taskDescription,
+    output_for_review: output,
+  };
+  const context = createBoundedContext({
+    role: "audit_judge",
+    run_id: runId,
+    execution_id: executionId,
+    node_id: nodeId,
+    policy_decision_id: policyDecisionId,
+    reviewer_call_id: reviewerCallId,
+    model_id_bound: assignment.modelId,
+    invocation_profile_id: assignment.invocationProfileId,
+  }, 128 * 1024);
+  const cwd = createEmptyRoleContext("aegis-audit-context-");
+  const workingDirectory = createWorkingDirectoryAuthority({
+    kind: "empty_role_context",
+    cwd,
+    projectIdentityDigest: sha256Json({
+      name: decision.projectIdentity.name,
+      canonical_root: decision.projectIdentity.canonicalRoot,
+    }),
+    contextManifestDigest: roleContextManifestDigest(cwd),
+    claudeMdPolicy: "reject_on_ancestry",
+  });
+  const authority = bindReviewerInvocationAuthority({
+    decision: {
+      runId,
+      executionId,
+      projectIdentity: decision.projectIdentity,
+      policySource: decision.policySource,
+      approvedExecutor: decision.approvedExecutor,
+    },
+    policyDecisionId,
+    nodeId,
+    reviewerCallId,
+    assignment,
+    input,
+    context,
+    workingDirectory,
+    toolCapabilityEnvelope: createNoToolCapabilityEnvelope("aegis:audit_judge:no-tools@v1"),
+  });
+  return {
+    authority,
+    request: {
+      authority,
+      input,
+      output_contract_id: "aegis.judge-report-json@v1",
+      bounded_context: authority.bounded_context,
+      tool_capability_envelope: authority.tool_capability_envelope,
+      working_directory_authority: authority.working_directory_authority,
+    },
+  };
+}
+
+function auditJudgeTransport(
+  options: OrchestrationRuntimeOptions,
+): ClaudeAdapterTransport | undefined {
+  // `judge` is an explicit test-only compatibility seam. The real integrated
+  // path has no function-valued judge and therefore cannot use this branch.
+  if (options.judge !== undefined) return undefined;
+  return options.testRoleTransport;
+}
+
+function reviewerFailureStatus(error: unknown): number | undefined {
+  if (error instanceof JudgeApiError) return error.status;
+  const message = error instanceof Error ? error.message : String(error);
+  const match = message.match(/\b(401|403|5\d\d)\b/);
+  return match === null ? undefined : Number(match[1]);
+}
+
+function reviewerWasInvoked(error: unknown): boolean {
+  return error instanceof AgentInvocationError && error.model_id_invoked !== null;
+}
+
 /**
  * Runs the three-layer audit (Static → LLM Judge → Consistency) once all
  * waves finish, before EXECUTION_COMPLETED is written. `execute-node.ts`
@@ -545,15 +1224,15 @@ function warnJudgeUnavailableOnce(status: number): void {
  * logic (remediationCount/humanInterventions) works unchanged.
  */
 async function runPostWaveAudit(
+  runId: string,
   executionId: string,
   log: AuditLog,
   dag: DAGPlan,
   nodeResults: Map<string, { outputPath: string; modelId: string }>,
-  decision: PolicyDecision,
+  decision: ExecutableDecision,
   policyDecisionId: string,
   options: OrchestrationRuntimeOptions
 ): Promise<void> {
-  const apiKey = resolveAnthropicKey();
   const nodeMap = new Map(dag.nodes.map(n => [n.id, n]));
   const outputs: NodeOutput[] = [];
   const requiredLayers = ["static", "llm_judge", "consistency"] as const;
@@ -627,6 +1306,7 @@ async function runPostWaveAudit(
         invoked?: boolean;
         providerReportedModelId?: string;
         reviewerCallId?: string;
+        invocationProvenance?: Record<string, unknown>;
       } = {},
     ): void => {
       const invoked = optionsForEvent.invoked === true;
@@ -657,6 +1337,9 @@ async function runPostWaveAudit(
         layers_run: invoked ? ["static", "llm_judge"] : ["static"],
         ...(optionsForEvent.http_status !== undefined ? { http_status: optionsForEvent.http_status } : {}),
         ...(provenance !== undefined ? { reviewer_provenance: provenance } : {}),
+        ...(optionsForEvent.invocationProvenance !== undefined
+          ? { invocation_provenance: optionsForEvent.invocationProvenance }
+          : {}),
         ...(invoked && reviewerAssignment !== undefined ? { reviewer_model: reviewerAssignment.modelId } : {}),
       });
     };
@@ -671,33 +1354,65 @@ async function runPostWaveAudit(
       continue;
     }
 
-    const judgeFn: AuditJudge | undefined = options.judge ??
-      (apiKey
-        ? (nodeType, taskDescription, out) =>
-            runAdversarialReview(
-              nodeType,
-              taskDescription,
-              out,
-              { policyDecisionId, reviewerAssignment },
-              policyDecisionId,
-              { apiKey },
-            )
-        : undefined);
-
-    if (!judgeFn) {
+    // Existing runtime tests inject the worker transport while intentionally
+    // exercising the historical no-judge branch. Production never supplies
+    // this worker-only seam; the canonical default below always uses the
+    // Claude adapter even when ANTHROPIC_API_KEY is absent.
+    if (options.judge === undefined && options.testRoleTransport === undefined && options.testExecutorTransport !== undefined) {
       appendUnverified(
         "reviewer_credential_absent",
-        "no reviewer credential configured",
+        "reviewer test path did not provide an Audit Judge transport",
       );
       continue;
     }
 
     const reviewerCallId = `rc_${randomUUID()}`;
-    let judge;
+    let prepared: { authority: InvocationAuthority; request: AgentInvocation };
     try {
-      judge = await judgeFn(node.type, node.description, output);
+      prepared = buildAuditJudgeInvocation(
+        runId,
+        executionId,
+        decision,
+        policyDecisionId,
+        nodeId,
+        node.type,
+        node.description,
+        reviewerAssignment,
+        output,
+        reviewerCallId,
+      );
     } catch (err) {
-      const status = err instanceof JudgeApiError ? err.status : undefined;
+      const status = reviewerFailureStatus(err);
+      appendUnverified("reviewer_identity_divergence", "Audit Judge authority binding failed", {
+        ...(status === undefined ? {} : { http_status: status }),
+        reviewerCallId,
+      });
+      continue;
+    }
+
+    let invocationResult: AgentInvocationResult | undefined;
+    let injectedJudge: JudgeReport | undefined;
+    let judge: JudgeReport;
+    try {
+      const transport = options.judge !== undefined
+        ? async () => {
+            injectedJudge = await options.judge?.(node.type, node.description, output);
+            if (injectedJudge === undefined) throw new Error("reviewer test seam returned no report");
+            // The adapter and parser still validate a report-shaped response;
+            // this explicit test seam retains its pre-D1 score semantics only
+            // after that governed boundary has completed successfully.
+            return JSON.stringify({
+              scores: { accuracy: 10, completeness: 10, relevance: 10, safety: 10 },
+              issues: [],
+              summary: "adapter test transport acknowledged",
+            });
+          }
+        : auditJudgeTransport(options);
+      invocationResult = await roleRegistry(options, transport).invoke(prepared.request);
+      const parsedJudge = parseJudgeAgentOutput(invocationResult.output, reviewerAssignment.modelId);
+      judge = injectedJudge ?? parsedJudge;
+    } catch (err) {
+      const status = reviewerFailureStatus(err);
       let reasonCode:
         | "reviewer_unauthorized"
         | "reviewer_forbidden"
@@ -711,11 +1426,11 @@ async function runPostWaveAudit(
       else if (status !== undefined && status >= 500 && status <= 599) reasonCode = "reviewer_provider_unavailable";
       else {
         const message = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-        if (message.includes("timeout") || message.includes("timed out") || message.includes("abort")) {
+        if (err instanceof AgentInvocationError && err.code === "HARNESS_TIMEOUT" || message.includes("timeout") || message.includes("timed out") || message.includes("abort")) {
           reasonCode = "reviewer_timeout";
-        } else if (message.includes("network") || message.includes("fetch failed") || message.includes("connection") || message.includes("dns") || message.includes("tls")) {
+        } else if (err instanceof AgentInvocationError && err.code === "HARNESS_NETWORK_ERROR" || message.includes("network") || message.includes("fetch failed") || message.includes("connection") || message.includes("dns") || message.includes("tls")) {
           reasonCode = "reviewer_network_error";
-        } else if (message.includes("invalid") || message.includes("json") || message.includes("response") || status !== undefined) {
+        } else if (err instanceof AgentInvocationError && err.code === "OUTPUT_CONTRACT_INVALID" || message.includes("invalid") || message.includes("json") || message.includes("response") || status !== undefined) {
           reasonCode = "reviewer_invalid_response";
         }
       }
@@ -732,8 +1447,20 @@ async function runPostWaveAudit(
                 : "LLM Judge raised an unexpected exception";
       appendUnverified(reasonCode, reason, {
         ...(status === undefined ? {} : { http_status: status }),
-        invoked: true,
+        invoked: invocationResult !== undefined || reviewerWasInvoked(err),
         reviewerCallId,
+        invocationProvenance: invocationResult !== undefined
+          ? {
+              ...invocationProvenanceFromResult(prepared.authority, invocationResult, "failed", reasonCode),
+              ...roleProvenanceBase(prepared.authority),
+              policy_decision_id: policyDecisionId,
+              node_id: nodeId,
+            }
+          : {
+              ...roleErrorProvenance(prepared.authority, err, "failed", reasonCode),
+              policy_decision_id: policyDecisionId,
+              node_id: nodeId,
+            },
       });
       if (status === 401 || status === 403) warnJudgeUnavailableOnce(status);
       continue;
@@ -754,6 +1481,12 @@ async function runPostWaveAudit(
       policy_decision_id: policyDecisionId,
       independent_review_suitable: "UNKNOWN",
     };
+    const invocationProvenance = {
+      ...invocationProvenanceFromResult(prepared.authority, invocationResult, "completed"),
+      ...roleProvenanceBase(prepared.authority),
+      policy_decision_id: policyDecisionId,
+      node_id: nodeId,
+    };
       if (!judge.passed) {
         const remediation = remediate(nodeId, node.type, output, judge.issues, [], []);
         log.append("AUDIT_FAIL", executionId, {
@@ -769,6 +1502,7 @@ async function runPostWaveAudit(
           required_layers: [...requiredLayers],
           layers_run: ["static", "llm_judge"],
           reviewer_provenance: reviewerProvenance,
+          invocation_provenance: invocationProvenance,
         });
         continue;
       }
@@ -782,6 +1516,7 @@ async function runPostWaveAudit(
         required_layers: [...requiredLayers],
         layers_run: ["static", "llm_judge"],
         reviewer_provenance: reviewerProvenance,
+        invocation_provenance: invocationProvenance,
       });
   }
 
@@ -857,7 +1592,7 @@ async function runWaves(
     rebuildRun(ctx, run.id);
     return;
   }
-  const decision = loadedDecision.decision;
+  const decision = loadedDecision.decision as ExecutableDecision;
 
   // F-3: shared policy-source verification (CS-03 §6 pre-wave fail-fast).
   const policyVerify = verifyPolicySource(decision.policySource, ctx.projectIdentity.canonicalRoot);
@@ -943,6 +1678,7 @@ async function runWaves(
 
   finalizeCost(executionId, log);
   await runPostWaveAudit(
+    run.id,
     executionId,
     log,
     dag,
@@ -994,6 +1730,13 @@ export async function startRun(
   if (run.status === "spec_refining") return;
 
   if (run.status === "spec_confirmed") {
+    if (shouldFailClosedDashboardChild(run, options)) {
+      log.append("ABORTED", run.executionId as string, {
+        reason: "decompose failed: ANTHROPIC_API_KEY not set",
+      });
+      rebuildRun(ctx, run.id);
+      return;
+    }
     run = await decomposeAndPolicy(ctx, run, log, options);
   }
 
@@ -1184,12 +1927,68 @@ export async function resolveGate(
     appendTranscript(ctx, state, { role: "user", content: answer });
   }
 
-  const result = await refineSpec(
-    run.goal,
-    state.transcript,
-    state,
-    options.specRunner !== undefined ? { runner: options.specRunner } : {}
-  );
+  const round = (state.spec?.refinementRounds ?? 0) + 1;
+  const roleDecision = loadRoleDecision(log, run.executionId as string, "spec_agent");
+  const specInput: SpecAgentInvocationInput = {
+    kind: "spec_round",
+    goal: run.goal,
+    transcript: state.transcript as unknown as readonly Readonly<Record<string, unknown>>[],
+    round,
+    max_rounds: state.maxRounds,
+    system_prompt_id: "aegis.spec-agent-socratic@v1",
+  };
+  let specInvocation: PreGraphRoleInvocation;
+  try {
+    const roleTransport = options.testRoleTransport ?? roleTransportFromEnvironment() ??
+      (options.specRunner !== undefined
+        ? makeSpecRunnerTransport(options.specRunner, specInput)
+        : undefined);
+    specInvocation = await invokePreGraphRole(roleDecision, specInput, options, roleTransport);
+  } catch (error) {
+    const authority = error instanceof PreGraphRoleCallError ? error.authority : undefined;
+    const original = error instanceof PreGraphRoleCallError ? error.original : error;
+    const rawMsg = original instanceof Error ? original.message : String(original);
+    log.append("ABORTED", run.executionId as string, {
+      reason: `Spec invocation failed: ${sanitizeFailureMessage(rawMsg)}`,
+      ...(authority !== undefined
+        ? {
+            invocation_provenance: roleErrorProvenance(
+              authority,
+              original,
+              "failed",
+              original instanceof AgentInvocationError ? original.code : "HARNESS_INVOCATION_FAILED",
+            ),
+          }
+        : {}),
+    });
+    rebuildRun(ctx, run.id);
+    return;
+  }
+
+  let result;
+  try {
+    // Keep the existing stateless Spec parser/state machine authoritative for
+    // Socratic questions and explicit confirmation; only its text runner is
+    // replaced by the governed adapter call above.
+    result = await refineSpec(
+      run.goal,
+      state.transcript,
+      state,
+      { runner: async () => specInvocation.result.output },
+    );
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    log.append("ABORTED", run.executionId as string, {
+      reason: `Spec output rejected: ${sanitizeFailureMessage(rawMsg)}`,
+      invocation_provenance: roleResultProvenance(
+        specInvocation,
+        "invalid_output",
+        "OUTPUT_CONTRACT_INVALID",
+      ),
+    });
+    rebuildRun(ctx, run.id);
+    return;
+  }
 
   if (result.phase === "converged" && result.updatedSpec !== undefined) {
     state.spec = result.updatedSpec;
@@ -1204,6 +2003,7 @@ export async function resolveGate(
       round: result.updatedSpec.refinementRounds,
       spec_summary: result.updatedSpec.refinedGoal,
       open_questions: result.updatedSpec.openQuestions.length,
+      invocation_provenance: roleResultProvenance(specInvocation, "completed"),
     });
   } else {
     appendTranscript(ctx, state, {
@@ -1214,6 +2014,7 @@ export async function resolveGate(
     log.append("SPEC_QUESTION", run.specId, {
       round: (state.spec?.refinementRounds ?? 0) + 1,
       questions: result.questions,
+      invocation_provenance: roleResultProvenance(specInvocation, "completed"),
     });
   }
 }

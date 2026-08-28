@@ -133,6 +133,28 @@ describe("AuditLog", () => {
     expect(result.brokenAt).toBe(1);
   });
 
+  it("HMAC-covers additive invocation provenance on audit events", () => {
+    const log = new AuditLog(TEST_LOG, "explicit-secret");
+    const id = newExecutionId();
+    log.append("AUDIT_PASS", id, {
+      node_id: "n1",
+      audit_layer: "llm_judge",
+      verification_state: "VERIFIED",
+      invocation_provenance: {
+        role: "audit_judge",
+        invocation_authority_id: "ia_test",
+        model_id_bound: "claude-sonnet-4-6",
+        invocation_call_id: "inv_test",
+      },
+    });
+
+    const line = JSON.parse(readFileSync(TEST_LOG, "utf8").split("\n")[0]!) as Record<string, unknown>;
+    (line.invocation_provenance as Record<string, unknown>).model_id_bound = "forged-model";
+    writeFileSync(TEST_LOG, JSON.stringify(line) + "\n");
+
+    expect(new AuditLog(TEST_LOG, "explicit-secret").verify().valid).toBe(false);
+  });
+
   // ─── C1: trusted fields cannot be overridden by caller-supplied fields ──
 
   it("does not let forged fields override seq/ts/event/execution_id", () => {

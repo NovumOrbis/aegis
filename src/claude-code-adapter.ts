@@ -1,0 +1,314 @@
+/**
+ * Thin Claude Code HarnessAdapter for Public Alpha-D1.
+ *
+ * All process execution remains in subagent-bridge.ts. This adapter validates
+ * the bound authority, builds the exact CLI request, and then delegates to the
+ * existing makeClaudeCliExecutor. A deterministic transport seam is available
+ * only for tests and is still below every authority check.
+ */
+
+import {
+  AgentInvocationError,
+  CLAUDE_ADAPTER_ID,
+  CLAUDE_HARNESS_ID,
+  validateAgentInvocation,
+  type AgentInvocation,
+  type AgentInvocationResult,
+  type AlphaRole,
+} from "./agent-invocation.js";
+import type { HarnessAdapter, HarnessCapabilities, HarnessIdentity } from "./harness-adapter.js";
+import {
+  buildClaudeCliArgs,
+  makeClaudeCliExecutor,
+  type AgentExecutor,
+  type ExecutorResult,
+} from "./subagent-bridge.js";
+import {
+  verifyLocalExecutorIdentity,
+  type LocalExecutorIdentity,
+} from "./executor-identity.js";
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { dirname, join, parse } from "node:path";
+import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
+
+export interface ClaudeAdapterTransportRequest {
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly authority: AgentInvocation["authority"];
+}
+
+export type ClaudeAdapterTransport = (
+  request: ClaudeAdapterTransportRequest,
+) => Promise<string | ExecutorResult>;
+
+export interface ClaudeCodeAdapterOptions {
+  /** Test-only transport below authority validation; production leaves this unset. */
+  readonly transport?: ClaudeAdapterTransport;
+  /** Test-only executable builder; production always uses makeClaudeCliExecutor. */
+  readonly executor?: AgentExecutor;
+  readonly now?: () => Date;
+}
+
+const NO_TOOL_ROLES: ReadonlySet<AlphaRole> = new Set(["spec_agent", "plan_agent", "audit_judge"]);
+const CLAUDE_SECURITY_TOOLS = [
+  "Write",
+  "Edit",
+  "NotebookEdit",
+  "Bash",
+  "WebSearch",
+  "WebFetch",
+] as const;
+
+const IDENTITY: HarnessIdentity = Object.freeze({
+  harness_id: CLAUDE_HARNESS_ID,
+  display_label: "Claude Code",
+  product_family: "claude-code",
+  adapter_id: CLAUDE_ADAPTER_ID,
+});
+
+const CAPABILITIES: HarnessCapabilities = Object.freeze({
+  harness_id: CLAUDE_HARNESS_ID,
+  adapter_id: CLAUDE_ADAPTER_ID,
+  supported_roles: ["spec_agent", "plan_agent", "task_executor", "audit_judge"] as const,
+  enabled: true,
+  supports_no_tool_profile: true,
+  supports_worker_node_policy: true,
+  supports_provider_reported_model_id: false,
+});
+
+function errorFor(
+  code: ConstructorParameters<typeof AgentInvocationError>[0],
+  message: string,
+  request: AgentInvocation,
+  invoked: string | null = null,
+  verified = false,
+): AgentInvocationError {
+  return new AgentInvocationError(
+    code,
+    message,
+    request.authority.invocation_call_id,
+    request.authority.role,
+    request.authority.harness_id_bound,
+    request.authority.model_id_bound,
+    invoked,
+    verified,
+  );
+}
+
+function manifestFor(cwd: string): string {
+  const entries: Array<Record<string, unknown>> = [];
+  let current = realpathSync(cwd);
+  for (;;) {
+    const stat = lstatSync(current, { bigint: true });
+    entries.push({
+      path: current,
+      type: stat.isDirectory() ? "dir" : stat.isFile() ? "file" : "other",
+      mode: Number(stat.mode),
+      uid: Number(stat.uid),
+      gid: Number(stat.gid),
+      claude_md: ["CLAUDE.md", "claude.md"].some((name) => existsSync(join(current, name))),
+    });
+    const root = parse(current).root;
+    if (current === root) break;
+    current = dirname(current);
+  }
+  return createHash("sha256").update(JSON.stringify(entries), "utf8").digest("hex");
+}
+
+function findInstructionAncestor(cwd: string): string | null {
+  let current = realpathSync(cwd);
+  for (;;) {
+    for (const name of ["CLAUDE.md", "claude.md"]) {
+      const candidate = join(current, name);
+      if (existsSync(candidate)) return candidate;
+    }
+    const root = parse(current).root;
+    if (current === root) return null;
+    current = dirname(current);
+  }
+}
+
+function verifyRoleCwd(request: AgentInvocation): void {
+  const authority = request.authority.working_directory_authority;
+  const cwd = authority.cwd;
+  if (!cwd.startsWith("/")) {
+    throw errorFor("WORKING_DIRECTORY_MISMATCH", "bound role cwd must be absolute", request);
+  }
+  let observed: string;
+  try {
+    observed = realpathSync(cwd);
+  } catch {
+    throw errorFor("WORKING_DIRECTORY_MISMATCH", "bound role cwd is unavailable", request);
+  }
+  if (observed !== cwd) {
+    throw errorFor("WORKING_DIRECTORY_MISMATCH", "bound role cwd is not its canonical realpath", request);
+  }
+  try {
+    if (!statSync(cwd).isDirectory()) {
+      throw errorFor("WORKING_DIRECTORY_MISMATCH", "bound role cwd is not a directory", request);
+    }
+  } catch (error) {
+    if (error instanceof AgentInvocationError) throw error;
+    throw errorFor("WORKING_DIRECTORY_MISMATCH", "bound role cwd cannot be inspected", request);
+  }
+  if (authority.context_manifest_digest !== manifestFor(cwd)) {
+    throw errorFor("WORKING_DIRECTORY_MISMATCH", "bound role context manifest changed", request);
+  }
+  if (authority.kind === "empty_role_context" && authority.claude_md_policy === "reject_on_ancestry") {
+    const instruction = findInstructionAncestor(cwd);
+    if (instruction !== null) {
+      throw errorFor("WORKING_DIRECTORY_MISMATCH", "role context ancestry contains CLAUDE.md instructions", request);
+    }
+  }
+}
+
+function verifyRoleEnvelope(request: AgentInvocation): void {
+  const envelope = request.authority.tool_capability_envelope;
+  if (NO_TOOL_ROLES.has(request.authority.role)) {
+    if (envelope.allowed_tools.length !== 0 || envelope.network !== false || envelope.file_write !== false || envelope.shell !== false || envelope.git_ops !== false) {
+      throw errorFor("TOOL_ENVELOPE_MISMATCH", "Spec, Plan, and Audit profiles are no-tool envelopes", request);
+    }
+    for (const tool of CLAUDE_SECURITY_TOOLS) {
+      if (!envelope.disallowed_tools.includes(tool)) {
+        throw errorFor("TOOL_ENVELOPE_MISMATCH", `security tool ${tool} is not explicitly denied`, request);
+      }
+    }
+  }
+}
+
+function promptFor(request: AgentInvocation): string {
+  // The role module owns the structured input. The adapter serializes exactly
+  // that input and bounded context; it does not re-resolve policy or compose a
+  // prompt from a provider/model hint.
+  return JSON.stringify({
+    input: request.input,
+    context: request.bounded_context.value,
+  });
+}
+
+function resultFrom(
+  request: AgentInvocation,
+  output: string,
+  raw: ExecutorResult | undefined,
+  verified: boolean,
+): AgentInvocationResult {
+  const tokenData = raw && (raw.inputTokens !== undefined || raw.outputTokens !== undefined)
+    ? {
+        ...(raw.inputTokens !== undefined ? { input_tokens: raw.inputTokens } : {}),
+        ...(raw.outputTokens !== undefined ? { output_tokens: raw.outputTokens } : {}),
+        ...(raw.inputTokens !== undefined && raw.outputTokens !== undefined
+          ? { total_tokens: raw.inputTokens + raw.outputTokens }
+          : {}),
+        estimated: false,
+      }
+    : undefined;
+  return {
+    invocation_call_id: request.authority.invocation_call_id,
+    role: request.authority.role,
+    invocation_profile_id: request.authority.invocation_profile_id,
+    harness_id_bound: CLAUDE_HARNESS_ID,
+    harness_adapter_id: CLAUDE_ADAPTER_ID,
+    executor_identity_verified: verified,
+    model_id_bound: request.authority.model_id_bound,
+    model_id_attempted: request.authority.model_id_bound,
+    model_id_invoked: request.authority.model_id_bound,
+    completion_status: "completed",
+    output,
+    ...(tokenData !== undefined ? { token_data: tokenData } : {}),
+  };
+}
+
+function transportError(request: AgentInvocation, error: unknown, verified: boolean): AgentInvocationError {
+  const message = error instanceof Error ? error.message : String(error);
+  const normalized = message.toLowerCase();
+  const code = normalized.includes("timeout") || normalized.includes("timed out")
+    ? "HARNESS_TIMEOUT"
+    : normalized.includes("401") || normalized.includes("403") || normalized.includes("unauthorized") || normalized.includes("forbidden")
+      ? "HARNESS_UNAUTHORIZED"
+      : normalized.includes("network") || normalized.includes("connection") || normalized.includes("fetch failed") || normalized.includes("dns") || normalized.includes("tls")
+        ? "HARNESS_NETWORK_ERROR"
+        : "HARNESS_INVOCATION_FAILED";
+  return errorFor(code, message, request, verified ? request.authority.model_id_bound : null, verified);
+}
+
+export class ClaudeCodeAdapter implements HarnessAdapter {
+  readonly identity = IDENTITY;
+  readonly capabilities = CAPABILITIES;
+  private readonly transport: ClaudeAdapterTransport | undefined;
+  private readonly executor: AgentExecutor | undefined;
+  private readonly now: () => Date;
+
+  constructor(options: ClaudeCodeAdapterOptions = {}) {
+    this.transport = options.transport;
+    this.executor = options.executor;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  async invoke(request: AgentInvocation): Promise<AgentInvocationResult> {
+    const validation = validateAgentInvocation(request, this.now());
+    if (!validation.ok) throw errorFor(validation.code, validation.reason, request);
+    if (request.authority.harness_id_bound !== CLAUDE_HARNESS_ID) {
+      throw errorFor("HARNESS_ID_MISMATCH", "ClaudeCodeAdapter received a non-Claude authority", request);
+    }
+    verifyRoleEnvelope(request);
+    verifyRoleCwd(request);
+
+    const identity = verifyLocalExecutorIdentity(request.authority.approved_executor);
+    if (!identity.ok) {
+      const code = identity.code === "ENVIRONMENT_MISMATCH" ? "EXECUTOR_ENVIRONMENT_MISMATCH" : "EXECUTOR_IDENTITY_MISMATCH";
+      throw errorFor(code, identity.reason, request);
+    }
+
+    const prompt = promptFor(request);
+    const allowedTools = [...request.authority.tool_capability_envelope.allowed_tools];
+    const args = buildClaudeCliArgs(prompt, allowedTools, request.authority.model_id_bound);
+    let raw: string | ExecutorResult;
+    try {
+      if (this.transport !== undefined) {
+        raw = await this.transport({
+          args,
+          cwd: request.authority.working_directory_authority.cwd,
+          authority: request.authority,
+        });
+      } else {
+        const executor = this.executor ?? makeClaudeCliExecutor({
+          cwd: request.authority.working_directory_authority.cwd,
+          bin: request.authority.approved_executor.resolvedPath,
+          approvedExecutor: request.authority.approved_executor,
+          expectedEnv: request.authority.approved_executor.approvedEnv,
+        });
+        raw = await executor(prompt, allowedTools, request.authority.model_id_bound);
+      }
+    } catch (error) {
+      throw transportError(request, error, true);
+    }
+
+    const normalized = typeof raw === "string" ? { output: raw } : raw;
+    if (typeof normalized.output !== "string") {
+      throw errorFor("OUTPUT_CONTRACT_INVALID", "Claude adapter returned no text output", request, request.authority.model_id_bound, true);
+    }
+    return resultFrom(request, normalized.output, typeof raw === "string" ? undefined : raw, true);
+  }
+}
+
+/** Create a fresh empty context for Spec, Plan, or Audit calls. */
+export function createEmptyRoleContext(prefix = "aegis-role-context-"): string {
+  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+}
+
+/**
+ * Compute the context manifest used in a role working-directory authority.
+ * The adapter recomputes this immediately before transport.
+ */
+export function roleContextManifestDigest(cwd: string): string {
+  return manifestFor(realpathSync(cwd));
+}
+
+export { IDENTITY as CLAUDE_HARNESS_IDENTITY, CAPABILITIES as CLAUDE_HARNESS_CAPABILITIES };
