@@ -43,8 +43,8 @@ function samplePlan(goal: string): DAGPlan {
     goal,
     risk_level: "L2",
     nodes: [
-      { id: "n1", name: "alpha", description: "research alpha", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100 },
-      { id: "n2", name: "beta", description: "implement beta", type: "deliver", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100 },
+      { id: "n1", name: "alpha", description: "research alpha", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
+      { id: "n2", name: "beta", description: "deliver beta", type: "deliver", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead"] },
     ],
   };
 }
@@ -606,11 +606,11 @@ describe("serve — adversarial edges", () => {
     let fetchCalls = 0;
     const noUsageFetcher = (async () => {
       fetchCalls += 1;
-      return new Response(JSON.stringify({ content: [{ type: "text", text: JSON.stringify(samplePlan("g")) }] }), { status: 200 });
+      return new Response(JSON.stringify({ content: [{ type: "text", text: JSON.stringify(samplePlan("Build a thing")) }] }), { status: 200 });
     }) as unknown as typeof fetch;
     const h = createServeHandler(ctx(), {
       decompose: { apiKey: "k", fetcher: noUsageFetcher },
-      testRoleTransport: async () => JSON.stringify(samplePlan("g")),
+      testRoleTransport: async () => JSON.stringify(samplePlan("Build a thing")),
       testExecutorTransport: stubExecutor(),
       token: TEST_SERVE_TOKEN,
     });

@@ -9,7 +9,7 @@
 
 import { describe, it, expect, afterEach } from "vitest";
 import { writeFileSync, rmSync, existsSync } from "fs";
-import { loadPlanFromYaml, ParseError } from "./decomposer.js";
+import { loadPlanFromYaml, ParseError, parsePlanAgentOutput } from "./decomposer.js";
 
 const TMP = ".aegis/test-parse-validation.yml";
 afterEach(() => { if (existsSync(TMP)) rmSync(TMP); });
@@ -17,6 +17,82 @@ afterEach(() => { if (existsSync(TMP)) rmSync(TMP); });
 function writeYaml(lines: string[]): void {
   writeFileSync(TMP, lines.join("\n") + "\n", "utf8");
 }
+
+const VALID_AGENT_PLAN = {
+  goal: "test",
+  risk_level: "L2",
+  nodes: [
+    { id: "n1", name: "A", description: "do a", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
+    { id: "n2", name: "B", description: "do b", type: "deliver", depends_on: ["n1"], risk_level: "L1", estimated_tokens: 100, required_capabilities: [] },
+  ],
+} as const;
+
+describe("Plan Agent raw output contract", () => {
+  it("accepts valid raw JSON and leaves semantic DAG validation in place", () => {
+    expect(parsePlanAgentOutput(JSON.stringify(VALID_AGENT_PLAN))).toEqual(VALID_AGENT_PLAN);
+  });
+
+  it.each([
+    ["Markdown", "Here is the full implementation plan:\n- do the thing"],
+    ["prose-wrapped JSON", `Here is the JSON:\n${JSON.stringify(VALID_AGENT_PLAN)}`],
+    ["fenced JSON", `\`\`\`json\n${JSON.stringify(VALID_AGENT_PLAN)}\n\`\`\``],
+    ["malformed JSON", "{ not a DAG"],
+  ])("rejects %s instead of extracting or inferring a plan", (_label, output) => {
+    expect(() => parsePlanAgentOutput(output)).toThrow(/Failed to parse DAG JSON/);
+  });
+
+  it("rejects structurally parsed JSON that violates DAG semantics", () => {
+    const invalid = {
+      ...VALID_AGENT_PLAN,
+      nodes: [
+        { ...VALID_AGENT_PLAN.nodes[0], depends_on: ["ghost"] },
+        { ...VALID_AGENT_PLAN.nodes[1], depends_on: ["n1"] },
+      ],
+    };
+    expect(() => parsePlanAgentOutput(JSON.stringify(invalid))).toThrow(/Invalid DAG returned by model/);
+  });
+
+  it.each([
+    ["unknown top-level property", { ...VALID_AGENT_PLAN, extra: true }],
+    ["unknown node property", {
+      ...VALID_AGENT_PLAN,
+      nodes: [{ ...VALID_AGENT_PLAN.nodes[0], extra: true }, VALID_AGENT_PLAN.nodes[1]],
+    }],
+    ["blank name", {
+      ...VALID_AGENT_PLAN,
+      nodes: [{ ...VALID_AGENT_PLAN.nodes[0], name: "" }, VALID_AGENT_PLAN.nodes[1]],
+    }],
+    ["blank description", {
+      ...VALID_AGENT_PLAN,
+      nodes: [{ ...VALID_AGENT_PLAN.nodes[0], description: "" }, VALID_AGENT_PLAN.nodes[1]],
+    }],
+    ["floating estimated_tokens", {
+      ...VALID_AGENT_PLAN,
+      nodes: [{ ...VALID_AGENT_PLAN.nodes[0], estimated_tokens: 1.5 }, VALID_AGENT_PLAN.nodes[1]],
+    }],
+    ["string estimated_tokens", {
+      ...VALID_AGENT_PLAN,
+      nodes: [{ ...VALID_AGENT_PLAN.nodes[0], estimated_tokens: "100" }, VALID_AGENT_PLAN.nodes[1]],
+    }],
+    ["missing estimated_tokens", {
+      ...VALID_AGENT_PLAN,
+      nodes: [{
+        id: VALID_AGENT_PLAN.nodes[0].id,
+        name: VALID_AGENT_PLAN.nodes[0].name,
+        description: VALID_AGENT_PLAN.nodes[0].description,
+        type: VALID_AGENT_PLAN.nodes[0].type,
+        depends_on: VALID_AGENT_PLAN.nodes[0].depends_on,
+        risk_level: VALID_AGENT_PLAN.nodes[0].risk_level,
+      }, VALID_AGENT_PLAN.nodes[1]],
+    }],
+    ["runtime execution annotation", {
+      ...VALID_AGENT_PLAN,
+      nodes: [{ ...VALID_AGENT_PLAN.nodes[0], executionPlan: { strategy: "single" } }, VALID_AGENT_PLAN.nodes[1]],
+    }],
+  ])("rejects %s at the planner structural boundary", (_label, invalid) => {
+    expect(() => parsePlanAgentOutput(JSON.stringify(invalid))).toThrow(/Invalid planner structure/);
+  });
+});
 
 describe("M3 — strict parse-time validation", () => {
   it("throws ParseError for an unknown node type (YAML path)", () => {

@@ -8,14 +8,18 @@ const BIN = join(ROOT, "bin", "aegis.js");
 const ORCHESTRATE = readFileSync(join(ROOT, "skills", "orchestrate", "SKILL.md"), "utf8");
 const CLAUDE = readFileSync(join(ROOT, "CLAUDE.md"), "utf8");
 const EXECUTION_PLAN = readFileSync(join(ROOT, "docs", "EXECUTION_PLAN.md"), "utf8");
+const PLUGIN = JSON.parse(readFileSync(join(ROOT, ".claude-plugin", "plugin.json"), "utf8")) as {
+  skills: Array<{ name: string; path: string; command: string }>;
+};
 
 describe("Alpha-C2 CLI truthfulness closure", () => {
   it("real CLI help keeps doctor wiring and does not advertise an API fallback", () => {
     const help = execFileSync(process.execPath, [BIN, "--help"], { encoding: "utf8" });
 
     expect(help).toContain("doctor                          read-only first-run readiness for Public Alpha (local Claude CLI)");
-    expect(help).toContain("execute-node <node_id>");
-    expect(help).toContain("approved local Claude Code CLI executor; no API fallback");
+    expect(help).toContain("run --goal <text>");
+    expect(help).not.toMatch(/\bexecute-node\b/);
+    expect(help).not.toMatch(/^  serve\b/m);
     expect(help).not.toMatch(/falls back to direct Claude API/i);
     expect(help).not.toMatch(/Claude API \(HTTP POST/i);
 
@@ -29,7 +33,15 @@ describe("Alpha-C2 CLI truthfulness closure", () => {
     expect(approvalLine).not.toMatch(/dashboard/i);
   });
 
-  it("keeps the shipped orchestrate skill inside the supported Alpha capability boundary", () => {
+  it("does not export the legacy independently role-selected orchestrate skill", () => {
+    expect(PLUGIN.skills.map((skill) => skill.name)).not.toContain("orchestrate");
+    expect(ORCHESTRATE).toMatch(/legacy compatibility source/i);
+    expect(ORCHESTRATE).toMatch(/not exported[\s\S]{0,80}Public Alpha/i);
+    expect(ORCHESTRATE).toMatch(/not a supported[\s\S]{0,80}entrypoint/i);
+    expect(ORCHESTRATE).toMatch(/aegis run --goal/i);
+  });
+
+  it("keeps retained legacy skill explicitly fail-closed if read as source", () => {
     expect(ORCHESTRATE).toMatch(/governed local Claude Code CLI executor/i);
     expect(ORCHESTRATE).toMatch(/fail closed/i);
     expect(ORCHESTRATE).toMatch(/dashboard[\s\S]{0,180}inspection[\s\S]{0,180}(status|evidence)/i);

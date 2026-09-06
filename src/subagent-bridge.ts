@@ -33,6 +33,7 @@ import {
 } from "./consistency-checker.js";
 import { remediate, type RemediationDecision } from "./remediation.js";
 import { CostLedger } from "./cost-ledger.js";
+import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import { scoreExecution, BADGE_THRESHOLDS, type QualityScore } from "./quality-scorer.js";
 import { extractPattern, isPatternExtractionEligible } from "./pattern-extractor.js";
 import { PatternStore, extractKeywords, type SaveResult, type SplitPattern } from "./pattern-store.js";
@@ -42,6 +43,13 @@ import { adaptStrategy, applyAdaptedStrategy, type AdaptedStrategy } from "./str
 import { assertCapabilityEnabled, isCapabilityEnabled } from "./capability-profile.js";
 import type { NodeType, DAGPlan, DAGNode } from "./decomposer.js";
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
+import {
+  CLAUDE_EXPLICIT_DENIAL_TOOLS,
+  DELEGATION_SURFACE_TOOLS,
+  GOVERNED_NODE_TYPES,
+  isGovernedNodeType,
+  staticToolsForNodeType,
+} from "./node-capability-authority.js";
 import { isReviewerAssignment, type GovernedReviewerAuthority } from "./reviewer-assignment.js";
 import {
   effectiveNodePolicy,
@@ -49,12 +57,14 @@ import {
   resolveNodePolicy,
   type NodePolicyResolution,
 } from "./policy-decision-guard.js";
+import { capabilityEnvelopeForNode, validateExecutionCapabilityFeasibility } from "./planner-feasibility.js";
 import { resolveModel } from "./model-selection.js";
 import {
   type NodeExecutionPlan,
   type SubTaskSpec,
   type SubAgentRole,
   type RoundHandoff,
+  buildNodeExecutionPlan,
 } from "./node-execution-plan.js";
 import { verifyDisjointScopes } from "./scope-validator.js";
 import { mergeOutputs, type SubAgentOutput, type CandidateScorer } from "./merge-agent.js";
@@ -63,6 +73,7 @@ import {
   type NodeCheckpoint,
   type CheckpointCompletedRound,
 } from "./checkpoint-store.js";
+import type { ProjectContext } from "./project-context.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -70,6 +81,8 @@ export interface SubAgentSpec {
   nodeId: string;
   nodeName: string;
   nodeType: NodeType;
+  /** Cold-start presentation built from the authoritative goal and node. */
+  contextPrompt?: string;
   description: string;
   model?: string;
   /**
@@ -137,10 +150,18 @@ export interface SubAgentResult {
   remediation?: RemediationDecision | undefined;
 }
 
+export interface ClaudeCliInvocationOptions {
+  /** A machine-enforced JSON Schema for roles with structured output. */
+  readonly jsonSchema?: Readonly<Record<string, unknown>>;
+  /** Additional role instructions that preserve Claude Code's base system context. */
+  readonly appendSystemPrompt?: string;
+}
+
 export type AgentExecutor = (
   prompt: string,
   allowedTools: string[],
-  model: string
+  model: string,
+  options?: ClaudeCliInvocationOptions,
 ) => Promise<string | ExecutorResult>;
 
 /**
@@ -182,11 +203,15 @@ export interface BridgeOptions {
   patternStore?: PatternStore;
   /**
    * PolicyGate decision for this execution. When present, execute() filters
-   * TOOL_ALLOWLIST per node grants and resolves the model via
-   * resolveModel(node, decision.nodes[nodeId], this.model). When omitted,
-   * the full allowlist and the bridge default model apply — today's behavior.
+   * TOOL_ALLOWLIST per node grants and resolves the model from the persisted
+   * authority path. When omitted, the bridge remains usable for output-only
+   * library tests but supplies no worker action tools.
    */
   decision?: PolicyDecision;
+  /** Persisted run/PlanGraph source required for any governed worker dispatch. */
+  authoritativeProjectContext?: ProjectContext;
+  /** Persisted RunRecord identity required for any governed worker dispatch. */
+  authoritativeRunId?: string;
   /**
    * Checkpoint store for v3.2.x budget-exhaustion checkpoint/resume (design §14).
    * When omitted, a default store rooted at `.aegis/checkpoints` is used.
@@ -232,22 +257,13 @@ export interface CompleteExecutionResult {
   adaptationReset?: boolean;
 }
 
-// Tool allowlist per node type — P2 principle (deterministic, no LLM decision)
-const TOOL_ALLOWLIST: Record<NodeType, string[]> = {
-  research: ["WebSearch", "Read"],
-  implement: ["Read", "Write", "Edit", "Bash"],
-  review: ["Read", "WebSearch"],
-  test: ["Read", "Bash"],
-  deliver: ["Read", "Write"],
-};
-
 /**
  * Union of every node type's static allowlist. A resumed checkpoint has no
  * stored node type (§14's NodeCheckpoint schema is type-agnostic), so resume
  * falls back to this superset — PolicyGate's `filterTools` still narrows it to
  * exactly what the node's grant allows (P1: never widens beyond policy).
  */
-const ALL_TOOLS: string[] = Array.from(new Set(Object.values(TOOL_ALLOWLIST).flat()));
+const ALL_TOOLS: string[] = Array.from(new Set(GOVERNED_NODE_TYPES.flatMap(staticToolsForNodeType)));
 
 const execFileAsync = promisify(execFile);
 
@@ -274,8 +290,7 @@ export async function isExecutorAvailable(bin = "claude"): Promise<boolean> {
  * closed, never grant unscoped tools to an unrecognized node type).
  */
 function resolveAllowlist(nodeType: NodeType): string[] {
-  const allowlist = TOOL_ALLOWLIST[nodeType];
-  if (allowlist) return allowlist;
+  if (isGovernedNodeType(nodeType)) return staticToolsForNodeType(nodeType);
   process.stderr.write(
     `[aegis] subagent-bridge: unknown node type "${String(nodeType)}" — granting no tools (fail closed)\n`
   );
@@ -525,12 +540,7 @@ function runClaudeCli(
  * between "not granted" and "denied".
  */
 export const CLAUDE_SECURITY_TOOLS = [
-  "Write",
-  "Edit",
-  "NotebookEdit",
-  "Bash",
-  "WebSearch",
-  "WebFetch",
+  ...CLAUDE_EXPLICIT_DENIAL_TOOLS,
 ] as const;
 
 /**
@@ -539,8 +549,9 @@ export const CLAUDE_SECURITY_TOOLS = [
  * Three separate surfaces are controlled:
  *
  *  1. **Availability** — `--allowedTools` for each granted tool.
- *  2. **Explicit denies** — `--disallowedTools` for every security-gated tool
- *     NOT granted, so a denial is stated rather than implied by omission.
+ *  2. **Explicit denies** — `--disallowedTools` for every capability and
+ *     delegation surface NOT granted, so a denial is stated rather than
+ *     implied by omission. This includes `Task`, `Agent`, and `ToolSearch`.
  *  3. **Settings and extension surfaces** — `--settings {}` and
  *     `--strict-mcp-config`, so user settings files and MCP/extension config
  *     cannot reintroduce a capability the policy withheld.
@@ -553,10 +564,17 @@ export const CLAUDE_SECURITY_TOOLS = [
 export function buildClaudeCliArgs(
   prompt: string,
   allowedTools: string[],
-  model: string
+  model: string,
+  options: ClaudeCliInvocationOptions = {},
 ): string[] {
-  const granted = new Set(allowedTools);
-  const allow = allowedTools.flatMap(t => ["--allowedTools", t]);
+  // Delegation surfaces are never valid worker grants, even if a caller hands
+  // this low-level argv builder an over-broad list. Parent authority cannot be
+  // widened by Task/Agent/ToolSearch.
+  const safeAllowedTools = allowedTools.filter(tool =>
+    !(DELEGATION_SURFACE_TOOLS as readonly string[]).includes(tool)
+  );
+  const granted = new Set(safeAllowedTools);
+  const allow = safeAllowedTools.flatMap(t => ["--allowedTools", t]);
   const deny = CLAUDE_SECURITY_TOOLS.filter(t => !granted.has(t)).flatMap(t => [
     "--disallowedTools",
     t,
@@ -570,6 +588,12 @@ export function buildClaudeCliArgs(
     "--settings", "{}",
     "--strict-mcp-config",
     "--output-format", "json",
+    ...(options.jsonSchema !== undefined
+      ? ["--json-schema", JSON.stringify(options.jsonSchema)]
+      : []),
+    ...(options.appendSystemPrompt !== undefined
+      ? ["--append-system-prompt", options.appendSystemPrompt]
+      : []),
   ];
 }
 
@@ -596,29 +620,58 @@ export function makeClaudeCliExecutor(
     expectedEnv?: ApprovedEnvBinding;
   } = {}
 ): AgentExecutor {
-  return async (prompt, allowedTools, model): Promise<ExecutorResult> => {
-    const args = buildClaudeCliArgs(prompt, allowedTools, model);
+  return async (prompt, allowedTools, model, options): Promise<ExecutorResult> => {
+    const args = buildClaudeCliArgs(prompt, allowedTools, model, options);
     const { stdout } = await runClaudeCli(args, {
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.bin ? { bin: opts.bin } : {}),
       ...(opts.approvedExecutor ? { approvedExecutor: opts.approvedExecutor } : {}),
       ...(opts.expectedEnv ? { expectedEnv: opts.expectedEnv } : {}),
     });
+    const expectsStructuredOutput = options?.jsonSchema !== undefined;
+    let data: {
+      result?: string;
+      content?: string;
+      structured_output?: unknown;
+      is_error?: boolean;
+      subtype?: string;
+      usage?: { input_tokens?: number; output_tokens?: number };
+    };
     try {
-      const data = JSON.parse(stdout.trim()) as {
-        result?: string;
-        content?: string;
-        usage?: { input_tokens?: number; output_tokens?: number };
-      };
-      return {
-        output: (data.result ?? data.content ?? stdout).trim(),
-        inputTokens: data.usage?.input_tokens,
-        outputTokens: data.usage?.output_tokens,
-      };
+      data = JSON.parse(stdout.trim()) as typeof data;
     } catch {
+      if (expectsStructuredOutput) {
+        throw new Error("Claude structured-output envelope was not valid JSON");
+      }
       // JSON parse failed — treat stdout as plain text output, tokens estimated by caller.
       return { output: stdout.trim() };
     }
+
+    if (data.is_error === true) {
+      const suffix = typeof data.subtype === "string" ? ` (${data.subtype})` : "";
+      throw new Error(`Claude CLI returned an error envelope${suffix}`);
+    }
+
+    if (expectsStructuredOutput) {
+      if (data.structured_output === undefined) {
+        throw new Error("Claude structured-output envelope is missing structured_output");
+      }
+      const output = JSON.stringify(data.structured_output);
+      if (output === undefined) {
+        throw new Error("Claude structured-output envelope contains an unserializable structured_output");
+      }
+      return {
+        output,
+        inputTokens: data.usage?.input_tokens,
+        outputTokens: data.usage?.output_tokens,
+      };
+    }
+
+    return {
+      output: (data.result ?? data.content ?? stdout).trim(),
+      inputTokens: data.usage?.input_tokens,
+      outputTokens: data.usage?.output_tokens,
+    };
   };
 }
 
@@ -721,16 +774,19 @@ interface SubAgentRunOutput {
 // ─── Bridge ──────────────────────────────────────────────────────────────────
 
 export class SubAgentBridge {
+  private readonly executionId: string;
   private readonly outputDir: string;
   private readonly outputScope: OutputScope;
   private readonly model: string;
   private readonly executor: AgentExecutor;
   private readonly auditLog: AuditLog | undefined;
   private readonly judge: AuditJudge | undefined;
-  private readonly plan: DAGPlan | undefined;
+  private plan: DAGPlan | undefined;
   private readonly ledger: CostLedger | undefined;
   private readonly patternStore: PatternStore | undefined;
-  private readonly decision: PolicyDecision | undefined;
+  private decision: PolicyDecision | undefined;
+  private readonly authoritativeProjectContext: ProjectContext | undefined;
+  private readonly authoritativeRunId: string | undefined;
   private readonly checkpointStore: CheckpointStore;
   private readonly omnigentExecutor: AgentExecutor | undefined;
   private readonly executorMode: "claude" | "omnigent" | "auto";
@@ -741,6 +797,7 @@ export class SubAgentBridge {
     // U028: reuse the central validator rather than a local regex, so this
     // boundary cannot drift from every other execution-id boundary.
     assertValidExecutionId(executionId, "SubAgentBridge constructor");
+    this.executionId = executionId;
     const configuredOutputs = options.outputDir ?? join(".aegis", "outputs");
     // A caller may provide either the outputs domain or the already-scoped
     // execution directory. Both forms produce the one supported layout; no
@@ -755,6 +812,8 @@ export class SubAgentBridge {
     this.ledger = options.ledger;
     this.patternStore = options.patternStore;
     this.decision = options.decision;
+    this.authoritativeProjectContext = options.authoritativeProjectContext;
+    this.authoritativeRunId = options.authoritativeRunId;
     this.checkpointStore = options.checkpointStore ?? new CheckpointStore();
     this.omnigentExecutor = options.omnigentExecutor;
     this.executorMode = options.executorMode ?? "auto";
@@ -780,6 +839,82 @@ export class SubAgentBridge {
       );
     }
     return resolution;
+  }
+
+  /**
+   * Bind a decision-bearing bridge call to the authoritative persisted plan.
+   * A bridge that has a PolicyDecision but no graph cannot know which exact
+   * required_capabilities were approved, so it must not execute. The caller's
+   * spec is only an invocation label; it cannot replace the graph node.
+   */
+  private authoritativeWorkerNode(nodeId: string, nodeType: string): DAGNode | undefined {
+    if (!this.decision) return undefined;
+    if (!this.plan) {
+      this.rejectWorkerAuthority(
+        nodeId,
+        "decision-bearing worker execution has no authoritative plan graph",
+      );
+    }
+    if (!this.authoritativeProjectContext || !this.authoritativeRunId) {
+      this.rejectWorkerAuthority(
+        nodeId,
+        "decision-bearing worker execution has no persisted run/PlanGraph source binding",
+      );
+    }
+    const expectedPlan = this.plan;
+    const source = loadAuthoritativeWorkerSource(
+      { projectContext: this.authoritativeProjectContext, runId: this.authoritativeRunId },
+      this.executionId,
+      expectedPlan,
+    );
+    if (!source.ok) {
+      this.rejectWorkerAuthority(
+        nodeId,
+        `persisted worker authority refused (${source.code}): ${source.reason}`,
+      );
+    }
+    this.plan = source.source.plan;
+    this.decision = source.source.decision;
+    const authoritativePlan = this.plan;
+    const node = authoritativePlan.nodes.find(candidate => candidate.id === nodeId);
+    if (!node) {
+      this.rejectWorkerAuthority(nodeId, `node "${nodeId}" is absent from the authoritative plan graph`);
+    }
+    if (node.type !== nodeType) {
+      this.rejectWorkerAuthority(
+        nodeId,
+        `caller node type "${nodeType}" differs from authoritative graph type "${node.type}"`,
+      );
+    }
+    const validation = validateExecutionCapabilityFeasibility(authoritativePlan, this.decision);
+    if (!validation.feasible) {
+      const reason = validation.violations
+        .filter(violation => violation.nodeId === nodeId)
+        .map(violation => violation.reason)
+        .join("; ") || validation.errors.join("; ");
+      this.rejectWorkerAuthority(
+        nodeId,
+        reason || "authoritative worker capability validation failed",
+      );
+    }
+    return node;
+  }
+
+  private rejectWorkerAuthority(nodeId: string, reason: string): never {
+    this.auditLog?.append("AUDIT_FAIL", this.executionIdForAudit(), {
+      node_id: nodeId,
+      audit_layer: "capability_feasibility",
+      policy_deny_code: "CAPABILITY_AUTHORITY_MISMATCH",
+      reason,
+      remediation_action: "human_required",
+    });
+    throw new Error(`worker capability authority refused: ${reason}`);
+  }
+
+  private executionIdForAudit(): string {
+    // The bridge is constructed with the execution id and all callers use the
+    // same id for audit events. Keep the helper local to the fail-closed path.
+    return this.executionId;
   }
 
   /**
@@ -835,17 +970,38 @@ export class SubAgentBridge {
   }
 
   async execute(spec: SubAgentSpec, executionId: string): Promise<SubAgentResult> {
-    const resolution = this.resolvePolicy(spec.nodeId, spec.nodeType);
+    const authoritativeNode = this.authoritativeWorkerNode(spec.nodeId, spec.nodeType);
+    const effectiveSpec: SubAgentSpec = authoritativeNode && this.decision
+      ? {
+          ...spec,
+          nodeName: authoritativeNode.name,
+          nodeType: authoritativeNode.type,
+          description: authoritativeNode.description,
+          ...(spec.contextPrompt !== undefined ? { contextPrompt: spec.contextPrompt } : {}),
+          ...(authoritativeNode.preferredModel !== undefined ? { model: authoritativeNode.preferredModel } : {}),
+        }
+      : spec;
+    const authoritativeNodeType = effectiveSpec.nodeType;
+    if (!this.decision && !isGovernedNodeType(authoritativeNodeType)) {
+      // Preserve the existing diagnostic for malformed direct/library input;
+      // the returned envelope remains empty regardless of node type.
+      resolveAllowlist(authoritativeNodeType);
+    }
+    const resolution = this.resolvePolicy(effectiveSpec.nodeId, authoritativeNodeType);
     const nodePolicy = effectiveNodePolicy(resolution);
-    const tools = filterToolsByResolution(resolveAllowlist(spec.nodeType), resolution);
-    const { model, source: modelSource } = this.resolveNodeModel(spec.nodeId, spec.nodeType, spec.model);
+    const tools = authoritativeNode && this.decision
+      ? [...capabilityEnvelopeForNode(authoritativeNode, this.decision).allowedTools]
+      : this.decision
+        ? filterToolsByResolution(resolveAllowlist(authoritativeNodeType), resolution)
+        : [];
+    const { model, source: modelSource } = this.resolveNodeModel(effectiveSpec.nodeId, authoritativeNodeType, effectiveSpec.model);
     const executor = this.resolveExecutor(nodePolicy);
 
     // R-5/F-6: assert model identity on the single-node path before any executor invocation.
     // After R-1, resolveNodeModel already returns np.modelId; this assertion is a
     // fail-closed defence-in-depth boundary at the last point before the provider call.
     if (this.decision) {
-      const assertRes = resolveNodePolicy(this.decision, spec.nodeId, spec.nodeType);
+      const assertRes = resolveNodePolicy(this.decision, effectiveSpec.nodeId, effectiveSpec.nodeType);
       if (assertRes.status === "granted" && assertRes.policy.modelId && model !== assertRes.policy.modelId) {
         throw new Error(
           `model_identity_mismatch: approved "${assertRes.policy.modelId}", invoked "${model}"` +
@@ -856,14 +1012,14 @@ export class SubAgentBridge {
 
     // Authority before I/O: containment and execution binding are proven
     // before the sub-agent process starts, not after its output exists.
-    this.assertOutputAuthority(spec.nodeId);
+    this.assertOutputAuthority(effectiveSpec.nodeId);
 
     const startMs = Date.now();
 
     this.auditLog?.append("NODE_STARTED", executionId, {
-      node_id: spec.nodeId,
-      node_name: spec.nodeName,
-      node_type: spec.nodeType,
+      node_id: effectiveSpec.nodeId,
+      node_name: effectiveSpec.nodeName,
+      node_type: effectiveSpec.nodeType,
       model,
       model_source: modelSource,
       executor_type: this.executorTypeOf(executor),
@@ -871,26 +1027,26 @@ export class SubAgentBridge {
 
     let raw: string | ExecutorResult;
     try {
-      raw = await executor(spec.description, tools, model);
+      raw = await executor(effectiveSpec.contextPrompt ?? effectiveSpec.description, tools, model);
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       this.auditLog?.append("NODE_FAILED", executionId, {
-        node_id: spec.nodeId,
-        node_name: spec.nodeName,
+        node_id: effectiveSpec.nodeId,
+        node_name: effectiveSpec.nodeName,
         error,
       });
-      throw new Error(`Node ${spec.nodeId} failed: ${error}`);
+      throw new Error(`Node ${effectiveSpec.nodeId} failed: ${error}`);
     }
 
     const { output, inputTokens, outputTokens, tokensUsed, tokensEstimated } =
       resolveTokens(raw);
 
     const durationMs = Date.now() - startMs;
-    const outputPath = this.saveOutput(spec.nodeId, output);
+    const outputPath = this.saveOutput(effectiveSpec.nodeId, output);
 
     this.auditLog?.append("NODE_COMPLETED", executionId, {
-      node_id: spec.nodeId,
-      node_name: spec.nodeName,
+      node_id: effectiveSpec.nodeId,
+      node_name: effectiveSpec.nodeName,
       tokens_used: tokensUsed,
       input_tokens: inputTokens,
       output_tokens: outputTokens,
@@ -906,20 +1062,20 @@ export class SubAgentBridge {
     });
 
     this.ledger?.record({
-      nodeId: spec.nodeId,
-      nodeType: spec.nodeType,
+      nodeId: effectiveSpec.nodeId,
+      nodeType: effectiveSpec.nodeType,
       tokensUsed,
       durationMs,
       timestamp: new Date().toISOString(),
     });
 
-    const audit = await this.runAuditPipeline(spec, output, executionId);
+    const audit = await this.runAuditPipeline(effectiveSpec, output, executionId);
 
     // Record this node's output so later nodes can be checked against it.
-    this.completedOutputs.push({ nodeId: spec.nodeId, output });
+    this.completedOutputs.push({ nodeId: effectiveSpec.nodeId, output });
 
     return {
-      nodeId: spec.nodeId,
+      nodeId: effectiveSpec.nodeId,
       output,
       durationMs,
       outputPath,
@@ -943,38 +1099,56 @@ export class SubAgentBridge {
    * path and its tests are completely unaffected (backward compatible).
    */
   async executePlan(node: DAGNode, plan: NodeExecutionPlan, executionId: string): Promise<SubAgentResult> {
+    const authoritativeNode = this.authoritativeWorkerNode(node.id, node.type);
+    const effectiveNode = authoritativeNode ?? node;
+    if (this.decision && effectiveNode.executionPlan?.strategy === "moa") {
+      throw new Error("decision_incomplete: MoA strategy cannot execute under policy enforcement — no approved per-sub-task model identity");
+    }
+    // A governed multi-agent call is rebuilt from the persisted graph node.
+    // The caller's plan is only an expected-value carrier at this boundary.
+    const effectivePlan = authoritativeNode && this.decision
+      ? buildNodeExecutionPlan(authoritativeNode)
+      : plan;
+
     // F-5: MoA has no per-sub-task approved model — reject with authority error.
-    if (this.decision && plan.strategy === "moa") {
+    if (this.decision && effectivePlan.strategy === "moa") {
       throw new Error("decision_incomplete: MoA strategy cannot execute under policy enforcement — no approved per-sub-task model identity");
     }
 
+    const authoritativeNodeType = effectiveNode.type;
+
     // SEC-1B-2: preserve the accepted F-5 authority rejection above, then
     // refuse direct-library MoA calls before any plan-dependent work or I/O.
-    if (plan.strategy === "moa") {
+    if (effectivePlan.strategy === "moa") {
       assertCapabilityEnabled("moa", "SubAgentBridge.executePlan");
     }
 
     // CS-04 §5: when a PolicyDecision is present, the decision's pinned modelId
     // is the authority — do not let node.preferredModel compete with it.
     const spec: SubAgentSpec = {
-      nodeId: node.id,
-      nodeName: node.name,
-      nodeType: node.type,
-      description: node.description,
-      ...(node.preferredModel !== undefined && !this.decision ? { model: node.preferredModel } : {}),
+      nodeId: effectiveNode.id,
+      nodeName: effectiveNode.name,
+      nodeType: authoritativeNodeType,
+      contextPrompt: node.description,
+      description: effectiveNode.description,
+      ...(effectiveNode.preferredModel !== undefined && !this.decision ? { model: effectiveNode.preferredModel } : {}),
     };
 
     // Single strategy is exactly today's behavior.
-    if (plan.strategy === "single") {
+    if (effectivePlan.strategy === "single") {
       return this.execute(spec, executionId);
     }
 
     // Grant inheritance (§1.6): every sub-agent of this node shares the node's
     // PolicyGate-filtered tools and resolved model — no sub-agent can widen them.
-    const resolution = this.resolvePolicy(node.id, node.type);
+    const resolution = this.resolvePolicy(node.id, authoritativeNodeType);
     const nodePolicy = effectiveNodePolicy(resolution);
-    const tools = filterToolsByResolution(resolveAllowlist(node.type), resolution);
-    const { model } = this.resolveNodeModel(node.id, node.type, spec.model);
+    const tools = authoritativeNode && this.decision
+      ? [...capabilityEnvelopeForNode(authoritativeNode, this.decision).allowedTools]
+      : this.decision
+        ? filterToolsByResolution(resolveAllowlist(authoritativeNodeType), resolution)
+        : [];
+    const { model } = this.resolveNodeModel(node.id, authoritativeNodeType, spec.model);
     const executor = this.resolveExecutor(nodePolicy);
 
     // Authority before I/O — same rule as the single-node path, and it matters
@@ -985,22 +1159,22 @@ export class SubAgentBridge {
 
     let outputs: SubAgentRunOutput[];
     try {
-      switch (plan.strategy) {
+      switch (effectivePlan.strategy) {
         case "parallel-split":
-          outputs = await this.runParallelSplit(node, plan, tools, model, executor, executionId);
+          outputs = await this.runParallelSplit(effectiveNode, effectivePlan, tools, model, executor, executionId);
           break;
         case "sequential-pipeline":
-          outputs = await this.runSequentialPipeline(node, plan, tools, model, executor, executionId);
+          outputs = await this.runSequentialPipeline(effectiveNode, effectivePlan, tools, model, executor, executionId);
           break;
         case "debate":
-          outputs = await this.runDebate(node, plan, tools, model, executor, executionId);
+          outputs = await this.runDebate(effectiveNode, effectivePlan, tools, model, executor, executionId);
           break;
         case "moa":
-          outputs = await this.runMoA(node, plan, tools, model, executor, executionId);
+          outputs = await this.runMoA(effectiveNode, effectivePlan, tools, model, executor, executionId);
           break;
         default: {
           // Exhaustiveness guard — unreachable for a valid strategy.
-          const never: never = plan.strategy;
+          const never: never = effectivePlan.strategy;
           throw new Error(`Unknown intra-node strategy: ${String(never)}`);
         }
       }
@@ -1009,28 +1183,28 @@ export class SubAgentBridge {
       // runMoA already appended NODE_FAILED with quorum details; avoid double-append.
       if (!(err instanceof Error && err.message.includes("moa quorum not met"))) {
         this.auditLog?.append("NODE_FAILED", executionId, {
-          node_id: node.id,
-          node_name: node.name,
+          node_id: effectiveNode.id,
+          node_name: effectiveNode.name,
           error,
         });
       }
-      throw new Error(`Node ${node.id} failed: ${error}`);
+      throw new Error(`Node ${effectiveNode.id} failed: ${error}`);
     }
 
     // For MoA, resolve the aggregator model (P6: ∉ proposer tiers).
-    const aggregatorModel = plan.strategy === "moa"
+    const aggregatorModel = effectivePlan.strategy === "moa"
       ? resolveAggregatorModel(outputs.map(o => {
           // Look up the proposer model from the subTask's resolved model; fall back to bridge model.
-          const subIdx = plan.subTasks.findIndex(s => s.subId === o.subId);
-          const nodePolicy = effectiveNodePolicy(this.resolvePolicy(node.id, node.type));
+          const subIdx = effectivePlan.subTasks.findIndex(s => s.subId === o.subId);
+          const nodePolicy = effectiveNodePolicy(this.resolvePolicy(effectiveNode.id, effectiveNode.type));
           return subIdx >= 0
-            ? resolveProposerModel(plan.subTasks[subIdx]!, subIdx, nodePolicy, this.model)
+            ? resolveProposerModel(effectivePlan.subTasks[subIdx]!, subIdx, nodePolicy, this.model)
             : this.model;
-        }))
+          }))
       : undefined;
 
     // Merge the sub-agent outputs into the node's single output.
-    const merged = await this.mergeNodeOutputs(outputs, plan, spec, tools, model, executor, aggregatorModel);
+    const merged = await this.mergeNodeOutputs(outputs, effectivePlan, spec, tools, model, executor, aggregatorModel);
 
     // Token accounting: sum of all sub-agent rounds/slices.
     const inputTokens = outputs.reduce((s, o) => s + o.inputTokens, 0);
@@ -1039,11 +1213,11 @@ export class SubAgentBridge {
     const tokensEstimated = outputs.some(o => o.tokensEstimated);
 
     const durationMs = Date.now() - startMs;
-    const outputPath = this.saveOutput(node.id, merged);
+    const outputPath = this.saveOutput(effectiveNode.id, merged);
 
     this.auditLog?.append("NODE_COMPLETED", executionId, {
-      node_id: node.id,
-      node_name: node.name,
+      node_id: effectiveNode.id,
+      node_name: effectiveNode.name,
       tokens_used: tokensUsed,
       input_tokens: inputTokens,
       output_tokens: outputTokens,
@@ -1054,18 +1228,18 @@ export class SubAgentBridge {
       output_sha256: createHash("sha256").update(merged, "utf8").digest("hex"),
       output_bytes: Buffer.byteLength(merged, "utf8"),
       output_preview: merged.slice(0, 200),
-      strategy: plan.strategy,
+      strategy: effectivePlan.strategy,
       sub_agent_count: outputs.length,
-      ...(plan.strategy === "moa" ? {
-        proposer_count: plan.subTasks.length,
+      ...(effectivePlan.strategy === "moa" ? {
+        proposer_count: effectivePlan.subTasks.length,
         proposers_succeeded: outputs.length,
         aggregator_model: aggregatorModel,
       } : {}),
     });
 
     this.ledger?.record({
-      nodeId: node.id,
-      nodeType: node.type,
+      nodeId: effectiveNode.id,
+      nodeType: effectiveNode.type,
       tokensUsed,
       durationMs,
       timestamp: new Date().toISOString(),
@@ -1073,14 +1247,14 @@ export class SubAgentBridge {
 
     // The three-layer audit runs ONCE, on the merged output (unchanged pipeline).
     const audit = await this.runAuditPipeline(spec, merged, executionId);
-    this.completedOutputs.push({ nodeId: node.id, output: merged });
+    this.completedOutputs.push({ nodeId: effectiveNode.id, output: merged });
 
-    if (plan.strategy === "parallel-split" && audit.passed) {
-      this.maybeSaveSplitPattern(node, plan, outputs, executionId);
+    if (effectivePlan.strategy === "parallel-split" && audit.passed) {
+      this.maybeSaveSplitPattern(effectiveNode, effectivePlan, outputs, executionId);
     }
 
     return {
-      nodeId: node.id,
+      nodeId: effectiveNode.id,
       output: merged,
       durationMs,
       outputPath,
@@ -1454,6 +1628,32 @@ export class SubAgentBridge {
     assertCapabilityEnabled("checkpointResume", "SubAgentBridge.resumeFromCheckpoint");
 
     const { nodeId, executionId } = checkpoint;
+    if (executionId !== this.executionId) {
+      throw new Error(
+        `checkpoint resume authority refused: checkpoint execution "${executionId}" differs from bridge execution "${this.executionId}"`,
+      );
+    }
+    if (!this.authoritativeProjectContext || !this.authoritativeRunId) {
+      throw new Error(
+        "checkpoint resume requires a persisted RunRecord/PlanGraph authority source",
+      );
+    }
+    const source = loadAuthoritativeWorkerSource(
+      { projectContext: this.authoritativeProjectContext, runId: this.authoritativeRunId },
+      executionId,
+    );
+    if (!source.ok) {
+      throw new Error(
+        `checkpoint resume authority refused (${source.code}): ${source.reason}`,
+      );
+    }
+    if (!source.source.plan.nodes.some(node => node.id === nodeId)) {
+      throw new Error(
+        `checkpoint resume authority refused: node "${nodeId}" is absent from the authoritative PlanGraph`,
+      );
+    }
+    this.plan = source.source.plan;
+    this.decision = source.source.decision;
 
     this.auditLog?.append("CHECKPOINT_RESUMED", executionId, {
       node_id: nodeId,

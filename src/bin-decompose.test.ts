@@ -41,8 +41,8 @@ function samplePlan(goal: string) {
     goal,
     risk_level: "L2",
     nodes: [
-      { id: "n1", name: "research-stack", description: "research", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 500 },
-      { id: "n2", name: "implement-core", description: "implement", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 1500 },
+      { id: "n1", name: "research-stack", description: "research", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 500, required_capabilities: ["fileRead"] },
+      { id: "n2", name: "implement-core", description: "implement", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 1500, required_capabilities: ["fileRead", "fileWrite"] },
     ],
   };
 }
@@ -114,10 +114,11 @@ describe("aegis CLI: decompose", () => {
     const planPath = join(dir, "plan.yml");
     const r = await runCli(["decompose", "--goal", "build a Todo API", "--plan", planPath], env);
     expect(r.code).toBe(0);
-    expect(r.stdout).toContain("Decomposed into 2 nodes:");
+    expect(r.stdout).toContain("Prepared DAG plan with 2 nodes (planning only):");
     expect(r.stdout).toContain("n1");
     expect(r.stdout).toContain("research-stack");
-    expect(r.stdout).toContain("Next: aegis policy-eval");
+    expect(r.stdout).toContain("Planning only: no execution authority, human approval, or full-run provenance was created.");
+    expect(r.stdout).toContain("Next planning step: aegis policy-eval");
     expect(existsSync(planPath)).toBe(true);
     expect(requestCount).toBe(0);
   });

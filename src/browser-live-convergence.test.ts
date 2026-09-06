@@ -202,6 +202,41 @@ async function rafIsSuspended(page: Page): Promise<boolean> {
   );
 }
 
+/** Wait until the Home (canvas) surface has rendered at all. */
+async function waitForHome(page: Page, budgetMs = 20_000): Promise<void> {
+  const t0 = Date.now();
+  while (Date.now() - t0 < budgetMs) {
+    if (await page.evaluate<boolean>(`!!document.querySelector('.ov-hd .t-hero')`)) { await sleep(400); return; }
+    await sleep(150);
+  }
+  throw new Error("home surface never rendered");
+}
+
+/**
+ * What the OPERATOR can see on Home. Read from the DOM only — Home is the
+ * "canvas" the first-demo presenter leaves open, and its triage answer is
+ * built from each run's cached DETAIL projection, not from its summary alone.
+ */
+interface Home { hero: string; lead: string; sections: string[]; cards: string[]; }
+const READ_HOME = `(() => ({
+  hero:     (document.querySelector('.ov-hd .t-hero')||{}).textContent || '',
+  lead:     (document.querySelector('.ov-hd .t-lead')||{}).textContent || '',
+  sections: [...document.querySelectorAll('.ov .sec-hd .t-cap')].map(e=>e.textContent.trim()),
+  cards:    [...document.querySelectorAll('.ov .attn, .ov .live, .ov .stack')].map(e=>e.textContent.replace(/\\s+/g,' ').trim()),
+}))()`;
+const readHome = (page: Page) => page.evaluate<Home>(READ_HOME);
+
+async function waitForHomeWhere(page: Page, pred: (h: Home) => boolean, budgetMs = CONVERGE_BUDGET_MS) {
+  const t0 = Date.now();
+  let last = await readHome(page);
+  while (Date.now() - t0 < budgetMs) {
+    last = await readHome(page);
+    if (pred(last)) return { ok: true, ms: Date.now() - t0, home: last };
+    await sleep(100);
+  }
+  return { ok: false, ms: Date.now() - t0, home: last };
+}
+
 /** Wait until the run surface has rendered at all. */
 async function waitForSurface(page: Page, budgetMs = 20_000): Promise<void> {
   const t0 = Date.now();
@@ -565,4 +600,161 @@ describe.skipIf(!CAN_RUN)("BROWSER-LIVE — rendered DOM converges on canonical 
     // A hash route change is not a document navigation: still zero reloads.
     expect(page.navigations()).toBe(0);
   }, 90_000);
+});
+
+/**
+ * The plan gate seed: a run that exists, has a plan, and is waiting for a
+ * TERMINAL decision. Nothing has started — exactly the state the first-demo
+ * dashboard is opened on.
+ */
+const AWAITING_SEED = (nodes: string[]): [string, Record<string, unknown>][] => [
+  ["PLAN_CREATED", { goal: "Harden parsePort so it accepts only integers from 1 through 65535.",
+    risk_level: "L2", node_count: nodes.length, nodes }],
+  ["SCHEDULE_DECISION", { gate: "plan_approval", outcome: "pending" }],
+];
+
+/**
+ * What the terminal approval + `aegis run` actually append. The dashboard is
+ * an observer here: it never approves, and this test never posts to it.
+ */
+const TERMINAL_APPROVAL_AND_START = (nodes: string[]): [string, Record<string, unknown>][] => [
+  ["SCHEDULE_DECISION", { gate: "plan_approval", outcome: "approved", source: "terminal" }],
+  ["EXECUTION_STARTED", { node_count: nodes.length }],
+  ["NODE_STARTED", { node_id: nodes[0], node_name: "Harden parsePort", node_type: "code",
+    model: "claude-haiku-4-5-20251001", model_tier: "haiku", harness: "claude-code", estimated_tokens: 4000 }],
+];
+
+const COMPLETION = (nodes: string[]): [string, Record<string, unknown>][] => [
+  ...nodes.slice(1).flatMap((id, i): [string, Record<string, unknown>][] => [
+    ["NODE_COMPLETED", { node_id: nodes[i], node_name: `Task ${i + 1}`, status: "completed",
+      tokens_used: 1200, input_tokens: 30, output_tokens: 1170, tokens_estimated: false,
+      model: "claude-haiku-4-5-20251001", model_tier: "haiku", harness: "claude",
+      cost_usd: 0.0048, duration_seconds: 18, output_preview: `Task ${i + 1} output.` }],
+    ["NODE_STARTED", { node_id: id, node_name: `Task ${i + 2}`, node_type: "code",
+      model: "claude-haiku-4-5-20251001", model_tier: "haiku", harness: "claude", estimated_tokens: 4000 }],
+  ]),
+  ["NODE_COMPLETED", { node_id: nodes[nodes.length - 1], node_name: `Task ${nodes.length}`, status: "completed",
+    tokens_used: 1234, input_tokens: 18, output_tokens: 1216, tokens_estimated: false,
+    model: "claude-haiku-4-5-20251001", model_tier: "haiku", harness: "claude",
+    cost_usd: 0.0048, duration_seconds: 17, output_preview: "Delivery summary." }],
+  ["COST_SUMMARY", { total_input_tokens: 170, total_output_tokens: 7554, total_cost_usd: 0.030352,
+    by_model: { "claude-haiku-4-5-20251001": { tokens: 7724, cost: 0.030352, node_count: nodes.length } },
+    by_harness: { claude: { tokens: 7724, cost: 0.030352, node_count: nodes.length } },
+    by_provider: {}, estimated_fraction: 0 }],
+  // The demo's real audit tail: every node's static layer failed, so Layer 2
+  // was never owed, and the consistency layer reported an execution-wide
+  // finding against the synthetic node id "*".
+  ...nodes.flatMap((id): [string, Record<string, unknown>][] => [
+    ["AUDIT_FAIL", { node_id: id, audit_layer: "static", checks_passed: ["non_empty", "min_length"],
+      checks_failed: ["no_errors"], reason: "Output contains a raw error string",
+      remediation_action: "human_required", remediation_reason: "Major quality issues found that require human judgment." }],
+    ["AUDIT_SKIPPED", { node_id: id, audit_layer: "llm_judge", verification_state: "SKIPPED",
+      reason_code: "precondition_failed_static", reason: "static audit precondition failed; Layer-2 verification was not owed",
+      required_layers: ["static", "consistency"], layers_run: ["static"] }],
+  ]),
+  ["AUDIT_FAIL", { node_id: "*", audit_layer: "consistency",
+    issues: [{ type: "contradiction", nodeIds: [nodes[1], nodes[3] ?? nodes[0]], description: "Potential contradiction between two outputs." }],
+    remediation_action: "auto_fix", remediation_reason: "Auto-fixed 0 static check(s) and 0 minor LLM issue(s)." }],
+  ["EXECUTION_COMPLETED", { total_tokens: 0, duration_seconds: 116.762, nodes_completed: nodes.length, nodes_failed: 0 }],
+];
+/**
+ * D0-C: the first-demo transition, end to end, on ONE already-open page.
+ *
+ * The demo blocker was not a failure path — those are covered above. It was the
+ * SUCCESS path: a dashboard opened at the plan gate, left open across a
+ * terminal approval and a real execution, that never left its pre-approval /
+ * running projection until the dashboard was restarted.
+ *
+ * Every state change here is external and authoritative (an append to the
+ * canonical audit log by a separate process), exactly as terminal approval and
+ * `aegis run` produce it. The dashboard is never asked to approve anything.
+ */
+describe.skipIf(!CAN_RUN)("BROWSER-LIVE — the first-demo lifecycle converges on one open page", () => {
+  it("BROWSER-LIVE-06: waiting → running → completed on an already-open page, with no reload and no restart", async () => {
+    const server = await withServer({ AEGIS_TAILER_DISABLE_WATCH: "1" }, "first-demo-project", true);
+    const exec = "88888888-8888-4888-8888-888888888888";
+    const nodes = ["n1", "n2", "n3", "n4", "n5"];
+    appendExternally(server.logPath, exec, AWAITING_SEED(nodes));
+    await sleep(600);
+
+    const page = await withBackgroundedRunPage(`http://127.0.0.1:${server.port}/#/run/${exec}`);
+    expect(await page.evaluate<string>(`document.visibilityState`)).toBe("hidden");
+
+    // WAITING — the state the presenter opens the dashboard on.
+    const waiting = await readSurface(page);
+    expect(waiting.badge).toMatch(/Awaiting terminal approval/i);
+
+    // From here on nothing may navigate, reload, or restart anything.
+    page.markSettled();
+
+    // RUNNING — a terminal approval happened elsewhere and execution began.
+    appendExternally(server.logPath, exec, TERMINAL_APPROVAL_AND_START(nodes));
+    const running = await waitForSurfaceWhere(page, (s) => /Working/i.test(s.badge));
+    expect(running.ok, `never reached running; last: ${JSON.stringify(running.surface)}`).toBe(true);
+    expect(running.surface.freshness).toMatch(/Live/i);
+
+    // COMPLETED — the real workers finished and the run reached its terminal state.
+    appendExternally(server.logPath, exec, COMPLETION(nodes));
+    const done = await waitForSurfaceWhere(page, (s) => /Finished/i.test(s.badge));
+    expect(done.ok, `never reached completed; last: ${JSON.stringify(done.surface)}`).toBe(true);
+    expect(done.surface.freshness).toMatch(/Settled/i);
+    expect(done.surface.facts.join(" ")).toMatch(/done\s*5|done5/i);
+
+    // The canonical projection agrees — the DOM is not ahead of or behind it.
+    const canonical = await (await fetch(`http://127.0.0.1:${server.port}/api/execution/${exec}`)).json() as { phase: string };
+    expect(canonical.phase).toBe("complete");
+
+    // No reload, no navigation. (The dashboard process was never restarted:
+    // `server` is the same child throughout.)
+    expect(page.navigations()).toBe(0);
+  }, 120_000);
+});
+
+/**
+ * D0-C: the SAME blocker, on the surface the demo actually leaves open.
+ *
+ * Home classifies every run from its cached DETAIL projection
+ * (`app.runDetail[executionId]`). The canvas stream refreshed the SUMMARY on
+ * every push but only ever fetched a detail that was MISSING, so a run whose
+ * detail was cached at the plan gate kept its pre-approval projection for the
+ * life of the page: Home went on saying "awaiting terminal approval" through
+ * the whole execution and after it completed, and only a restart or a reload
+ * corrected it.
+ */
+describe.skipIf(!CAN_RUN)("BROWSER-LIVE — Home converges on the run's canonical state", () => {
+  it("BROWSER-LIVE-07: an open Home leaves the approval queue and shows the run settled, with no reload and no restart", async () => {
+    const server = await withServer({ AEGIS_TAILER_DISABLE_WATCH: "1" }, "first-demo-project", true);
+    const exec = "99999999-9999-4999-8999-999999999999";
+    const nodes = ["n1", "n2", "n3", "n4", "n5"];
+    appendExternally(server.logPath, exec, AWAITING_SEED(nodes));
+    await sleep(600);
+
+    const page = await withPage(`http://127.0.0.1:${server.port}/#/`);
+    await waitForHome(page);
+    await sendToBackground(browser!, page);
+
+    const waitingH = await waitForHomeWhere(page, (h) => /awaiting terminal approval/i.test(h.hero));
+    expect(waitingH.ok, `Home never showed the plan gate; last: ${JSON.stringify(waitingH.home)} detail: ${await page.evaluate<string>("JSON.stringify(Object.keys(app.runDetail||{}))")} runs: ${await page.evaluate<string>("JSON.stringify((app.runs||[]).map(r=>[r.executionId,r.status]))")}`).toBe(true);
+    const waiting = waitingH.home;
+    expect(waiting.sections.join(" | ")).toMatch(/Awaiting terminal approval/i);
+
+    page.markSettled();
+
+    // Terminal approval + real execution, appended externally.
+    appendExternally(server.logPath, exec, TERMINAL_APPROVAL_AND_START(nodes));
+    const running = await waitForHomeWhere(page, (h) => !/awaiting terminal approval/i.test(h.hero));
+    expect(running.ok, `Home stayed in the approval queue; last: ${JSON.stringify(running.home)}`).toBe(true);
+    expect(running.home.hero).toMatch(/in progress/i);
+
+    // Completion.
+    appendExternally(server.logPath, exec, COMPLETION(nodes));
+    const done = await waitForHomeWhere(page, (h) => /Recently settled/i.test(h.sections.join(" | ")));
+    expect(done.ok, `Home never showed the run settled; last: ${JSON.stringify(done.home)}`).toBe(true);
+    // The plan gate is gone from Home: no card still offers the pre-approval
+    // "Review plan" action, and the run is listed among the settled ones.
+    expect(done.home.cards.join(" | ")).not.toMatch(/Review plan/i);
+    expect(done.home.cards.join(" | ")).not.toMatch(/tasks planned/i);
+
+    expect(page.navigations()).toBe(0);
+  }, 120_000);
 });

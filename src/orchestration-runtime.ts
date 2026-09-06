@@ -27,7 +27,7 @@
  * up the same ABORTED event and stops dispatching further waves).
  */
 
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from "fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync } from "fs";
 import { randomUUID } from "crypto";
 import { join } from "path";
 import { verifyPolicySource } from "./policy-source-verify.js";
@@ -42,7 +42,7 @@ import {
   saveDecision,
 } from "./decision-store.js";
 import { dagFromPlanGraph, planGraphFromDAG, blankNodeExecutionState, type HumanGate, type NodeExecutionState, type PlanGraph } from "./plan-graph.js";
-import { parsePlanAgentOutput, savePlanToYaml, type DAGPlan, type DecomposerOptions } from "./decomposer.js";
+import { PLAN_AGENT_API_OUTPUT_CONFIG, PLAN_AGENT_ROLE_CONTRACT, PLAN_AGENT_SYSTEM_PROMPT_ID, parsePlanAgentOutput, savePlanToYaml, type DAGPlan, type DecomposerOptions } from "./decomposer.js";
 import {
   evaluatePolicyWithConfig,
   evaluateRoleInvocation,
@@ -55,14 +55,17 @@ import {
 } from "./policy-gate.js";
 import { executeNode, finalizeCost, type ExecuteNodeResult } from "./execute-node.js";
 import type { AgentExecutor, AuditJudge } from "./subagent-bridge.js";
+import { loadProjectConfig, resolveCanonicalRoot } from "./project-context.js";
 import type { ProjectContext } from "./project-context.js";
 import { Scheduler } from "./scheduler.js";
 import { resolveAnthropicBaseUrl } from "./env-config.js";
-import { runStaticAudit } from "./static-audit.js";
+import { runStaticAudit, type StaticAuditResult } from "./static-audit.js";
 import { parseJudgeAgentOutput, JudgeApiError, type JudgeReport } from "./llm-judge.js";
+import { AUDIT_JUDGE_ROLE_CONTRACT } from "./audit-judge-contract.js";
 import { checkConsistency, type NodeOutput } from "./consistency-checker.js";
 import { remediate } from "./remediation.js";
 import {
+  assertRunGraphGoalBinding,
   getGraph,
   getRun,
   patchRun,
@@ -119,6 +122,7 @@ import { canonicalExecutorIdentityMaterial } from "./executor-identity.js";
 import { sha256Json } from "./agent-invocation.js";
 import { SPEC_AGENT_SYSTEM, type SpecAgentRunInput } from "./spec-agent.js";
 import { type TranscriptEntry } from "./spec-state.js";
+import { validateExecutionCapabilityFeasibility, validatePlanCapabilityFeasibility } from "./planner-feasibility.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -268,7 +272,7 @@ class PreGraphRoleCallError extends Error {
 }
 
 function roleOutputContract(role: "spec_agent" | "plan_agent"): AgentInvocation["output_contract_id"] {
-  return role === "spec_agent" ? "aegis.spec-agent-json@v1" : "aegis.plan-dag-json@v1";
+  return role === "spec_agent" ? "aegis.spec-agent-json@v1" : PLAN_AGENT_ROLE_CONTRACT.contract_id;
 }
 
 function roleContextValue(
@@ -324,7 +328,8 @@ function planTransportFromFetcher(
       body: JSON.stringify({
         model: authority.model_id_bound,
         max_tokens: 2048,
-        system: "aegis.plan-agent-dag@v1",
+        system: PLAN_AGENT_ROLE_CONTRACT.instructions,
+        output_config: PLAN_AGENT_API_OUTPUT_CONFIG,
         messages: [{ role: "user", content: "Return one JSON DAG plan for the bounded plan request." }],
       }),
     });
@@ -579,7 +584,8 @@ export async function invokeGovernedPlan(
     kind: "plan_request",
     goal: request.goal,
     ...(request.confirmedSpec !== undefined ? { confirmed_spec: request.confirmedSpec } : {}),
-    system_prompt_id: "aegis.plan-agent-dag@v1",
+    system_prompt_id: PLAN_AGENT_SYSTEM_PROMPT_ID,
+    role_contract: PLAN_AGENT_ROLE_CONTRACT,
   };
   const planTransport = options.testRoleTransport ?? roleTransportFromEnvironment() ?? seams.legacyPlanTransport;
 
@@ -612,6 +618,23 @@ export async function invokeGovernedPlan(
       planInvocation.authority,
       planInvocation,
       "OUTPUT_CONTRACT_INVALID",
+    );
+  }
+
+  // The persisted run goal is the only canonical task identity. A planner may
+  // decompose that goal, but it may not rewrite it (including by supplying a
+  // superficially equivalent paraphrase). Reject before the DAG can reach
+  // PolicyGate, PlanGraph persistence, approval, or worker dispatch.
+  if (plan.goal !== request.goal) {
+    const mismatch = new Error("planner output goal does not exactly match the canonical run goal");
+    throw new GovernedPlanError(
+      "output",
+      mismatch.message,
+      mismatch,
+      roleDecision,
+      planInvocation.authority,
+      planInvocation,
+      "PLAN_GOAL_MISMATCH",
     );
   }
 
@@ -703,6 +726,8 @@ function currentPlanApprovalBinding(ctx: ProjectContext, run: RunRecord):
   if (run.graphId === undefined) return { ok: false, reason: "run has no PlanGraph" };
   const graph = getGraph(ctx, run.graphId);
   if (graph === null) return { ok: false, reason: "run has no resolvable PlanGraph" };
+  const goalBinding = assertRunGraphGoalBinding(run, graph);
+  if (!goalBinding.ok) return { ok: false, reason: `${goalBinding.code}: ${goalBinding.reason}` };
   const dag = dagFromPlanGraph(graph);
   const planHash = computePlanHash(dag);
   if (planHash === undefined) return { ok: false, reason: "cannot establish plan identity" };
@@ -1015,6 +1040,33 @@ async function decomposeAndPolicy(
     return requireRun(ctx, run.id);
   }
 
+  const decision = evaluatePolicyWithConfig(dag, policyConfig, undefined, {
+    projectIdentity: ctx.projectIdentity,
+    policySource,
+  });
+  decision.executionId = executionId;
+
+  // Capability feasibility is an admission check, not an execution grant.
+  // Run it after PolicyGate has produced the authoritative decision but before
+  // graph creation, decision persistence, or the human plan-approval gate.
+  const feasibility = validatePlanCapabilityFeasibility(dag, decision);
+  if (!feasibility.feasible) {
+    const firstViolation = feasibility.violations[0];
+    const reason = feasibility.errors.join("; ") || "capability feasibility validation failed";
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: firstViolation?.nodeId ?? "*",
+      audit_layer: "capability_feasibility",
+      reason,
+      policy_deny_code: "CAPABILITY_FEASIBILITY_FAILED",
+      remediation_action: "human_required",
+    });
+    log.append("ABORTED", executionId, {
+      reason: `pre-approval capability feasibility refused: ${sanitizeFailureMessage(reason)}`,
+    });
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
+
   const graph = planGraphFromDAG(dag, {
     project: ctx.name,
     ...(run.specId !== undefined ? { specId: run.specId } : {}),
@@ -1031,11 +1083,6 @@ async function decomposeAndPolicy(
   });
 
   if (options.decompose?.savePath !== undefined) savePlanToYaml(dag, options.decompose.savePath);
-  const decision = evaluatePolicyWithConfig(dag, policyConfig, undefined, {
-    projectIdentity: ctx.projectIdentity,
-    policySource,
-  });
-  decision.executionId = executionId;
   const planHash = computePlanHash(dag);
   if (planHash === undefined) throw new Error("orchestration runtime could not establish plan identity");
   // P0-B2 / C3: capture the approved executor identity at APPROVAL time. A run
@@ -1128,25 +1175,36 @@ function buildAuditJudgeInvocation(
   executionId: string,
   decision: ExecutableDecision,
   policyDecisionId: string,
+  authoritativeGoal: string,
   nodeId: string,
   nodeType: string,
   taskDescription: string,
   assignment: ReviewerAssignment,
   output: string,
+  staticAudit: StaticAuditResult,
   reviewerCallId: string,
 ): { authority: InvocationAuthority; request: AgentInvocation } {
   const input: AuditJudgeInvocationInput = {
     kind: "audit_judge",
     node_id: nodeId,
     node_type: nodeType,
+    authoritative_goal: authoritativeGoal,
     task_description: taskDescription,
     output_for_review: output,
+    static_audit: {
+      passed: staticAudit.passed,
+      checks_passed: staticAudit.checks_passed,
+      checks_failed: staticAudit.checks_failed,
+      ...(staticAudit.reason !== undefined ? { reason: staticAudit.reason } : {}),
+    },
+    role_contract: AUDIT_JUDGE_ROLE_CONTRACT,
   };
   const context = createBoundedContext({
     role: "audit_judge",
     run_id: runId,
     execution_id: executionId,
     node_id: nodeId,
+    authoritative_goal: authoritativeGoal,
     policy_decision_id: policyDecisionId,
     reviewer_call_id: reviewerCallId,
     model_id_bound: assignment.modelId,
@@ -1185,7 +1243,7 @@ function buildAuditJudgeInvocation(
     request: {
       authority,
       input,
-      output_contract_id: "aegis.judge-report-json@v1",
+      output_contract_id: input.role_contract.contract_id,
       bounded_context: authority.bounded_context,
       tool_capability_envelope: authority.tool_capability_envelope,
       working_directory_authority: authority.working_directory_authority,
@@ -1374,11 +1432,13 @@ async function runPostWaveAudit(
         executionId,
         decision,
         policyDecisionId,
+        dag.goal,
         nodeId,
         node.type,
         node.description,
         reviewerAssignment,
         output,
+        staticResult,
         reviewerCallId,
       );
     } catch (err) {
@@ -1402,6 +1462,7 @@ async function runPostWaveAudit(
             // this explicit test seam retains its pre-D1 score semantics only
             // after that governed boundary has completed successfully.
             return JSON.stringify({
+              verdict: injectedJudge.passed ? "pass" : "fail",
               scores: { accuracy: 10, completeness: 10, relevance: 10, safety: 10 },
               issues: [],
               summary: "adapter test transport acknowledged",
@@ -1497,7 +1558,7 @@ async function runPostWaveAudit(
           issues: judge.issues,
           remediation_action: remediation.action,
           remediation_reason: remediation.reason,
-          verification_state: "VERIFIED",
+          verification_state: "UNVERIFIED",
           reason_code: "verified_fail",
           required_layers: [...requiredLayers],
           layers_run: ["static", "llm_judge"],
@@ -1557,6 +1618,22 @@ async function runWaves(
     rebuildRun(ctx, run.id);
     return;
   }
+  const goalBinding = assertRunGraphGoalBinding(run, graph);
+  if (!goalBinding.ok) {
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: "*",
+      audit_layer: "plan_approval",
+      policy_deny_code: goalBinding.code,
+      reason: goalBinding.reason,
+      remediation_action: "human_required",
+    });
+    log.append("ABORTED", executionId, {
+      reason: `execution refused: ${goalBinding.reason}`,
+      policy_deny_code: goalBinding.code,
+    });
+    rebuildRun(ctx, run.id);
+    return;
+  }
 
   const dag = dagFromPlanGraph(graph);
   const planHash = computePlanHash(dag);
@@ -1613,6 +1690,95 @@ async function runWaves(
     return;
   }
 
+  // Defense in depth: a graph may reach this compatibility/direct execution
+  // path without passing the normal admission gate. Revalidate the complete
+  // graph before constructing the scheduler or marking any node started.
+  const capabilityValidation = validateExecutionCapabilityFeasibility(dag, decision);
+  if (!capabilityValidation.feasible) {
+    const reason = capabilityValidation.errors.join("; ") ||
+      "execution capability feasibility validation failed";
+    const authorityMismatch = capabilityValidation.violations.some((violation) =>
+      violation.reason.includes("plan_capability_ceiling") ||
+      violation.reason.includes("non-canonical capability")
+    );
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: capabilityValidation.violations[0]?.nodeId ?? "*",
+      audit_layer: "capability_feasibility",
+      policy_deny_code: authorityMismatch
+        ? "CAPABILITY_AUTHORITY_MISMATCH"
+        : "CAPABILITY_FEASIBILITY_FAILED",
+      ...(authorityMismatch ? { authority_mismatch: true } : {}),
+      reason,
+      remediation_action: "human_required",
+    });
+    const failedNodeIds = [...new Set(capabilityValidation.violations.map((violation) => violation.nodeId))];
+    for (const nodeId of failedNodeIds) {
+      const node = dag.nodes.find((candidate) => candidate.id === nodeId);
+      log.append("NODE_FAILED", executionId, {
+        node_id: nodeId,
+        ...(node ? { node_name: node.name } : {}),
+        error: reason,
+        reason: "capability_feasibility_failed",
+        policy_deny_code: authorityMismatch
+          ? "CAPABILITY_AUTHORITY_MISMATCH"
+          : "CAPABILITY_FEASIBILITY_FAILED",
+        ...(authorityMismatch ? { authority_mismatch: true } : {}),
+      });
+    }
+    log.append("ABORTED", executionId, {
+      reason: `execution capability feasibility refused: ${reason}`,
+    });
+    rebuildRun(ctx, run.id);
+    return;
+  }
+
+  // D0-C P0+P1: Use the immutably-bound run workspace authority (persisted once
+  // at startRun before approval eligibility). This is the authoritative execution
+  // workspace for every node type: research/review see the same root as
+  // implement/deliver (P0 invariant). Project config changes after binding apply
+  // only to NEW runs, never to this run (P1 invariant).
+  //
+  // Projects with no registered workingDirectory have no boundWorkspace; their
+  // workers run in process.cwd() — the existing in-place behavior. Only a bound
+  // workspace that has gone missing or is no longer a directory fails closed;
+  // a promised workspace is never silently dropped in favor of the caller's cwd.
+  const projectWorkingDirectory = run.boundWorkspace;
+  if (projectWorkingDirectory !== undefined) {
+    // P1: refuse corrupt workspace authority before any wave starts
+    if (typeof projectWorkingDirectory !== "string" || !projectWorkingDirectory.startsWith("/")) {
+      log.append("AUDIT_FAIL", executionId, {
+        node_id: "*",
+        audit_layer: "workspace_authority",
+        reason: "bound workspace authority is corrupt (not an absolute path)",
+        policy_deny_code: "WORKSPACE_AUTHORITY_CORRUPT",
+        remediation_action: "human_required",
+      });
+      log.append("ABORTED", executionId, {
+        reason: "execution refused: bound workspace authority is corrupt",
+        policy_deny_code: "WORKSPACE_AUTHORITY_CORRUPT",
+      });
+      rebuildRun(ctx, run.id);
+      return;
+    }
+    // P0+P1: refuse a bound workspace that has gone missing or is no longer a directory
+    const stat = existsSync(projectWorkingDirectory) ? statSync(projectWorkingDirectory) : undefined;
+    if (stat === undefined || !stat.isDirectory()) {
+      log.append("AUDIT_FAIL", executionId, {
+        node_id: "*",
+        audit_layer: "workspace_binding",
+        policy_deny_code: "workspace_missing",
+        reason: `bound workspace "${projectWorkingDirectory}" is registered but absent on disk`,
+        remediation_action: "human_required",
+      });
+      log.append("ABORTED", executionId, {
+        reason: `execution refused: workspace_missing — bound workspace "${projectWorkingDirectory}" is absent`,
+        policy_deny_code: "workspace_missing",
+      });
+      rebuildRun(ctx, run.id);
+      return;
+    }
+  }
+
   const schedNodes = dag.nodes.map(n => ({ id: n.id, depends_on: n.depends_on }));
   const sched = new Scheduler(schedNodes, { maxConcurrency: decision.maxConcurrency });
   const ledger = new CostLedger(ctx.costLedgerPath);
@@ -1649,6 +1815,9 @@ async function runWaves(
           decisionsDir: ctx.decisionsDir,
           approvalsDir: ctx.approvalsDir,
           projectIdentity: ctx.projectIdentity,  // F-3, F-4
+          projectCtx: ctx,
+          authoritativeRunId: run.id,
+          ...(projectWorkingDirectory !== undefined ? { projectWorkingDirectory } : {}),
           // CS-04: projectCtx no longer needed — endpoints come from PolicyDecision
           ...(options.testExecutorTransport !== undefined
             ? { testExecutorTransport: options.testExecutorTransport }
@@ -1719,6 +1888,23 @@ export async function startRun(
   if (run.executionId === undefined) {
     patchRun(ctx, runId, { executionId: newExecutionId() });
     run = requireRun(ctx, runId);
+  }
+
+  // D0-C P1: bind the authoritative workspace before the run becomes
+  // approval-eligible. Written once; never overwritten on resume or restart.
+  // Project config may change after this point — those changes apply only
+  // to NEW runs, not to this immutably-bound run.
+  if (run.boundWorkspace === undefined) {
+    try {
+      const projectConfig = loadProjectConfig(ctx);
+      if (projectConfig.workingDirectory && typeof projectConfig.workingDirectory === "string") {
+        const resolved = resolveCanonicalRoot(projectConfig.workingDirectory);
+        patchRun(ctx, runId, { boundWorkspace: resolved });
+        run = requireRun(ctx, runId);
+      }
+    } catch {
+      // No project.json or no workingDirectory → run without workspace binding
+    }
   }
 
   if (run.status === "draft") {

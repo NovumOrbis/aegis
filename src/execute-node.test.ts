@@ -7,7 +7,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { executeNode, finalizeCost } from "./execute-node.js";
+import { executeNode as governedExecuteNode, executeNodeForTest as executeNode, finalizeCost } from "./execute-node.js";
 import { AuditLog, type AuditEvent } from "./audit-log.js";
 import type { AgentExecutor, ExecutorResult } from "./subagent-bridge.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
@@ -164,6 +164,19 @@ describe("executeNode — audit events", () => {
 // ─── Output persistence ───────────────────────────────────────────────────────
 
 describe("executeNode — output persistence", () => {
+  it("passes the canonical goal into the cold worker prompt", async () => {
+    const calls: Call[] = [];
+    const p = plan([node({ description: 'Implement the scoped parser; numeric strings must return null.' })]);
+    p.goal = 'Numeric strings such as "80" are rejected and return null.';
+    await executeNode({
+      plan: p, nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+      executor: stubExecutor(calls), omnigentActive: false,
+    });
+    expect(calls[0]!.prompt).toContain("## Authoritative approved goal");
+    expect(calls[0]!.prompt).toContain(p.goal);
+    expect(calls[0]!.prompt).toContain(p.nodes[0]!.description);
+  });
+
   it("saves the node output to outputs/<execution_id>/<node_id>/<node_id>.txt", async () => {
     const r = await executeNode({
       plan: plan([node({ model_hint: "haiku" })]), nodeId: "n2", executionId: EXEC,
@@ -212,6 +225,95 @@ describe("executeNode — workspace isolation", () => {
       omnigentActive: false,
     });
     expect(seenCwd).toBeUndefined();
+  });
+
+  // ── projectWorkingDirectory (D0-C P0 corrective) ──────────────────────────
+  // Regression for: a real governed run left every worker's cwd resolving to
+  // process.cwd() (the Aegis repo the CLI happened to be launched from)
+  // because nothing ever propagated the project's registered `--working-dir`
+  // into node execution. `projectWorkingDirectory` closes that gap.
+
+  it("binds a READ-ONLY node's cwd to projectWorkingDirectory when no isolated workspace is set", async () => {
+    let seenCwd: string | undefined = "UNSET";
+    await executeNode({
+      plan: plan([node({ id: "n2", type: "research", risk_level: "L1" })], "L1"),
+      nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+      projectWorkingDirectory: "/tmp/project-target",
+      executorFactory: (cwd) => { seenCwd = cwd; return stubExecutor([]); },
+      omnigentActive: false,
+    });
+    expect(seenCwd).toBe("/tmp/project-target");
+  });
+
+  it("binds a file-writing node's cwd to projectWorkingDirectory when no isolated workspace is set", async () => {
+    let seenCwd: string | undefined = "UNSET";
+    await executeNode({
+      plan: plan([node({ type: "implement", model_hint: "haiku", risk_level: "L1" })], "L1"),
+      nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+      projectWorkingDirectory: "/tmp/project-target",
+      executorFactory: (cwd) => { seenCwd = cwd; return stubExecutor([]); },
+      omnigentActive: false,
+    });
+    expect(seenCwd).toBe("/tmp/project-target");
+  });
+
+  it("prefers an isolated workspace cwd over projectWorkingDirectory when both are set", async () => {
+    let seenCwd: string | undefined = "UNSET";
+    await executeNode({
+      plan: plan([node({ type: "implement", model_hint: "haiku", risk_level: "L1" })], "L1"),
+      nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+      workspace: "/tmp/ws-exec",
+      projectWorkingDirectory: "/tmp/project-target",
+      executorFactory: (cwd) => { seenCwd = cwd; return stubExecutor([]); },
+      omnigentActive: false,
+    });
+    expect(seenCwd).toBe("/tmp/ws-exec");
+  });
+
+  // ── End-to-end deterministic target mutation (D0-C P0 corrective §13) ────
+  // Disk bytes are the proof, not worker textual output: a fake worker that
+  // performs real fs writes rooted at the cwd execute-node.ts actually hands
+  // it, proving (a) the target's baseline file is genuinely mutated on disk
+  // and (b) a same-named decoy elsewhere (standing in for the Aegis repo
+  // root, the historical leak target) is never touched.
+
+  it("lands a file-writing node's real mutation on the bound target directory, never on an unrelated decoy root", async () => {
+    const target = mkdtempSync(join(tmpdir(), "aegis-en-target-"));
+    const decoyRepoRoot = mkdtempSync(join(tmpdir(), "aegis-en-decoy-repo-"));
+    try {
+      const baseline = "// baseline\nexport function parsePort(v) { return Number(v); }\n";
+      writeFileSync(join(target, "parsePort.js"), baseline, "utf8");
+
+      const deterministicWorker: (cwd: string | undefined) => AgentExecutor = (cwd) => async () => {
+        // Stands in for the real `claude` CLI worker: given ONLY the cwd
+        // execute-node.ts resolved, it performs the same kind of real file
+        // mutation a real worker would — proving the resolved cwd is what
+        // gates where bytes actually land, deterministically, with no
+        // authenticated Claude call.
+        writeFileSync(
+          join(cwd!, "parsePort.js"),
+          "export function parsePort(v) { return Number.isInteger(v) && v >= 1 && v <= 65535 ? v : null; }\n",
+          "utf8"
+        );
+        return "STUB OUTPUT";
+      };
+
+      await executeNode({
+        plan: plan([node({ type: "implement", model_hint: "haiku", risk_level: "L1" })], "L1"),
+        nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+        projectWorkingDirectory: target,
+        executorFactory: deterministicWorker,
+        omnigentActive: false,
+      });
+
+      const targetBytes = readFileSync(join(target, "parsePort.js"), "utf8");
+      expect(targetBytes).not.toBe(baseline);
+      expect(targetBytes).toContain("Number.isInteger");
+      expect(existsSync(join(decoyRepoRoot, "parsePort.js"))).toBe(false);
+    } finally {
+      rmSync(target, { recursive: true, force: true });
+      rmSync(decoyRepoRoot, { recursive: true, force: true });
+    }
   });
 });
 
@@ -409,28 +511,24 @@ describe("executeNode — multi-provider harness (v4.7)", () => {
     fetchSpy?.mockRestore();
   });
 
-  it("builds a real openai-compat executor (no stub) for a provider-backed harness and reports its provider", async () => {
+  it("fails closed before a provider-backed harness can be selected without authority", async () => {
     fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(sseFetchStub("hello from deepseek"));
-    const r = await executeNode({
+    await expect(governedExecuteNode({
       plan: plan([node({ harness_hint: "deepseek", model_hint: "sonnet" })]), nodeId: "n2", executionId: EXEC,
       auditLog, outputsDir, omnigentActive: false,
-    });
-    expect(r.harness).toBe("deepseek");
-    expect(r.provider).toBe("deepseek");
-    expect(r.model_id).toBe("deepseek-chat"); // tier resolved to deepseek's own model id, not an anthropic one
-    const started = events().find(e => e.event === "NODE_STARTED");
-    expect(started?.["provider"]).toBe("deepseek");
-    expect(fetchSpy).toHaveBeenCalled();
+      enforcePolicy: false,
+    })).rejects.toThrow(/authoritative policy-bound execution is required/);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("never runs the claude-CLI preflight for a provider-backed harness", async () => {
+  it("fails closed before a provider hint can bypass the authority boundary", async () => {
     fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(sseFetchStub("ok"));
-    const r = await executeNode({
+    await expect(governedExecuteNode({
       plan: plan([node({ harness_hint: "deepseek" })]), nodeId: "n2", executionId: EXEC,
       auditLog, outputsDir, omnigentActive: false,
-      executorAvailabilityCheck: async () => false, // would fail the claude CLI path if consulted
-    });
-    expect(r.harness).toBe("deepseek");
+      enforcePolicy: false,
+    })).rejects.toThrow(/authoritative policy-bound execution is required/);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("omits the provider field for the claude harness", async () => {

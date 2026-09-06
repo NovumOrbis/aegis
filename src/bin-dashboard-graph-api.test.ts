@@ -119,8 +119,8 @@ function sampleDAGPlan(): DAGPlan {
     goal: "Build a widget",
     risk_level: "L2",
     nodes: [
-      { id: "n1", name: "Research", description: "Do research", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 500 },
-      { id: "n2", name: "Implement", description: "Implement it", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 1000 },
+      { id: "n1", name: "Research", description: "Do research", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 500, required_capabilities: ["fileRead"] },
+      { id: "n2", name: "Implement", description: "Implement it", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 1000, required_capabilities: ["fileRead", "fileWrite"] },
     ],
   };
 }
@@ -382,6 +382,23 @@ describe("POST /api/graphs", () => {
     // even when that id happens to be well-formed.
     expect(json.graphId).not.toBe(g.id);
     expect(json.graphId).toMatch(/^graph_/);
+  });
+
+  it("rejects an infeasible worker capability before persisting the graph", async () => {
+    const { url } = await startServer();
+    const g = sampleGraph();
+    g.nodes[1]!.type = "test";
+    g.nodes[1]!.config.requiredCapabilities = ["fileRead", "shell"];
+    const { status, json } = await httpRequest(`${url}/api/graphs`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${GRAPH_API_TOKEN}`, "X-Aegis-Request": "1" },
+      body: JSON.stringify({ graph: g }),
+    });
+    expect(status).toBe(400);
+    expect(json.error).toBe("capability_infeasible");
+    expect(json.details.join(" ")).toContain('capability "shell"');
+    const listed = await httpRequest(`${url}/api/graphs`);
+    expect(listed.json.graphs).toEqual([]);
   });
 
   it("ignores an invalid client-supplied graphId in the body and still creates successfully", async () => {

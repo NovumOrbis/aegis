@@ -32,9 +32,9 @@ import { tmpdir } from "os";
 import { join, isAbsolute } from "path";
 
 import { AuditLog, type AuditEvent } from "./audit-log.js";
-import { SubAgentBridge, type AgentExecutor } from "./subagent-bridge.js";
+import { SubAgentBridge, type AgentExecutor, type BridgeOptions } from "./subagent-bridge.js";
 import { makeOpenAICompatExecutor } from "./openai-executor.js";
-import { executeNode } from "./execute-node.js";
+import { executeNode as governedExecuteNode } from "./execute-node.js";
 import {
   evaluatePolicy,
   evaluatePolicyWithConfig,
@@ -47,6 +47,7 @@ import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 import { CANONICAL_MODEL_IDS } from "./model-intelligence/index.js";
 import { attachApprovedExecutor } from "./decision-store.js";
 import type { ExecutableDecision } from "./policy-gate.js";
+import { cleanupTestAuthorities, persistTestAuthority } from "./test-authority-fixtures.js";
 
 /** C3: every executable decision must name an approved executor. Node's own
  * binary is a stable, real, absolute executable — no fixture file to manage. */
@@ -112,6 +113,7 @@ function node(overrides: Partial<DAGNode> = {}): DAGNode {
   return {
     id: "n1", name: "Test Node", description: "implement something",
     type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 1000,
+    required_capabilities: ["fileRead"],
     ...overrides,
   };
 }
@@ -123,7 +125,7 @@ function minPlan(n: DAGNode = node()): DAGPlan {
 function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
   return {
     nodeId: "n1", nodeType: "implement", effectiveRisk: "L2",
-    allowFileWrite: true, allowShell: true, allowNetwork: false, allowGitOps: false,
+    allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
     requireHumanApproval: false, modelTier: "sonnet", provenance: {},
     harness: "claude", provider: null, modelId: "claude-sonnet-4-6",
     ...overrides,
@@ -189,7 +191,62 @@ beforeEach(() => {
 
 afterEach(() => {
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+  cleanupTestAuthorities();
 });
+
+function governedBridge(
+  decision: PolicyDecision,
+  plan: DAGPlan,
+  options: Omit<BridgeOptions, "decision" | "plan" | "authoritativeProjectContext" | "authoritativeRunId">,
+): SubAgentBridge {
+  const authority = persistTestAuthority(decision, plan, "aegis-corrective-authority-");
+  return new SubAgentBridge(EXEC, {
+    ...options,
+    decision: authority.decision,
+    plan,
+    authoritativeProjectContext: authority.projectContext,
+    authoritativeRunId: authority.runId,
+  });
+}
+
+/** The production executeNode API now requires a persisted RunRecord →
+ * PlanGraph source. Keep older direct-library regressions on that API by
+ * materializing the source in the fixture, while leaving malformed decision
+ * bytes for the production loader to classify. */
+async function executeNode(
+  params: Parameters<typeof governedExecuteNode>[0],
+): ReturnType<typeof governedExecuteNode> {
+  if (params.enforcePolicy !== true || (params.projectCtx && params.authoritativeRunId)) {
+    return governedExecuteNode(params);
+  }
+  const firstNode = params.plan.nodes[0];
+  const fallbackDecisionBase = makeDecisionForRoot(
+    nodePolicy({ nodeId: firstNode?.id ?? "n1", nodeType: firstNode?.type ?? "implement" }),
+    params.projectIdentity?.canonicalRoot ?? canonicalDir,
+  );
+  const fallbackDecision = { ...fallbackDecisionBase, executionId: params.executionId };
+  let authority;
+  try {
+    authority = persistTestAuthority(params.decision ?? fallbackDecision, params.plan, "aegis-corrective-execute-authority-");
+  } catch {
+    authority = persistTestAuthority(fallbackDecision, params.plan, "aegis-corrective-execute-authority-");
+    if (params.decision !== undefined) {
+      writeFileSync(authority.path, JSON.stringify(params.decision), "utf8");
+    }
+  }
+  if (params.decision === undefined && params.decisionsDir !== undefined) {
+    const existingPath = join(params.decisionsDir, `${params.executionId}.json`);
+    if (existsSync(existingPath)) {
+      writeFileSync(authority.path, readFileSync(existingPath, "utf8"), "utf8");
+    }
+  }
+  return governedExecuteNode({
+    ...params,
+    projectCtx: authority.projectContext,
+    authoritativeRunId: authority.runId,
+    decisionsDir: authority.projectContext.decisionsDir,
+  });
+}
 
 // ─── CF5: concrete model authority ────────────────────────────────────────────
 //
@@ -202,9 +259,15 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
     const { executor, calls } = recordingExecutor();
     const approvedModelId = "claude-sonnet-4-6";
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
+    const executionPlan = minPlan();
+    const authority = persistTestAuthority(
+      makeDecisionForRoot(nodePolicy({ modelId: approvedModelId }), canonicalDir),
+      executionPlan,
+      "aegis-corrective-authority-",
+    );
 
     await executeNode({
-      plan: minPlan(),
+      plan: executionPlan,
       nodeId: "n1",
       executionId: EXEC,
       auditLog: log,
@@ -213,7 +276,7 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
       omnigentActive: false,
       enforcePolicy: true,
       projectIdentity,
-      decision: makeDecisionForRoot(nodePolicy({ modelId: approvedModelId }), canonicalDir),
+      decisionsDir: authority.root,
     });
 
     // Core regression pin: the executor got the approved model id, not the tier.
@@ -228,8 +291,14 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
 
     const nodeWithHint = node({ model_hint: "claude-haiku-4-5-20251001" });
+    const executionPlan = minPlan(nodeWithHint);
+    const authority = persistTestAuthority(
+      makeDecisionForRoot(nodePolicy({ modelId: approvedModelId }), canonicalDir),
+      executionPlan,
+      "aegis-corrective-authority-",
+    );
     await executeNode({
-      plan: minPlan(nodeWithHint),
+      plan: executionPlan,
       nodeId: "n1",
       executionId: EXEC,
       auditLog: log,
@@ -238,7 +307,7 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
       omnigentActive: false,
       enforcePolicy: true,
       projectIdentity,
-      decision: makeDecisionForRoot(nodePolicy({ modelId: approvedModelId }), canonicalDir),
+      decisionsDir: authority.root,
     });
 
     expect(calls).toHaveLength(1);
@@ -246,27 +315,22 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
     expect(calls[0]!.model).toBe(approvedModelId);
   });
 
-  it("CF5-6: decision with absent modelId → node treated as malformed, DENY_ALL tools applied (F-5 regression pin)", async () => {
-    // A NodePolicy with modelId === undefined fails isWellFormedNodePolicy, so resolveNodePolicy
-    // returns status "denied" (node_malformed) → DENY_ALL floor applies.
-    // The executor IS called (once) but with minimal tools (no Write/Edit/Bash).
-    // This is the boundary: "auto" authority never survives; missing modelId is malformed, not absent.
+  it("CF5-6: decision node type mismatch is rejected before worker dispatch", async () => {
+    // A persisted decision whose node identity disagrees with the approved graph
+    // is an invalid authority artifact, not a reason to fall back to DENY_ALL.
     const log = realAuditLog(canonicalDir);
     const { executor, calls } = recordingExecutor();
 
-    const np = nodePolicy({ modelId: undefined as never }); // absent → isWellFormedNodePolicy returns false
+    const np = nodePolicy({ nodeType: "research" });
     const decision = makeDecision(np);
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision });
+    const plan = minPlan();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
-    // DENY_ALL floor: node executes but with read-only tool access
-    await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "d" }, EXEC);
-
-    // Executor IS called (DENY_ALL permits Read; execution is not blocked at bridge level)
-    expect(calls).toHaveLength(1);
-    // Approved Write/Edit/Bash tools are withheld
-    expect(calls[0]!.tools).not.toContain("Write");
-    expect(calls[0]!.tools).not.toContain("Edit");
-    expect(calls[0]!.tools).not.toContain("Bash");
+    // A malformed persisted authority is rejected before any worker call.
+    await expect(bridge.execute(
+      { nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "d" }, EXEC,
+    )).rejects.toThrow(/persisted PolicyDecision refused|decision_malformed|does not match the bound PolicyDecision/);
+    expect(calls).toHaveLength(0);
   });
 
   it("CF5-9: NODE_STARTED carries approved_model_id === calls[0].model", async () => {
@@ -274,9 +338,15 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
     const { executor, calls } = recordingExecutor();
     const approvedModelId = "claude-sonnet-4-6";
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
+    const executionPlan = minPlan();
+    const authority = persistTestAuthority(
+      makeDecisionForRoot(nodePolicy({ modelId: approvedModelId }), canonicalDir),
+      executionPlan,
+      "aegis-corrective-authority-",
+    );
 
     await executeNode({
-      plan: minPlan(),
+      plan: executionPlan,
       nodeId: "n1",
       executionId: EXEC,
       auditLog: log,
@@ -285,7 +355,7 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
       omnigentActive: false,
       enforcePolicy: true,
       projectIdentity,
-      decision: makeDecisionForRoot(nodePolicy({ modelId: approvedModelId }), canonicalDir),
+      decisionsDir: authority.root,
     });
 
     const events = eventsFor(log);
@@ -301,9 +371,15 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
     const { executor } = recordingExecutor();
     const approvedModelId = "claude-sonnet-4-6";
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
+    const executionPlan = minPlan();
+    const authority = persistTestAuthority(
+      makeDecisionForRoot(nodePolicy({ modelId: approvedModelId }), canonicalDir),
+      executionPlan,
+      "aegis-corrective-authority-",
+    );
 
     await executeNode({
-      plan: minPlan(),
+      plan: executionPlan,
       nodeId: "n1",
       executionId: EXEC,
       auditLog: log,
@@ -312,7 +388,7 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
       omnigentActive: false,
       enforcePolicy: true,
       projectIdentity,
-      decision: makeDecisionForRoot(nodePolicy({ modelId: approvedModelId }), canonicalDir),
+      decisionsDir: authority.root,
     });
 
     const events = eventsFor(log);
@@ -375,9 +451,18 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
     const { executor, calls } = recordingExecutor();
     const approvedModelId = "claude-opus-4-8";
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
+    const executionPlan = minPlan();
+    const authority = persistTestAuthority(
+      makeDecisionForRoot(
+        nodePolicy({ modelId: approvedModelId, modelTier: "opus", model: "opus" }),
+        canonicalDir,
+      ),
+      executionPlan,
+      "aegis-corrective-authority-",
+    );
 
     await executeNode({
-      plan: minPlan(),
+      plan: executionPlan,
       nodeId: "n1",
       executionId: EXEC,
       auditLog: log,
@@ -386,10 +471,7 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
       omnigentActive: false,
       enforcePolicy: true,
       projectIdentity,
-      decision: makeDecisionForRoot(
-        nodePolicy({ modelId: approvedModelId, modelTier: "opus", model: "opus" }),
-        canonicalDir
-      ),
+      decisionsDir: authority.root,
     });
 
     expect(calls[0]!.model).toBe(approvedModelId);
@@ -415,7 +497,8 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
     const log = realAuditLog(dir);
     const { executor, calls } = recordingExecutor();
     const decision = makeDecision(nodePolicy());
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision });
+    const plan = minPlan(node({ executionPlan: { strategy: "moa" as const } }));
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
     // executePlan with strategy:"moa" under a decision must fail before dispatch.
     const moaPlan: NodeExecutionPlan = {
@@ -441,7 +524,8 @@ describe("CF5 — SubAgentBridge: model resolution via decision (direct regressi
     const { executor, calls } = recordingExecutor();
     const approvedModelId = "claude-sonnet-4-6";
     const decision = makeDecision(nodePolicy({ modelId: approvedModelId }));
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision });
+    const plan = minPlan();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "do it" }, EXEC);
 
@@ -456,7 +540,8 @@ describe("CF5 — SubAgentBridge: model resolution via decision (direct regressi
     const { executor, calls } = recordingExecutor();
     const approvedModelId = "claude-sonnet-4-6";
     const decision = makeDecision(nodePolicy({ modelId: approvedModelId }));
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision });
+    const plan = minPlan();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
     await bridge.execute({
       nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "do it",
@@ -494,15 +579,14 @@ describe("CF5 — SubAgentBridge: model resolution via decision (direct regressi
     // Override nodes: only has n2
     decision.nodes = { n2: nodePolicy({ nodeId: "n2", nodeType: "implement" }) };
 
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision });
-    await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "do it" }, EXEC);
+    const plan = minPlan();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
+    await expect(bridge.execute(
+      { nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "do it" }, EXEC,
+    )).rejects.toThrow(/absent from the authoritative plan graph|unavailable|decision node inventory/);
 
     // DENY_ALL floor: executor IS called once
-    expect(calls).toHaveLength(1);
-    // Write/Edit/Bash are withheld (DENY_ALL tools)
-    expect(calls[0]!.tools).not.toContain("Write");
-    expect(calls[0]!.tools).not.toContain("Edit");
-    expect(calls[0]!.tools).not.toContain("Bash");
+    expect(calls).toHaveLength(0);
   });
 
   it("CF5-B5: NODE_STARTED model === approved modelId (F-6 identity evidence)", async () => {
@@ -510,7 +594,8 @@ describe("CF5 — SubAgentBridge: model resolution via decision (direct regressi
     const { executor } = recordingExecutor();
     const approvedModelId = "claude-sonnet-4-6";
     const decision = makeDecision(nodePolicy({ modelId: approvedModelId }));
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision });
+    const plan = minPlan();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "do it" }, EXEC);
 
@@ -578,12 +663,14 @@ describe("CF10 — executor normalization", () => {
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
     const np = nodePolicy();
     const badDecision: ExecutableDecision = makeDecisionForRoot(np, canonicalDir, { executor: "auto" as never });
+    const executionPlan = minPlan();
+    const authority = persistTestAuthority(badDecision, executionPlan, "aegis-corrective-authority-");
 
     await expect(
       executeNode({
-        plan: minPlan(), nodeId: "n1", executionId: EXEC,
+        plan: executionPlan, nodeId: "n1", executionId: EXEC,
         auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
-        enforcePolicy: true, projectIdentity, decision: badDecision,
+        enforcePolicy: true, projectIdentity, decisionsDir: authority.root,
       })
     ).rejects.toThrow(/decision_malformed/);
 
@@ -642,12 +729,14 @@ describe("PS-3: policySource.path must be non-empty and absolute in validateDeci
     const badDecision: ExecutableDecision = makeDecisionForRoot(np, canonicalDir, {
       policySource: { path: "", present: false, sha256: null, signature: "absent" },
     });
+    const executionPlan = minPlan();
+    const authority = persistTestAuthority(badDecision, executionPlan, "aegis-corrective-authority-");
 
     await expect(
       executeNode({
-        plan: minPlan(), nodeId: "n1", executionId: EXEC,
+        plan: executionPlan, nodeId: "n1", executionId: EXEC,
         auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
-        enforcePolicy: true, projectIdentity, decision: badDecision,
+        enforcePolicy: true, projectIdentity, decisionsDir: authority.root,
       })
     ).rejects.toThrow(/decision_malformed/);
 
@@ -684,11 +773,13 @@ describe("PS-3: policySource.path must be non-empty and absolute in validateDeci
     const goodDecision: ExecutableDecision = makeDecisionForRoot(np, canonicalDir, {
       policySource: { path: join(canonicalDir, "policy.json"), present: false, sha256: null, signature: "absent" },
     });
+    const executionPlan = minPlan();
+    const authority = persistTestAuthority(goodDecision, executionPlan, "aegis-corrective-authority-");
 
     await executeNode({
-      plan: minPlan(), nodeId: "n1", executionId: EXEC,
+      plan: executionPlan, nodeId: "n1", executionId: EXEC,
       auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
-      enforcePolicy: true, projectIdentity, decision: goodDecision,
+      enforcePolicy: true, projectIdentity, decisionsDir: authority.root,
     });
 
     // Positive control: execution completed, one call made
@@ -717,7 +808,8 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
     const l2Plan: DAGPlan = {
       goal: "test plan", risk_level: "L2",
       nodes: [{ id: "n1", name: "L2 Node", description: "task",
-                type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 1000 }],
+                type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 1000,
+                required_capabilities: ["fileRead"] }],
     };
     const policySource = { path: join(canonicalDir, "policy.json"), present: false, sha256: null, signature: "absent" as const };
     // C3: an evaluation result is not authority — `attachApprovedExecutor` is
@@ -744,12 +836,13 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
     const np = decision.nodes["n1"]!;
     expect(np.model).toBe("opus");                      // tier set by modelTierByRisk
     expect(np.modelId).toBe("claude-opus-4-6");         // concrete id from modelTierMap
+    const authority = persistTestAuthority(decision, l2Plan, "aegis-corrective-authority-");
 
     await executeNode({
       // Use the decision's own executionId so the binding check passes.
       plan: l2Plan, nodeId: "n1", executionId: decision.executionId,
       auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
-      enforcePolicy: true, projectIdentity, decision,
+      enforcePolicy: true, projectIdentity, decisionsDir: authority.root,
     });
 
     // R-1: executor received np.modelId, NOT the tier's default (claude-opus-4-8).
@@ -765,7 +858,8 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
     const { executor, calls } = recordingExecutor();
     const approvedModelId = "org-approved-opus-v9";
     const decision = makeDecision(nodePolicy({ modelId: approvedModelId, modelTier: "opus", model: "opus" }));
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision });
+    const plan = minPlan();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "d" }, EXEC);
 
@@ -787,7 +881,8 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
       harness: "omnigent",
       provider: "deepseek",
     }));
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision });
+    const plan = minPlan();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "d" }, EXEC);
 
@@ -802,7 +897,8 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
     const { executor, calls } = recordingExecutor();
     const approvedModelId = "org-approved-opus-v9";
     const decision = makeDecision(nodePolicy({ modelId: approvedModelId, modelTier: "opus", model: "opus" }));
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision });
+    const plan = minPlan();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
     await bridge.execute({
       nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "d",
@@ -822,7 +918,8 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
     const bridgeDefault = "claude-sonnet-4-6";
     const decision = makeDecision(nodePolicy({ modelId: approvedModelId, modelTier: "opus", model: "opus" }));
     // Bridge constructed with a different default model
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision, model: bridgeDefault });
+    const plan = minPlan();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log, model: bridgeDefault });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "d" }, EXEC);
 
@@ -838,7 +935,8 @@ describe("R-1 — model authority: authentic L4 + modelTierMap divergence cases"
     const { executor, calls } = recordingExecutor();
     const approvedModelId = "org-approved-opus-v9";
     const decision = makeDecision(nodePolicy({ modelId: approvedModelId, modelTier: "opus", model: "opus" }));
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision });
+    const plan = minPlan();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "d" }, EXEC);
 
@@ -881,11 +979,13 @@ describe("R-2 — projectIdentity: enforced direct-library call without it rejec
     const { executor, calls } = recordingExecutor();
     const projectIdentity = { name: "test", canonicalRoot: canonicalDir };
     const decision = makeDecisionForRoot(nodePolicy(), canonicalDir);
+    const executionPlan = minPlan();
+    const authority = persistTestAuthority(decision, executionPlan, "aegis-corrective-authority-");
 
     await executeNode({
-      plan: minPlan(), nodeId: "n1", executionId: EXEC,
+      plan: executionPlan, nodeId: "n1", executionId: EXEC,
       auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
-      enforcePolicy: true, projectIdentity, decision,
+      enforcePolicy: true, projectIdentity, decisionsDir: authority.root,
     });
 
     expect(calls).toHaveLength(1);
@@ -909,7 +1009,8 @@ describe("R-5 — model identity assertion: single-node execute path", () => {
     const { executor, calls } = recordingExecutor();
     const approvedModelId = "org-approved-opus-v9";
     const decision = makeDecision(nodePolicy({ modelId: approvedModelId, modelTier: "opus", model: "opus" }));
-    const bridge = new SubAgentBridge(EXEC, { executor, auditLog: log, decision });
+    const plan = minPlan();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "d" }, EXEC);
 
@@ -930,11 +1031,13 @@ describe("R-5 — model identity assertion: single-node execute path", () => {
       nodePolicy({ modelId: approvedModelId, modelTier: "opus", model: "opus" }),
       canonicalDir
     );
+    const executionPlan = minPlan();
+    const authority = persistTestAuthority(decision, executionPlan, "aegis-corrective-authority-");
 
     await executeNode({
-      plan: minPlan(), nodeId: "n1", executionId: EXEC,
+      plan: executionPlan, nodeId: "n1", executionId: EXEC,
       auditLog: log, outputsDir, testExecutorTransport: executor, omnigentActive: false,
-      enforcePolicy: true, projectIdentity, decision,
+      enforcePolicy: true, projectIdentity, decisionsDir: authority.root,
     });
 
     expect(calls[0]!.model).toBe(approvedModelId);

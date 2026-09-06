@@ -8,6 +8,7 @@ import {
   RISK_SEVERITY,
   type DAGPlan,
 } from "./decomposer.js";
+import { PLAN_AGENT_ROLE_CONTRACT } from "./planner-contract.js";
 
 const VALID_PLAN: DAGPlan = {
   goal: "Refactor auth module to use JWT",
@@ -251,21 +252,29 @@ describe("decomposeTask", () => {
       goal: "test goal",
       risk_level: "L1",
       nodes: [
-        { id: "n1", name: "Research", description: "Research the topic", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 1000 },
-        { id: "n2", name: "Deliver", description: "Summarize findings", type: "deliver", depends_on: ["n1"], risk_level: "L1", estimated_tokens: 500 },
+        { id: "n1", name: "Research", description: "Research the topic", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 1000, required_capabilities: ["fileRead"] },
+        { id: "n2", name: "Deliver", description: "Summarize findings", type: "deliver", depends_on: ["n1"], risk_level: "L1", estimated_tokens: 500, required_capabilities: [] },
       ],
     };
 
-    const mockFetch = async () => ({
+    let observedBody: Record<string, unknown> | undefined;
+    const mockFetch: typeof fetch = async (_url, init) => {
+      observedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return {
       ok: true,
       json: async () => ({ content: [{ type: "text", text: JSON.stringify(mockPlan) }] }),
       text: async () => "",
-    }) as unknown as Response;
+      } as unknown as Response;
+    };
 
     const result = await decomposeTask("test goal", { apiKey: "test-key", fetcher: mockFetch });
     expect(result.goal).toBe("test goal");
     expect(result.nodes).toHaveLength(2);
     expect(validateDAG(result).valid).toBe(true);
+    expect(observedBody?.system).toBe(PLAN_AGENT_ROLE_CONTRACT.instructions);
+    expect(observedBody?.output_config).toEqual({
+      format: { type: "json_schema", schema: PLAN_AGENT_ROLE_CONTRACT.json_schema },
+    });
   });
 
   it("throws on API error response", async () => {
@@ -292,7 +301,7 @@ describe("decomposeTask", () => {
     ).rejects.toThrow("Failed to parse DAG JSON");
   });
 
-  it("throws when model returns invalid DAG", async () => {
+  it("throws when model returns a structurally invalid DAG", async () => {
     const badPlan = { goal: "bad", risk_level: "L1", nodes: [
       { id: "n1", name: "only one", description: "d", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100 },
     ]};
@@ -304,7 +313,7 @@ describe("decomposeTask", () => {
 
     await expect(
       decomposeTask("test", { apiKey: "key", fetcher: mockFetch })
-    ).rejects.toThrow("Invalid DAG");
+    ).rejects.toThrow("Invalid planner structure");
   });
 
   it("saves to YAML when savePath provided", async () => {
@@ -312,8 +321,8 @@ describe("decomposeTask", () => {
       goal: "save test",
       risk_level: "L1",
       nodes: [
-        { id: "n1", name: "A", description: "Do A", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100 },
-        { id: "n2", name: "B", description: "Do B", type: "deliver", depends_on: ["n1"], risk_level: "L1", estimated_tokens: 100 },
+        { id: "n1", name: "A", description: "Do A", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
+        { id: "n2", name: "B", description: "Do B", type: "deliver", depends_on: ["n1"], risk_level: "L1", estimated_tokens: 100, required_capabilities: [] },
       ],
     };
     const mockFetch = async () => ({

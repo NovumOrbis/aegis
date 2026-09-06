@@ -11,10 +11,11 @@ import { randomUUID } from "crypto";
 import { validateDAG } from "./decomposer.js";
 import type { RiskLevel, NodeType, DAGPlan, DAGNode, NodeExecutionAnnotation } from "./decomposer.js";
 import type { ModelTier } from "./policy-gate.js";
+import type { PlannerCapability, PolicyCapability } from "./node-capability-authority.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
-export type Capability = "fileWrite" | "shell" | "network" | "gitOps";
+export type Capability = PolicyCapability;
 
 export interface CapabilityGrant {
   capability: Capability;
@@ -49,9 +50,9 @@ export interface HumanGate {
 
 /**
  * Everything about *how* a node runs, separated from *what* it is (name/desc/
- * type). Each field maps to an existing DAGNode hint on lower; the reserved
- * fields below are carried and persisted but dropped on lower in v0.4.1 (§6.3
- * of the design doc) since the engine has no field for them yet.
+ * type). Each live field maps to an existing DAGNode field on lower; the
+ * reserved fields below are carried and persisted but dropped on lower in
+ * v0.4.1 (§6.3 of the design doc) since the engine has no field for them yet.
  */
 export interface NodeConfig {
   /** → DAGNode.model_hint. */
@@ -66,6 +67,8 @@ export interface NodeConfig {
   modelRationale?: string;
   /** → DAGNode.executionPlan. */
   executionPlan?: NodeExecutionAnnotation;
+  /** → DAGNode.required_capabilities; requirements are preserved through graph edits. */
+  requiredCapabilities?: readonly PlannerCapability[];
 
   // ── Reserved: carried & persisted in v0.4.1, NOT yet enforced ──
   providerFallbackChain?: string[];
@@ -186,6 +189,7 @@ export function planGraphFromDAG(dag: DAGPlan, meta: LiftMeta): PlanGraph {
     if (dn.harness_hint !== undefined) config.harnessHint = dn.harness_hint;
     if (dn.model_rationale !== undefined) config.modelRationale = dn.model_rationale;
     if (dn.executionPlan !== undefined) config.executionPlan = dn.executionPlan;
+    if (dn.required_capabilities !== undefined) config.requiredCapabilities = [...dn.required_capabilities];
     return {
       id: dn.id,
       name: dn.name,
@@ -236,6 +240,7 @@ export function planGraphFromDAG(dag: DAGPlan, meta: LiftMeta): PlanGraph {
  * maxConcurrency, node ordering in the graph IS execution order under
  * capped concurrency.
  *
+ * The live requiredCapabilities field is preserved for the admission check.
  * The reserved NodeConfig fields (providerFallbackChain, capabilityGrants,
  * humanGates) have no DAGNode counterpart and are dropped here.
  */
@@ -264,6 +269,7 @@ export function dagFromPlanGraph(graph: PlanGraph): DAGPlan {
     if (gn.config.harnessHint !== undefined) node.harness_hint = gn.config.harnessHint;
     if (gn.config.modelRationale !== undefined) node.model_rationale = gn.config.modelRationale;
     if (gn.config.executionPlan !== undefined) node.executionPlan = gn.config.executionPlan;
+    if (gn.config.requiredCapabilities !== undefined) node.required_capabilities = [...gn.config.requiredCapabilities];
     return node;
   });
 

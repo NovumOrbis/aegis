@@ -50,4 +50,26 @@ describe("Public Alpha approval presentation", () => {
     expect(HTML).not.toContain('data-act="approve"');
     expect(HTML).not.toContain('data-act="decline"');
   });
+
+  it("makes terminal ownership and internal review scope explicit", () => {
+    for (const stale of [
+      "Awaiting your decision",
+      "Awaiting your authorisation",
+      "Authorise this run?",
+      "You are authorising",
+      "If you authorise",
+      "If you decline",
+      "The plan you are authorising",
+      "Capabilities the plan requests",
+      "Review decision",
+    ]) {
+      expect(HTML, `stale demo copy remains: ${stale}`).not.toContain(stale);
+    }
+    expect(HTML).toContain("Awaiting terminal approval");
+    expect(HTML).toContain("Plan awaiting terminal approval");
+    expect(HTML).toContain("Aegis review standing");
+    expect(HTML).toContain("Aegis review evidence");
+    expect(HTML).toContain("The exact worker tool envelope is not shown here");
+    expect(HTML).not.toContain("<dt>Tools</dt>");
+  });
 });

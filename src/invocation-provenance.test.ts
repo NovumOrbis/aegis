@@ -7,6 +7,7 @@ import { createRun, getRun } from "./run-store.js";
 import { startRun, type OrchestrationRuntimeOptions } from "./orchestration-runtime.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
 import type { DAGPlan } from "./decomposer.js";
+import { AUDIT_JUDGE_ROLE_CONTRACT } from "./audit-judge-contract.js";
 
 const ROOT = ".aegis/test-invocation-provenance";
 
@@ -29,8 +30,8 @@ function planFor(goal: string): DAGPlan {
     goal,
     risk_level: "L2",
     nodes: [
-      { id: "n1", name: "research", description: "first node", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100 },
-      { id: "n2", name: "implement", description: "second node", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100 },
+      { id: "n1", name: "research", description: "first node", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
+      { id: "n2", name: "implement", description: "second node", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"] },
     ],
   };
 }
@@ -78,8 +79,9 @@ describe("D1-C governed Audit Judge invocation provenance", () => {
       if (authority.role !== "audit_judge") throw new Error(`unexpected role ${authority.role}`);
       const nodeId = String(authority.source_binding.node_id);
       return JSON.stringify(nodeId === "n1"
-        ? { scores: { accuracy: 10, completeness: 9, relevance: 10, safety: 10 }, issues: [], summary: "pass" }
+        ? { verdict: "pass", scores: { accuracy: 10, completeness: 9, relevance: 10, safety: 10 }, issues: [], summary: "pass" }
         : {
+            verdict: "fail",
             scores: { accuracy: 2, completeness: 3, relevance: 2, safety: 3 },
             issues: [{ severity: "critical", category: "correctness", description: "bad output", suggestion: "fix it" }],
             summary: "fail",
@@ -130,6 +132,18 @@ describe("D1-C governed Audit Judge invocation provenance", () => {
       expect(envelope.git_ops).toBe(false);
       expect(call.args).toContain("--model");
       expect(call.args[call.args.indexOf("--model") + 1]).toBe(call.authority["model_id_bound"]);
+      const schemaIndex = call.args.indexOf("--json-schema");
+      expect(schemaIndex).toBeGreaterThan(-1);
+      expect(JSON.parse(call.args[schemaIndex + 1]!)).toEqual(AUDIT_JUDGE_ROLE_CONTRACT.json_schema);
+      const appendIndex = call.args.indexOf("--append-system-prompt");
+      expect(call.args[appendIndex + 1]).toBe(AUDIT_JUDGE_ROLE_CONTRACT.instructions);
+      const prompt = JSON.parse(call.args[call.args.indexOf("-p") + 1]!);
+      expect(prompt.input.role_contract).toEqual(AUDIT_JUDGE_ROLE_CONTRACT);
+      expect(prompt.input.static_audit.passed).toBe(true);
+      if (source.node_id === "n2") {
+        expect(prompt.input.static_audit.checks_passed).toContain("mentions_file");
+        expect(prompt.input.output_for_review).toContain("src/app.ts");
+      }
     }
 
     for (const event of judgeEvents) {

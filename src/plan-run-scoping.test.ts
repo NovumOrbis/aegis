@@ -31,7 +31,7 @@ function planFor(goal: string, ids: string[]): DAGPlan {
     nodes: ids.map((id, i) => ({
       id, name: `${goal} task ${id}`, description: `desc ${id}`,
       type: "implement", depends_on: i === 0 ? [] : [ids[i - 1] as string],
-      risk_level: "L2", estimated_tokens: 1000 + i,
+      risk_level: "L2", estimated_tokens: 1000 + i, required_capabilities: ["fileRead", "fileWrite"],
     })),
   } as unknown as DAGPlan;
 }

@@ -1,8 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, rmSync } from "fs";
 import { AuditLog } from "./audit-log.js";
-import { SubAgentBridge, type AgentExecutor } from "./subagent-bridge.js";
+import { SubAgentBridge, type AgentExecutor, type BridgeOptions } from "./subagent-bridge.js";
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
+import type { DAGPlan } from "./decomposer.js";
+import type { PlannerCapability } from "./node-capability-authority.js";
+import { buildNodeExecutionPlan } from "./node-execution-plan.js";
+import { cleanupTestAuthorities, persistTestAuthority } from "./test-authority-fixtures.js";
 
 const EXEC_ID = "exec_policytest";
 const OUTPUT_DIR = ".aegis/outputs/exec_policytest";
@@ -18,7 +22,7 @@ function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
     nodeType: "implement",
     effectiveRisk: "L2",
     allowFileWrite: true,
-    allowShell: true,
+    allowShell: false,
     allowNetwork: false,
     allowGitOps: false,
     requireHumanApproval: false,
@@ -28,6 +32,27 @@ function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
     provider: null,
     modelId: "claude-sonnet-4-6",
     ...overrides,
+  };
+}
+
+function planForNode(
+  nodeId = "n1",
+  nodeType: "research" | "implement" | "review" | "test" | "deliver" = "implement",
+  required_capabilities: PlannerCapability[] = ["fileRead", "fileWrite"],
+): DAGPlan {
+  return {
+    goal: "bridge authority test",
+    risk_level: "L2",
+    nodes: [{
+      id: nodeId,
+      name: nodeId,
+      description: "bounded worker task",
+      type: nodeType,
+      depends_on: [],
+      risk_level: "L2",
+      estimated_tokens: 100,
+      required_capabilities,
+    }],
   };
 }
 
@@ -51,10 +76,26 @@ function decisionWith(nodePolicies: Record<string, NodePolicy>): PolicyDecision 
 function cleanup() {
   if (existsSync(OUTPUT_DIR)) rmSync(OUTPUT_DIR, { recursive: true, force: true });
   if (existsSync(".aegis-test-bridge-policy")) rmSync(".aegis-test-bridge-policy", { recursive: true, force: true });
+  cleanupTestAuthorities();
 }
 
 beforeEach(cleanup);
 afterEach(cleanup);
+
+function governedBridge(
+  decision: PolicyDecision,
+  plan: DAGPlan,
+  options: Omit<BridgeOptions, "decision" | "plan" | "authoritativeProjectContext" | "authoritativeRunId">,
+): SubAgentBridge {
+  const authority = persistTestAuthority(decision, plan, "aegis-bridge-policy-authority-");
+  return new SubAgentBridge(EXEC_ID, {
+    ...options,
+    decision: authority.decision,
+    plan,
+    authoritativeProjectContext: authority.projectContext,
+    authoritativeRunId: authority.runId,
+  });
+}
 
 describe("SubAgentBridge — policy-driven model resolution", () => {
   it("R-1: np.modelId wins over np.model tier on the enforced decision path (model_source: decision)", async () => {
@@ -62,7 +103,8 @@ describe("SubAgentBridge — policy-driven model resolution", () => {
     // After R-1: np.modelId is terminal; np.model is ignored on the enforced path.
     const log = new AuditLog(LOG_PATH);
     const decision = decisionWith({ n1: nodePolicy({ model: "opus" }) }); // np.modelId="claude-sonnet-4-6"
-    const bridge = new SubAgentBridge(EXEC_ID, { executor: makeExecutor(), auditLog: log, decision });
+    const plan = planForNode();
+    const bridge = governedBridge(decision, plan, { executor: makeExecutor(), auditLog: log });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "implement" }, EXEC_ID);
 
@@ -77,7 +119,8 @@ describe("SubAgentBridge — policy-driven model resolution", () => {
     // After R-1: np.modelId is terminal; hint is unreachable on the enforced path.
     const log = new AuditLog(LOG_PATH);
     const decision = decisionWith({ n1: nodePolicy({ model: undefined }) }); // np.modelId="claude-sonnet-4-6"
-    const bridge = new SubAgentBridge(EXEC_ID, { executor: makeExecutor(), auditLog: log, decision });
+    const plan = planForNode();
+    const bridge = governedBridge(decision, plan, { executor: makeExecutor(), auditLog: log });
 
     await bridge.execute(
       { nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "implement", model: "claude-haiku-4-5-20251001" },
@@ -106,7 +149,8 @@ describe("SubAgentBridge — policy-driven model resolution", () => {
     let usedTools: string[] = [];
     const executor: AgentExecutor = async (_prompt, tools) => { usedTools = tools; return "Implemented x"; };
     const decision = decisionWith({ n1: nodePolicy({ allowShell: false }) });
-    const bridge = new SubAgentBridge(EXEC_ID, { executor, decision });
+    const plan = planForNode();
+    const bridge = governedBridge(decision, plan, { executor });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "implement" }, EXEC_ID);
 
@@ -118,7 +162,8 @@ describe("SubAgentBridge — policy-driven model resolution", () => {
     let usedTools: string[] = [];
     const executor: AgentExecutor = async (_prompt, tools) => { usedTools = tools; return "Implemented x"; };
     const decision = decisionWith({ n1: nodePolicy({ allowFileWrite: false }) });
-    const bridge = new SubAgentBridge(EXEC_ID, { executor, decision });
+    const plan = planForNode("n1", "implement", ["fileRead"]);
+    const bridge = governedBridge(decision, plan, { executor });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "implement" }, EXEC_ID);
 
@@ -129,8 +174,9 @@ describe("SubAgentBridge — policy-driven model resolution", () => {
   it("filters out WebSearch when the policy denies allowNetwork", async () => {
     let usedTools: string[] = [];
     const executor: AgentExecutor = async (_prompt, tools) => { usedTools = tools; return "Researched x"; };
-    const decision = decisionWith({ n1: nodePolicy({ nodeType: "research", allowNetwork: false }) });
-    const bridge = new SubAgentBridge(EXEC_ID, { executor, decision });
+    const decision = decisionWith({ n1: nodePolicy({ nodeType: "research", allowFileWrite: false, allowNetwork: false }) });
+    const plan = planForNode("n1", "research", ["fileRead"]);
+    const bridge = governedBridge(decision, plan, { executor });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Research", nodeType: "research", description: "research" }, EXEC_ID);
 
@@ -138,14 +184,58 @@ describe("SubAgentBridge — policy-driven model resolution", () => {
     expect(usedTools).toContain("Read");
   });
 
-  it("uses the full allowlist and bridge default when no decision is supplied (golden path unchanged)", async () => {
+  it("gives every delegated sub-agent the same filtered parent tool envelope", async () => {
+    const delegatedTools: string[][] = [];
+    const executor: AgentExecutor = async (_prompt, tools) => {
+      delegatedTools.push([...tools]);
+      return "Implemented src/a.ts and src/b.ts; all changes are complete and reviewed.";
+    };
+    const decision = decisionWith({
+      n1: nodePolicy({ allowFileWrite: true, allowShell: false, allowNetwork: false, allowGitOps: false }),
+    });
+    const node = {
+      id: "n1",
+      name: "parallel implementation",
+      description: "implement disjoint files",
+      type: "implement" as const,
+      depends_on: [],
+      risk_level: "L2" as const,
+      estimated_tokens: 1000,
+      required_capabilities: ["fileRead", "fileWrite"] as const,
+      executionPlan: {
+        strategy: "parallel-split" as const,
+        subTasks: [
+          { subId: "n1.a", scope: ["src/a.ts"], role: "worker" as const, description: "implement src/a.ts" },
+          { subId: "n1.b", scope: ["src/b.ts"], role: "worker" as const, description: "implement src/b.ts" },
+        ],
+      },
+    };
+    const plan: DAGPlan = {
+      goal: "bridge authority test",
+      risk_level: "L2",
+      nodes: [node],
+    };
+    const bridge = governedBridge(decision, plan, { executor });
+
+    await bridge.executePlan(node, buildNodeExecutionPlan(node), EXEC_ID);
+
+    expect(delegatedTools).toHaveLength(2);
+    expect(delegatedTools[0]).toEqual(["Read", "Write", "Edit"]);
+    expect(delegatedTools[1]).toEqual(delegatedTools[0]);
+    expect(delegatedTools.flat()).not.toContain("Bash");
+    expect(delegatedTools.flat()).not.toContain("Task");
+    expect(delegatedTools.flat()).not.toContain("Agent");
+    expect(delegatedTools.flat()).not.toContain("ToolSearch");
+  });
+
+  it("fails closed to an output-only tool envelope when no decision is supplied", async () => {
     let usedTools: string[] = [];
     const executor: AgentExecutor = async (_prompt, tools) => { usedTools = tools; return "Implemented x"; };
     const bridge = new SubAgentBridge(EXEC_ID, { executor, model: "claude-sonnet-4-6" });
 
     await bridge.execute({ nodeId: "n1", nodeName: "Impl", nodeType: "implement", description: "implement" }, EXEC_ID);
 
-    expect(usedTools).toEqual(["Read", "Write", "Edit", "Bash"]);
+    expect(usedTools).toEqual([]);
   });
 });
 
@@ -180,22 +270,20 @@ describe("SubAgentBridge — fail-closed on incomplete decisions (Security work 
     const { executor, tools } = capturingExecutor();
     // The decision is valid and complete for n1 — but says nothing about n_uncovered.
     const decision = decisionWith({ n1: nodePolicy() });
-    const bridge = new SubAgentBridge(EXEC_ID, { executor, auditLog: log, decision });
+    const plan = planForNode();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
-    await bridge.execute(spec, EXEC_ID);
+    await expect(bridge.execute(spec, EXEC_ID)).rejects.toThrow(/absent from the authoritative plan graph/);
 
-    expect(tools).toHaveLength(1);
-    expect(tools[0]).not.toContain("Write");
-    expect(tools[0]).not.toContain("Edit");
-    expect(tools[0]).not.toContain("Bash");
-    expect(tools[0]).not.toContain("WebSearch");
+    expect(tools).toHaveLength(0);
   });
 
   it("grants the covered node its approved tools in the same run", async () => {
     const log = new AuditLog(LOG_PATH);
     const { executor, tools } = capturingExecutor();
-    const decision = decisionWith({ n1: nodePolicy({ allowFileWrite: true, allowShell: true }) });
-    const bridge = new SubAgentBridge(EXEC_ID, { executor, auditLog: log, decision });
+    const decision = decisionWith({ n1: nodePolicy({ allowFileWrite: true, allowShell: false }) });
+    const plan = planForNode();
+    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
 
     await bridge.execute(
       { nodeId: "n1", nodeName: "Covered", nodeType: "implement", description: "x" },
@@ -209,48 +297,60 @@ describe("SubAgentBridge — fail-closed on incomplete decisions (Security work 
     const log = new AuditLog(LOG_PATH);
 
     const complete = capturingExecutor();
+    const completePlan = planForNode(spec.nodeId);
+    const completeAuthority = persistTestAuthority(
+      decisionWith({ [spec.nodeId]: nodePolicy({ nodeId: spec.nodeId }) }),
+      completePlan,
+      "aegis-bridge-policy-authority-",
+    );
     await new SubAgentBridge(EXEC_ID, {
       executor: complete.executor,
       auditLog: log,
-      decision: decisionWith({ [spec.nodeId]: nodePolicy({ nodeId: spec.nodeId }) }),
+      decision: completeAuthority.decision,
+      plan: completePlan,
+      authoritativeProjectContext: completeAuthority.projectContext,
+      authoritativeRunId: completeAuthority.runId,
     }).execute(spec, EXEC_ID);
 
     const incomplete = capturingExecutor();
-    await new SubAgentBridge(EXEC_ID, {
+    const incompletePlan = planForNode(spec.nodeId);
+    const incompleteAuthority = persistTestAuthority(decisionWith({}), incompletePlan, "aegis-bridge-policy-authority-");
+    await expect(new SubAgentBridge(EXEC_ID, {
       executor: incomplete.executor,
       auditLog: log,
-      decision: decisionWith({}),
-    }).execute(spec, EXEC_ID);
+      decision: incompleteAuthority.decision,
+      plan: incompletePlan,
+      authoritativeProjectContext: incompleteAuthority.projectContext,
+      authoritativeRunId: incompleteAuthority.runId,
+    }).execute(spec, EXEC_ID)).rejects.toThrow(/unavailable|no execution capability|absent|decision node inventory/);
 
     const grantedTools = complete.tools[0]!;
-    const deniedTools = incomplete.tools[0]!;
-    expect(deniedTools.length).toBeLessThanOrEqual(grantedTools.length);
-    for (const t of deniedTools) expect(grantedTools).toContain(t);
+    expect(grantedTools).toEqual(["Read", "Write", "Edit"]);
+    expect(incomplete.tools).toHaveLength(0);
   });
 
   it("a malformed node entry is denied, not obeyed", async () => {
     const log = new AuditLog(LOG_PATH);
     const { executor, tools } = capturingExecutor();
-    const decision = decisionWith({
-      [spec.nodeId]: { nodeId: spec.nodeId, allowFileWrite: true } as unknown as NodePolicy,
+    const decision = decisionWith({ [spec.nodeId]: nodePolicy({ nodeId: spec.nodeId, nodeType: "research" }) });
+    const plan = planForNode(spec.nodeId, "implement", ["fileRead"]);
+    const bridge = governedBridge(decision, plan, {
+      executor,
+      auditLog: log,
     });
-    const bridge = new SubAgentBridge(EXEC_ID, { executor, auditLog: log, decision });
 
-    await bridge.execute(spec, EXEC_ID);
+    await expect(bridge.execute(spec, EXEC_ID)).rejects.toThrow(/node_type|unavailable|does not match/);
 
-    expect(tools[0]).not.toContain("Write");
-    expect(tools[0]).not.toContain("Bash");
+    expect(tools).toHaveLength(0);
   });
 
-  it("with no decision configured at all, the documented library path still applies", async () => {
+  it("with no decision configured at all, the library path receives no action tools", async () => {
     const log = new AuditLog(LOG_PATH);
     const { executor, tools } = capturingExecutor();
     const bridge = new SubAgentBridge(EXEC_ID, { executor, auditLog: log });
 
     await bridge.execute(spec, EXEC_ID);
 
-    // Unenforced is a distinct outcome from denied: no decision means no gate
-    // was configured, which the bridge reports rather than infers.
-    expect(tools[0]!.length).toBeGreaterThan(0);
+    expect(tools[0]).toEqual([]);
   });
 });

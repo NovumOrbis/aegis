@@ -81,6 +81,16 @@ describe("createRun / getRun", () => {
     expect(run.graphId).toBe(graph.id);
     expect(getGraph(c, graph.id)).toEqual(graph);
   });
+
+  it("rejects a graph whose goal differs from the canonical run goal", () => {
+    const c = ctx();
+    const graph = planGraphFromDAG(samplePlan(), { project: "widget" });
+
+    expect(() => createRun(c, graph, defaultConfig(), "different canonical goal"))
+      .toThrow(/RUN_GRAPH_GOAL_MISMATCH/);
+    expect(getGraph(c, graph.id)).toBeNull();
+    expect(listRuns(c)).toEqual([]);
+  });
 });
 
 describe("listRuns", () => {

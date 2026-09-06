@@ -114,8 +114,8 @@ describe("aegis CLI: policy-eval", () => {
       goal: "fix a typo",
       risk_level: "L2",
       nodes: [
-        { id: "n1", name: "research", description: "look at the file", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100 },
-        { id: "n2", name: "implement", description: "fix it", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100 },
+        { id: "n1", name: "research", description: "look at the file", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
+        { id: "n2", name: "implement", description: "fix it", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"] },
       ],
     });
 
@@ -135,8 +135,8 @@ describe("aegis CLI: policy-eval", () => {
       goal: "deploy to production",
       risk_level: "L4",
       nodes: [
-        { id: "n1", name: "research", description: "plan the deploy", type: "research", depends_on: [], risk_level: "L2", estimated_tokens: 100 },
-        { id: "n2", name: "deploy", description: "deploy to prod with secrets", type: "deliver", depends_on: ["n1"], risk_level: "L4", estimated_tokens: 100 },
+        { id: "n1", name: "research", description: "plan the deploy", type: "research", depends_on: [], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead"] },
+        { id: "n2", name: "deploy", description: "deploy to prod with secrets", type: "deliver", depends_on: ["n1"], risk_level: "L4", estimated_tokens: 100, required_capabilities: ["fileRead"] },
       ],
     });
 
@@ -180,6 +180,7 @@ describe("aegis CLI: quality-score verification truthfulness", () => {
 
   it.each([
     ["VERIFIED", "verified_pass", "AUDIT_PASS"],
+    ["UNVERIFIED", "verified_fail", "AUDIT_FAIL"],
     ["UNVERIFIED", "reviewer_credential_absent", "AUDIT_UNVERIFIED"],
     ["SKIPPED", "policy_layer2_not_required", "AUDIT_SKIPPED"],
     ["UNKNOWN_LEGACY", "legacy_no_evidence", "AUDIT_PASS"],

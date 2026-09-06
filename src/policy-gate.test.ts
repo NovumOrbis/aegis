@@ -53,7 +53,7 @@ describe("riskCap", () => {
 });
 
 describe("evaluatePolicy — L1 permissive baseline", () => {
-  it("grants full capabilities and auto-executes when no policy file exists", () => {
+  it("grants permitted capabilities and auto-executes when no policy file exists", () => {
     const decision = evaluatePolicy(plan({ risk_level: "L1", nodes: [
       { id: "n1", name: "Implement", description: "x", type: "implement", depends_on: [], risk_level: "L1", estimated_tokens: 500 },
     ] }), undefined, join(TMP, "missing-policy.json"));
@@ -63,7 +63,7 @@ describe("evaluatePolicy — L1 permissive baseline", () => {
     expect(decision.maxConcurrency).toBe(POLICY_DEFAULTS.maxConcurrency);
     const n1 = decision.nodes["n1"]!;
     expect(n1.allowFileWrite).toBe(true);
-    expect(n1.allowShell).toBe(true);
+    expect(n1.allowShell).toBe(false); // Public Alpha has no generic worker shell
     expect(n1.allowNetwork).toBe(false); // implement is not a network-relevant type
     expect(n1.requireHumanApproval).toBe(false);
     expect(n1.modelTier).toBe("sonnet");
@@ -184,7 +184,7 @@ describe("evaluatePolicy — failure history tightening (D2, threshold default 2
   it("does not tighten below the failure threshold", () => {
     const store = storeWithFailures(1);
     const decision = evaluatePolicy(plan(), store, join(TMP, "missing.json"));
-    expect(decision.nodes["n2"]!.allowShell).toBe(true);
+    expect(decision.nodes["n2"]!.allowShell).toBe(false);
     expect(decision.nodes["n2"]!.requireHumanApproval).toBe(false);
   });
 
@@ -201,7 +201,7 @@ describe("evaluatePolicy — failure history tightening (D2, threshold default 2
     store.recordFailure("exec_0", "refactor the auth module", "L2", "static_audit", "bad output", "review more carefully", ["implement"]);
     store.recordFailure("exec_1", "refactor the auth module", "L2", "static_audit", "bad output", "review more carefully", ["implement"]);
     const decision = evaluatePolicy(plan(), store, join(TMP, "missing.json"));
-    expect(decision.nodes["n2"]!.allowShell).toBe(true);
+    expect(decision.nodes["n2"]!.allowShell).toBe(false);
     expect(decision.nodes["n2"]!.requireHumanApproval).toBe(true);
   });
 
@@ -215,7 +215,7 @@ describe("evaluatePolicy — failure history tightening (D2, threshold default 2
 
   it("only surfaces a warning (no tightening) when no patternStore is supplied", () => {
     const decision = evaluatePolicy(plan(), undefined, join(TMP, "missing.json"));
-    expect(decision.nodes["n2"]!.allowShell).toBe(true);
+    expect(decision.nodes["n2"]!.allowShell).toBe(false);
     expect(decision.rationale).toBeTruthy();
   });
 });

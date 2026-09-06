@@ -10,12 +10,15 @@ import {
   CLAUDE_ADAPTER_ID,
   CLAUDE_HARNESS_ID,
   reserveInvocationCall,
+  validateWorkerAuthorityAgainstPlan,
   validateAgentInvocation,
   type AgentInvocation,
   type AgentInvocationResult,
   type AlphaRole,
+  type WorkerDispatchAuthority,
 } from "./agent-invocation.js";
 import { ClaudeCodeAdapter } from "./claude-code-adapter.js";
+import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 
 export interface HarnessIdentity {
   readonly harness_id: "claude";
@@ -37,7 +40,7 @@ export interface HarnessCapabilities {
 export interface HarnessAdapter {
   readonly identity: HarnessIdentity;
   readonly capabilities: HarnessCapabilities;
-  invoke(request: AgentInvocation): Promise<AgentInvocationResult>;
+  invoke(request: AgentInvocation, workerAuthority?: WorkerDispatchAuthority): Promise<AgentInvocationResult>;
 }
 
 const CLAUDE_CAPABILITIES: HarnessCapabilities = Object.freeze({
@@ -103,7 +106,10 @@ export class HarnessAdapterRegistry {
     return harnessId === CLAUDE_HARNESS_ID ? this.claudeAdapter : null;
   }
 
-  async invoke(request: AgentInvocation): Promise<AgentInvocationResult> {
+  async invoke(
+    request: AgentInvocation,
+    workerAuthority?: WorkerDispatchAuthority,
+  ): Promise<AgentInvocationResult> {
     const validation = validateAgentInvocation(request);
     if (!validation.ok) {
       throw new AgentInvocationError(
@@ -114,6 +120,54 @@ export class HarnessAdapterRegistry {
         request?.authority?.harness_id_bound,
         request?.authority?.model_id_bound,
       );
+    }
+
+    let adapterWorkerAuthority: WorkerDispatchAuthority | undefined;
+    if (request.authority.role === "task_executor") {
+      if (workerAuthority === undefined ||
+          workerAuthority.runId !== request.authority.run_id ||
+          workerAuthority.projectContext.name !== request.authority.project_identity.name ||
+          workerAuthority.projectContext.projectIdentity.canonicalRoot !== request.authority.project_identity.canonical_root) {
+        throw new AgentInvocationError(
+          "AUTHORITY_MISMATCH",
+          "worker dispatch has no project-bound persisted authority source",
+          request.authority.invocation_call_id,
+          request.authority.role,
+          request.authority.harness_id_bound,
+          request.authority.model_id_bound,
+        );
+      }
+      const source = loadAuthoritativeWorkerSource(
+        workerAuthority,
+        request.authority.execution_id,
+      );
+      if (!source.ok) {
+        throw new AgentInvocationError(
+          "AUTHORITY_MISMATCH",
+          `worker persisted authority refused (${source.code}): ${source.reason}`,
+          request.authority.invocation_call_id,
+          request.authority.role,
+          request.authority.harness_id_bound,
+          request.authority.model_id_bound,
+        );
+      }
+      const workerValidation = validateWorkerAuthorityAgainstPlan(
+        request.authority.source_binding,
+        request.authority.tool_capability_envelope,
+        source.source.plan,
+        source.source.decision,
+      );
+      if (!workerValidation.ok) {
+        throw new AgentInvocationError(
+          workerValidation.code,
+          workerValidation.reason,
+          request.authority.invocation_call_id,
+          request.authority.role,
+          request.authority.harness_id_bound,
+          request.authority.model_id_bound,
+        );
+      }
+      adapterWorkerAuthority = workerAuthority;
     }
 
     const adapter = this.get(request.authority.harness_id_bound);
@@ -127,7 +181,7 @@ export class HarnessAdapterRegistry {
 
     let result: AgentInvocationResult;
     try {
-      result = await adapter.invoke(request);
+      result = await adapter.invoke(request, adapterWorkerAuthority);
     } catch (error) {
       if (error instanceof AgentInvocationError) throw error;
       const message = error instanceof Error ? error.message : String(error);

@@ -1022,7 +1022,7 @@ function leadMode(st){
   if(st.phase==='executing') return 'supervise';
   // A run that has no plan yet is being clarified or decomposed, not awaiting a
   // decision. The gate stays shut either way (canDecide is false without a
-  // canonical plan), but rendering "Authorise this run?" over a plan that does
+  // canonical plan), but rendering an approval prompt over a plan that does
   // not exist is a false PRODUCT state, so the surface is chosen from the
   // canonical projection rather than falling through.
   if(isPrePlan(st)) return 'clarify';
@@ -1080,11 +1080,11 @@ function planGateBlock(){
 const PLAN_BLOCK_TEXT = {
   no_run:      'No run is open.',
   loading:     'Loading the plan for this run — the decision unlocks once it is on screen.',
-  error:       'The plan for this run could not be loaded, so there is nothing to authorise against. Reload to try again.',
-  mismatch:    'The plan on screen belongs to a different execution. Reload before authorising.',
-  not_created: 'This run has not been decomposed into tasks yet, so there is no plan to authorise.',
-  unavailable: 'No run-scoped plan could be resolved for this execution, so there is nothing to authorise against.',
-  empty:       'The plan for this run resolved to zero tasks, so there is nothing to authorise.',
+  error:       'The plan for this run could not be loaded, so there is nothing to approve against. Reload to try again.',
+  mismatch:    'The plan on screen belongs to a different execution. Reload before terminal approval.',
+  not_created: 'This run has not been decomposed into tasks yet, so there is no plan to approve.',
+  unavailable: 'No run-scoped plan could be resolved for this execution, so there is nothing to approve against.',
+  empty:       'The plan for this run resolved to zero tasks, so there is nothing to approve.',
 };
 
 /**
@@ -1189,8 +1189,8 @@ const STANDING_TEXT = {
 
 /** Every reason code the core can emit, said in the operator's language. */
 const REASON_TEXT = {
-  verified_pass:                 'An independent reviewer checked the output and accepted it.',
-  verified_fail:                 'An independent reviewer checked the output and rejected it.',
+  verified_pass:                 'Aegis’s independent reviewer checked the output and accepted it.',
+  verified_fail:                 'Aegis’s independent reviewer checked the output and rejected it.',
   reviewer_assignment_absent:    'No reviewer was assigned, so the independent review never ran.',
   reviewer_assignment_malformed: 'The reviewer assignment was unusable, so the independent review never ran.',
   reviewer_credential_absent:    'No credential was available for the reviewer model, so the independent review never ran.',
@@ -1246,7 +1246,7 @@ function standingOf(src){
 
 /** One sentence naming what the standing permits the operator to conclude. */
 const STANDING_MEANS = {
-  verified:   'An independent reviewer that did not write this output examined it and accepted it.',
+  verified:   'Aegis’s independent reviewer examined this output without writing it and accepted it.',
   unverified: 'The work completed, but the independent review never reached a verdict. This is not a pass and not a failure — it is an absence.',
   skipped:    'Policy did not require an independent review here, so none is missing. The deterministic checks still applied.',
   unchecked:  'Nothing recorded a verdict on this work. There is no basis in the log for trusting or distrusting it.',
@@ -1713,21 +1713,21 @@ function narrate(e, st_){
     // needs to read — asked → decided → started — illegible.
     case 'SCHEDULE_DECISION': {
       if(e.gate !== 'plan_approval') return `<span style="color:var(--tx3)">${esc(e.event)}</span>`;
-      if(e.outcome === 'pending')  return `Aegis asked <span class="hum">you</span> to authorise the plan before anything runs.`;
+      if(e.outcome === 'pending')  return `Aegis paused the run for terminal approval before anything runs.`;
       const hash = e.plan_hash?` <span class="t-meta">(plan ${esc(String(e.plan_hash).slice(0,12))})</span>`:'';
       // Approved does NOT imply a person decided: the same event is written
       // when `autoExecute` lets a run proceed with no human involved. Saying
       // "You authorised the plan" there hands machine authority to the operator.
       const who = gateActor(e, st_);
       if(e.outcome === 'approved'){
-        if(who.who === 'human') return `<span class="hum">You</span> authorised the plan${hash}`;
+        if(who.who === 'human') return `Terminal approval was recorded${hash}`;
         if(who.who === 'policy') return `The plan gate opened automatically — no human decision was owed.${hash}`;
         return `The plan gate was cleared${hash}`;
       }
       if(e.outcome === 'rejected'){
         return who.who === 'policy'
           ? `Policy refused the plan — nothing was executed.`
-          : `<span class="hum">You</span> declined the plan — nothing was executed.`;
+          : `Terminal approval was declined — nothing was executed.`;
       }
       return `Plan gate — ${esc(e.outcome||'unknown')}`;
     }
@@ -1880,8 +1880,8 @@ function runAttention(sum, det){
   }
   if(!r.started && det.phase==='review'){
     const f = runFacts(app.eventsFor && app.eventsFor[sum.executionId] || []);
-    return { kind:'hum', head:'Awaiting your authorisation',
-      why: f.rationale || `${det.plan.riskLevel||'—'} · ${det.plan.nodeCount||0} tasks planned`, act:'Review decision' };
+    return { kind:'hum', head:'Awaiting terminal approval',
+      why: f.rationale || `${det.plan.riskLevel||'—'} · ${det.plan.nodeCount||0} tasks planned`, act:'Review plan' };
   }
   if(r.paused.length) return { kind:'hum', head:`Paused by you`,
     why:`${r.paused.map(n=>n.name).join(', ')} is waiting for you to resume.`, act:'Open run' };
@@ -1897,7 +1897,8 @@ function runAttention(sum, det){
  * which the baseline rendered as an approval gate over an empty plan.
  */
 function specPhase(det, sum){
-  if(det && det.spec && !det.spec.confirmed){
+  if(det && det.spec && !det.spec.confirmed
+      && (det.spec.phase==='asking' || det.spec.phase==='refining')){
     const last = (det.spec.rounds||[])[ (det.spec.rounds||[]).length - 1 ];
     return { phase: det.spec.phase, goal: det.spec.refinedGoal || det.spec.goal,
              question: last && last.questions && last.questions[0] };
@@ -1918,27 +1919,51 @@ function specPhase(det, sum){
 const isSettled = (s, d) => s.status==='completed' || s.status==='aborted'
   || (d && (d.phase==='complete' || d.phase==='aborted'));
 
+/**
+ * The attention heading already carries the semantic reason for human work.
+ * Keep that distinction at the presentation boundary: a review finding is
+ * human attention, but it is not a plan-approval gate.
+ */
+function attentionBucket(a){
+  if(!a || a.kind!=='hum') return null;
+  if(a.head==='Awaiting terminal approval') return 'approval';
+  if(a.head==='A review rejected output') return 'review';
+  return 'other';
+}
+
+/** Home's human-attention mapping, kept pure so its wording is testable. */
+function overviewTriage(items){
+  const approvals = items.filter(i=>attentionBucket(i.a)==='approval');
+  const reviews   = items.filter(i=>attentionBucket(i.a)==='review');
+  const other     = items.filter(i=>attentionBucket(i.a)==='other');
+  const inc       = items.filter(i=>i.a && i.a.kind==='bad');
+  const live      = items.filter(i=>!i.a && i.d && !isSettled(i.s,i.d) && reality(i.d).running.length);
+  const recent    = items.filter(i=>isSettled(i.s,i.d)).slice(0,6);
+  const reviewLabel = `${reviews.length} review${reviews.length===1?'':'s'} ${reviews.length===1?'needs':'need'} attention`;
+  const otherLabel = `${other.length} run${other.length===1?'':'s'} ${other.length===1?'needs':'need'} attention`;
+
+  const parts = [];
+  if(approvals.length) parts.push(`${approvals.length} awaiting terminal approval`);
+  if(reviews.length)  parts.push(reviewLabel);
+  if(other.length)    parts.push(otherLabel);
+  if(inc.length)      parts.push(`${inc.length} incident${inc.length===1?'':'s'}`);
+  if(live.length)     parts.push(`${live.length} working`);
+  const hero = approvals.length ? `${approvals.length} run${approvals.length===1?'':'s'} awaiting terminal approval`
+             : reviews.length   ? reviewLabel
+             : other.length     ? otherLabel
+             : inc.length       ? `${inc.length} incident${inc.length===1?'':'s'} to look at`
+             : live.length      ? `${live.length} run${live.length===1?'':'s'} in progress`
+             : 'Nothing needs you';
+  return { approvals, reviews, other, inc, live, recent, parts, hero };
+}
+
 // ═══ OVERVIEW — the operator's inbox ═══════════════════════════════════════
 function viewOverview(){
   const runs = app.runs;
   if(!runs.length) return viewFirstRun();
 
   const items = runs.map(s=>({ s, d: app.runDetail[s.executionId], a: runAttention(s, app.runDetail[s.executionId]) }));
-  const needs  = items.filter(i=>i.a && i.a.kind==='hum');
-  const inc    = items.filter(i=>i.a && i.a.kind==='bad');
-  // A stopped or completed run is settled; the baseline let an ABORTED run
-  // appear as "working now" because ABORTED leaves node status untouched.
-  const live   = items.filter(i=>!i.a && i.d && !isSettled(i.s,i.d) && reality(i.d).running.length);
-  const recent = items.filter(i=>isSettled(i.s,i.d)).slice(0,6);
-
-  const parts = [];
-  if(needs.length) parts.push(`${needs.length} need${needs.length===1?'s':''} your decision`);
-  if(inc.length)   parts.push(`${inc.length} incident${inc.length===1?'':'s'}`);
-  if(live.length)  parts.push(`${live.length} working`);
-  const hero = needs.length ? `${needs.length} run${needs.length===1?'':'s'} need${needs.length===1?'s':''} you`
-             : inc.length   ? `${inc.length} incident${inc.length===1?'':'s'} to look at`
-             : live.length  ? `${live.length} run${live.length===1?'':'s'} in progress`
-             : 'Nothing needs you';
+  const { approvals, reviews, other, inc, live, recent, parts, hero } = overviewTriage(items);
 
   return `<div class="ovwrap">
     <div class="scroll"><div class="ov">
@@ -1947,9 +1972,19 @@ function viewOverview(){
         <p class="t-lead">${esc(String(runs.length))} run${runs.length===1?'':'s'} in <b>${esc(app.project||'default')}</b>${parts.length?` · ${esc(parts.join(' · '))}`:''}</p>
       </div>
 
-      ${needs.length?`<div class="sec">
-        <div class="sec-hd"><span class="t-cap hold">Needs you</span><span class="rule"></span><span class="t-meta">${needs.length}</span></div>
-        <div class="attn">${needs.map(i=>attnCard(i)).join('')}</div>
+      ${approvals.length?`<div class="sec">
+        <div class="sec-hd"><span class="t-cap hold">Awaiting terminal approval</span><span class="rule"></span><span class="t-meta">${approvals.length}</span></div>
+        <div class="attn">${approvals.map(i=>attnCard(i)).join('')}</div>
+      </div>`:''}
+
+      ${reviews.length?`<div class="sec">
+        <div class="sec-hd"><span class="t-cap">Review needs attention</span><span class="rule"></span><span class="t-meta">${reviews.length}</span></div>
+        <div class="attn">${reviews.map(i=>attnCard(i)).join('')}</div>
+      </div>`:''}
+
+      ${other.length?`<div class="sec">
+        <div class="sec-hd"><span class="t-cap">Needs your attention</span><span class="rule"></span><span class="t-meta">${other.length}</span></div>
+        <div class="attn">${other.map(i=>attnCard(i)).join('')}</div>
       </div>`:''}
 
       ${inc.length?`<div class="sec">
@@ -1967,7 +2002,7 @@ function viewOverview(){
         <div class="stack">${recent.map(i=>doneRow(i)).join('')}</div>
       </div>`:''}
 
-      ${(!needs.length&&!live.length&&!inc.length)?`<div class="note agt" style="margin-top:8px">
+      ${(!approvals.length&&!reviews.length&&!other.length&&!live.length&&!inc.length)?`<div class="note agt" style="margin-top:8px">
         Every run is settled. Start new work from the Claude Code CLI.</div>`:''}
     </div></div>
     ${standingColumn(items)}
@@ -1985,8 +2020,8 @@ function viewOverview(){
  */
 function standingColumn(items){
   const settled = items.filter(i=>isSettled(i.s,i.d));
-  if(!settled.length) return `<aside class="stand" aria-label="Project standing">
-    <div class="stand-hd"><span class="t-cap">Project standing</span></div>
+  if(!settled.length) return `<aside class="stand" aria-label="Aegis review standing">
+    <div class="stand-hd"><span class="t-cap">Aegis review standing</span></div>
     <div class="stand-b"><p class="t-meta">Nothing has settled in this project yet.</p></div></aside>`;
   const buckets = { verified:[], unverified:[], skipped:[], unchecked:[], unknown:[] };
   settled.forEach(i=>{ buckets[standingOf(i.s).key].push(i); });
@@ -1999,9 +2034,9 @@ function standingColumn(items){
     const rc = standingOf(i.s).reason || 'unknown';
     (reasons[rc] = reasons[rc] || []).push(i);
   });
-  return `<aside class="stand" aria-label="Project standing">
+  return `<aside class="stand" aria-label="Aegis review standing">
     <div class="stand-hd">
-      <span class="t-cap">Project standing</span>
+      <span class="t-cap">Aegis review standing</span>
       <span class="t-meta">${total} settled run${total===1?'':'s'}</span>
     </div>
     <div class="stand-b">
@@ -2108,7 +2143,7 @@ function viewFirstRun(){
 }
 
 // ═══ RUNS LIST ═════════════════════════════════════════════════════════════
-const RUN_FILTERS = [['all','All'],['attention','Needs you'],['live','Working'],['done','Finished'],['unchecked','Unchecked']];
+const RUN_FILTERS = [['all','All'],['attention','Awaiting approval'],['live','Working'],['done','Finished'],['unchecked','Unchecked']];
 function viewRuns(){
   let items = app.runs.map(s=>({ s, d: app.runDetail[s.executionId], a: runAttention(s, app.runDetail[s.executionId]) }));
   const f = app.runFilter;
@@ -2197,7 +2232,7 @@ function companionFor(s, mode){
 
 function runHeader(s, mode, r){
   const live = runLiveness(s);
-  const badge = { authorise:['g-wait','Awaiting your decision'], supervise:['g-run','Working'],
+  const badge = { authorise:['g-wait','Awaiting terminal approval'], supervise:['g-run','Working'],
     incident:['g-bad','Failed'], outcome:['g-ok','Finished'], stopped:['g-stop','Stopped'],
     clarify:['g-plan','Clarifying the objective'],
     loading:['g-idle','Loading'] }[mode];
@@ -2351,13 +2386,13 @@ function leadClarify(s){
       <div class="sec-hd"><span class="t-cap">The plan</span><span class="rule"></span></div>
       <div class="spn">
         <div class="gate"><div class="gate-b">Not yet planned
-          <span class="gate-w">— no tasks exist, so there is nothing to authorise</span><span class="ln"></span></div></div>
+          <span class="gate-w">— no tasks exist, so there is nothing to approve</span><span class="ln"></span></div></div>
         <div class="seg s-idle">
           <p class="t-body" style="color:var(--tx2);padding-top:var(--x2)">Aegis decomposes a run into tasks only after the
             objective is confirmed. Until then there is no plan, no risk classification and no decision to make.</p>
         </div>
       </div>
-      ${ownWords('Confirming the objective (WHAT) and authorising the plan (HOW, and what it costs) are two separate decisions. This run has not reached the second one.')}
+      ${ownWords('Confirming the objective (WHAT) and terminal approval of the plan (HOW, and what it costs) are two separate decisions. This run has not reached the second one.')}
     </section>
   </div>`;
 }
@@ -2372,7 +2407,7 @@ function clarifyColumn(s){
     <div class="ctx-hd">
       <button class="b b-sec b-sm ctx-back" data-act="closectx">${svg('back')} Back</button>
       <span class="st"><span class="gl g-plan" aria-hidden="true"></span><span class="w">Being planned</span></span>
-      <h2 class="t-panel">Nothing to authorise yet</h2>
+      <h2 class="t-panel">Nothing to approve yet</h2>
     </div>
     <section class="ctx-sec">
       <span class="t-cap">Where this run is</span>
@@ -2389,7 +2424,7 @@ function clarifyColumn(s){
         <div class="c hold"><span class="hd">You answer</span>
           <span class="bd">Aegis refines the objective and, once it is confirmed, decomposes it into a plan.</span></div>
         <div class="c"><span class="hd">Then, separately</span>
-          <span class="bd">That plan comes back to you as an authorisation decision, with its risk classification and cost.</span></div>
+          <span class="bd">That plan comes back to you for terminal approval, with its risk classification and cost.</span></div>
       </div>
     </section>
     <section class="ctx-sec">
@@ -2406,7 +2441,7 @@ function leadAuthorise(s){
   const gate = gatedTasks(s);
   return `<div class="pad lead-col">
     <section class="asec">
-      <h2 class="t-cap">Why this needs you</h2>
+      <h2 class="t-cap">Why terminal approval is required</h2>
       ${f.rationale
         ? record(f.rationale, `POLICY_DECISION · rationale · project ${app.project||'default'}`, 'hold')
         : `<div class="note">The policy engine recorded no rationale for this run, so there is no
@@ -2420,11 +2455,6 @@ function leadAuthorise(s){
       <div class="stack" style="gap:var(--x4)">${gate.map(g=>`<div class="gate-row">
         <span class="gl g-wait" aria-hidden="true"></span>
         <span class="nm">${esc(g.name)}</span>${riskMeter(g.risk,{word:false})}</div>`).join('')}</div>
-    </section>`:''}
-
-    ${hasPolicy(s)&&b.tools.length?`<section class="asec">
-      <h2 class="t-cap">Capabilities the plan requests</h2>
-      <div class="row wrap" style="gap:var(--x3)">${b.tools.map(t=>`<span class="chip">${esc(t)}</span>`).join('')}</div>
     </section>`:''}
 
     ${planSummaryBlock(s)}
@@ -2467,16 +2497,16 @@ function decisionColumn(s){
     if(st && st.length) return st[0];
     const w = stagesOf(s); return w.length?w[0]:null; })();
   const planId = app.plan && app.plan.graphId ? app.plan.graphId : null;
-  return `<aside class="ctx dcol ${app.decisionOpen?'on':''}" aria-label="Decision">
+  return `<aside class="ctx dcol ${app.decisionOpen?'on':''}" aria-label="Terminal approval">
     <div class="dcol-in">
       <div class="ctx-hd">
         <button class="b b-sec b-sm ctx-back" data-act="closectx">${svg('back')} Back</button>
-        <span class="st"><span class="gl g-wait" aria-hidden="true"></span><span class="w">Awaiting your decision</span></span>
-        <h2 class="t-panel">Authorise this run?</h2>
+        <span class="st"><span class="gl g-wait" aria-hidden="true"></span><span class="w">Awaiting terminal approval</span></span>
+        <h2 class="t-panel">Plan awaiting terminal approval</h2>
       </div>
 
       <section class="ctx-sec">
-        <span class="t-cap">You are authorising</span>
+        <span class="t-cap">Plan under review</span>
         <dl class="pl">
           <div class="p"><dt>Tasks</dt><dd>${esc(String(b.taskCount))}</dd></div>
           <div class="p"><dt>Highest risk</dt><dd>${riskMeter(b.risk,{word:false})} <span class="t-meta">${esc(RISK_WORD[b.risk]||'')}</span></dd></div>
@@ -2488,18 +2518,18 @@ function decisionColumn(s){
       <section class="ctx-sec">
         <span class="t-cap">Consequences</span>
         <div class="cons">
-          <div class="c hold"><span class="hd">If you authorise</span>
+          <div class="c hold"><span class="hd">After terminal approval</span>
             <span class="bd">${firstStage
               ? `Execution begins with <b>${esc(firstStage.name)}</b> — ${firstStage.ids.length} task${firstStage.ids.length===1?'':'s'}. Everything after it follows the plan on the left.`
               : 'Execution begins against the plan on the left.'}</span></div>
-          <div class="c"><span class="hd">If you decline</span>
+          <div class="c"><span class="hd">If terminal approval is declined</span>
             <span class="bd">Nothing runs. The plan is kept and the decision joins the audit chain, so the run can be re-proposed later with a different plan.</span></div>
         </div>
       </section>
 
       <section class="ctx-sec">
         <span class="t-cap">What the decision binds to</span>
-        <p class="t-meta" style="margin-bottom:var(--x4)">Your decision is recorded against this exact plan. If the plan changes, the decision does not carry over.</p>
+        <p class="t-meta" style="margin-bottom:var(--x4)">The terminal decision is recorded against this exact plan. If the plan changes, the decision does not carry over.</p>
         <dl class="pl">
           <div class="p"><dt>Run</dt><dd class="mono sm">${esc(String(app.runId||'').slice(0,18))}…</dd></div>
           ${planId?`<div class="p"><dt>Plan</dt><dd class="mono sm">${esc(planId.slice(0,20))}…</dd></div>`:''}
@@ -2513,7 +2543,7 @@ function decisionColumn(s){
           <code>abort</code>. The recorded decision appears here.
         </div>
         ${s.approval?`<div class="note ${s.approval.decision==='go'?'agt':'bad'}" style="margin-top:var(--x5)">
-          Decision recorded: <b>${s.approval.decision==='go'?'authorised':'declined'}</b> from ${esc(s.approval.source||'CLI')} at ${esc(hhmm(s.approval.decidedAt))}.</div>`:''}
+          Decision recorded: <b>${s.approval.decision==='go'?'approved':'declined'}</b> from ${esc(s.approval.source||'CLI')} at ${esc(hhmm(s.approval.decidedAt))}.</div>`:''}
       </div>
     </div>
   </aside>`;
@@ -2527,10 +2557,10 @@ function decisionColumn(s){
 function decisionBar(s){
   const b = blastRadius(s, app.events);
   const gate = gatedTasks(s);
-  return `<div class="dbar" role="region" aria-label="Decision">
+  return `<div class="dbar" role="region" aria-label="Terminal approval">
     <div class="dbar-s">
-      <span class="l1"><span class="txt">Authorise ${esc(String(b.taskCount))} task${b.taskCount===1?'':'s'}</span>${riskMeter(b.risk,{word:false})}</span>
-      <span class="l2">${gate.length?`Stops again at ${esc(gate[0].name)}`:'No further stops planned'} · approval is CLI-only</span>
+      <span class="l1"><span class="txt">Plan awaiting terminal approval</span>${riskMeter(b.risk,{word:false})}</span>
+      <span class="l2">${gate.length?`Stops again at ${esc(gate[0].name)}`:'No further stops planned'} · terminal approval only</span>
     </div>
     <div class="dbar-b t-meta approval-instruction">
       Run <code>aegis await-approval &lt;execution_id&gt;</code> to record <code>go</code> or <code>abort</code>.
@@ -2555,7 +2585,7 @@ function planSummaryBlock(s){
     // decision closed (see canDecide) rather than letting it be made blind.
     const tone = block === 'loading' || block === 'not_created' ? 'agt' : 'bad';
     return `<section class="asec">
-      <h2 class="t-cap">The plan you are authorising</h2>
+      <h2 class="t-cap">Plan awaiting terminal approval</h2>
       <div class="note ${tone}">${esc(PLAN_BLOCK_TEXT[block] || 'The plan for this run is unavailable.')}
         ${block==='loading' ? '' : '<br><span class="t-meta">The decision stays closed until the plan for this exact execution is on screen.</span>'}</div>
     </section>`;
@@ -2564,10 +2594,10 @@ function planSummaryBlock(s){
   const tasks = planTasks(app.plan);
   const byId = new Map(tasks.map(t=>[t.id,t]));
   return `<section class="asec">
-    <div class="sec-hd"><span class="t-cap">The plan you are authorising</span><span class="rule"></span>
+    <div class="sec-hd"><span class="t-cap">Plan awaiting terminal approval</span><span class="rule"></span>
       <span class="t-meta">${tasks.length} task${tasks.length===1?'':'s'}</span></div>
     <div class="spn">
-      <div class="gate mo-wipe"><div class="gate-b">Waiting on you
+        <div class="gate mo-wipe"><div class="gate-b">Waiting for terminal approval
         <span class="gate-w">— nothing below this line has run</span><span class="ln"></span></div></div>
       ${stages.map((g,i)=>`<div class="seg s-idle mo-draw" style="animation-delay:${i*40}ms">
         <div class="stage-hd"><span class="idx">${i+1}</span>
@@ -2937,10 +2967,10 @@ function trustPanel(s){
   });
   const reviewer = (()=>{ for(const p of per){ const row=p.e.rows.find(x=>x.key==='llm_judge');
       if(row && row.lr && row.lr.reviewerModel) return row.lr.reviewerModel; } return null; })();
-  return `<aside class="ctx trust" aria-label="Trust">
+  return `<aside class="ctx trust" aria-label="Aegis review">
     <div class="ctx-hd">
       <button class="b b-sec b-sm ctx-back" data-act="closectx">${svg('back')} Back</button>
-      <span class="t-cap">Trust standing</span>
+      <span class="t-cap">Aegis review standing</span>
       ${settled
         ? `<h2 class="t-panel st-${esc(stand.tone)}">${esc(stand.label)}</h2>
            ${stand.state?`<span class="chip mn">${esc(stand.state)}</span>`:''}`
@@ -3227,12 +3257,12 @@ function ctxPanel(s){
       ${rationale?record(rationale, n.modelRationale?'NODE_STARTED · model_rationale':'PlanGraph · modelRationale', ''):''}
     </section>
 
-    <section class="ctx-sec"><span class="t-cap">What it was allowed to do</span>
-      ${hasPolicy(s)?'':`<p class="t-meta" style="margin-bottom:12px">Per-task policy was not recorded in this run's projection, so tools and the approval requirement are not shown here.</p>`}
+    <section class="ctx-sec"><span class="t-cap">Recorded execution boundary</span>
+      ${hasPolicy(s)?`<p class="t-meta" style="margin-bottom:12px">The exact worker tool envelope is not shown here; execution remains bounded by the recorded policy and worker authority.</p>`:`<p class="t-meta" style="margin-bottom:12px">Per-task policy was not recorded in this run's projection, so the approval requirement is not shown here.</p>`}
       <dl class="pl">
         ${hasPolicy(s)?`
         <div class="p"><dt>Approval</dt><dd>${n.requireHumanApproval?'<span class="chip hum">required before running</span>':'<span class="q">not required</span>'}</dd></div>
-        <div class="p"><dt>Tools</dt><dd>${(n.toolsAllowed&&n.toolsAllowed.length)?n.toolsAllowed.map(t=>`<span class="chip">${esc(t)}</span>`).join(' '):'<span class="q">none</span>'}</dd></div>`:''}
+        `:''}
         <div class="p"><dt>Risk</dt><dd>${riskMeter((hasPolicy(s)&&n.effectiveRisk)||(planned&&planned.riskLevel),{word:false})||'<span class="q">not recorded</span>'}</dd></div>
         <div class="p"><dt>Started</dt><dd class="q">${n.startedAt?esc(hhmm(n.startedAt)):'—'}</dd></div>
         <div class="p"><dt>Took</dt><dd class="q">${n.startedAt?esc(fmtDur((n.completedAt?new Date(n.completedAt):new Date()).getTime()-new Date(n.startedAt).getTime())):'—'}</dd></div>
@@ -3240,7 +3270,7 @@ function ctxPanel(s){
       </dl>
     </section>
 
-    <section class="ctx-sec"><span class="t-cap">Why you should believe this</span>${evidenceBlock(n, s)}</section>
+    <section class="ctx-sec"><span class="t-cap">Aegis review evidence</span>${evidenceBlock(n, s)}</section>
 
     ${(n.status==='FAILED'||n.status==='TIMED_OUT')&&(n.error||n.errorStack)?`
     <section class="ctx-sec"><span class="t-cap">Failure</span>
@@ -3400,6 +3430,7 @@ function clearProjectScopedState(){
   app.run = null; app.runId = null; app.events = []; app.selected = null;
   app.checkpoints = []; app.checkpointSel = null; app.providers = null;
   app.create = null;
+  detailFetch.active.clear(); detailFetch.again.clear();
 }
 /** Invalidate in-flight work for the previous project and rebind streams. */
 function switchProject(projectName, legacy){
@@ -3504,7 +3535,7 @@ function connectCanvas(){
     if((msg.type==='execution-added'||msg.type==='execution-updated') && msg.summary){
       const i = app.runs.findIndex(r=>r.executionId===msg.summary.executionId);
       if(i>=0) app.runs[i]=msg.summary; else app.runs.unshift(msg.summary);
-      runsChanged();
+      runsChanged(msg.summary.executionId);
     }
     else if(msg.type==='aggregates' && msg.state){ app.agg = msg.state; scheduleRender(); }
   };
@@ -3514,19 +3545,51 @@ function connectCanvas(){
  * A run summary changed. Home reads each run's DETAIL state to decide what
  * needs a human, so a run whose detail is not yet cached has its canonical
  * state fetched before the triage answer can be right.
+ *
+ * A CACHED detail is just as wrong once the run has moved. The baseline only
+ * ever fetched a detail that was MISSING, so a run whose detail was cached at
+ * the plan gate kept its pre-approval projection for the life of the page:
+ * Home went on saying "awaiting terminal approval" through the whole execution
+ * and after it completed, and only restarting the dashboard (or reloading the
+ * page) corrected it. The run whose summary the server just pushed is
+ * therefore re-read as well, so the cached projection reconciles with
+ * canonical state on exactly the runs that changed — and on no others.
  */
-async function runsChanged(){
+async function runsChanged(changedId){
   scheduleRender();
+  const stale = app.runs.slice(0, 20).filter(r=>!app.runDetail[r.executionId]).map(r=>r.executionId);
+  if(changedId && !stale.includes(changedId)) stale.push(changedId);
+  if(!stale.length) return;
+  await Promise.all(stale.map(refreshRunDetail));
+  scheduleRender();
+}
+
+/**
+ * Re-read one run's canonical detail projection.
+ *
+ * Bounded on purpose (§ refresh safety): at most ONE request per execution is
+ * ever in flight, and a push that arrives while one is running sets a single
+ * trailing flag rather than queueing another request. A run emitting a burst
+ * of events therefore costs one fetch plus one follow-up, not one fetch per
+ * event, and nothing here starts a timer or a loop that could outlive the
+ * page. A failed fetch leaves the cached projection alone and does not stop
+ * later refreshes.
+ */
+const detailFetch = { active: new Set(), again: new Set() };
+async function refreshRunDetail(execId){
+  if(!execId) return;
+  if(detailFetch.active.has(execId)){ detailFetch.again.add(execId); return; }
+  detailFetch.active.add(execId);
   const epoch = app.projectEpoch;
-  const missing = app.runs.slice(0, 20).filter(r=>!app.runDetail[r.executionId]);
-  if(!missing.length) return;
-  await Promise.all(missing.map(async (r)=>{
-    const d = await jget(withProject(`/api/execution/${encodeURIComponent(r.executionId)}`));
+  try{
+    const d = await jget(withProject(`/api/execution/${encodeURIComponent(execId)}`));
     if(epoch!==app.projectEpoch) return;
-    if(d) app.runDetail[r.executionId] = d;
-  }));
+    if(d) app.runDetail[execId] = d;
+  } finally {
+    detailFetch.active.delete(execId);
+  }
   if(epoch!==app.projectEpoch) return;
-  scheduleRender();
+  if(detailFetch.again.delete(execId)) await refreshRunDetail(execId);
 }
 function disconnectCanvas(){ if(canvasES){ try{canvasES.close()}catch{}; canvasES=null; } }
 
@@ -4151,7 +4214,7 @@ async function boot(){
     const s = await jget('/state');
     if(s){ app.run = s; app.runId = s.executionId; }
     app.route = { name:'run', id: app.runId };
-    connectRun(null);
+    connectRun(app.runId);
     render();
     return;
   }

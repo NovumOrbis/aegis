@@ -29,7 +29,7 @@ describe("P4-B verification-state authority", () => {
     expect(new Set(VERIFICATION_REASON_CODES).size).toBe(16);
   });
 
-  it("derives VERIFIED for both governed pass and governed fail", () => {
+  it("derives VERIFIED for pass and UNVERIFIED for a substantive fail", () => {
     const pass = deriveNodeVerification({ nodeId: "n1", ...required, events: [
       { event: "AUDIT_PASS", audit_layer: "static", node_id: "n1" },
       layer2({ verification_state: "VERIFIED", verification_reason_code: "verified_pass" }),
@@ -40,7 +40,7 @@ describe("P4-B verification-state authority", () => {
     ] });
     expect(pass.state).toBe("VERIFIED");
     expect(pass.reasonCode).toBe("verified_pass");
-    expect(fail.state).toBe("VERIFIED");
+    expect(fail.state).toBe("UNVERIFIED");
     expect(fail.reasonCode).toBe("verified_fail");
   });
 
@@ -130,12 +130,122 @@ describe("P4-B verification-state authority", () => {
     expect(execution.reasonCode).toBe("reviewer_assignment_absent");
   });
 
-  it("rolls up mixed VERIFIED/SKIPPED scopes as VERIFIED", () => {
+  it("V1: preserves an explicit verified_fail at execution level", () => {
+    const failed = deriveNodeVerification({
+      nodeId: "n1",
+      ...required,
+      events: [layer2({ verification_state: "VERIFIED", verification_reason_code: "verified_fail" })],
+    });
+    const execution = deriveExecutionVerification([failed]);
+    expect(execution.state).toBe("UNVERIFIED");
+    expect(execution.reasonCode).toBe("verified_fail");
+    expect(badgeEligibility(execution.state).maxBadge).toBe("Gold");
+    expect(isLearningEligible(execution.state)).toBe(false);
+    expect(execution.reasonCode).not.toBe("verified_pass");
+  });
+
+  it("V2: lets verified_fail dominate a mixed pass/fail rollup", () => {
+    const pass = deriveNodeVerification({
+      nodeId: "n1",
+      ...required,
+      events: [layer2({ verification_state: "VERIFIED", verification_reason_code: "verified_pass" })],
+    });
+    const failed = deriveNodeVerification({
+      nodeId: "n2",
+      ...required,
+      events: [layer2({ node_id: "n2", verification_state: "VERIFIED", verification_reason_code: "verified_fail" })],
+    });
+    const execution = deriveExecutionVerification([pass, failed]);
+    expect(execution.state).toBe("UNVERIFIED");
+    expect(execution.reasonCode).toBe("verified_fail");
+  });
+
+  it("V3: consumes a consistency AUDIT_FAIL as negative execution evidence", () => {
+    const execution = deriveExecutionVerification({
+      events: [
+        {
+          event: "AUDIT_PASS",
+          audit_layer: "llm_judge",
+          node_id: "n1",
+          verification_state: "VERIFIED",
+          verification_reason_code: "verified_pass",
+          required_layers: ["llm_judge"],
+        },
+        { event: "AUDIT_FAIL", audit_layer: "consistency", node_id: "*", issues: ["contradiction"] },
+      ],
+      requiredNodeIds: ["n1"],
+      requiredLayers: ["llm_judge"],
+      postP4: true,
+    });
+    expect(execution.state).toBe("UNVERIFIED");
+    expect(execution.reasonCode).toBe("verified_fail");
+  });
+
+  it("V4: leaves clean consistency plus verified_pass reachable", () => {
+    const execution = deriveExecutionVerification({
+      events: [
+        {
+          event: "AUDIT_PASS",
+          audit_layer: "llm_judge",
+          node_id: "n1",
+          verification_state: "VERIFIED",
+          verification_reason_code: "verified_pass",
+          required_layers: ["llm_judge"],
+        },
+        { event: "AUDIT_PASS", audit_layer: "consistency", node_id: "*", issues: [] },
+      ],
+      requiredNodeIds: ["n1"],
+      requiredLayers: ["llm_judge"],
+      postP4: true,
+    });
+    expect(execution.state).toBe("VERIFIED");
+    expect(execution.reasonCode).toBe("verified_pass");
+  });
+
+  it("V5/V6: preserves static-precondition and policy-not-required skip semantics", () => {
+    const staticSkipped = deriveNodeVerification({ nodeId: "n1", ...required, events: [
+      { event: "AUDIT_FAIL", audit_layer: "static", node_id: "n1" },
+    ] });
+    const policySkipped = deriveNodeVerification({ nodeId: "n2", layer2Required: false, postP4: true, events: [] });
+    expect(deriveExecutionVerification([staticSkipped]).reasonCode).toBe("precondition_failed_static");
+    expect(deriveExecutionVerification([staticSkipped]).state).toBe("SKIPPED");
+    expect(deriveExecutionVerification([policySkipped]).reasonCode).toBe("policy_layer2_not_required");
+    expect(deriveExecutionVerification([policySkipped]).state).toBe("SKIPPED");
+  });
+
+  it("V7: preserves an explicit Layer-2 negative verdict through rollup", () => {
+    const failed = deriveNodeVerification({ nodeId: "n1", ...required, events: [
+      layer2({ event: "AUDIT_FAIL", verification_state: "VERIFIED", verification_reason_code: "verified_fail" }),
+    ] });
+    const execution = deriveExecutionVerification({ nodeResults: [failed], events: [
+      { event: "AUDIT_FAIL", audit_layer: "llm_judge", node_id: "n1", verification_state: "VERIFIED", reason_code: "verified_fail" },
+    ] });
+    expect(execution.state).toBe("UNVERIFIED");
+    expect(execution.reasonCode).toBe("verified_fail");
+
+    const eventFailure = deriveExecutionVerification({
+      nodeResults: [deriveNodeVerification({ nodeId: "n1", ...required, events: [
+        layer2({ verification_state: "VERIFIED", verification_reason_code: "verified_pass" }),
+      ] })],
+      events: [{
+        event: "AUDIT_FAIL",
+        audit_layer: "llm_judge",
+        node_id: "n1",
+        verification_state: "VERIFIED",
+        reason_code: "verified_fail",
+      }],
+    });
+    expect(eventFailure.reasonCode).toBe("verified_fail");
+  });
+
+  it("keeps mixed VERIFIED/SKIPPED scopes fail-closed", () => {
     const verified = deriveNodeVerification({ nodeId: "n1", ...required, events: [layer2({ verification_state: "VERIFIED", verification_reason_code: "verified_fail" })] });
     const skipped = deriveNodeVerification({ nodeId: "n2", layer2Required: false, postP4: true, events: [] });
     const execution = deriveExecutionVerification([verified, skipped]);
     expect(skipped.state).toBe("SKIPPED");
-    expect(execution.state).toBe("VERIFIED");
+    expect(execution.state).toBe("UNVERIFIED");
+    expect(execution.reasonCode).toBe("verified_fail");
+    expect(execution.reasonCode).not.toBe("verified_pass");
   });
 
   it("keeps mixed legacy/post-P4 evidence from satisfying the new obligation", () => {

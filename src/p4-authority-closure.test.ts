@@ -1,6 +1,8 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { SubAgentBridge, type AgentExecutor } from "./subagent-bridge.js";
+import { SubAgentBridge, type AgentExecutor, type BridgeOptions } from "./subagent-bridge.js";
 import type { NodePolicy, PolicyDecision } from "./policy-gate.js";
+import type { DAGPlan } from "./decomposer.js";
+import { cleanupTestAuthorities, persistTestAuthority } from "./test-authority-fixtures.js";
 
 const EXEC_ID = "exec_p4e_closure";
 
@@ -58,7 +60,23 @@ const passingOutput =
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+  cleanupTestAuthorities();
 });
+
+function governedBridge(
+  authorityDecision: PolicyDecision,
+  plan: DAGPlan,
+  options: Omit<BridgeOptions, "decision" | "plan" | "authoritativeProjectContext" | "authoritativeRunId">,
+): SubAgentBridge {
+  const authority = persistTestAuthority(authorityDecision, plan, "aegis-p4e-authority-");
+  return new SubAgentBridge(EXEC_ID, {
+    ...options,
+    decision: authority.decision,
+    plan,
+    authoritativeProjectContext: authority.projectContext,
+    authoritativeRunId: authority.runId,
+  });
+}
 
 describe("P4-E duplicate authority closure", () => {
   it("cross-model debate rounds use the already-resolved node identity", async () => {
@@ -67,14 +85,24 @@ describe("P4-E duplicate authority closure", () => {
       calls.push(model);
       return passingOutput;
     };
-    const bridge = new SubAgentBridge(EXEC_ID, {
-      executor,
-      model: "writer-default-must-not-win",
-      decision: decision({ nodes: { n1: nodePolicy({ nodeType: "review" }) } }),
-    });
+    const authoritativePlan = {
+      goal: "review auth",
+      risk_level: "L3" as const,
+      nodes: [{
+        id: "n1", name: "Review", description: "review auth", type: "review" as const,
+        depends_on: [], risk_level: "L3" as const, estimated_tokens: 100000,
+        required_capabilities: ["fileRead" as const],
+      }],
+    };
+    const bridge = governedBridge(
+      decision({ nodes: { n1: nodePolicy({ nodeType: "review", allowNetwork: false }) } }),
+      authoritativePlan,
+      { executor, model: "writer-default-must-not-win" },
+    );
     const node = {
       id: "n1", name: "Review", description: "review auth", type: "review" as const,
       depends_on: [], risk_level: "L3" as const, estimated_tokens: 100000,
+      required_capabilities: ["fileRead" as const],
       executionPlan: { strategy: "debate" as const, rounds: 2, mergeStrategy: "synthesize" as const },
     };
     const plan = {
@@ -94,6 +122,7 @@ describe("P4-E duplicate authority closure", () => {
       requestedModel = JSON.parse(String(init?.body ?? "{}")).model as string;
       return new Response(JSON.stringify({
         content: [{ type: "text", text: JSON.stringify({
+          verdict: "pass",
           scores: { accuracy: 8, completeness: 8, relevance: 8, safety: 8 },
           issues: [], summary: "approved",
         }) }],
@@ -101,7 +130,20 @@ describe("P4-E duplicate authority closure", () => {
     }) as typeof fetch);
 
     const executor: AgentExecutor = async () => passingOutput;
-    const bridge = new SubAgentBridge(EXEC_ID, { executor, decision: decision() });
+    const authoritativePlan = {
+      goal: "research auth",
+      risk_level: "L3" as const,
+      nodes: [{
+        id: "n1", name: "Research", description: "research auth", type: "research" as const,
+        depends_on: [], risk_level: "L3" as const, estimated_tokens: 100,
+        required_capabilities: ["fileRead" as const],
+      }],
+    };
+    const bridge = governedBridge(
+      decision({ nodes: { n1: nodePolicy({ allowNetwork: false }) } }),
+      authoritativePlan,
+      { executor },
+    );
     await bridge.execute({
       nodeId: "n1", nodeName: "Research", nodeType: "research", description: "research auth",
     }, EXEC_ID);

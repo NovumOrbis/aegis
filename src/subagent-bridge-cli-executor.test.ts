@@ -25,6 +25,8 @@ import {
   buildClaudeCliArgs,
   CLAUDE_SECURITY_TOOLS,
 } from "./subagent-bridge.js";
+import { PLAN_AGENT_JSON_SCHEMA, PLAN_AGENT_SYSTEM } from "./planner-contract.js";
+import { parsePlanAgentOutput } from "./decomposer.js";
 
 let fakeBinDir: string;
 let originalPath: string | undefined;
@@ -175,6 +177,18 @@ describe("claude CLI argv contract (U025)", () => {
     const args = buildClaudeCliArgs("x", ["Read", "Write", "Bash"], "opus");
     expect(args.join(" ")).not.toMatch(/dangerously|skip-permissions|bypassPermissions/i);
   });
+
+  it("adds structured planner controls only when explicitly requested", () => {
+    const options = { jsonSchema: PLAN_AGENT_JSON_SCHEMA, appendSystemPrompt: PLAN_AGENT_SYSTEM };
+    const plannerArgs = buildClaudeCliArgs("do it", [], "sonnet", options);
+    expect(plannerArgs[plannerArgs.indexOf("--json-schema") + 1]).toBe(JSON.stringify(PLAN_AGENT_JSON_SCHEMA));
+    expect(plannerArgs[plannerArgs.indexOf("--append-system-prompt") + 1]).toBe(PLAN_AGENT_SYSTEM);
+    expect(plannerArgs).toContain("--output-format");
+
+    const ordinaryArgs = buildClaudeCliArgs("do it", [], "sonnet");
+    expect(ordinaryArgs).not.toContain("--json-schema");
+    expect(ordinaryArgs).not.toContain("--append-system-prompt");
+  });
 });
 
 describe("claude CLI argv at the real spawn seam (U027, U029)", () => {
@@ -188,10 +202,9 @@ describe("claude CLI argv at the real spawn seam (U027, U029)", () => {
       fakeBin,
       `#!/usr/bin/env node
 const argv = process.argv.slice(2);
-process.stdout.write(JSON.stringify({
-  result: JSON.stringify(argv),
-  usage: { input_tokens: 11, output_tokens: 22 },
-}));
+process.stdout.write(JSON.stringify(argv.includes('--json-schema')
+  ? { structured_output: argv, usage: { input_tokens: 11, output_tokens: 22 } }
+  : { result: JSON.stringify(argv), usage: { input_tokens: 11, output_tokens: 22 } }));
 `,
       "utf8"
     );
@@ -249,5 +262,81 @@ process.stdout.write(JSON.stringify({
     expect(JSON.parse(typeof r === "string" ? r : r.output)).toEqual(
       buildClaudeCliArgs("the prompt", ["Read"], "sonnet")
     );
+  });
+
+  it("passes planner schema and system instruction to the real spawn seam", async () => {
+    const options = { jsonSchema: PLAN_AGENT_JSON_SCHEMA, appendSystemPrompt: PLAN_AGENT_SYSTEM };
+    const exec = makeClaudeCliExecutor({ bin: fakeBin });
+    const r = await exec("the prompt", ["Read"], "sonnet", options);
+    const argv = JSON.parse(typeof r === "string" ? r : r.output) as string[];
+    expect(argv).toEqual(buildClaudeCliArgs("the prompt", ["Read"], "sonnet", options));
+    expect(JSON.parse(argv[argv.indexOf("--json-schema") + 1]!)).toEqual(PLAN_AGENT_JSON_SCHEMA);
+    expect(argv[argv.indexOf("--append-system-prompt") + 1]).toBe(PLAN_AGENT_SYSTEM);
+  });
+
+  it("extracts structured_output and ignores conflicting prose result", async () => {
+    const validPlan = {
+      goal: "planner goal",
+      risk_level: "L1",
+      nodes: [
+        { id: "n1", name: "Research", description: "research", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
+        { id: "n2", name: "Deliver", description: "deliver", type: "deliver", depends_on: ["n1"], risk_level: "L1", estimated_tokens: 100, required_capabilities: [] },
+      ],
+    };
+    writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'conflicting prose with Markdown',
+  structured_output: ${JSON.stringify(validPlan)},
+}));
+`,
+      "utf8"
+    );
+    chmodSync(fakeBin, 0o700);
+    const options = { jsonSchema: PLAN_AGENT_JSON_SCHEMA, appendSystemPrompt: PLAN_AGENT_SYSTEM };
+    const exec = makeClaudeCliExecutor({ bin: fakeBin });
+    const r = await exec("the prompt", [], "sonnet", options);
+    expect(parsePlanAgentOutput(typeof r === "string" ? r : r.output).goal).toBe("planner goal");
+  });
+
+  it("fails closed when a structured planner envelope omits structured_output", async () => {
+    writeFileSync(fakeBin, `#!/usr/bin/env node
+      process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'prose only' }));
+      process.exit(0);
+    `, "utf8");
+    chmodSync(fakeBin, 0o700);
+    const options = { jsonSchema: PLAN_AGENT_JSON_SCHEMA, appendSystemPrompt: PLAN_AGENT_SYSTEM };
+    const exec = makeClaudeCliExecutor({ bin: fakeBin });
+    await expect(exec("the prompt", [], "sonnet", options)).rejects.toThrow(/missing structured_output/);
+  });
+
+  it("passes invalid structured_output to the strict local structural boundary", async () => {
+    writeFileSync(fakeBin, `#!/usr/bin/env node
+      process.stdout.write(JSON.stringify({
+        type: 'result', subtype: 'success', is_error: false,
+        result: 'ignored prose', structured_output: { goal: 'incomplete' },
+      }));
+      process.exit(0);
+    `, "utf8");
+    chmodSync(fakeBin, 0o700);
+    const options = { jsonSchema: PLAN_AGENT_JSON_SCHEMA, appendSystemPrompt: PLAN_AGENT_SYSTEM };
+    const exec = makeClaudeCliExecutor({ bin: fakeBin });
+    const r = await exec("the prompt", [], "sonnet", options);
+    expect(() => parsePlanAgentOutput(typeof r === "string" ? r : r.output)).toThrow(/Invalid planner structure/);
+  });
+
+  it("preserves Claude error-envelope failure semantics for structured calls", async () => {
+    writeFileSync(fakeBin, `#!/usr/bin/env node
+      process.stdout.write(JSON.stringify({ type: 'result', subtype: 'error_max_structured_output_retries', is_error: true }));
+      process.exit(0);
+    `, "utf8");
+    chmodSync(fakeBin, 0o700);
+    const options = { jsonSchema: PLAN_AGENT_JSON_SCHEMA, appendSystemPrompt: PLAN_AGENT_SYSTEM };
+    const exec = makeClaudeCliExecutor({ bin: fakeBin });
+    await expect(exec("the prompt", [], "sonnet", options)).rejects.toThrow(/error_max_structured_output_retries/);
   });
 });

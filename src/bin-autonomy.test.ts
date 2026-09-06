@@ -34,9 +34,9 @@ function demoPlan(): DAGPlan {
   return {
     goal: "demo", risk_level: "L3",
     nodes: [
-      { id: "n1", name: "Research", description: "read the code", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 1000 },
-      { id: "n2", name: "Build", description: "implement the feature", type: "implement", depends_on: ["n1"], risk_level: "L3", estimated_tokens: 2000 },
-      { id: "n3", name: "Deploy", description: "deploy to production", type: "deliver", depends_on: ["n2"], risk_level: "L4", estimated_tokens: 1500 },
+      { id: "n1", name: "Research", description: "read the code", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 1000, required_capabilities: ["fileRead"] },
+      { id: "n2", name: "Build", description: "implement the feature", type: "implement", depends_on: ["n1"], risk_level: "L3", estimated_tokens: 2000, required_capabilities: ["fileRead", "fileWrite"] },
+      { id: "n3", name: "Deploy", description: "deploy to production", type: "deliver", depends_on: ["n2"], risk_level: "L4", estimated_tokens: 1500, required_capabilities: ["fileRead"] },
     ],
   };
 }

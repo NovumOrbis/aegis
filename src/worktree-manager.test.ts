@@ -64,15 +64,15 @@ function plan(nodes: DAGNode[]): DAGPlan {
 // ─── Node-type heuristics ──────────────────────────────────────────────────────
 
 describe("node-type heuristics", () => {
-  it("isFileWritingNode is true for implement & deliver, false otherwise", () => {
+  it("isFileWritingNode is true only for implement, false otherwise", () => {
     expect(isFileWritingNode(node({ type: "implement" }))).toBe(true);
-    expect(isFileWritingNode(node({ type: "deliver" }))).toBe(true);
+    expect(isFileWritingNode(node({ type: "deliver" }))).toBe(false);
     expect(isFileWritingNode(node({ type: "research" }))).toBe(false);
     expect(isFileWritingNode(node({ type: "review" }))).toBe(false);
     expect(isFileWritingNode(node({ type: "test" }))).toBe(false);
   });
 
-  it("planHasFileWrites detects any implement/deliver node", () => {
+  it("planHasFileWrites detects implement nodes", () => {
     expect(planHasFileWrites(plan([node({ type: "research" }), node({ type: "implement" })]))).toBe(true);
     expect(planHasFileWrites(plan([node({ type: "research" }), node({ type: "review" })]))).toBe(false);
   });
@@ -85,9 +85,9 @@ describe("node-type heuristics", () => {
     expect(shouldIsolate(readPlan)).toBe(false);
   });
 
-  it("workspaceForNode returns the workspace only for file-writing nodes", () => {
+  it("workspaceForNode returns the workspace only for implement nodes", () => {
     expect(workspaceForNode(node({ type: "implement" }), "/ws")).toBe("/ws");
-    expect(workspaceForNode(node({ type: "deliver" }), "/ws")).toBe("/ws");
+    expect(workspaceForNode(node({ type: "deliver" }), "/ws")).toBeUndefined();
     expect(workspaceForNode(node({ type: "research" }), "/ws")).toBeUndefined();
     // No active workspace → undefined regardless of type.
     expect(workspaceForNode(node({ type: "implement" }), undefined)).toBeUndefined();

@@ -8,9 +8,28 @@
 
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
+import type { DAGPlan } from "./decomposer.js";
 import type { LocalExecutorIdentity } from "./executor-identity.js";
 import { validateExecutorIdentity } from "./executor-identity.js";
 import { STATIC_CATALOG_SOURCE } from "./model-intelligence/index.js";
+import {
+  AUDIT_JUDGE_ROLE_CONTRACT,
+  type AuditJudgeRoleContract,
+} from "./audit-judge-contract.js";
+import {
+  PLAN_AGENT_ROLE_CONTRACT,
+  PLAN_AGENT_SYSTEM_PROMPT_ID,
+  type PlanAgentRoleContract,
+} from "./planner-contract.js";
+import {
+  CLAUDE_EXPLICIT_DENIAL_TOOLS,
+  isPlannerCapability,
+  validateWorkerToolCapabilityEnvelope,
+  type PlannerCapability,
+  type WorkerPolicyCapabilityBinding,
+} from "./node-capability-authority.js";
+import type { PolicyDecision } from "./policy-gate.js";
+import type { ProjectContext } from "./project-context.js";
 
 // ─── Stable identity vocabulary ─────────────────────────────────────────────
 
@@ -181,6 +200,9 @@ export type InvocationSourceBinding =
       readonly kind: "node_policy";
       readonly policy_decision_id: string;
       readonly node_id: string;
+      readonly node_type: string;
+      readonly required_capabilities: readonly PlannerCapability[];
+      readonly policy_capabilities: WorkerPolicyCapabilityBinding;
       readonly plan_hash: string;
       readonly decision_id: string;
       readonly call_index: number;
@@ -271,13 +293,17 @@ export interface PlanAgentInvocationInput {
   readonly kind: "plan_request";
   readonly goal: string;
   readonly confirmed_spec?: Readonly<Record<string, unknown>>;
-  readonly system_prompt_id: "aegis.plan-agent-dag@v1";
+  readonly system_prompt_id: typeof PLAN_AGENT_SYSTEM_PROMPT_ID;
+  readonly role_contract: PlanAgentRoleContract;
 }
 
 export interface WorkerInvocationInput {
   readonly kind: "worker_node_round";
   readonly node_id: string;
   readonly node_type: string;
+  readonly required_capabilities: readonly PlannerCapability[];
+  /** Canonical approved plan goal; immutable task authority for this cold call. */
+  readonly authoritative_goal: string;
   readonly node_description: string;
   readonly context_prompt: string;
   readonly round_index: number;
@@ -288,8 +314,17 @@ export interface AuditJudgeInvocationInput {
   readonly kind: "audit_judge";
   readonly node_id: string;
   readonly node_type: string;
+  /** Canonical approved plan goal; immutable task authority for this cold call. */
+  readonly authoritative_goal: string;
   readonly task_description: string;
   readonly output_for_review: string;
+  readonly static_audit: {
+    readonly passed: boolean;
+    readonly checks_passed: readonly string[];
+    readonly checks_failed: readonly string[];
+    readonly reason?: string;
+  };
+  readonly role_contract: AuditJudgeRoleContract;
 }
 
 export type AgentInvocationInput =
@@ -300,7 +335,7 @@ export type AgentInvocationInput =
 
 export type InvocationOutputContractId =
   | "aegis.spec-agent-json@v1"
-  | "aegis.plan-dag-json@v1"
+  | typeof PLAN_AGENT_ROLE_CONTRACT.contract_id
   | "aegis.worker-output@existing"
   | "aegis.judge-report-json@v1";
 
@@ -433,6 +468,9 @@ export function createToolCapabilityEnvelope(options: {
   shell?: false | "node_policy";
   gitOps?: false | "node_policy";
 } = {}): ToolCapabilityEnvelope {
+  // Preserve the caller's artifact exactly. Authority construction must not
+  // turn a forbidden signed request into a narrower valid one; the canonical
+  // worker validator rejects it at the task-executor boundary.
   const allowedTools = [...(options.allowedTools ?? [])];
   const disallowedTools = [...(options.disallowedTools ?? [])];
   const material = {
@@ -449,14 +487,7 @@ export function createToolCapabilityEnvelope(options: {
   return { ...material, envelope_digest: sha256Json(material) };
 }
 
-export const CLAUDE_SECURITY_TOOL_DENIALS = [
-  "Write",
-  "Edit",
-  "NotebookEdit",
-  "Bash",
-  "WebSearch",
-  "WebFetch",
-] as const;
+export const CLAUDE_SECURITY_TOOL_DENIALS = CLAUDE_EXPLICIT_DENIAL_TOOLS;
 
 export function createNoToolCapabilityEnvelope(envelopeId?: string): ToolCapabilityEnvelope {
   return createToolCapabilityEnvelope({
@@ -635,7 +666,18 @@ export interface InvocationAuthorityBindingInput {
   readonly call_index: number;
   readonly max_calls: number;
   readonly expires_at: string;
+  /** Exact graph and executable decision used to authorize a worker call. */
+  readonly authoritative_plan?: DAGPlan;
+  readonly authoritative_decision?: PolicyDecision;
   readonly now?: Date;
+}
+
+/** Authoritative graph/decision pair required for a task-executor dispatch. */
+export interface WorkerDispatchAuthority {
+  /** Persisted project stores from which the run and PlanGraph are resolved. */
+  readonly projectContext: ProjectContext;
+  /** Persisted RunRecord identity; the run must point to this execution and graph. */
+  readonly runId: string;
 }
 
 /**
@@ -652,6 +694,10 @@ export function bindInvocationAuthorityFromSource(
   }
   if (inputRole(input.input) !== input.role) {
     throw new AgentInvocationError("AUTHORITY_MISMATCH", "invocation source and input roles disagree");
+  }
+  const roleContractValidation = validateInputRoleContract(input.input);
+  if (!roleContractValidation.ok) {
+    throw new AgentInvocationError(roleContractValidation.code, roleContractValidation.reason);
   }
   const inputDigest = computeInvocationInputDigest(input.input, input.context);
   if (!isSha256(inputDigest)) throw new AgentInvocationError("INPUT_DIGEST_MISMATCH", "input digest could not be computed");
@@ -673,6 +719,17 @@ export function bindInvocationAuthorityFromSource(
   }
   if (!isSourceBindingForRole(input.source_binding, input.role, input.call_index, input.max_calls)) {
     throw new AgentInvocationError("AUTHORITY_MISMATCH", "source binding does not match the role call");
+  }
+  const workerBindingValidation = validateWorkerAuthorityBinding(
+    input.source_binding,
+    input.input,
+    input.tool_capability_envelope,
+    input.authoritative_plan,
+    input.authoritative_decision,
+    true,
+  );
+  if (!workerBindingValidation.ok) {
+    throw new AgentInvocationError(workerBindingValidation.code, workerBindingValidation.reason);
   }
   const sourceExpiry = Date.parse(input.expires_at);
   if (!Number.isFinite(sourceExpiry) || sourceExpiry < now.getTime()) {
@@ -773,6 +830,27 @@ function valid(): ContractValidation {
   return { ok: true };
 }
 
+function validateInputRoleContract(input: AgentInvocationInput): ContractValidation {
+  if (input.kind === "plan_request") {
+    if (canonicalJson(input.role_contract) !== canonicalJson(PLAN_AGENT_ROLE_CONTRACT)) {
+      return invalid(
+        "AUTHORITY_MISMATCH",
+        "plan agent role contract is not the canonical Aegis planner contract",
+      );
+    }
+    return valid();
+  }
+  if (input.kind === "audit_judge") {
+    if (canonicalJson(input.role_contract) !== canonicalJson(AUDIT_JUDGE_ROLE_CONTRACT)) {
+      return invalid(
+        "AUTHORITY_MISMATCH",
+        "audit judge role contract is not the canonical Aegis audit judge contract",
+      );
+    }
+  }
+  return valid();
+}
+
 function inputRole(input: AgentInvocationInput): AlphaRole {
   switch (input.kind) {
     case "spec_round": return "spec_agent";
@@ -782,14 +860,141 @@ function inputRole(input: AgentInvocationInput): AlphaRole {
   }
 }
 
+function canonicalizePlanHash(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizePlanHash);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, entry]) => [key, canonicalizePlanHash(entry)]),
+    );
+  }
+  return value;
+}
+
+function planHashForWorkerBinding(plan: DAGPlan): string {
+  const normalized = {
+    ...plan,
+    nodes: [...plan.nodes].sort((a, b) => a.id.localeCompare(b.id)),
+  };
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalizePlanHash(normalized)))
+    .digest("hex");
+}
+
 function expectedOutputContract(role: AlphaRole): InvocationOutputContractId | null {
   switch (role) {
     case "spec_agent": return "aegis.spec-agent-json@v1";
-    case "plan_agent": return "aegis.plan-dag-json@v1";
+    case "plan_agent": return PLAN_AGENT_ROLE_CONTRACT.contract_id;
     case "task_executor": return "aegis.worker-output@existing";
-    case "audit_judge": return "aegis.judge-report-json@v1";
+    case "audit_judge": return AUDIT_JUDGE_ROLE_CONTRACT.contract_id;
     case "task_reviewer": return null;
   }
+}
+
+function validateWorkerAuthorityBinding(
+  sourceBinding: InvocationSourceBinding,
+  input: AgentInvocationInput | undefined,
+  envelope: ToolCapabilityEnvelope,
+  authoritativePlan?: DAGPlan,
+  authoritativeDecision?: PolicyDecision,
+  requireAuthoritativeBinding = false,
+): ContractValidation {
+  if (sourceBinding.kind !== "node_policy") return valid();
+
+  const envelopeValidation = validateWorkerToolCapabilityEnvelope(
+    sourceBinding.node_type,
+    sourceBinding.required_capabilities,
+    envelope,
+    sourceBinding.policy_capabilities,
+  );
+  if (!envelopeValidation.valid) {
+    return invalid("TOOL_ENVELOPE_MISMATCH", `worker capability authority refused: ${envelopeValidation.reason}`);
+  }
+
+  if (requireAuthoritativeBinding && (authoritativePlan === undefined || authoritativeDecision === undefined)) {
+    return invalid(
+      "AUTHORITY_MISMATCH",
+      "decision-bearing worker invocation has no authoritative plan and PolicyDecision binding",
+    );
+  }
+  if (authoritativePlan === undefined || authoritativeDecision === undefined) return valid();
+  const node = authoritativePlan.nodes.find(candidate => candidate.id === sourceBinding.node_id);
+  if (node === undefined) {
+    return invalid("AUTHORITY_MISMATCH", `worker node "${sourceBinding.node_id}" is absent from the authoritative plan`);
+  }
+  if (node.type !== sourceBinding.node_type) {
+    return invalid(
+      "AUTHORITY_MISMATCH",
+      `worker node type "${sourceBinding.node_type}" differs from authoritative graph type "${node.type}"`,
+    );
+  }
+  if (!Array.isArray(node.required_capabilities) ||
+      canonicalJson(node.required_capabilities) !== canonicalJson(sourceBinding.required_capabilities)) {
+    return invalid(
+      "AUTHORITY_MISMATCH",
+      `worker required_capabilities differ from the authoritative graph node "${node.id}"`,
+    );
+  }
+  if (planHashForWorkerBinding(authoritativePlan) !== sourceBinding.plan_hash) {
+    return invalid("AUTHORITY_MISMATCH", "worker plan_hash differs from the authoritative graph");
+  }
+  const decisionRecord = authoritativeDecision as PolicyDecision & {
+    decisionId?: unknown;
+    planHash?: unknown;
+  };
+  if (decisionRecord.planHash !== undefined && decisionRecord.planHash !== sourceBinding.plan_hash) {
+    return invalid("AUTHORITY_MISMATCH", "worker PolicyDecision planHash differs from the source binding");
+  }
+  if (decisionRecord.decisionId !== sourceBinding.policy_decision_id ||
+      decisionRecord.decisionId !== sourceBinding.decision_id) {
+    return invalid("AUTHORITY_MISMATCH", "worker PolicyDecision identity differs from the source binding");
+  }
+  const policy = authoritativeDecision.nodes[node.id];
+  if (policy === undefined) {
+    return invalid("AUTHORITY_MISMATCH", `worker PolicyDecision has no policy for authoritative node "${node.id}"`);
+  }
+  const expectedPolicyCapabilities: WorkerPolicyCapabilityBinding = {
+    allowFileWrite: policy.allowFileWrite,
+    allowShell: policy.allowShell,
+    allowNetwork: policy.allowNetwork,
+    allowGitOps: policy.allowGitOps,
+  };
+  if (canonicalJson(expectedPolicyCapabilities) !== canonicalJson(sourceBinding.policy_capabilities)) {
+    return invalid("AUTHORITY_MISMATCH", "worker policy capabilities differ from the authoritative PolicyDecision");
+  }
+
+  if (input === undefined) return valid();
+  if (input.kind !== "worker_node_round") {
+    return invalid("AUTHORITY_MISMATCH", "task-executor source binding requires worker-node input");
+  }
+  if (sourceBinding.node_id !== input.node_id || sourceBinding.node_type !== input.node_type) {
+    return invalid("AUTHORITY_MISMATCH", "worker node id/type differs between source binding and input");
+  }
+  if (authoritativePlan !== undefined && input.authoritative_goal !== authoritativePlan.goal) {
+    return invalid("AUTHORITY_MISMATCH", "worker authoritative goal differs from the approved graph goal");
+  }
+  if (canonicalJson(sourceBinding.required_capabilities) !== canonicalJson(input.required_capabilities)) {
+    return invalid("AUTHORITY_MISMATCH", "worker required_capabilities differ between source binding and input");
+  }
+  return valid();
+}
+
+/** Validate a worker authority against the graph and decision at dispatch time. */
+export function validateWorkerAuthorityAgainstPlan(
+  sourceBinding: InvocationSourceBinding,
+  envelope: ToolCapabilityEnvelope,
+  authoritativePlan: DAGPlan | undefined,
+  authoritativeDecision: PolicyDecision | undefined,
+): ContractValidation {
+  return validateWorkerAuthorityBinding(
+    sourceBinding,
+    undefined,
+    envelope,
+    authoritativePlan,
+    authoritativeDecision,
+    true,
+  );
 }
 
 function catalogBindingFromSource(): CatalogIdentityBinding {
@@ -879,6 +1084,14 @@ function isValidToolCapabilityEnvelope(value: unknown): value is ToolCapabilityE
   return sha256Json(material) === value.envelope_digest;
 }
 
+function isWorkerPolicyCapabilityBinding(value: unknown): value is WorkerPolicyCapabilityBinding {
+  return isObject(value) &&
+    typeof value.allowFileWrite === "boolean" &&
+    typeof value.allowShell === "boolean" &&
+    typeof value.allowNetwork === "boolean" &&
+    typeof value.allowGitOps === "boolean";
+}
+
 function isValidWorkingDirectoryAuthority(value: unknown): value is WorkingDirectoryAuthority {
   if (!isObject(value) || (value.kind !== "empty_role_context" && value.kind !== "worker_workspace") || !isAbsolute(String(value.cwd ?? ""))) return false;
   if (!isSha256(value.project_identity_digest) || !isSha256(value.context_manifest_digest) || !isNonEmptyString(value.directory_freshness) || !isSha256(value.authority_digest)) return false;
@@ -919,6 +1132,10 @@ function isSourceBindingForRole(
   if (value.kind === "node_policy") {
     return role === "task_executor" &&
       isNonEmptyString(value.policy_decision_id) && isNonEmptyString(value.node_id) &&
+      isNonEmptyString(value.node_type) && Array.isArray(value.required_capabilities) &&
+      value.required_capabilities.every(isPlannerCapability) &&
+      new Set(value.required_capabilities).size === value.required_capabilities.length &&
+      isWorkerPolicyCapabilityBinding(value.policy_capabilities) &&
       isSha256(value.plan_hash) && isNonEmptyString(value.decision_id) && value.max_calls === 1 && value.call_index === 1 &&
       callIndex === 1 && maxCalls === 1;
   }
@@ -970,6 +1187,10 @@ export function validateInvocationAuthority(value: unknown, now = new Date()): C
   const { authority_digest: contextAuthorityDigest, ...contextMaterial } = a.bounded_context;
   if (sha256Json(contextMaterial) !== contextAuthorityDigest) return invalid("AUTHORITY_MISMATCH", "bounded context authority digest does not recompute");
   if (!isValidToolCapabilityEnvelope(a.tool_capability_envelope)) return invalid("TOOL_ENVELOPE_MISMATCH", "tool capability envelope is malformed");
+  const workerAuthorityValidation = a.role === "task_executor"
+    ? validateWorkerAuthorityBinding(a.source_binding, undefined, a.tool_capability_envelope)
+    : valid();
+  if (!workerAuthorityValidation.ok) return workerAuthorityValidation;
   if (!isValidWorkingDirectoryAuthority(a.working_directory_authority)) return invalid("WORKING_DIRECTORY_MISMATCH", "working-directory authority is malformed");
   if (a.working_directory_authority.project_identity_digest !== a.project_identity.identity_digest) return invalid("WORKING_DIRECTORY_MISMATCH", "working directory is not bound to the invocation project");
   if (!isSha256(a.authority_digest)) return invalid("AUTHORITY_MALFORMED", "authority digest is malformed");
@@ -987,12 +1208,18 @@ export function validateAgentInvocation(request: unknown, now = new Date()): Con
   if (!authorityValidation.ok) return authorityValidation;
   if (!isObject(r.input) || !isNonEmptyString(r.input.kind)) return invalid("AUTHORITY_MALFORMED", "invocation input is malformed");
   if (inputRole(r.input) !== r.authority.role) return invalid("AUTHORITY_MISMATCH", "invocation input role does not match authority role");
+  const workerInputValidation = r.authority.role === "task_executor"
+    ? validateWorkerAuthorityBinding(r.authority.source_binding, r.input, r.authority.tool_capability_envelope)
+    : valid();
+  if (!workerInputValidation.ok) return workerInputValidation;
   if (expectedOutputContract(r.authority.role) !== r.output_contract_id) return invalid("OUTPUT_CONTRACT_INVALID", "output contract does not match authority role");
   if (!isObject(r.bounded_context) || r.bounded_context.format !== "structured-json-v1" || r.bounded_context.truncation !== "reject") return invalid("CONTEXT_UNBOUNDED", "request bounded context is malformed");
   if (canonicalJson(r.bounded_context) !== canonicalJson(r.authority.bounded_context)) return invalid("AUTHORITY_MISMATCH", "request context differs from authority context");
   if (canonicalJson(r.tool_capability_envelope) !== canonicalJson(r.authority.tool_capability_envelope)) return invalid("TOOL_ENVELOPE_MISMATCH", "request tool envelope differs from authority");
   if (canonicalJson(r.working_directory_authority) !== canonicalJson(r.authority.working_directory_authority)) return invalid("WORKING_DIRECTORY_MISMATCH", "request working directory differs from authority");
   if (computeInvocationInputDigest(r.input, r.bounded_context) !== r.authority.input_digest) return invalid("INPUT_DIGEST_MISMATCH", "request input/context digest differs from authority");
+  const roleContractValidation = validateInputRoleContract(r.input);
+  if (!roleContractValidation.ok) return roleContractValidation;
   return valid();
 }
 

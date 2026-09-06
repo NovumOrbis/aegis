@@ -13,7 +13,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, mkdirSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { executeNode } from "./execute-node.js";
+import { executeNodeForTest as executeNode } from "./execute-node.js";
 import { AuditLog, type AuditEvent } from "./audit-log.js";
 import { computePlanHash, saveDecision, decisionPath } from "./decision-store.js";
 import type { AgentExecutor, ExecutorResult } from "./subagent-bridge.js";
@@ -47,7 +47,8 @@ function stubExecutor(): AgentExecutor {
 function node(overrides: Partial<DAGNode> = {}): DAGNode {
   return {
     id: "n1", name: "Do thing", description: "desc",
-    type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 1000, ...overrides,
+    type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 1000,
+    required_capabilities: ["fileRead"], ...overrides,
   };
 }
 function plan(n: DAGNode): DAGPlan {
@@ -56,7 +57,7 @@ function plan(n: DAGNode): DAGPlan {
 function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
   return {
     nodeId: "n1", nodeType: "implement", effectiveRisk: "L2",
-    allowFileWrite: true, allowShell: true, allowNetwork: true, allowGitOps: false,
+    allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
     requireHumanApproval: false, modelTier: "sonnet", provenance: {},
     harness: "claude", provider: null, modelId: "claude-sonnet-4-6",
     ...overrides,
@@ -76,10 +77,15 @@ function events(): AuditEvent[] { return auditLog.read(EXEC); }
 
 describe("M1 — model resolved from PolicyDecision, not re-derived", () => {
   it("uses the decision's hard model override (injected) over resolveNodeModel", async () => {
+    const executionPlan = plan(node());
+    saveDecision(decisionPath(decisionsDir, EXEC), decision(nodePolicy({ model: "opus" })), {
+      planHash: computePlanHash(executionPlan)!,
+    });
     const r = await executeNode({
-      plan: plan(node()), nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
+      plan: executionPlan, nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
       executor: stubExecutor(), omnigentActive: false,
-      decision: decision(nodePolicy({ model: "opus" })),
+      decisionsDir,
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
     expect(r.model).toBe("opus");
     expect(r.model_source).toBe("decision");
@@ -96,6 +102,7 @@ describe("M1 — model resolved from PolicyDecision, not re-derived", () => {
       plan: executionPlan, nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
       executor: stubExecutor(), omnigentActive: false,
       decisionsDir,
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
     expect(r.model).toBe("opus");
     expect(r.model_source).toBe("decision");
@@ -111,20 +118,30 @@ describe("M1 — model resolved from PolicyDecision, not re-derived", () => {
   });
 
   it("falls back to resolveNodeModel when the decision has no hard override for this node", async () => {
+    const executionPlan = plan(node({ model_hint: "haiku", risk_level: "L1" }));
+    saveDecision(decisionPath(decisionsDir, EXEC), decision(nodePolicy({ model: undefined })), {
+      planHash: computePlanHash(executionPlan)!,
+    });
     const r = await executeNode({
-      plan: plan(node({ model_hint: "haiku", risk_level: "L1" })), nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
+      plan: executionPlan, nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
       executor: stubExecutor(), omnigentActive: false,
-      decision: decision(nodePolicy({ model: undefined })),
+      decisionsDir,
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
     expect(r.model).toBe("haiku");
     expect(r.model_source).not.toBe("decision");
   });
 
   it("logs model_source: 'decision' on NODE_STARTED when the decision drove the model", async () => {
+    const executionPlan = plan(node());
+    saveDecision(decisionPath(decisionsDir, EXEC), decision(nodePolicy({ model: "opus" })), {
+      planHash: computePlanHash(executionPlan)!,
+    });
     await executeNode({
-      plan: plan(node()), nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
+      plan: executionPlan, nodeId: "n1", executionId: EXEC, auditLog, outputsDir,
       executor: stubExecutor(), omnigentActive: false,
-      decision: decision(nodePolicy({ model: "opus" })),
+      decisionsDir,
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
     const started = events().find((e) => e.event === "NODE_STARTED");
     expect(started?.["model_source"]).toBe("decision");

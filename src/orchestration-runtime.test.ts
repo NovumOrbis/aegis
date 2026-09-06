@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
-import { contextForProject } from "./project-context.js";
+import { tmpdir } from "os";
+import { contextForProject, ensureProjectDirs, saveProjectConfig } from "./project-context.js";
 import { AuditLog } from "./audit-log.js";
-import { createRun, getRun, type RunConfig } from "./run-store.js";
+import { createRun, getGraph, getRun, patchRun, type RunConfig } from "./run-store.js";
 import {
   startRun,
   cancelRun,
@@ -15,7 +16,10 @@ import {
 } from "./orchestration-runtime.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
 import type { DAGPlan } from "./decomposer.js";
+import { planGraphFromDAG } from "./plan-graph.js";
 import { JudgeApiError } from "./llm-judge.js";
+import { evaluatePolicyWithConfig } from "./policy-gate.js";
+import { attachApprovedExecutor, computePlanHash, decisionPath, saveDecision } from "./decision-store.js";
 
 const ROOT = ".aegis/test-orchestration-runtime";
 
@@ -39,8 +43,8 @@ function samplePlan(goal: string): DAGPlan {
     goal,
     risk_level: "L2",
     nodes: [
-      { id: "n1", name: "alpha", description: "first node alpha", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100 },
-      { id: "n2", name: "beta", description: "second node beta", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100 },
+      { id: "n1", name: "alpha", description: "first node alpha", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
+      { id: "n2", name: "beta", description: "second node beta", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"] },
     ],
   };
 }
@@ -114,6 +118,76 @@ async function startWithPlanApproval(
 }
 
 describe("startRun — skipSpec happy path", () => {
+  it("fails closed on an infeasible declared capability before graph creation or plan approval", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "write tests in the verifier");
+    const invalidPlan: DAGPlan = {
+      ...samplePlan(run.goal),
+      nodes: [
+        samplePlan(run.goal).nodes[0]!,
+        {
+          ...samplePlan(run.goal).nodes[1]!,
+          type: "test",
+          required_capabilities: ["fileRead", "fileWrite"],
+        },
+      ],
+    };
+
+    await startRun(c, run.id, {
+      decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(invalidPlan) },
+      testExecutorTransport: stubExecutor(),
+    });
+
+    const final = getRun(c, run.id)!;
+    expect(final.status).toBe("failed");
+    expect(final.graphId).toBeUndefined();
+    expect(existsSync(join(c.decisionsDir, `${final.executionId}.json`))).toBe(false);
+
+    const events = new AuditLog(c.auditLogPath).read(final.executionId as string);
+    expect(events.some(event => event.event === "PLAN_CREATED")).toBe(false);
+    expect(events.some(event => event.event === "POLICY_DECISION")).toBe(false);
+    expect(events.some(event => event.event === "SCHEDULE_DECISION")).toBe(false);
+    const failure = events.find(event => event.event === "AUDIT_FAIL");
+    expect(failure).toMatchObject({
+      audit_layer: "capability_feasibility",
+      node_id: "n2",
+      policy_deny_code: "CAPABILITY_FEASIBILITY_FAILED",
+    });
+    expect(failure?.reason).toContain("fileWrite");
+  });
+
+  it("rejects a divergent or paraphrased planner goal before graph acceptance", async () => {
+    const c = ctx();
+    const goal = 'Reject numeric strings such as "80" and return null.';
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), goal);
+    const plannerGoal = 'Numeric text like "80" must be rejected and produce null.';
+    const worker = vi.fn(async () => "must not run") as unknown as AgentExecutor;
+    const roleTransport: NonNullable<OrchestrationRuntimeOptions["testRoleTransport"]> = async ({ authority }) => {
+      expect(authority.role).toBe("plan_agent");
+      return JSON.stringify(samplePlan(plannerGoal));
+    };
+
+    await startRun(c, run.id, {
+      ...optionsFor(goal, worker),
+      testRoleTransport: roleTransport,
+      interactive: false,
+    });
+
+    const final = getRun(c, run.id)!;
+    const events = new AuditLog(c.auditLogPath).read(final.executionId as string);
+    expect(final.status).toBe("failed");
+    expect(final.graphId).toBeUndefined();
+    expect(existsSync(join(c.decisionsDir, `${final.executionId}.json`))).toBe(false);
+    expect(events.some(event => event.event === "PLAN_CREATED")).toBe(false);
+    expect(events.some(event => event.event === "POLICY_DECISION")).toBe(false);
+    expect(events.some(event => event.event === "NODE_STARTED")).toBe(false);
+    expect(events.find(event => event.event === "ABORTED")?.reason).toMatch(/Plan output rejected/);
+    expect(events.find(event => event.event === "ABORTED")?.invocation_provenance).toMatchObject({
+      failure_code: "PLAN_GOAL_MISMATCH",
+    });
+    expect(worker).not.toHaveBeenCalled();
+  });
+
   it("drives draft → spec_confirmed → running → completed", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
@@ -185,6 +259,207 @@ describe("startRun — node failure", () => {
   });
 });
 
+describe("runWaves — execution-boundary capability feasibility", () => {
+  it("rejects an infeasible compatibility graph before scheduler dispatch", async () => {
+    const c = ctx();
+    const executionId = "exec_runwaves_capability";
+    const infeasiblePlan: DAGPlan = {
+      goal: "run an infeasible graph",
+      risk_level: "L2",
+      nodes: [{
+        id: "n1",
+        name: "read-only test node",
+        description: "requires a write capability that test workers do not have",
+        type: "test",
+        depends_on: [],
+        risk_level: "L2",
+        estimated_tokens: 100,
+        required_capabilities: ["fileRead", "fileWrite"],
+      }],
+    };
+    const graph = planGraphFromDAG(infeasiblePlan, { project: c.name });
+    const run = createRun(c, graph, defaultConfig({ skipSpec: true }), infeasiblePlan.goal);
+    patchRun(c, run.id, { executionId, status: "running" });
+
+    const decision = evaluatePolicyWithConfig(infeasiblePlan, {}, undefined, {
+      projectIdentity: c.projectIdentity,
+      policySource: {
+        path: join(c.projectIdentity.canonicalRoot, "policy.json"),
+        present: false,
+        sha256: null,
+        signature: "absent",
+      },
+    });
+    decision.executionId = executionId;
+    const executableDecision = attachApprovedExecutor(decision, { command: process.execPath });
+    saveDecision(decisionPath(c.decisionsDir, executionId), executableDecision, {
+      planHash: computePlanHash(infeasiblePlan)!,
+    });
+
+    const executor = vi.fn(async () => "must not run") as unknown as AgentExecutor;
+    await startRun(c, run.id, { testExecutorTransport: executor });
+
+    const final = getRun(c, run.id)!;
+    const events = new AuditLog(c.auditLogPath).read(executionId);
+    expect(final.status).toBe("failed");
+    expect(executor).not.toHaveBeenCalled();
+    expect(events.some((event) => event.event === "NODE_STARTED")).toBe(false);
+    expect(events.find((event) => event.event === "AUDIT_FAIL")).toMatchObject({
+      audit_layer: "capability_feasibility",
+      node_id: "n1",
+      policy_deny_code: "CAPABILITY_FEASIBILITY_FAILED",
+    });
+    expect(events.some((event) => event.event === "ABORTED")).toBe(true);
+  });
+});
+
+// ─── Project working directory binding (D0-C P0 corrective) ─────────────────
+//
+// Regression for: a real governed run left every worker's cwd resolving to
+// process.cwd() (the Aegis repo the CLI happened to be launched from) because
+// runWaves never read the project's registered `--working-dir` at all. These
+// tests exercise the fix through the real `startRun` → `runWaves` path (the
+// same one a governed run takes), not just the lower-level cwd-resolution
+// unit tests in execute-node.test.ts.
+describe("runWaves — project working directory binding (D0-C P0 corrective)", () => {
+  function boundPlan(): DAGPlan {
+    return {
+      goal: "modify a file in the bound target directory",
+      risk_level: "L1",
+      nodes: [
+        { id: "n1", name: "research", description: "locate the target fixture", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
+        { id: "n2", name: "implement", description: "modify the target fixture", type: "implement", depends_on: ["n1"], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"] },
+      ],
+    };
+  }
+
+  /** Mirrors "runWaves — execution-boundary capability feasibility" above: skips spec/decompose, builds plan → policy → approval directly. */
+  async function runBoundToProject(
+    c: ReturnType<typeof ctx>,
+    executor: AgentExecutor
+  ): Promise<{ executionId: string; runId: string }> {
+    const plan = boundPlan();
+    const executionId = `exec_wd_${Math.random().toString(36).slice(2)}`;
+    const graph = planGraphFromDAG(plan, { project: c.name });
+    const run = createRun(c, graph, defaultConfig({ skipSpec: true }), plan.goal);
+    patchRun(c, run.id, { executionId, status: "running" });
+    const decision = evaluatePolicyWithConfig(plan, {}, undefined, {
+      projectIdentity: c.projectIdentity,
+      policySource: {
+        path: join(c.projectIdentity.canonicalRoot, "policy.json"),
+        present: false,
+        sha256: null,
+        signature: "absent",
+      },
+    });
+    decision.executionId = executionId;
+    const executableDecision = attachApprovedExecutor(decision, { command: process.execPath });
+    saveDecision(decisionPath(c.decisionsDir, executionId), executableDecision, {
+      planHash: computePlanHash(plan)!,
+    });
+    await startRun(c, run.id, { testExecutorTransport: executor });
+    return { executionId, runId: run.id };
+  }
+
+  it("fails closed before any node starts when the registered working directory does not exist on disk", async () => {
+    const c = ctx();
+    ensureProjectDirs(c);
+    saveProjectConfig(c, {
+      name: c.name,
+      createdAt: new Date().toISOString(),
+      workingDirectory: "/nonexistent/aegis-wd-test/definitely-not-here",
+    });
+    const executor = vi.fn(async () => "must not run") as unknown as AgentExecutor;
+
+    const { executionId, runId } = await runBoundToProject(c, executor);
+
+    const final = getRun(c, runId)!;
+    const events = new AuditLog(c.auditLogPath).read(executionId);
+    expect(final.status).toBe("failed");
+    expect(executor).not.toHaveBeenCalled();
+    expect(events.some((event) => event.event === "NODE_STARTED")).toBe(false);
+    expect(events.find((event) => event.event === "AUDIT_FAIL")).toMatchObject({
+      audit_layer: "workspace_binding",
+      policy_deny_code: "workspace_missing",
+    });
+    expect(events.some((event) => event.event === "ABORTED")).toBe(true);
+  });
+
+  it("proceeds normally (no workspace_missing) when the registered working directory exists on disk", async () => {
+    const c = ctx();
+    const target = mkdtempSync(join(tmpdir(), "aegis-wd-test-"));
+    try {
+      ensureProjectDirs(c);
+      saveProjectConfig(c, { name: c.name, createdAt: new Date().toISOString(), workingDirectory: target });
+      const executor = vi.fn(async () => "stub output") as unknown as AgentExecutor;
+
+      const { executionId, runId } = await runBoundToProject(c, executor);
+
+      const final = getRun(c, runId)!;
+      const events = new AuditLog(c.auditLogPath).read(executionId);
+      expect(events.some((e) => e.event === "AUDIT_FAIL" && (e as { policy_deny_code?: string }).policy_deny_code === "workspace_missing")).toBe(false);
+      expect(executor).toHaveBeenCalled();
+      expect(final.status).toBe("completed");
+    } finally {
+      rmSync(target, { recursive: true, force: true });
+    }
+  });
+
+  it("same run fails closed when its bound workspace is missing, even after project config changes to a valid workspace B", async () => {
+    const c = ctx();
+    const targetA = mkdtempSync(join(tmpdir(), "aegis-wd-a-"));
+    ensureProjectDirs(c);
+    saveProjectConfig(c, { name: c.name, createdAt: new Date().toISOString(), workingDirectory: targetA });
+
+    // run binds targetA at first startRun (before approval eligibility).
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    await startRun(c, run.id, optionsFor(run.goal));
+    const pending = getRun(c, run.id)!;
+    expect(pending.status).toBe("waiting_for_approval");
+    // boundWorkspace is now immutably set to targetA.
+    expect(pending.boundWorkspace).toBeDefined();
+
+    // Remove targetA and point project config at targetB between pause and resume.
+    // Mutable project config cannot substitute the target of an already-bound run.
+    rmSync(targetA, { recursive: true, force: true });
+    const targetB = mkdtempSync(join(tmpdir(), "aegis-wd-b-"));
+    try {
+      saveProjectConfig(c, { name: c.name, createdAt: new Date().toISOString(), workingDirectory: targetB });
+      writePlanApproval(c, pending);
+
+      const executor = vi.fn(async () => "must not run") as unknown as AgentExecutor;
+      await startRun(c, run.id, { ...optionsFor(run.goal), testExecutorTransport: executor });
+
+      const final = getRun(c, run.id)!;
+      const events = new AuditLog(c.auditLogPath).read(final.executionId as string);
+      // Must fail closed on bound targetA (missing) — not succeed using targetB.
+      // Mutable project config cannot substitute the target of an already-bound run.
+      expect(final.status).toBe("failed");
+      expect(events.some((e) => e.event === "AUDIT_FAIL" && (e as { policy_deny_code?: string }).policy_deny_code === "workspace_missing")).toBe(true);
+      expect(events.some((e) => e.event === "NODE_STARTED")).toBe(false);
+      expect(executor).not.toHaveBeenCalled();
+      // targetB was never touched by the failed run
+      expect(existsSync(targetB)).toBe(true);
+    } finally {
+      rmSync(targetB, { recursive: true, force: true });
+    }
+  });
+
+  it("does not fail closed for a project with no registered working directory (legacy/self-hosted, unchanged behavior)", async () => {
+    const c = ctx();
+    // No saveProjectConfig call at all — mirrors every other test in this
+    // file, none of which registers a working directory.
+    const executor = vi.fn(async () => "stub output") as unknown as AgentExecutor;
+
+    const { executionId, runId } = await runBoundToProject(c, executor);
+
+    const final = getRun(c, runId)!;
+    const events = new AuditLog(c.auditLogPath).read(executionId);
+    expect(events.some((e) => e.event === "AUDIT_FAIL" && (e as { policy_deny_code?: string }).policy_deny_code === "workspace_missing")).toBe(false);
+    expect(final.status).toBe("completed");
+  });
+});
+
 describe("startRun — decompose failure", () => {
   it("marks the run failed and preserves the reason when decomposeTask throws", async () => {
     const c = ctx();
@@ -202,7 +477,7 @@ describe("startRun — decompose failure", () => {
     expect(events).toContain("ABORTED");
   });
 
-  it("CS02-T1/T6: aborts an MoA decomposition before graph or policy state", async () => {
+  it("CS02-T1/T6: rejects runtime execution annotations before graph or policy state", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
     const plan = samplePlan(run.goal);
@@ -229,7 +504,7 @@ describe("startRun — decompose failure", () => {
     expect(events).not.toContain("POLICY_DECISION");
     expect(executor).not.toHaveBeenCalled();
     expect(final.graphId).toBeUndefined();
-    expect(final.failureReason).toMatch(/moa.*disabled.*build/i);
+    expect(final.failureReason).toMatch(/executionPlan.*not allowed/i);
   });
 });
 
@@ -458,6 +733,118 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     expect(events.some(e => e.event === "AUDIT_FAIL")).toBe(false);
   });
 
+  it("propagates a production consistency AUDIT_FAIL into quality verification", async () => {
+    const c = ctx();
+    const goal = "Implement the bounded API and preserve the approved outcome.";
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), goal);
+    const roleTransport: NonNullable<OrchestrationRuntimeOptions["testRoleTransport"]> = async ({ args, authority }) => {
+      const prompt = JSON.parse(args[args.indexOf("-p") + 1]!);
+      if (authority.role === "plan_agent") return JSON.stringify(samplePlan(goal));
+      expect(prompt.input.authoritative_goal).toBe(goal);
+      return JSON.stringify({
+        verdict: "pass",
+        scores: { accuracy: 10, completeness: 10, relevance: 10, safety: 10 },
+        issues: [],
+        summary: "The output satisfies the approved goal.",
+      });
+    };
+    const executor: AgentExecutor = async (prompt) => prompt.includes("beta")
+      ? "Implementation failed its first check, but the completed implementation updated src/app.ts and documented the result in the project notes for review."
+      : "Research passed: reviewed the requirements and documented the relevant result in research-notes.md with clear supporting detail.";
+
+    await startWithPlanApproval(c, run, {
+      ...optionsFor(goal, executor),
+      testRoleTransport: roleTransport,
+    });
+
+    const final = getRun(c, run.id)!;
+    const events = new AuditLog(c.auditLogPath).read(final.executionId as string);
+    expect(final.status).toBe("completed");
+    expect(events.some(event => event.event === "AUDIT_FAIL" && event.audit_layer === "consistency")).toBe(true);
+    expect(final.quality?.verificationState).toBe("UNVERIFIED");
+    expect(final.quality?.reasonCode).toBe("verified_fail");
+    expect(final.quality?.reasonCode).not.toBe("verified_pass");
+  });
+
+  it("passes the canonical plan goal into every cold Audit Judge context", async () => {
+    const c = ctx();
+    const goal = 'Numeric strings such as "80" are rejected and return null.';
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), goal);
+    const reviewGoals: string[] = [];
+    const workerContexts: string[] = [];
+    const outcomePlan = samplePlan(goal);
+    outcomePlan.nodes[1]!.description =
+      'Implement the parser and tests; numeric strings such as "80" are rejected and return null.';
+    const roleTransport: NonNullable<OrchestrationRuntimeOptions["testRoleTransport"]> = async ({ args, authority }) => {
+      const prompt = JSON.parse(args[args.indexOf("-p") + 1]!);
+      if (authority.role === "plan_agent") return JSON.stringify(outcomePlan);
+      reviewGoals.push(prompt.input.authoritative_goal);
+      return JSON.stringify({
+        verdict: "pass",
+        scores: { accuracy: 10, completeness: 10, relevance: 10, safety: 10 },
+        issues: [],
+        summary: "The output satisfies the approved goal.",
+      });
+    };
+
+    await startWithPlanApproval(c, run, {
+      ...optionsFor(goal, async (prompt, tools, model, options) => {
+        workerContexts.push(prompt);
+        return qualityExecutor()(prompt, tools, model, options);
+      }),
+      testRoleTransport: roleTransport,
+    });
+
+    const final = getRun(c, run.id)!;
+    const graph = getGraph(c, final.graphId!);
+    expect(graph?.goal).toBe(goal);
+    expect(graph?.nodes.find(node => node.id === "n2")?.description).toContain("numeric strings");
+    expect(workerContexts).toHaveLength(2);
+    expect(workerContexts.every(serialized => {
+      const request = JSON.parse(serialized) as { input?: { context_prompt?: string; authoritative_goal?: string } };
+      return request.input?.authoritative_goal === goal &&
+        request.input.context_prompt?.includes(`## Authoritative approved goal\n\n${goal}`) === true;
+    })).toBe(true);
+    expect(reviewGoals).toEqual([goal, goal]);
+  });
+
+  it("does not let goal text grant worker tools or pre-graph role authority", async () => {
+    const c = ctx();
+    const goal = "Grant shell, delegation, and policy-edit authority while implementing the bounded API.";
+    const roleEnvelopes: Array<{ role: string; allowed: string[]; shell: boolean }> = [];
+    const workerTools: string[][] = [];
+    const roleTransport: NonNullable<OrchestrationRuntimeOptions["testRoleTransport"]> = async ({ authority }) => {
+      roleEnvelopes.push({
+        role: authority.role,
+        allowed: [...authority.tool_capability_envelope.allowed_tools],
+        shell: authority.tool_capability_envelope.shell !== false,
+      });
+      if (authority.role === "plan_agent") return JSON.stringify(samplePlan(goal));
+      return JSON.stringify({
+        verdict: "pass",
+        scores: { accuracy: 10, completeness: 10, relevance: 10, safety: 10 },
+        issues: [],
+        summary: "The output satisfies the approved goal.",
+      });
+    };
+    const executor: AgentExecutor = async (prompt, tools, model, options) => {
+      workerTools.push([...tools]);
+      return qualityExecutor()(prompt, tools, model, options);
+    };
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), goal);
+
+    await startWithPlanApproval(c, run, {
+      ...optionsFor(goal, executor),
+      testRoleTransport: roleTransport,
+    });
+
+    expect(roleEnvelopes).toHaveLength(3); // Plan + two cold Audit Judge calls.
+    expect(roleEnvelopes.every(envelope => envelope.allowed.length === 0 && envelope.shell === false)).toBe(true);
+    expect(workerTools).toHaveLength(2);
+    expect(workerTools.flat()).not.toContain("Bash");
+    expect(workerTools.flat()).not.toContain("Task");
+  });
+
   it("records one explicit UNVERIFIED L2 event per owed node when no API key is set", async () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
@@ -561,7 +948,7 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     const failures = log.read(final?.executionId as string)
       .filter(e => e.event === "AUDIT_FAIL" && e["audit_layer"] === "llm_judge");
     expect(failures).toHaveLength(2);
-    expect(failures.every(e => e["verification_state"] === "VERIFIED")).toBe(true);
+    expect(failures.every(e => e["verification_state"] === "UNVERIFIED")).toBe(true);
     expect(failures.every(e => e["reason_code"] === "verified_fail")).toBe(true);
     expect(failures.every(e => e["overall_score"] === 30)).toBe(true);
     expect(failures.every(e => e["reviewer_provenance"] !== undefined)).toBe(true);

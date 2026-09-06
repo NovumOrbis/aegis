@@ -49,6 +49,7 @@ function validPlan(goal = "Build a thing") {
         depends_on: [],
         risk_level: "L1",
         estimated_tokens: 200,
+        required_capabilities: ["fileRead"],
       },
       {
         id: "n2",
@@ -58,6 +59,7 @@ function validPlan(goal = "Build a thing") {
         depends_on: ["n1"],
         risk_level: "L2",
         estimated_tokens: 500,
+        required_capabilities: ["fileRead", "fileWrite"],
       },
     ],
   };
@@ -213,6 +215,35 @@ describe("aegis dashboard: /api/plan endpoints (v4.9 DAG editor)", () => {
     expect(r.status).toBe(200);
     expect(r.json.valid).toBe(false);
     expect(r.json.errors.length).toBeGreaterThan(0);
+  });
+
+  it("POST /api/plan/validate rejects test shell requirements", async () => {
+    const tmpDir = freshTmpDir();
+    handle = await spawnDashboard(tmpDir, "exec_plan_validate_shell");
+    const invalid = validPlan();
+    invalid.nodes[1]!.type = "test";
+    invalid.nodes[1]!.required_capabilities = ["fileRead", "shell"];
+    const r = await request(handle.url, "POST", "/api/plan/validate", { plan: invalid });
+    expect(r.status).toBe(200);
+    expect(r.json.valid).toBe(false);
+    expect(r.json.errors.join(" ")).toContain('capability "shell"');
+  });
+
+  it("POST /api/plan rejects infeasible test authoring without overwriting the plan", async () => {
+    const tmpDir = freshTmpDir();
+    const planPath = join(tmpDir, ".aegis", "current-plan.yml");
+    writeFileSync(planPath, JSON.stringify(validPlan()), "utf8");
+    handle = await spawnDashboard(tmpDir, "exec_plan_infeasible");
+    const get = await request(handle.url, "GET", "/api/plan");
+    const invalid = validPlan("must not be saved");
+    invalid.nodes[1]!.type = "test";
+    invalid.nodes[1]!.required_capabilities = ["fileRead", "fileWrite"];
+    const post = await request(handle.url, "POST", "/api/plan", { plan: invalid, version: get.json.version });
+    expect(post.status).toBe(400);
+    expect(post.json.error).toBe("capability_infeasible");
+    expect(post.json.details.join(" ")).toContain('capability "fileWrite"');
+    const reread = await request(handle.url, "GET", "/api/plan");
+    expect(reread.json.plan.goal).toBe("Build a thing");
   });
 
   it("POST /api/plan saves the plan, re-evaluates policy, and returns success", async () => {

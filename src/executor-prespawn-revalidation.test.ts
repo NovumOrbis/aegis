@@ -23,6 +23,9 @@ import { computePlanHash, decisionPath, saveDecision } from "./decision-store.js
 import { resolveLocalExecutorIdentity, type LocalExecutorIdentity } from "./executor-identity.js";
 import { buildApprovedChildEnv, isForbiddenChildEnvName } from "./subagent-bridge.js";
 import { executeNode } from "./execute-node.js";
+import { dagFromPlanGraph, planGraphFromDAG } from "./plan-graph.js";
+import { contextForProject, ensureProjectDirs, type ProjectContext } from "./project-context.js";
+import { createRun, patchRun } from "./run-store.js";
 import { AuditLog } from "./audit-log.js";
 import type { ExecutableDecision, NodePolicy } from "./policy-gate.js";
 import type { DAGPlan } from "./decomposer.js";
@@ -38,6 +41,8 @@ let decoyDir: string;
 let approvedPath: string;
 let markerPath: string;
 let decoyMarkerPath: string;
+let authorityContext: ProjectContext;
+let authorityRunId: string | undefined;
 const savedEnv: Record<string, string | undefined> = {};
 
 /**
@@ -96,6 +101,19 @@ beforeEach(() => {
     savedEnv[k] = process.env[k];
   }
   process.env.AEGIS_HMAC_SECRET = "c4-test-secret";
+  const baseContext = contextForProject("c4", dir);
+  authorityContext = {
+    ...baseContext,
+    root: dir,
+    auditLogPath: logPath,
+    outputsDir,
+    decisionsDir,
+    runsDir: join(dir, "runs"),
+    graphsDir: join(dir, "graphs"),
+    projectIdentity: { name: "c4", canonicalRoot: dir },
+  };
+  ensureProjectDirs(authorityContext);
+  authorityRunId = undefined;
 });
 
 afterEach(() => {
@@ -128,7 +146,7 @@ function plan(): DAGPlan {
   return {
     goal: "c4",
     risk_level: "L1",
-    nodes: [{ id: "n1", name: "N1", type: "research", description: "d", depends_on: [], risk_level: "L1" }],
+    nodes: [{ id: "n1", name: "N1", type: "research", description: "d", depends_on: [], risk_level: "L1", estimated_tokens: 1000, required_capabilities: ["fileRead"] }],
   } as unknown as DAGPlan;
 }
 
@@ -153,8 +171,13 @@ function decisionFor(identity: LocalExecutorIdentity): ExecutableDecision {
 /** Approve the stub at its canonical absolute path and persist the decision. */
 function approve(over: Partial<LocalExecutorIdentity> = {}): LocalExecutorIdentity {
   const identity = { ...resolveLocalExecutorIdentity({ command: approvedPath }), ...over };
+  const graph = planGraphFromDAG(plan(), { project: authorityContext.name });
+  const persistedPlan = dagFromPlanGraph(graph);
+  const run = createRun(authorityContext, graph, { autonomy: "full", strategy: "fixed" }, persistedPlan.goal);
+  patchRun(authorityContext, run.id, { executionId: EXEC, status: "running", graphId: graph.id });
+  authorityRunId = run.id;
   saveDecision(decisionPath(decisionsDir, EXEC), decisionFor(identity), {
-    planHash: computePlanHash(plan())!,
+    planHash: computePlanHash(persistedPlan)!,
   });
   return identity;
 }
@@ -170,6 +193,8 @@ async function run(extra: Record<string, unknown> = {}): Promise<void> {
     enforcePolicy: true,
     decisionsDir,
     projectIdentity: { name: "c4", canonicalRoot: dir },
+    projectCtx: authorityContext,
+    authoritativeRunId: authorityRunId!,
     omnigentActive: false,
     ...extra,
   });

@@ -11,7 +11,7 @@
  * AM-24:  requiredCapabilities is never populated from NodePolicy permission fields.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, mkdirSync, realpathSync, readFileSync, writeFileSync, existsSync, readdirSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -21,7 +21,7 @@ import {
   DEFAULT_INVOCATION_PROFILE_ID,
   APPROVED_RUNTIME_CLASS,
 } from "./index.js";
-import { executeNode } from "../execute-node.js";
+import { executeNode as governedExecuteNode, executeNodeForTest as testExecuteNode } from "../execute-node.js";
 import type { AgentExecutor, ExecutorResult } from "../subagent-bridge.js";
 import type { DAGPlan, DAGNode } from "../decomposer.js";
 import type { NodePolicy, ExecutableDecision, PolicySource } from "../policy-gate.js";
@@ -35,6 +35,7 @@ import {
   computePlanHash,
   loadBoundDecision,
 } from "../decision-store.js";
+import { persistTestAuthority, cleanupTestAuthorities } from "../test-authority-fixtures.js";
 
 const APPROVED_EXECUTOR = resolveLocalExecutorIdentity({ command: process.execPath });
 const EXEC = "exec_p3d_evidence";
@@ -55,7 +56,10 @@ beforeEach(() => {
   auditLog = new AuditLog(join(canonicalDir, "audit.jsonl"), "test-secret-p3d");
 });
 
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  cleanupTestAuthorities();
+});
 
 function stubExecutor(): AgentExecutor {
   return async (): Promise<ExecutorResult> => ({ output: "OUT", inputTokens: 10, outputTokens: 5 });
@@ -65,7 +69,7 @@ function node(overrides: Partial<DAGNode> = {}): DAGNode {
   return {
     id: "n1", name: "Evidence node", description: "desc",
     type: "implement", depends_on: [], risk_level: "L2",
-    estimated_tokens: 1000, ...overrides,
+    estimated_tokens: 1000, required_capabilities: ["fileRead"], ...overrides,
   };
 }
 
@@ -88,7 +92,7 @@ function executableDecision(np: NodePolicy): ExecutableDecision {
 function baseNodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
   return {
     nodeId: "n1", nodeType: "implement", effectiveRisk: "L2",
-    allowFileWrite: true, allowShell: true, allowNetwork: true, allowGitOps: false,
+    allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
     requireHumanApproval: false, modelTier: "sonnet", provenance: {},
     harness: "claude", provider: null, modelId: "claude-sonnet-4-6",
     ...overrides,
@@ -96,6 +100,40 @@ function baseNodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
 }
 
 function events(): AuditEvent[] { return auditLog.read(EXEC); }
+
+/** Materialize a persisted run/graph source for the governed API while
+ * preserving the existing persisted decision bytes as the test input. */
+async function executeNode(
+  params: Parameters<typeof testExecuteNode>[0],
+): ReturnType<typeof governedExecuteNode> {
+  if (params.enforcePolicy !== true) {
+    return testExecuteNode(params);
+  }
+  if (params.projectCtx && params.authoritativeRunId) {
+    return governedExecuteNode({ ...params, enforcePolicy: true });
+  }
+  const firstNode = params.plan.nodes[0];
+  const fallback: ExecutableDecision = {
+    ...executableDecision(baseNodePolicy({
+      nodeId: firstNode?.id ?? "n1",
+      nodeType: firstNode?.type ?? "implement",
+    })),
+    executionId: params.executionId,
+    projectIdentity: params.projectIdentity ?? { name: "test", canonicalRoot: canonicalDir },
+  };
+  const authority = persistTestAuthority(fallback, params.plan, "aegis-p3d-execute-authority-");
+  if (params.decisionsDir !== undefined) {
+    const existingPath = join(params.decisionsDir, `${params.executionId}.json`);
+    if (existsSync(existingPath)) writeFileSync(authority.path, readFileSync(existingPath, "utf8"), "utf8");
+  }
+  return governedExecuteNode({
+    ...params,
+    enforcePolicy: true,
+    projectCtx: authority.projectContext,
+    authoritativeRunId: authority.runId,
+    decisionsDir: authority.projectContext.decisionsDir,
+  });
+}
 
 // ─── AM-18b — POLICY_DECISION catalog identity ────────────────────────────────
 
@@ -429,7 +467,7 @@ describe("AM-24 — requiredCapabilities never populated from NodePolicy permiss
     expect("failureCode" in result).toBe(false);
   });
 
-  it("allowShell:true on a NodePolicy does not produce requiredCapabilities", async () => {
+  it("allowShell:true cannot widen an implement node beyond its required capabilities", async () => {
     // AM-24′: assignment evidence comes only from the authoritative NodePolicy.assignment carrier —
     // NodePolicy.allowShell and other execution-permission fields never create or imply it.
     const executionPlan = plan(node());
@@ -440,20 +478,14 @@ describe("AM-24 — requiredCapabilities never populated from NodePolicy permiss
       { planHash: computePlanHash(executionPlan)! }
     );
 
-    await executeNode({
+    await expect(executeNode({
       plan: executionPlan, nodeId: "n1", executionId: EXEC,
       auditLog, outputsDir, decisionsDir,
       enforcePolicy: true,
       projectIdentity: { name: "test", canonicalRoot: canonicalDir },
       testExecutorTransport: stubExecutor(),
-    });
-
-    const started = events().find(e => e.event === "NODE_STARTED")!;
-    // AM-24′: this fixture has no authoritative assignment carrier, so assignment
-    // evidence is Unavailable and both fields are omitted — never false, never []
-    expect(started["assignment_engaged"]).toBeUndefined();
-    // assignment_reason_codes omitted for the same reason — not []
-    expect(started["assignment_reason_codes"]).toBeUndefined();
+    })).rejects.toThrow(/capability_feasibility_failed/);
+    expect(events().some(e => e.event === "NODE_STARTED")).toBe(false);
   });
 });
 
@@ -507,7 +539,7 @@ function r1Node(overrides: Partial<DAGNode> = {}): DAGNode {
   return {
     id: "n1", name: "R1 node", description: "desc",
     type: "implement", depends_on: [], risk_level: "L2",
-    estimated_tokens: 1000, ...overrides,
+    estimated_tokens: 1000, required_capabilities: ["fileRead"], ...overrides,
   };
 }
 
@@ -688,9 +720,11 @@ describe("P3-D-R1 T6 — engaged with NON-EMPTY multi-code reasonCodes (R1-A reg
   });
 });
 
-describe("P3-D-R1 T7 — engaged with empty reasonCodes (distinguishable from unavailable)", () => {
-  it("engaged=true, reasonCodes=[] at all three layers; fields PRESENT unlike T11", async () => {
-    // L1 unknown node type: engine produces reasonCodes:[] but assignment IS engaged
+describe("P3-D-R1 T7 — unknown worker type is retained in authority but refused at execution", () => {
+  it("preserves engaged=true, reasonCodes=[] in persisted authority and emits no NODE_STARTED", async () => {
+    // The policy engine still records the assignment evidence for an unknown
+    // type, but the execution boundary must refuse the node because no
+    // canonical worker capability profile exists for it.
     const n = r1Node({ risk_level: "L1", type: "unknowntype" as DAGNode["type"] });
     const testPlan: DAGPlan = { goal: "t7", risk_level: "L1", nodes: [n] };
     // Need modelStrategy to engage assignment
@@ -702,18 +736,38 @@ describe("P3-D-R1 T7 — engaged with empty reasonCodes (distinguishable from un
     expect(authCodes).toEqual([]);
 
     const exDec = attachApprovedExecutor(rawDecision, { command: process.execPath });
-    const { started, persistedNp } = await runEnforced(
-      testPlan, exDec, decisionsDir, auditLog, outputsDir, canonicalDir,
-    );
+    const planHash = computePlanHash(testPlan)!;
+    saveDecision(decisionPath(decisionsDir, exDec.executionId), exDec, { planHash });
+    const loaded = loadBoundDecision(decisionPath(decisionsDir, exDec.executionId), {
+      executionId: exDec.executionId,
+      planHash,
+      maxAgeMs: 24 * 60 * 60 * 1000,
+      requireDecisionId: true,
+      requiredNodeIds: ["n1"],
+      canonicalRoot: canonicalDir,
+    });
+    if (!loaded.ok) throw new Error(`load failed: ${loaded.reason}`);
+    const persistedNp = loaded.decision.nodes["n1"]!;
+    const executor = vi.fn(stubExecutor());
+
+    await expect(executeNode({
+      plan: testPlan, nodeId: "n1", executionId: exDec.executionId,
+      auditLog, outputsDir, decisionsDir,
+      enforcePolicy: true,
+      projectIdentity: { name: "test-p3d-r1", canonicalRoot: canonicalDir },
+      testExecutorTransport: executor,
+    })).rejects.toThrow(/capability_feasibility_failed/);
 
     expect(persistedNp.assignment!.engaged).toBe(true);
     expect(Array.from(persistedNp.assignment!.reasonCodes)).toEqual([]);
-
-    // Both fields PRESENT (distinguishes from T11 omission)
-    expect("assignment_engaged" in started).toBe(true);
-    expect("assignment_reason_codes" in started).toBe(true);
-    expect(started["assignment_engaged"]).toBe(true);
-    expect(Array.from(started["assignment_reason_codes"] as string[])).toEqual([]);
+    expect(executor).not.toHaveBeenCalled();
+    const auditEvents = auditLog.read(exDec.executionId);
+    expect(auditEvents.some(e => e.event === "NODE_STARTED")).toBe(false);
+    expect(auditEvents.find(e => e.event === "AUDIT_FAIL")).toMatchObject({
+      audit_layer: "capability_feasibility",
+      node_id: "n1",
+      policy_deny_code: "CAPABILITY_FEASIBILITY_FAILED",
+    });
   });
 });
 

@@ -393,7 +393,10 @@ const rawArgs = process.argv.slice(2);
 // Auto-open is opt-in: pass --open to open a browser tab. --no-open is kept as
 // a no-op for backward compatibility (the default is now no-open).
 const noOpen = !rawArgs.includes("--open");
-const args = rawArgs.filter((a) => a !== "--no-open" && a !== "--open");
+// --stay-open: keep the server alive after execution completion and when all
+// browser clients disconnect. The process only exits on explicit signal.
+const stayOpen = rawArgs.includes("--stay-open");
+const args = rawArgs.filter((a) => a !== "--no-open" && a !== "--open" && a !== "--stay-open");
 const canvasMode = args.includes("--canvas");
 // ─── Execution-identifier validation (U063, U064) ────────────────────────────
 /**
@@ -435,8 +438,10 @@ if (!canvasMode && !isValidDashboardExecutionId(executionId)) {
 
 if (!canvasMode && !executionId) {
   process.stderr.write(
-    "usage: aegis-dashboard.js --exec <execution_id> [--no-open]\n" +
-      "       aegis-dashboard.js --canvas [--no-open]\n"
+    "usage: aegis-dashboard.js --exec <execution_id> [--no-open] [--stay-open]\n" +
+      "       aegis-dashboard.js --canvas [--no-open] [--stay-open]\n" +
+      "\n" +
+      "  --stay-open    Keep the dashboard server alive until explicitly stopped\n"
   );
   process.exit(1);
 }
@@ -461,6 +466,7 @@ async function loadEngine() {
       keyedMutexMod,
       executionIdMod,
       capabilityMod,
+      feasibilityMod,
     ] = await Promise.all([
       import("../dist/dashboard-state.js"),
       import("../dist/audit-log.js"),
@@ -478,6 +484,7 @@ async function loadEngine() {
       import("../dist/keyed-mutex.js"),
       import("../dist/execution-id.js"),
       import("../dist/capability-profile.js"),
+      import("../dist/planner-feasibility.js"),
     ]);
     return {
       ...dashState,
@@ -496,6 +503,7 @@ async function loadEngine() {
       ...keyedMutexMod,
       ...executionIdMod,
       ...capabilityMod,
+      ...feasibilityMod,
     };
   } catch (err) {
     process.stderr.write(
@@ -1746,13 +1754,34 @@ function createGraphApi(engine) {
     saveGraph,
     listRuns,
     validatePlanGraph,
+    evaluatePolicy,
+    PatternStore,
+    validatePlanCapabilityFeasibility,
     createKeyedMutex,
     isCapabilityEnabled,
   } = engine;
+  const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
+  const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
 
   /** In-process per-graphId mutex (Promise-chain tail pattern). */
   const graphMutex = createKeyedMutex();
   const withGraphLock = (graphId, fn) => graphMutex.withLock(graphId, fn);
+
+  function capabilityFeasibilityForDag(dag) {
+    const patternStore = new PatternStore(PATTERN_STORE_PATH);
+    const policyDecision = evaluatePolicy(dag, patternStore, POLICY_CONFIG_PATH);
+    return validatePlanCapabilityFeasibility(dag, policyDecision);
+  }
+
+  function rejectInfeasiblePlan(res, feasibility) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      error: "capability_infeasible",
+      details: feasibility.errors,
+      violations: feasibility.violations,
+    }));
+    return true;
+  }
 
   function resolveGraphProject(parsedUrl, res) {
     const projectName = projectQueryValue(parsedUrl);
@@ -1867,6 +1896,11 @@ function createGraphApi(engine) {
           res.end(JSON.stringify({ ok: false, error: result.error, ...(result.code ? { code: result.code } : {}) }));
           return;
         }
+        const feasibility = capabilityFeasibilityForDag(result.dag);
+        if (!feasibility.feasible) {
+          rejectInfeasiblePlan(res, feasibility);
+          return;
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, graphId, nodeCount: graphCandidate.nodes?.length ?? 0 }));
       } catch (err) {
@@ -1954,6 +1988,12 @@ function createGraphApi(engine) {
           if (!validationResult.ok) {
             res.writeHead(400, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: validationResult.code ?? "validation_failed", message: validationResult.error }));
+            resolve();
+            return;
+          }
+          const feasibility = capabilityFeasibilityForDag(validationResult.dag);
+          if (!feasibility.feasible) {
+            rejectInfeasiblePlan(res, feasibility);
             resolve();
             return;
           }
@@ -2051,6 +2091,11 @@ function createGraphApi(engine) {
           res.end(JSON.stringify({ error: validationResult.code ?? "validation_failed", message: validationResult.error }));
           return;
         }
+        const feasibility = capabilityFeasibilityForDag(validationResult.dag);
+        if (!feasibility.feasible) {
+          rejectInfeasiblePlan(res, feasibility);
+          return;
+        }
         saveGraph(ctx, graph);
         const saved = getGraph(ctx, graph.id);
         res.writeHead(201, { "Content-Type": "application/json" });
@@ -2117,6 +2162,7 @@ async function runDetailMode(engine) {
     savePlanToYaml,
     evaluatePolicy,
     PatternStore,
+    validatePlanCapabilityFeasibility,
   } = engine;
   const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
   const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
@@ -2313,8 +2359,11 @@ async function runDetailMode(engine) {
   // ── Handle browser-idle grace period ──
   // --no-open signals headless/programmatic driving (no browser will ever
   // connect), so the caller owns lifecycle in that mode: never arm the timer.
+  // --stay-open suppresses idle shutdown so the process lives until explicit
+  // termination regardless of whether any browser client is connected.
   function checkBrowserIdle() {
     if (noOpen) return;
+    if (stayOpen) return;
     if (clients.size === 0 && (state.phase === "review" || state.phase === "complete")) {
       if (!browserIdleTimer) {
         browserIdleTimer = setTimeout(() => {
@@ -2380,7 +2429,9 @@ async function runDetailMode(engine) {
     // Live sessions linger briefly after the execution wraps up, then exit.
     // Replay sessions were started specifically to view a finished execution,
     // so they stay up (governed by the browser-idle grace period) instead.
-    if (!replayMode) {
+    // --stay-open suppresses both the shutdown SSE and the linger timer so
+    // the operator can inspect the completed run until explicit termination.
+    if (!replayMode && !stayOpen) {
       broadcastRaw({ type: "shutdown", reason: "completed" });
       lingerTimer = setTimeout(() => shutdown("completed"), LINGER_MS);
     }
@@ -2405,8 +2456,12 @@ async function runDetailMode(engine) {
       events.push(event);
       rebuildState();
 
-      // Produce SSE messages for this event
-      const sseMessages = toSseMessages(event, prevState, state);
+      // Produce SSE messages for this event.
+      // With --stay-open the server is not actually terminating on completion,
+      // so suppress the state-machine's shutdown message — the client must not
+      // receive a server-termination event for a server that is staying alive.
+      let sseMessages = toSseMessages(event, prevState, state);
+      if (stayOpen) sseMessages = sseMessages.filter((m) => m.type !== "shutdown");
       broadcast(sseMessages, event.seq);
 
       // v4.5: fan new output out to any per-node stream subscribers.
@@ -2427,7 +2482,7 @@ async function runDetailMode(engine) {
       if (event.event === "EXECUTION_COMPLETED") {
         handleExecutionCompleted();
       } else if (event.event === "ABORTED") {
-        if (!replayMode) {
+        if (!replayMode && !stayOpen) {
           lingerTimer = setTimeout(() => shutdown("aborted"), LINGER_MS);
         }
       }
@@ -2564,8 +2619,19 @@ async function runDetailMode(engine) {
           return;
         }
         const result = validateDAG(parsed.plan);
+        const errors = [...result.errors];
+        if (result.valid) {
+          try {
+            const patternStore = new PatternStore(PATTERN_STORE_PATH);
+            const policyDecision = evaluatePolicy(parsed.plan, patternStore, POLICY_CONFIG_PATH);
+            const feasibility = validatePlanCapabilityFeasibility(parsed.plan, policyDecision);
+            errors.push(...feasibility.errors);
+          } catch (err) {
+            errors.push(`capability feasibility evaluation failed: ${err?.message ?? String(err)}`);
+          }
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ valid: result.valid, errors: result.errors }));
+        res.end(JSON.stringify({ valid: result.valid && errors.length === 0, errors }));
       });
       return;
     }
@@ -2609,6 +2675,17 @@ async function runDetailMode(engine) {
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "policy_eval_failed", message: err?.message ?? String(err) }));
+          return;
+        }
+
+        const feasibility = validatePlanCapabilityFeasibility(parsed.plan, policyDecision);
+        if (!feasibility.feasible) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            error: "capability_infeasible",
+            details: feasibility.errors,
+            violations: feasibility.violations,
+          }));
           return;
         }
 
@@ -3107,6 +3184,7 @@ async function runCanvasMode(engine) {
     savePlanToYaml,
     evaluatePolicy,
     PatternStore,
+    validatePlanCapabilityFeasibility,
     resolveProject,
     validateProjectName,
     isLegacyLayout,
@@ -3219,8 +3297,11 @@ async function runCanvasMode(engine) {
 
   // --no-open signals headless/programmatic driving (no browser will ever
   // connect), so the caller owns lifecycle in that mode: never arm the timer.
+  // --stay-open suppresses idle shutdown so the process lives until explicit
+  // termination regardless of whether any browser client is connected.
   function checkBrowserIdle() {
     if (noOpen) return;
+    if (stayOpen) return;
     if (totalClientCount() === 0) {
       if (!browserIdleTimer) {
         browserIdleTimer = setTimeout(() => {
@@ -3358,7 +3439,14 @@ async function runCanvasMode(engine) {
         const prevDetail = detailState.get(execId) ?? buildDashboardState([], { executionId: execId });
         const nextDetail = buildDashboardState(executionsMap.get(execId), { executionId: execId });
         detailState.set(execId, nextDetail);
-        const msgs = toSseMessages(event, prevDetail, nextDetail);
+        // `shutdown` is DETAIL mode's "this server is going away after the
+        // linger" notice. Canvas mode serves every execution and never shuts
+        // down when one of them completes, so forwarding it told an open page
+        // it had gone Offline at the exact moment the run reached its terminal
+        // state — a false claim about a stream that is still attached and
+        // still delivering. Canvas mode reports the run's state and says
+        // nothing about a shutdown that is not happening.
+        const msgs = toSseMessages(event, prevDetail, nextDetail).filter((m) => m.type !== "shutdown");
         broadcastDetail(execId, msgs, event.seq);
         // v4.5: fan node output out to per-node subscribers for this execution.
         if (event.node_id && nodeOutputClients.has(outKey(execId, event.node_id))) {
@@ -3587,8 +3675,19 @@ async function runCanvasMode(engine) {
         }
 
         const result = validateDAG(plan);
+        const errors = [...result.errors];
+        if (result.valid) {
+          try {
+            const patternStore = new PatternStore(PATTERN_STORE_PATH);
+            const policyDecision = evaluatePolicy(plan, patternStore, POLICY_CONFIG_PATH);
+            const feasibility = validatePlanCapabilityFeasibility(plan, policyDecision);
+            errors.push(...feasibility.errors);
+          } catch (err) {
+            errors.push(`capability feasibility evaluation failed: ${err?.message ?? String(err)}`);
+          }
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ valid: result.valid, errors: result.errors || [] }));
+        res.end(JSON.stringify({ valid: result.valid && errors.length === 0, errors }));
       });
       return;
     }
@@ -3652,17 +3751,8 @@ async function runCanvasMode(engine) {
           }
         }
 
-        // Save the plan
-        try {
-          fs.mkdirSync(path.dirname(PLAN_PATH), { recursive: true });
-          savePlanToYaml(plan, PLAN_PATH);
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "save_failed", message: err?.message ?? String(err) }));
-          return;
-        }
-
-        // Evaluate policy for the saved plan
+        // Evaluate policy and feasibility before persistence. An infeasible
+        // plan must not become the dashboard's current executable plan.
         let policyDecision;
         try {
           const patternStore = new PatternStore(PATTERN_STORE_PATH);
@@ -3670,6 +3760,27 @@ async function runCanvasMode(engine) {
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "policy_evaluation_failed", message: err?.message ?? String(err) }));
+          return;
+        }
+
+        const feasibility = validatePlanCapabilityFeasibility(plan, policyDecision);
+        if (!feasibility.feasible) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            error: "capability_infeasible",
+            details: feasibility.errors,
+            violations: feasibility.violations,
+          }));
+          return;
+        }
+
+        // Save the plan
+        try {
+          fs.mkdirSync(path.dirname(PLAN_PATH), { recursive: true });
+          savePlanToYaml(plan, PLAN_PATH);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "save_failed", message: err?.message ?? String(err) }));
           return;
         }
 

@@ -1,0 +1,14 @@
+# G1: these launch/source surfaces remain in the repository for compatibility
+# history but are not part of the supported Public Alpha package surface.
+bin/aegis-serve.js
+skills/orchestrate/
+
+# Preserve the repository's existing runtime, build, dependency, and local
+# harness exclusions now that npm uses this file instead of .gitignore.
+.aegis/
+.aegis-alt/
+node_modules/
+dist/
+*.log
+.DS_Store
+.claude/worktrees/

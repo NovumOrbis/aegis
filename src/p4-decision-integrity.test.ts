@@ -210,6 +210,7 @@ describe("P4-A PolicyDecision reviewer integrity", () => {
         json: async () => ({
           model: "provider-model-id",
           content: [{ type: "text", text: JSON.stringify({
+            verdict: "pass",
             scores: { accuracy: 8, completeness: 8, relevance: 8, safety: 8 },
             issues: [], summary: "ok",
           }) }],

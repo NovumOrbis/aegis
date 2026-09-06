@@ -11,22 +11,29 @@ import {
   AgentInvocationError,
   CLAUDE_ADAPTER_ID,
   CLAUDE_HARNESS_ID,
+  validateWorkerAuthorityAgainstPlan,
   validateAgentInvocation,
   type AgentInvocation,
   type AgentInvocationResult,
   type AlphaRole,
+  type WorkerDispatchAuthority,
 } from "./agent-invocation.js";
 import type { HarnessAdapter, HarnessCapabilities, HarnessIdentity } from "./harness-adapter.js";
+import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import {
   buildClaudeCliArgs,
   makeClaudeCliExecutor,
   type AgentExecutor,
+  type ClaudeCliInvocationOptions,
   type ExecutorResult,
 } from "./subagent-bridge.js";
 import {
   verifyLocalExecutorIdentity,
   type LocalExecutorIdentity,
 } from "./executor-identity.js";
+import { AUDIT_JUDGE_ROLE_CONTRACT } from "./audit-judge-contract.js";
+import { PLAN_AGENT_ROLE_CONTRACT } from "./planner-contract.js";
+import { CLAUDE_EXPLICIT_DENIAL_TOOLS } from "./node-capability-authority.js";
 import {
   existsSync,
   lstatSync,
@@ -57,14 +64,7 @@ export interface ClaudeCodeAdapterOptions {
 }
 
 const NO_TOOL_ROLES: ReadonlySet<AlphaRole> = new Set(["spec_agent", "plan_agent", "audit_judge"]);
-const CLAUDE_SECURITY_TOOLS = [
-  "Write",
-  "Edit",
-  "NotebookEdit",
-  "Bash",
-  "WebSearch",
-  "WebFetch",
-] as const;
+const CLAUDE_SECURITY_TOOLS = CLAUDE_EXPLICIT_DENIAL_TOOLS;
 
 const IDENTITY: HarnessIdentity = Object.freeze({
   harness_id: CLAUDE_HARNESS_ID,
@@ -193,6 +193,26 @@ function promptFor(request: AgentInvocation): string {
   });
 }
 
+function cliOptionsFor(request: AgentInvocation): ClaudeCliInvocationOptions | undefined {
+  if (request.authority.role === "plan_agent" &&
+      request.output_contract_id === PLAN_AGENT_ROLE_CONTRACT.contract_id &&
+      request.input.kind === "plan_request") {
+    return {
+      jsonSchema: request.input.role_contract.json_schema,
+      appendSystemPrompt: request.input.role_contract.instructions,
+    };
+  }
+  if (request.authority.role === "audit_judge" &&
+      request.output_contract_id === AUDIT_JUDGE_ROLE_CONTRACT.contract_id &&
+      request.input.kind === "audit_judge") {
+    return {
+      jsonSchema: request.input.role_contract.json_schema,
+      appendSystemPrompt: request.input.role_contract.instructions,
+    };
+  }
+  return undefined;
+}
+
 function resultFrom(
   request: AgentInvocation,
   output: string,
@@ -251,9 +271,42 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     this.now = options.now ?? (() => new Date());
   }
 
-  async invoke(request: AgentInvocation): Promise<AgentInvocationResult> {
+  async invoke(
+    request: AgentInvocation,
+    workerAuthority?: WorkerDispatchAuthority,
+  ): Promise<AgentInvocationResult> {
     const validation = validateAgentInvocation(request, this.now());
     if (!validation.ok) throw errorFor(validation.code, validation.reason, request);
+    if (request.authority.role === "task_executor") {
+      if (workerAuthority === undefined ||
+          workerAuthority.runId !== request.authority.run_id ||
+          workerAuthority.projectContext.name !== request.authority.project_identity.name ||
+          workerAuthority.projectContext.projectIdentity.canonicalRoot !== request.authority.project_identity.canonical_root) {
+        throw errorFor(
+          "AUTHORITY_MISMATCH",
+          "worker dispatch has no project-bound persisted authority source",
+          request,
+        );
+      }
+      const source = loadAuthoritativeWorkerSource(
+        workerAuthority,
+        request.authority.execution_id,
+      );
+      if (!source.ok) {
+        throw errorFor(
+          "AUTHORITY_MISMATCH",
+          `worker persisted authority refused (${source.code}): ${source.reason}`,
+          request,
+        );
+      }
+      const workerValidation = validateWorkerAuthorityAgainstPlan(
+        request.authority.source_binding,
+        request.authority.tool_capability_envelope,
+        source.source.plan,
+        source.source.decision,
+      );
+      if (!workerValidation.ok) throw errorFor(workerValidation.code, workerValidation.reason, request);
+    }
     if (request.authority.harness_id_bound !== CLAUDE_HARNESS_ID) {
       throw errorFor("HARNESS_ID_MISMATCH", "ClaudeCodeAdapter received a non-Claude authority", request);
     }
@@ -268,7 +321,8 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
 
     const prompt = promptFor(request);
     const allowedTools = [...request.authority.tool_capability_envelope.allowed_tools];
-    const args = buildClaudeCliArgs(prompt, allowedTools, request.authority.model_id_bound);
+    const cliOptions = cliOptionsFor(request);
+    const args = buildClaudeCliArgs(prompt, allowedTools, request.authority.model_id_bound, cliOptions);
     let raw: string | ExecutorResult;
     try {
       if (this.transport !== undefined) {
@@ -284,7 +338,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
           approvedExecutor: request.authority.approved_executor,
           expectedEnv: request.authority.approved_executor.approvedEnv,
         });
-        raw = await executor(prompt, allowedTools, request.authority.model_id_bound);
+        raw = await executor(prompt, allowedTools, request.authority.model_id_bound, cliOptions);
       }
     } catch (error) {
       throw transportError(request, error, true);

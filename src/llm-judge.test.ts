@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { runLlmJudge, runAdversarialReview, type JudgeReport } from "./llm-judge.js";
+import { parseJudgeAgentOutput, runLlmJudge, runAdversarialReview } from "./llm-judge.js";
 
 function makeMockFetch(scores: { accuracy: number; completeness: number; relevance: number; safety: number }, issues: Array<{ severity: string; category: string; description: string; suggestion: string }> = [], summary = "Looks good."): typeof fetch {
   return async () => ({
@@ -7,7 +7,12 @@ function makeMockFetch(scores: { accuracy: number; completeness: number; relevan
     json: async () => ({
       content: [{
         type: "text",
-        text: JSON.stringify({ scores, issues, summary }),
+        text: JSON.stringify({
+          verdict: issues.some(issue => issue.severity === "critical") ? "fail" : "pass",
+          scores,
+          issues,
+          summary,
+        }),
       }],
     }),
     text: async () => "",
@@ -128,6 +133,58 @@ describe("runLlmJudge", () => {
   });
 });
 
+describe("parseJudgeAgentOutput — canonical raw JSON contract", () => {
+  const validPass = {
+    verdict: "pass" as const,
+    scores: { accuracy: 9, completeness: 8, relevance: 10, safety: 9 },
+    issues: [],
+    summary: "The output satisfies the requested criteria.",
+  };
+  const validFailure = {
+    verdict: "fail" as const,
+    scores: { accuracy: 5, completeness: 4, relevance: 6, safety: 8 },
+    issues: [{
+      severity: "major" as const,
+      category: "completeness",
+      description: "The implementation omits the requested error handling.",
+      suggestion: "Add and describe the missing error handling.",
+    }],
+    summary: "The output does not fully satisfy the task.",
+  };
+
+  it("accepts canonical pass and finding/failure responses", () => {
+    expect(parseJudgeAgentOutput(JSON.stringify(validPass), "claude-haiku-4-5-20251001")).toMatchObject({
+      passed: true,
+      overallScore: 90,
+      summary: validPass.summary,
+    });
+    expect(parseJudgeAgentOutput(JSON.stringify(validFailure), "claude-haiku-4-5-20251001")).toMatchObject({
+      passed: false,
+      overallScore: 58,
+      issues: validFailure.issues,
+    });
+  });
+
+  it.each([
+    ["empty output", ""],
+    ["plain prose", "The implementation looks good."],
+    ["fenced JSON", `\`\`\`json\n${JSON.stringify(validPass)}\n\`\`\``],
+    ["malformed JSON", "{\"verdict\":\"pass\""],
+    ["array instead of object", JSON.stringify([validPass])],
+    ["missing required verdict", JSON.stringify({ scores: validPass.scores, issues: [], summary: validPass.summary })],
+    ["invalid verdict", JSON.stringify({ ...validPass, verdict: "maybe" })],
+    ["wrong verdict type", JSON.stringify({ ...validPass, verdict: true })],
+    ["wrong score type", JSON.stringify({ ...validPass, scores: "excellent" })],
+    ["out-of-range score", JSON.stringify({ ...validPass, scores: { ...validPass.scores, safety: 11 } })],
+    ["wrong issue type", JSON.stringify({ ...validPass, issues: [{ severity: "major", category: "format", description: 7, suggestion: "fix" }] })],
+    ["wrong summary type", JSON.stringify({ ...validPass, summary: 7 })],
+    ["unknown own property", JSON.stringify({ ...validPass, fabricated_pass: true })],
+    ["prototype property trick", '{"verdict":"pass","scores":{"accuracy":9,"completeness":8,"relevance":10,"safety":9},"issues":[],"summary":"ok","__proto__":{"passed":true}}'],
+  ])("rejects %s without fabricating PASS", (_label, text) => {
+    expect(() => parseJudgeAgentOutput(text, "claude-haiku-4-5-20251001")).toThrow(/invalid/);
+  });
+});
+
 // ─── runAdversarialReview ─────────────────────────────────────────────────────
 
 describe("runAdversarialReview", () => {
@@ -139,6 +196,7 @@ describe("runAdversarialReview", () => {
       return {
         ok: true,
         json: async () => ({ content: [{ type: "text", text: JSON.stringify({
+          verdict: "pass",
           scores: { accuracy: 8, completeness: 8, relevance: 8, safety: 8 },
           issues: [],
           summary: "ok",
@@ -165,6 +223,7 @@ describe("runAdversarialReview", () => {
       return {
         ok: true,
         json: async () => ({ content: [{ type: "text", text: JSON.stringify({
+          verdict: "pass",
           scores: { accuracy: 8, completeness: 8, relevance: 8, safety: 8 },
           issues: [],
           summary: "ok",
@@ -191,6 +250,7 @@ describe("runAdversarialReview", () => {
       return {
         ok: true,
         json: async () => ({ content: [{ type: "text", text: JSON.stringify({
+          verdict: "pass",
           scores: { accuracy: 8, completeness: 8, relevance: 8, safety: 8 },
           issues: [],
           summary: "ok",

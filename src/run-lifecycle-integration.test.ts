@@ -56,9 +56,9 @@ function chainPlan(goal: string): DAGPlan {
     goal,
     risk_level: "L2",
     nodes: [
-      { id: "n1", name: "alpha", description: "first node alpha", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100 },
-      { id: "n2", name: "beta", description: "second node beta", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100 },
-      { id: "n3", name: "gamma", description: "third node gamma", type: "implement", depends_on: ["n2"], risk_level: "L2", estimated_tokens: 100 },
+      { id: "n1", name: "alpha", description: "first node alpha", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
+      { id: "n2", name: "beta", description: "second node beta", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"] },
+      { id: "n3", name: "gamma", description: "third node gamma", type: "implement", depends_on: ["n2"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"] },
     ],
   };
 }

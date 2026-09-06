@@ -125,7 +125,8 @@ const PROVENANCE_KEYS = new Set([
   "fileWrite", "shell", "network", "gitOps", "approval", "modelTier",
 ]);
 const PROVENANCE_VALUES = new Set([
-  "risk_baseline", "policy_file", "failure_history", "node_type", "plan_hint",
+  "risk_baseline", "policy_file", "failure_history", "node_type",
+  "plan_capability_ceiling", "plan_hint",
 ]);
 
 function isWellFormedProvenance(v: unknown): boolean {

@@ -72,10 +72,13 @@ import {
   verifyLocalExecutorIdentity,
   type ExecutorIdentityVerification,
 } from "./executor-identity.js";
+import { capabilityEnvelopeForNode, validateExecutionCapabilityFeasibility } from "./planner-feasibility.js";
+import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import {
   AgentInvocationError,
   bindInvocationAuthorityFromSource,
   CLAUDE_ADAPTER_ID,
+  CLAUDE_SECURITY_TOOL_DENIALS,
   catalogIdentityBinding,
   computeAssignmentDigest,
   createBoundedContext,
@@ -83,6 +86,7 @@ import {
   createWorkingDirectoryAuthority,
   invocationProvenanceFromResult,
   sha256Json,
+  validateWorkerAuthorityAgainstPlan,
   type AgentInvocation,
   type InvocationAuthority,
   type PolicySourceIdentity,
@@ -107,7 +111,7 @@ export interface ExecuteNodeParams {
   /** `--model` user override (tier or concrete id). Honored within the risk floor. */
   modelOverride?: string;
   /**
-   * Test seam: a stub executor for the UNENFORCED library path.
+   * Legacy test seam, available only through `executeNodeForTest`.
    *
    * P0-B2 Issue 1: supplying this while `enforcePolicy === true` is a competing
    * executor authority and is REFUSED (`decision_conflict`) — it can no longer
@@ -134,12 +138,26 @@ export interface ExecuteNodeParams {
   testExecutorTransport?: AgentExecutor;
   /**
    * Isolated workspace directory (worktree-manager). When set, file-writing
-   * nodes (implement | deliver) run with cwd = workspace so the spawned worker
+   * nodes (implement) run with cwd = workspace so the spawned worker
    * writes its deliverable there instead of into Aegis's own source tree.
    * Read-only nodes ignore it. Omit (or pass with a read-only node) to run in
    * Aegis's own cwd — today's behavior.
    */
   workspace?: string;
+  /**
+   * The project's registered target directory (`aegis project init
+   * --working-dir <dir>`), read fresh from persisted project config by the
+   * orchestration runtime for every wave. Unlike `workspace` (an isolated,
+   * per-node worktree, opt-in and currently unused by the real run path),
+   * this is the authoritative execution root for an execution bound to an
+   * external project: it applies to EVERY node type, including read-only
+   * ones, so research/review see the same directory implement/deliver write
+   * to. Used only when `workspace` does not already resolve a cwd for this
+   * node. Omitted entirely for projects with no registered working
+   * directory (e.g. Aegis operating on its own tree), which keeps today's
+   * in-place behavior.
+   */
+  projectWorkingDirectory?: string;
   /**
    * Test seam paired with `workspace`: build the executor for a given cwd. When
    * provided it is called with the resolved per-node cwd (the workspace for a
@@ -166,11 +184,13 @@ export interface ExecuteNodeParams {
    *   · hard-fail a hard-floor op (production_deploy / credential_access /
    *     L4-destructive) unless an approval record exists, regardless of whether
    *     an autonomy block is configured (C3).
-   * Defaults to FALSE so library/test callers keep today's behavior; the CLI
-   * (`aegis execute-node`) ALWAYS sets this true, so the production path is
-   * enforced. See bin/aegis.js cmdExecuteNode.
+   * This flag is required by the public `executeNode` API. `false` is accepted
+   * only as an explicit fail-closed request; it never selects an executor.
+   * Legacy fixture callers use the explicitly named `executeNodeForTest` helper,
+   * which requires an injected executor/factory and never falls back to a real
+   * harness or provider.
    */
-  enforcePolicy?: boolean;
+  enforcePolicy: boolean;
   /** Pre-resolved PolicyDecision (test seam / direct injection). */
   decision?: PolicyDecision;
   /** Dir holding persisted PolicyDecisions (`<exec>.json`); loaded when enforcing. */
@@ -185,13 +205,25 @@ export interface ExecuteNodeParams {
    */
   projectIdentity?: ProjectIdentity;
   /**
-   * @deprecated CS-04: projectCtx is no longer used for endpoint resolution.
-   * Provider endpoints are captured in PolicyDecision.providerEndpoints at
-   * decision time. This field is retained for backward compatibility only
-   * and is ignored on the enforcePolicy === true path.
+   * Persisted project stores used to resolve the authoritative RunRecord and
+   * PlanGraph. This is required together with `authoritativeRunId` when
+   * `enforcePolicy === true`; the caller's plan/decision/path cannot stand in
+   * for the persisted graph identity.
    */
   projectCtx?: ProjectContext;
+  /** Persisted RunRecord identity whose graph and execution decision authorize this node. */
+  authoritativeRunId?: string;
 }
+
+/**
+ * Explicit test-only compatibility surface for the former low-level executor.
+ * It is intentionally separate from `executeNode`: without an injected test
+ * executor/factory it refuses before model, harness, or provider selection.
+ * Production callers must use the governed public API instead.
+ */
+export type ExecuteNodeTestParams = Omit<ExecuteNodeParams, "enforcePolicy"> & {
+  enforcePolicy?: boolean;
+};
 
 export interface ExecuteNodeResult {
   node_id: string;
@@ -391,9 +423,11 @@ function workerWorkingDirectory(
   workspaceCwd: string | undefined,
   projectIdentity: ProjectIdentity,
 ): WorkingDirectoryAuthority {
-  // The worker receives an explicit, canonical cwd. Read-only workers use the
-  // already-running project process directory; file-writing workers use the
-  // existing workspaceForNode result. No role context is selected here.
+  // The worker receives an explicit, canonical cwd: the caller-resolved
+  // `workspaceCwd` (isolated worktree, or the project's registered working
+  // directory — see the call site) when one is bound, else this process's own
+  // cwd for a project with no registered target. No role context is selected
+  // here.
   const candidate = workspaceCwd ?? process.cwd();
   const absolute = resolve(candidate);
   let cwd = absolute;
@@ -697,13 +731,193 @@ function enforceExecutionGates(
   }
 }
 
+/**
+ * Revalidate graph requirements and the canonical effective worker envelope at
+ * the last execution boundary. This is deliberately separate from admission:
+ * direct execute-node callers and compatibility paths must not inherit trust
+ * merely because a planner was expected to run earlier.
+ */
+function enforceExecutionCapabilityFeasibility(
+  plan: DAGPlan,
+  node: DAGNode,
+  decision: PolicyDecision,
+  executionId: string,
+  auditLog: AuditLog,
+): void {
+  const validation = validateExecutionCapabilityFeasibility(plan, decision);
+  if (validation.feasible) return;
+
+  const relevant = validation.violations.filter((violation) => violation.nodeId === node.id);
+  const reasons = (relevant.length > 0 ? relevant : validation.violations)
+    .map((violation) => violation.reason)
+    .join("; ");
+  const reason = reasons || "execution capability feasibility validation failed";
+  const authorityMismatch = relevant.some((violation) =>
+    violation.reason.includes("plan_capability_ceiling") ||
+    violation.reason.includes("non-canonical capability")
+  );
+  auditLog.append("AUDIT_FAIL", executionId, {
+    node_id: node.id,
+    audit_layer: "capability_feasibility",
+    policy_deny_code: authorityMismatch
+      ? "CAPABILITY_AUTHORITY_MISMATCH"
+      : "CAPABILITY_FEASIBILITY_FAILED",
+    ...(authorityMismatch ? { authority_mismatch: true } : {}),
+    reason,
+    remediation_action: "human_required",
+  });
+  auditLog.append("NODE_FAILED", executionId, {
+    node_id: node.id,
+    node_name: node.name,
+    error: reason,
+    reason: "capability_feasibility_failed",
+    policy_deny_code: authorityMismatch
+      ? "CAPABILITY_AUTHORITY_MISMATCH"
+      : "CAPABILITY_FEASIBILITY_FAILED",
+    ...(authorityMismatch ? { authority_mismatch: true } : {}),
+  });
+  throw new Error(`execute-node: capability_feasibility_failed — ${reason}`);
+}
+
 // ─── Core ─────────────────────────────────────────────────────────────────────
+
+function rejectUnenforcedExecution(params: Pick<ExecuteNodeParams, "auditLog" | "executionId" | "nodeId">): never {
+  params.auditLog.append("AUDIT_FAIL", params.executionId, {
+    node_id: params.nodeId,
+    audit_layer: "policy_decision",
+    policy_deny_code: "decision_incomplete",
+    reason: "authoritative policy-bound execution decision is required; enforcePolicy must be true",
+    remediation_action: "human_required",
+  });
+  throw new Error(
+    "execute-node: decision_incomplete — authoritative policy-bound execution is required; " +
+      "use enforcePolicy: true with a valid decision",
+  );
+}
+
+/**
+ * Governed public execution boundary. Any omitted or false enforcement flag is
+ * rejected before node hints, harnesses, providers, credentials, or executors
+ * are inspected.
+ */
+export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNodeResult> {
+  if (params.enforcePolicy !== true) rejectUnenforcedExecution(params);
+  return executeNodeInternal(params);
+}
+
+/**
+ * Test-only compatibility helper for unit fixtures that inject a transport.
+ * It cannot reach the default CLI/API/provider selection because an explicit
+ * executor or executor factory is mandatory on its ungoverned path.
+ */
+export async function executeNodeForTest(params: ExecuteNodeTestParams): Promise<ExecuteNodeResult> {
+  if (params.enforcePolicy !== true && params.executor === undefined && params.executorFactory === undefined) {
+    if (params.executorAvailabilityCheck !== undefined) {
+      const available = await params.executorAvailabilityCheck();
+      if (!available) {
+        params.auditLog.append("NODE_FAILED", params.executionId, {
+          node_id: params.nodeId,
+          node_name: params.plan.nodes.find((node) => node.id === params.nodeId)?.name ?? params.nodeId,
+          error: "claude CLI not found on PATH",
+          reason: "executor_unavailable",
+        });
+        throw new Error("execute-node: node execution unavailable — claude CLI not found on PATH");
+      }
+    }
+    throw new Error(
+      "execute-node-test: injected executor or executorFactory is required; " +
+        "real harness/provider resolution is disabled",
+    );
+  }
+  return executeNodeInternal({ ...params, enforcePolicy: params.enforcePolicy === true });
+}
 
 /**
  * Resolve, spawn, measure, and log one node. Throws (after writing NODE_FAILED)
  * when the spawn fails so the caller surfaces a non-zero exit.
  */
-export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNodeResult> {
+async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNodeResult> {
+  if (params.enforcePolicy) {
+    if (!params.projectCtx || !params.authoritativeRunId) {
+      params.auditLog.append("AUDIT_FAIL", params.executionId, {
+        node_id: params.nodeId,
+        audit_layer: "capability_feasibility",
+        policy_deny_code: "CAPABILITY_AUTHORITY_MISMATCH",
+        authority_mismatch: true,
+        reason: "enforced worker execution requires a persisted RunRecord/PlanGraph source",
+        remediation_action: "human_required",
+      });
+      params.auditLog.append("NODE_FAILED", params.executionId, {
+        node_id: params.nodeId,
+        error: "enforced worker execution requires a persisted RunRecord/PlanGraph source",
+        reason: "capability_feasibility_failed",
+        policy_deny_code: "CAPABILITY_AUTHORITY_MISMATCH",
+        authority_mismatch: true,
+      });
+      throw new Error(
+        "execute-node: CAPABILITY_AUTHORITY_MISMATCH — persisted RunRecord/PlanGraph source is required when enforcePolicy === true",
+      );
+    }
+    if (!params.projectIdentity) {
+      params.auditLog.append("AUDIT_FAIL", params.executionId, {
+        node_id: params.nodeId,
+        audit_layer: "policy_decision",
+        policy_deny_code: "decision_incomplete",
+        reason: "projectIdentity not supplied for an enforced execution",
+        remediation_action: "human_required",
+      });
+      throw new Error("execute-node: decision_incomplete — projectIdentity is required when enforcePolicy === true");
+    }
+    if (params.projectIdentity.canonicalRoot !== params.projectCtx.projectIdentity.canonicalRoot ||
+        params.projectIdentity.name !== params.projectCtx.projectIdentity.name) {
+      params.auditLog.append("AUDIT_FAIL", params.executionId, {
+        node_id: params.nodeId,
+        audit_layer: "capability_feasibility",
+        policy_deny_code: "CAPABILITY_AUTHORITY_MISMATCH",
+        authority_mismatch: true,
+        reason: "execution project identity differs from the persisted project context",
+        remediation_action: "human_required",
+      });
+      throw new Error("execute-node: CAPABILITY_AUTHORITY_MISMATCH — project identity differs from persisted project context");
+    }
+    const source = loadAuthoritativeWorkerSource(
+      { projectContext: params.projectCtx, runId: params.authoritativeRunId },
+      params.executionId,
+      params.plan,
+    );
+    if (!source.ok) {
+      const persistedDecisionFailure = source.causeCode !== undefined;
+      const policyDenyCode = persistedDecisionFailure
+        ? source.causeCode
+        : "CAPABILITY_AUTHORITY_MISMATCH";
+      params.auditLog.append("AUDIT_FAIL", params.executionId, {
+        node_id: params.nodeId,
+        audit_layer: persistedDecisionFailure ? "policy_decision" : "capability_feasibility",
+        policy_deny_code: policyDenyCode,
+        ...(persistedDecisionFailure ? {} : { authority_mismatch: true }),
+        reason: source.reason,
+        remediation_action: "human_required",
+      });
+      params.auditLog.append("NODE_FAILED", params.executionId, {
+        node_id: params.nodeId,
+        error: source.reason,
+        reason: persistedDecisionFailure ? "policy_decision_refused" : "capability_feasibility_failed",
+        policy_deny_code: policyDenyCode,
+        ...(persistedDecisionFailure ? {} : { authority_mismatch: true }),
+      });
+      throw new Error(`execute-node: ${policyDenyCode} — ${source.reason}`);
+    }
+    // The persisted graph/decision pair is the sole authority. Keep caller
+    // fields only as expected-value checks; never execute the caller's object.
+    params = {
+      ...params,
+      plan: source.source.plan,
+      decision: source.source.decision,
+      decisionsDir: params.projectCtx.decisionsDir,
+      projectIdentity: params.projectCtx.projectIdentity,
+    };
+  }
+
   const { plan, nodeId, executionId, auditLog, outputsDir } = params;
   const cfg: PolicyConfig = params.policyConfig ?? {};
 
@@ -716,6 +930,7 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   let enforcementDecision: PolicyDecision | undefined = params.decision;
   if (params.enforcePolicy) {
     enforcementDecision = resolveEnforcementDecision(params, plan);
+    enforceExecutionCapabilityFeasibility(plan, node, enforcementDecision, executionId, auditLog);
     enforceExecutionGates(node, enforcementDecision, executionId, params.approvalsDir, auditLog);
   } else if (!enforcementDecision && params.decisionsDir) {
     // A non-enforcing library caller may use a valid bound decision as a model
@@ -849,11 +1064,16 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   const executionOutputsDir = executionScopedOutputsDir(outputsDir, executionId);
   const contextPrompt = buildNodeContext(node, plan, { outputsDir: executionOutputsDir });
 
-  // 3b. Resolve the workspace cwd for this node: file-writing nodes run inside
-  //     the isolated workspace, read-only nodes run in Aegis's own cwd. We only
-  //     override the bridge's executor when a cwd or a test factory is in play,
-  //     so the no-workspace path still lets the bridge pick claude/Omnigent.
-  const workspaceCwd = workspaceForNode(node, params.workspace);
+  // 3b. Resolve the cwd for this node. `workspaceForNode` returns the isolated
+  //     per-node worktree for file-writing nodes only (undefined for read-only
+  //     nodes and whenever no isolated workspace is active — true today on the
+  //     real run path, which never allocates one). When that resolves to
+  //     nothing, fall back to the project's registered working directory,
+  //     which applies uniformly to every node type: research/review must see
+  //     the same directory implement/deliver operate on, not Aegis's own cwd.
+  //     We only override the bridge's executor when a cwd or a test factory is
+  //     in play, so the no-cwd path still lets the bridge pick claude/Omnigent.
+  const workspaceCwd = workspaceForNode(node, params.workspace) ?? params.projectWorkingDirectory;
 
   // CS-04 §3: assertExecutorIdentity BEFORE any executor is constructed.
   if (params.enforcePolicy && enforcedNp && enforcementDecision) {
@@ -866,6 +1086,11 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   let executorVerification: Extract<ExecutorIdentityVerification, { ok: true }> | undefined;
   /** Additive evidence for every concrete worker child call in this node. */
   let workerInvocationProvenance: Record<string, unknown>[] = [];
+  // Governed workers mark NODE_STARTED only after their concrete authority has
+  // been sealed and validated. The non-governed compatibility path keeps its
+  // existing single pre-dispatch event.
+  let nodeStarted = false;
+  let appendNodeStarted: () => void = () => {};
 
   let executorOverride: AgentExecutor | undefined;
   const enforcedIdentity =
@@ -943,6 +1168,7 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
       throw new Error("execute-node: decision_incomplete — worker decisionId is absent");
     }
     const workerExpiresAt = new Date(Date.parse(boundDecision.decidedAt) + 24 * 60 * 60 * 1000).toISOString();
+    const canonicalWorkerEnvelope = capabilityEnvelopeForNode(node, boundDecision);
     let workerCallCount = 0;
     workerInvocationProvenance = [];
     executorOverride = async (prompt, tools, model): Promise<import("./subagent-bridge.js").ExecutorResult> => {
@@ -963,6 +1189,8 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
         kind: "worker_node_round",
         node_id: node.id,
         node_type: node.type,
+        required_capabilities: node.required_capabilities ?? [],
+        authoritative_goal: plan.goal,
         node_description: node.description,
         context_prompt: prompt,
         round_index: workerCallCount,
@@ -973,19 +1201,35 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
         execution_id: executionId,
         context_prompt: prompt,
       }, WORKER_CONTEXT_MAX_BYTES);
-      const deniedTools = ["Write", "Edit", "NotebookEdit", "Bash", "WebSearch", "WebFetch"]
+      const deniedTools = [...CLAUDE_SECURITY_TOOL_DENIALS]
         .filter((tool) => !tools.includes(tool));
       const toolEnvelope: ToolCapabilityEnvelope = createToolCapabilityEnvelope({
         envelopeId: `aegis:worker:${node.id}:${workerCallCount}`,
         allowedTools: tools,
         disallowedTools: deniedTools,
-        network: enforcedNp!.allowNetwork ? "node_policy" : false,
-        fileWrite: enforcedNp!.allowFileWrite ? "node_policy" : false,
-        shell: enforcedNp!.allowShell ? "node_policy" : false,
-        gitOps: enforcedNp!.allowGitOps ? "node_policy" : false,
+        // These fields describe the concrete filtered worker envelope, not the
+        // raw PolicyGate flags. In particular U026 may remove Bash even when
+        // allowShell is true, so metadata must not advertise an unavailable
+        // shell capability.
+        network: tools.some((tool) => tool === "WebSearch" || tool === "WebFetch") ? "node_policy" : false,
+        fileWrite: tools.some((tool) => tool === "Write" || tool === "Edit" || tool === "NotebookEdit") ? "node_policy" : false,
+        shell: tools.includes("Bash") ? "node_policy" : false,
+        gitOps: canonicalWorkerEnvelope.capabilities.gitOps ? "node_policy" : false,
       });
+      if (!params.projectCtx || !params.authoritativeRunId || !params.projectIdentity) {
+        throw new AgentInvocationError(
+          "AUTHORITY_MISMATCH",
+          "worker dispatch has no persisted run/PlanGraph authority source",
+          "",
+          "task_executor",
+          "claude",
+          enforcedNp!.modelId,
+        );
+      }
+      const authoritativeProjectContext = params.projectCtx;
+      const authoritativeRunId = params.authoritativeRunId;
       const authority = bindInvocationAuthorityFromSource({
-        run_id: executionId,
+        run_id: authoritativeRunId,
         execution_id: executionId,
         role: "task_executor",
         project_identity: workerProjectIdentityBinding(params.projectIdentity!),
@@ -1001,6 +1245,14 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
           kind: "node_policy",
           policy_decision_id: decisionId,
           node_id: node.id,
+          node_type: node.type,
+          required_capabilities: node.required_capabilities ?? [],
+          policy_capabilities: {
+            allowFileWrite: canonicalWorkerEnvelope.capabilities.fileWrite,
+            allowShell: canonicalWorkerEnvelope.capabilities.shell,
+            allowNetwork: canonicalWorkerEnvelope.capabilities.network,
+            allowGitOps: canonicalWorkerEnvelope.capabilities.gitOps,
+          },
           plan_hash: workerPlanHash,
           decision_id: decisionId,
           call_index: 1,
@@ -1013,6 +1265,8 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
         call_index: 1,
         max_calls: 1,
         expires_at: workerExpiresAt,
+        authoritative_plan: plan,
+        authoritative_decision: boundDecision,
       });
       const request: AgentInvocation = {
         authority,
@@ -1022,8 +1276,47 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
         tool_capability_envelope: authority.tool_capability_envelope,
         working_directory_authority: authority.working_directory_authority,
       };
+      const workerAuthority = {
+        projectContext: authoritativeProjectContext,
+        runId: authoritativeRunId,
+      } as const;
+      // Preflight the exact source that the adapter will reload. This must run
+      // before NODE_STARTED so a forged or stale direct-library authority
+      // cannot leave execution evidence before the dispatch boundary rejects it.
+      const loadedWorkerAuthority = loadAuthoritativeWorkerSource(
+        workerAuthority,
+        executionId,
+        plan,
+      );
+      if (!loadedWorkerAuthority.ok) {
+        throw new AgentInvocationError(
+          "AUTHORITY_MISMATCH",
+          `worker persisted authority refused (${loadedWorkerAuthority.code}): ${loadedWorkerAuthority.reason}`,
+          authority.invocation_authority_id,
+          authority.role,
+          authority.harness_id_bound,
+          authority.model_id_bound,
+        );
+      }
+      const workerAuthorityValidation = validateWorkerAuthorityAgainstPlan(
+        authority.source_binding,
+        authority.tool_capability_envelope,
+        plan,
+        loadedWorkerAuthority.source.decision,
+      );
+      if (!workerAuthorityValidation.ok) {
+        throw new AgentInvocationError(
+          workerAuthorityValidation.code,
+          workerAuthorityValidation.reason,
+          authority.invocation_authority_id,
+          authority.role,
+          authority.harness_id_bound,
+          authority.model_id_bound,
+        );
+      }
       try {
-        const invocationResult = await workerRegistry.invoke(request);
+        appendNodeStarted();
+        const invocationResult = await workerRegistry.invoke(request, workerAuthority);
         workerInvocationProvenance.push({
           ...invocationProvenanceFromResult(authority, invocationResult, "completed"),
           ...{
@@ -1095,7 +1388,19 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
     model: concreteModel,
     outputDir: executionOutputsDir,
     judge: deferredJudge,
-    ...(enforcementDecision ? { decision: decisionForBridge(enforcementDecision) } : {}),
+    plan,
+    ...(params.projectCtx && params.authoritativeRunId ? {
+      authoritativeProjectContext: params.projectCtx,
+      authoritativeRunId: params.authoritativeRunId,
+    } : {}),
+    // A persisted decision is an execution authority only on the governed
+    // path, where the graph/run source was reloaded and validated above. On
+    // the explicitly ungoverned test/library path it may provide a model hint
+    // to this function, but it must not become bridge authority without that
+    // persisted source binding.
+    ...(params.enforcePolicy && enforcementDecision
+      ? { decision: decisionForBridge(enforcementDecision) }
+      : {}),
     ...(executorOverride ? { executor: executorOverride } : {}),
     ...(params.ledger ? { ledger: params.ledger } : {}),
   });
@@ -1103,52 +1408,57 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
   // Gather plan hash for audit evidence (CS-04 §8)
   const planHashForAudit = computePlanHash(plan);
 
-  auditLog.append("NODE_STARTED", executionId, {
-    node_id: node.id,
-    node_name: node.name,
-    node_type: node.type,
-    model: concreteModel,
-    model_tier: modelTier,
-    model_source: modelSource,
-    harness,
-    harness_source: harnessSource,
-    ...(node.model_rationale !== undefined ? { model_rationale: node.model_rationale } : {}),
-    executor_type: executorType,
-    ...(provider !== undefined && provider !== null ? { provider } : {}),
-    // C4 §15: VERIFIED executor evidence — projected from the verification
-    // result, never from a caller-set label. Present only when an enforced
-    // execution actually revalidated its approved executable. Carries no
-    // secret, no credential and no file content.
-    ...(executorVerification ? {
-      executor_resolved_path: executorVerification.resolvedPath,
-      executor_content_sha256: executorVerification.contentSha256,
-      executor_platform: executorVerification.platform,
-      executor_identity_verified_at: executorVerification.verifiedAt,
-    } : {}),
-    // CS-04 §8: new evidence fields
-    ...(enforcementDecision ? {
-      decision_id: (enforcementDecision as PolicyDecision & { decisionId?: string }).decisionId,
-      policy_sha256: enforcementDecision.policySource?.sha256 ?? null,
-      project: enforcementDecision.projectIdentity?.name,
-      approved_harness: enforcedNp?.harness ?? harness,
-      approved_provider: enforcedNp?.provider ?? null,
-      approved_model_id: enforcedNp?.modelId ?? concreteModel,
-      approved_executor: enforcementDecision.executor,
-      provider_base_url: endpoint?.baseUrl ?? null,
-      plan_hash: planHashForAudit,
-    } : {}),
-    // ── P3-D additive ──
-    invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
-    runtime_class: APPROVED_RUNTIME_CLASS,
-    // P3-D-R1: verbatim projection from authoritative NodePolicy carrier.
-    // Three-state contract: engaged/not-engaged emit both fields; unavailable omits both.
-    ...(params.enforcePolicy && enforcedNp?.assignment !== undefined
-      ? {
-          assignment_engaged: enforcedNp.assignment.engaged,
-          assignment_reason_codes: enforcedNp.assignment.reasonCodes,
-        }
-      : {}),
-  });
+  appendNodeStarted = () => {
+    if (nodeStarted) return;
+    nodeStarted = true;
+    auditLog.append("NODE_STARTED", executionId, {
+      node_id: node.id,
+      node_name: node.name,
+      node_type: node.type,
+      model: concreteModel,
+      model_tier: modelTier,
+      model_source: modelSource,
+      harness,
+      harness_source: harnessSource,
+      ...(node.model_rationale !== undefined ? { model_rationale: node.model_rationale } : {}),
+      executor_type: executorType,
+      ...(provider !== undefined && provider !== null ? { provider } : {}),
+      // C4 §15: VERIFIED executor evidence — projected from the verification
+      // result, never from a caller-set label. Present only when an enforced
+      // execution actually revalidated its approved executable. Carries no
+      // secret, no credential and no file content.
+      ...(executorVerification ? {
+        executor_resolved_path: executorVerification.resolvedPath,
+        executor_content_sha256: executorVerification.contentSha256,
+        executor_platform: executorVerification.platform,
+        executor_identity_verified_at: executorVerification.verifiedAt,
+      } : {}),
+      // CS-04 §8: new evidence fields
+      ...(enforcementDecision ? {
+        decision_id: (enforcementDecision as PolicyDecision & { decisionId?: string }).decisionId,
+        policy_sha256: enforcementDecision.policySource?.sha256 ?? null,
+        project: enforcementDecision.projectIdentity?.name,
+        approved_harness: enforcedNp?.harness ?? harness,
+        approved_provider: enforcedNp?.provider ?? null,
+        approved_model_id: enforcedNp?.modelId ?? concreteModel,
+        approved_executor: enforcementDecision.executor,
+        provider_base_url: endpoint?.baseUrl ?? null,
+        plan_hash: planHashForAudit,
+      } : {}),
+      // ── P3-D additive ──
+      invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
+      runtime_class: APPROVED_RUNTIME_CLASS,
+      // P3-D-R1: verbatim projection from authoritative NodePolicy carrier.
+      // Three-state contract: engaged/not-engaged emit both fields; unavailable omits both.
+      ...(params.enforcePolicy && enforcedNp?.assignment !== undefined
+        ? {
+            assignment_engaged: enforcedNp.assignment.engaged,
+            assignment_reason_codes: enforcedNp.assignment.reasonCodes,
+          }
+        : {}),
+    });
+  };
+  if (enforcedIdentity === undefined) appendNodeStarted();
 
   let result: SubAgentResult;
   try {
@@ -1158,6 +1468,7 @@ export async function executeNode(params: ExecuteNodeParams): Promise<ExecuteNod
         nodeId: node.id,
         nodeName: node.name,
         nodeType: node.type,
+        contextPrompt,
         description: contextPrompt,
       };
       result = await bridge.execute(spec, executionId);

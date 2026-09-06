@@ -15,12 +15,14 @@ import {
   type PlanAgentInvocationInput,
 } from "./agent-invocation.js";
 import { createEmptyRoleContext, roleContextManifestDigest } from "./claude-code-adapter.js";
+import { PLAN_AGENT_ROLE_CONTRACT, PLAN_AGENT_SYSTEM_PROMPT_ID } from "./planner-contract.js";
 
 function planInput(): PlanAgentInvocationInput {
   return {
     kind: "plan_request",
     goal: "prepare a bounded implementation plan",
-    system_prompt_id: "aegis.plan-agent-dag@v1",
+    system_prompt_id: PLAN_AGENT_SYSTEM_PROMPT_ID,
+    role_contract: PLAN_AGENT_ROLE_CONTRACT,
   };
 }
 
@@ -95,7 +97,7 @@ function makeRequest(): AgentInvocation {
   return {
     authority,
     input,
-    output_contract_id: "aegis.plan-dag-json@v1",
+    output_contract_id: PLAN_AGENT_ROLE_CONTRACT.contract_id,
     bounded_context: authority.bounded_context,
     tool_capability_envelope: authority.tool_capability_envelope,
     working_directory_authority: authority.working_directory_authority,

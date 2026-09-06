@@ -57,12 +57,14 @@ import {
 } from "./agent-invocation.js";
 import { captureApprovedLocalClaudeIdentity } from "./decision-store.js";
 import type { ApprovedEnvSpec } from "./executor-identity.js";
+import { policyCapabilitiesForNodeType, type PolicyCapability } from "./node-capability-authority.js";
 
 // ─── Shared types ────────────────────────────────────────────────────────────
 
 export type ModelTier = "haiku" | "sonnet" | "opus";
 export type ModelSource = "policy" | "learned" | "hint" | "default";
-export type Capability = "fileWrite" | "shell" | "network" | "gitOps";
+/** PolicyGate's capability vocabulary is owned by the canonical node profile. */
+export type Capability = PolicyCapability;
 
 // ─── PolicyConfig ────────────────────────────────────────────────────────────
 
@@ -202,6 +204,7 @@ export type PolicyProvenance =
   | "policy_file"
   | "failure_history"
   | "node_type"
+  | "plan_capability_ceiling"
   | "plan_hint";
 
 /**
@@ -346,10 +349,9 @@ export function riskCap(level: RiskLevel, maxConcurrency: number): number {
 
 // ─── Node-type masking ───────────────────────────────────────────────────────
 
-const SHELL_TYPES = new Set(["implement", "test"]);
-const GITOPS_TYPES = new Set(["deliver"]);
-const NETWORK_TYPES = new Set(["research", "review"]);
-const FILEWRITE_TYPES = new Set(["implement", "deliver"]);
+function nodeTypeAllows(nodeType: string, capability: Capability): boolean {
+  return policyCapabilitiesForNodeType(nodeType).includes(capability);
+}
 
 // ─── Policy file loading ─────────────────────────────────────────────────────
 //
@@ -1369,10 +1371,37 @@ function evaluateNode(
   let allowGitOps = capFromFile("gitOps", baseline.allowGitOps);
 
   // Node-type masking — a grant irrelevant to this node type is a no-op.
-  if (!SHELL_TYPES.has(node.type) && allowShell) { allowShell = false; provenance.shell = "node_type"; }
-  if (!GITOPS_TYPES.has(node.type) && allowGitOps) { allowGitOps = false; provenance.gitOps = "node_type"; }
-  if (!NETWORK_TYPES.has(node.type) && allowNetwork) { allowNetwork = false; provenance.network = "node_type"; }
-  if (!FILEWRITE_TYPES.has(node.type) && allowFileWrite) { allowFileWrite = false; provenance.fileWrite = "node_type"; }
+  if (!nodeTypeAllows(node.type, "shell") && allowShell) { allowShell = false; provenance.shell = "node_type"; }
+  if (!nodeTypeAllows(node.type, "gitOps") && allowGitOps) { allowGitOps = false; provenance.gitOps = "node_type"; }
+  if (!nodeTypeAllows(node.type, "network") && allowNetwork) { allowNetwork = false; provenance.network = "node_type"; }
+  if (!nodeTypeAllows(node.type, "fileWrite") && allowFileWrite) { allowFileWrite = false; provenance.fileWrite = "node_type"; }
+
+  // Public Alpha decision: PUBLIC_ALPHA_REQUIRED_CAPABILITIES_ARE_BINDING_CEILING.
+  // Requirements are not grants, but a capability omitted from the approved
+  // node cannot remain in the effective PolicyDecision merely because its risk
+  // baseline was permissive. This is applied before persistence so the record
+  // truthfully describes the authority that can execute.
+  if (Array.isArray(node.required_capabilities)) {
+    const required = new Set(node.required_capabilities);
+    const applyPlanCapabilityCeiling = (
+      capability: Capability,
+      current: boolean,
+      baselineValue: boolean,
+    ): boolean => {
+      // Keep provenance truthful even when the canonical node-type mask has
+      // already denied the capability: the persisted decision is still
+      // narrowed by the plan's binding ceiling.
+      if (!required.has(capability) && (current || baselineValue)) {
+        provenance[capability] = "plan_capability_ceiling";
+        return false;
+      }
+      return current;
+    };
+    allowFileWrite = applyPlanCapabilityCeiling("fileWrite", allowFileWrite, baseline.allowFileWrite);
+    allowShell = applyPlanCapabilityCeiling("shell", allowShell, baseline.allowShell);
+    allowNetwork = applyPlanCapabilityCeiling("network", allowNetwork, baseline.allowNetwork);
+    allowGitOps = applyPlanCapabilityCeiling("gitOps", allowGitOps, baseline.allowGitOps);
+  }
 
   let requireHumanApproval = baseline.requireHumanApproval;
   if (provenance.approval === undefined) provenance.approval = "risk_baseline";
@@ -1388,8 +1417,14 @@ function evaluateNode(
       warnings.push(`Node ${node.id}: failure history below threshold (${failure.occurrences}/${failureThreshold}) for "${failure.failureType}" — warning only.`);
       continue;
     }
-    if (TIGHTENING_FAILURE_TYPES.has(failure.failureType) && SHELL_TYPES.has(node.type)) {
-      if (allowShell) { allowShell = false; provenance.shell = "failure_history"; }
+    if (TIGHTENING_FAILURE_TYPES.has(failure.failureType)) {
+      // Public Alpha worker profiles may already have no shell grant. The
+      // failure-history tightening still raises human approval in that case;
+      // absence of Bash must not weaken the existing failure pause invariant.
+      if (nodeTypeAllows(node.type, "shell") && allowShell) {
+        allowShell = false;
+        provenance.shell = "failure_history";
+      }
       if (!requireHumanApproval) provenance.approval = "failure_history";
       requireHumanApproval = true;
     } else if (APPROVAL_ONLY_FAILURE_TYPES.has(failure.failureType)) {

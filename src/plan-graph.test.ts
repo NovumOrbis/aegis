@@ -21,6 +21,7 @@ function samplePlan(): DAGPlan {
         depends_on: [],
         risk_level: "L1",
         estimated_tokens: 1500,
+        required_capabilities: ["fileRead"],
         model_hint: "sonnet",
         harness_hint: "claude",
         model_rationale: "straightforward research task",
@@ -33,6 +34,7 @@ function samplePlan(): DAGPlan {
         depends_on: ["n1"],
         risk_level: "L2",
         estimated_tokens: 4000,
+        required_capabilities: ["fileRead", "fileWrite"],
       },
       {
         id: "n3",
@@ -42,6 +44,7 @@ function samplePlan(): DAGPlan {
         depends_on: ["n2"],
         risk_level: "L2",
         estimated_tokens: 2000,
+        required_capabilities: ["fileRead"],
       },
     ],
   };
@@ -121,6 +124,27 @@ describe("dagFromPlanGraph (lower)", () => {
     expect(lowered.nodes[0]!.model_rationale).toBe("straightforward research task");
     expect(lowered.nodes[1]!.depends_on).toEqual(["n1"]);
     expect(lowered.nodes[2]!.depends_on).toEqual(["n2"]);
+  });
+
+  it("round-trips required capabilities as live admission data", () => {
+    const dag = samplePlan();
+    dag.nodes[0]!.required_capabilities = ["fileRead"];
+    dag.nodes[1]!.required_capabilities = ["fileRead", "fileWrite"];
+    dag.nodes[2]!.required_capabilities = [];
+
+    const graph = planGraphFromDAG(dag, { project: "myapp" });
+    expect(graph.nodes.map(n => n.config.requiredCapabilities)).toEqual([
+      ["fileRead"],
+      ["fileRead", "fileWrite"],
+      [],
+    ]);
+
+    const lowered = dagFromPlanGraph(graph);
+    expect(lowered.nodes.map(n => n.required_capabilities)).toEqual([
+      ["fileRead"],
+      ["fileRead", "fileWrite"],
+      [],
+    ]);
   });
 
   it("round-trip result passes validateDAG whenever the source plan was valid", () => {

@@ -20,9 +20,16 @@ single-operator**:
   verification state, quality, audit trail, cost). It does not create runs,
   approve plans, edit plans, control execution, or configure providers.
 
+The supported execution path is `aegis run` → governed assignment → persisted
+`PolicyDecision` → terminal human approval → bound Claude Code execution. The
+historical `/aegis:orchestrate` Skill is retained in the repository for
+compatibility reference, but is not exported by the Alpha plugin and is not a
+supported execution entrypoint.
+
 Not available in Public Alpha: multi-provider execution (OpenAI / DeepSeek /
-Ollama / any OpenAI-compatible API), remote execution, checkpoint resume,
-automatic retry, MoA (Mixture-of-Agents), and recursive orchestration.
+Ollama / any OpenAI-compatible API, including `aegis serve`), remote execution,
+checkpoint resume, automatic retry, MoA (Mixture-of-Agents), and recursive
+orchestration.
 
 ## Quick Start
 
@@ -137,25 +144,23 @@ this contract; it is never persisted.
 
 Verification state is never inferred from a numeric score or a quality badge.
 
-## Advanced: Manual Stepped Flow
+## Advanced: Plan Preparation and Inspection
 
-For power users or CI/automation, you can drive the pipeline step by step
-(the same sequence the orchestrate skill runs internally):
+The lower-level CLI can prepare and inspect individual planning artifacts. This
+is not an alternate supported execution workflow:
 
 ```bash
 aegis spec --goal "..." --project myapp
 aegis spec-confirm --project myapp
 aegis decompose --project myapp
 aegis policy-eval --project myapp
-aegis execute-node n1 --project myapp
-aegis execute-node n2 --project myapp
-# ... repeat execute-node for each node in the plan
-aegis finalize-cost --project myapp
 ```
 
-This is the legacy stepwise approach — still supported, but manual, and it
-bypasses the run-level plan-approval gate that `aegis run` enforces. Most
-users should use `aegis run` (see Quick Start above).
+`aegis decompose` is planning-only: it prepares a DAG plan but does not create
+an approved executable run, human approval, or full-run provenance. Internal
+compatibility commands such as `execute-node` remain in the source tree but are
+not part of the supported Alpha workflow or CLI help. Use `aegis run` followed
+by `aegis await-approval` for execution (see Quick Start above).
 
 ## Configuration
 
@@ -174,7 +179,8 @@ users should use `aegis run` (see Quick Start above).
 - `src/` — source code (TypeScript)
 - `bin/` — CLI (`aegis`) + Dashboard server (`aegis-dashboard`)
 - `bin/dashboard.html` — single-file dashboard UI (read-only inspection)
-- `skills/` — skill definitions for the orchestrate workflow
+- `skills/` — exported inspection skills plus the legacy orchestrate source
+  (not exported in Public Alpha)
 - `docs/` — architecture, design, external references
 
 ## Features
@@ -208,6 +214,8 @@ substrate. None of them is available to you in this Alpha:
 |---|---|
 | Multi-provider execution (OpenAI, DeepSeek, Ollama, OpenAI-compatible APIs) | An approved policy decision cannot carry a non-Claude executor; it fails closed at approval and again at execution. |
 | Direct HTTP-API execution / "no CLI required" | The enforced execution path constructs the executor from the approved local Claude Code CLI identity. There is no API fallback on that path. |
+| OpenAI-compatible `aegis serve` / `bin/aegis-serve.js` | Not a supported Public Alpha execution entrypoint; both launchers fail closed before opening a listener. |
+| Legacy `/aegis:orchestrate` Skill and stepwise worker driving | Retained for compatibility/history only; not exported or supported. Use the governed `aegis run` path. |
 | Remote execution | Disabled. The dashboard's HTTP surface serves inspection and status only; it is not an alternative execution path. |
 | Checkpoint resume / execution resume | Disabled by a compile-time capability profile. Checkpoints are listed as evidence only. |
 | Automatic retry | Not implemented as a product behavior. |

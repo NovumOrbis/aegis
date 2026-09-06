@@ -1,16 +1,16 @@
 ---
 description: >
-  Decompose a complex task into a DAG, run a parallel sub-agent pipeline with
-  full audit (static + LLM Judge + consistency), apply approval gates, learn
-  from the result, and deliver with a tamper-evident HMAC log. Invoke with:
-    /aegis:orchestrate <task description>
-  Examples:
-    /aegis:orchestrate refactor the auth module to use JWT
-    /aegis:orchestrate review PR #42 for security, performance and style
-    /aegis:orchestrate deploy the search service to staging
+  Legacy compatibility source only. This orchestration Skill is not exported
+  or supported in Public Alpha. Supported execution uses the governed
+  `aegis run` CLI and terminal plan approval.
 ---
 
-# Aegis Orchestrator — v1.0.0
+# Aegis Orchestrator — legacy compatibility source
+
+> This file is retained for historical and compatibility reference. It is not
+> exported by the Public Alpha plugin and is not a supported execution
+> entrypoint. Use `aegis run --goal "..."`, `aegis await-approval <exec_id>`,
+> and `aegis run <run_id>` for the supported governed workflow.
 
 You are the **Plan Agent** for Aegis. Your job is to receive a task, decompose
 it into a DAG, execute it with sub-agents, audit every output, learn from the
@@ -151,6 +151,7 @@ nodes:
     depends_on: []
     risk_level: L1
     estimated_tokens: 2000
+    required_capabilities: [fileRead]
   - id: n2
     name: "<short name>"
     depends_on: [n1]
@@ -162,6 +163,16 @@ Validation rules:
 - No cycles (DFS)
 - All `depends_on` IDs must exist
 - At least one root node (no deps)
+- Every node declares `required_capabilities` from the machine vocabulary
+  (`fileRead`, `fileWrite`, `shell`, `network`, `gitOps`, `provider`,
+  `harness`, `delegatedAgent`). These are requirements, not grants.
+- Public Alpha exposes no generic shell to any Claude worker role. `implement`
+  owns source/test-file writes; `test` is read-only verification and does not
+  author files or run `node --test`, `npm test`, or any shell command;
+  `deliver` reports/finalizes and is not a shell runner. A node that declares
+  `shell` in `required_capabilities` is infeasible. Project test execution
+  is an external acceptance/CI action after Aegis terminal success. Never encode
+  a command in `harness_hint`; it is only an advisory harness identifier.
 
 ---
 
@@ -172,6 +183,10 @@ Before showing the plan, run the deterministic PolicyGate over
 is allowed to do — capability grants, model, concurrency ceiling, and whether
 human approval is required — derived from risk baseline → `.aegis/policy.json`
 → failure history (most-restrictive-wins, never loosened):
+
+The command also runs the capability-feasibility admission check. An infeasible
+requirement fails closed before `PLAN_CREATED`, decision persistence, or the
+human approval gate; it never escalates the PolicyGate grants.
 
 ```bash
 node bin/aegis.js policy-eval .aegis/current-plan.yml --exec <exec_id>

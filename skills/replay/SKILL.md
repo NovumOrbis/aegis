@@ -91,6 +91,6 @@ Node differences:
 ## Error handling
 
 - If no `.aegis/audit-log.jsonl` exists: print "No audit log found. Run
-  /aegis:orchestrate first."
+  `aegis run --goal "..."` first."
 - If the execution_id is not found: list available IDs from the log.
 - If the log is empty: print "Audit log is empty."

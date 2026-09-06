@@ -94,6 +94,7 @@ describe("aegis CLI: policy-sign", () => {
         "    depends_on: []",
         "    risk_level: L1",
         "    estimated_tokens: 300",
+        "    required_capabilities: [fileRead]",
         "  - id: n2",
         "    name: Implement",
         "    description: implement the fix",
@@ -101,6 +102,7 @@ describe("aegis CLI: policy-sign", () => {
         "    depends_on: [n1]",
         "    risk_level: L2",
         "    estimated_tokens: 500",
+        "    required_capabilities: [fileWrite]",
       ].join("\n"),
       "utf8",
     );
@@ -137,6 +139,7 @@ describe("aegis CLI: policy-sign", () => {
         "    depends_on: []",
         "    risk_level: L1",
         "    estimated_tokens: 300",
+        "    required_capabilities: [fileRead]",
         "  - id: n2",
         "    name: Implement",
         "    description: implement the fix",
@@ -144,6 +147,7 @@ describe("aegis CLI: policy-sign", () => {
         "    depends_on: [n1]",
         "    risk_level: L2",
         "    estimated_tokens: 500",
+        "    required_capabilities: [fileWrite]",
       ].join("\n"),
       "utf8",
     );

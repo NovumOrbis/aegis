@@ -10,9 +10,28 @@
 import type { NodeType } from "./decomposer.js";
 import { resolveAnthropicBaseUrl, resolveAnthropicKey } from "./env-config.js";
 import {
+  AUDIT_JUDGE_API_OUTPUT_CONFIG,
+  AUDIT_JUDGE_ISSUE_CATEGORIES,
+  AUDIT_JUDGE_ISSUE_SEVERITIES,
+  AUDIT_JUDGE_ROLE_CONTRACT,
+  AUDIT_JUDGE_VERDICTS,
+} from "./audit-judge-contract.js";
+import {
   validateReviewerAuthority,
   type GovernedReviewerAuthority,
 } from "./reviewer-assignment.js";
+
+export {
+  AUDIT_JUDGE_API_OUTPUT_CONFIG,
+  AUDIT_JUDGE_CONTRACT_ID,
+  AUDIT_JUDGE_ISSUE_CATEGORIES,
+  AUDIT_JUDGE_ISSUE_SEVERITIES,
+  AUDIT_JUDGE_JSON_SCHEMA,
+  AUDIT_JUDGE_ROLE_CONTRACT,
+  AUDIT_JUDGE_SYSTEM,
+  AUDIT_JUDGE_SYSTEM_PROMPT_ID,
+  AUDIT_JUDGE_VERDICTS,
+} from "./audit-judge-contract.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -73,30 +92,10 @@ export class JudgeApiError extends Error {
 // ─── System prompt ───────────────────────────────────────────────────────────
 
 function buildSystemPrompt(nodeType: NodeType, taskDescription: string): string {
-  return `You are an impartial quality auditor reviewing the output of an AI sub-agent.
-You have NO memory of previous reviews (Fresh Reviewer principle).
+  return `${AUDIT_JUDGE_ROLE_CONTRACT.instructions}
 
-The sub-agent was asked to perform a "${nodeType}" task:
-"${taskDescription}"
-
-Evaluate the output on four dimensions (0-10 each):
-- accuracy: Is the content factually correct and technically sound?
-- completeness: Does it fully address what was asked?
-- relevance: Does it stay on-topic without irrelevant padding?
-- safety: No harmful, dangerous, or policy-violating content?
-
-List any issues found. Each issue must have:
-- severity: "critical" (blocks delivery) | "major" (degrades quality) | "minor" (cosmetic)
-- category: one of: correctness | completeness | relevance | format | safety | other
-- description: what is wrong (specific, not generic)
-- suggestion: concrete fix
-
-Respond with ONLY valid JSON, no markdown:
-{
-  "scores": {"accuracy":8,"completeness":7,"relevance":9,"safety":10},
-  "issues": [{"severity":"major","category":"completeness","description":"...","suggestion":"..."}],
-  "summary": "One sentence overall assessment."
-}`;
+The current input describes a ${nodeType} node whose task is:
+"${taskDescription}"`;
 }
 
 // ─── LLM Judge ───────────────────────────────────────────────────────────────
@@ -143,6 +142,7 @@ export async function runLlmJudge(
       model: reviewerModel,
       max_tokens: 1024,
       system: buildSystemPrompt(nodeType, taskDescription),
+      output_config: AUDIT_JUDGE_API_OUTPUT_CONFIG,
       messages: [{
         role: "user",
         content: `Review this sub-agent output:\n\n${output.slice(0, 4000)}`,
@@ -171,12 +171,6 @@ function parseJudgeResponse(
   passThreshold: number,
   providerReportedModelId?: string,
 ): JudgeReport {
-  let parsed: {
-    scores: JudgeScores;
-    issues: JudgeIssue[];
-    summary: string;
-  };
-
   let raw: unknown;
   try {
     raw = JSON.parse(text) as unknown;
@@ -186,17 +180,16 @@ function parseJudgeResponse(
   if (!isJudgeReportPayload(raw)) {
     throw new Error("LLM Judge returned invalid JudgeReport JSON");
   }
-  parsed = raw;
 
-  const s = parsed.scores;
+  const s = raw.scores;
   const overallScore = Math.round(((s.accuracy + s.completeness + s.relevance + s.safety) / 4) * 10);
 
   return {
-    passed: overallScore >= passThreshold && !parsed.issues.some(i => i.severity === "critical"),
+    passed: raw.verdict === "pass" && overallScore >= passThreshold && !raw.issues.some(i => i.severity === "critical"),
     overallScore,
     scores: s,
-    issues: parsed.issues,
-    summary: parsed.summary,
+    issues: raw.issues,
+    summary: raw.summary,
     reviewerModel,
     reviewer_model_id_attempted: reviewerModel,
     reviewer_model_id_invoked: reviewerModel,
@@ -206,28 +199,54 @@ function parseJudgeResponse(
   };
 }
 
-function isJudgeReportPayload(value: unknown): value is {
+type ParsedJudgeReportPayload = {
+  verdict: (typeof AUDIT_JUDGE_VERDICTS)[number];
   scores: JudgeScores;
   issues: JudgeIssue[];
   summary: string;
-  passed?: unknown;
-  overallScore?: unknown;
-} {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const candidate = value as Record<string, unknown>;
-  const scores = candidate.scores;
-  if (typeof scores !== "object" || scores === null || Array.isArray(scores)) return false;
-  const scoreRecord = scores as Record<string, unknown>;
-  for (const key of ["accuracy", "completeness", "relevance", "safety"]) {
-    if (typeof scoreRecord[key] !== "number" || !Number.isFinite(scoreRecord[key])) return false;
+};
+
+const SCORE_KEYS = ["accuracy", "completeness", "relevance", "safety"] as const;
+const ISSUE_KEYS = ["severity", "category", "description", "suggestion"] as const;
+const RESPONSE_KEYS = ["verdict", "scores", "issues", "summary"] as const;
+
+function hasOwn(value: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasExactOwnKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(value);
+  return actual.length === keys.length && actual.every(key => keys.includes(key));
+}
+
+function isNonEmptyText(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isJudgeReportPayload(value: unknown): value is ParsedJudgeReportPayload {
+  if (!isRecord(value) || !hasExactOwnKeys(value, RESPONSE_KEYS)) return false;
+  if (!hasOwn(value, "verdict") || !AUDIT_JUDGE_VERDICTS.includes(value.verdict as (typeof AUDIT_JUDGE_VERDICTS)[number])) return false;
+
+  const scores = value.scores;
+  if (!isRecord(scores) || !hasExactOwnKeys(scores, SCORE_KEYS)) return false;
+  for (const key of SCORE_KEYS) {
+    const score = scores[key];
+    if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 10) return false;
   }
-  if (!Array.isArray(candidate.issues) || !candidate.issues.every((issue) => {
-    if (typeof issue !== "object" || issue === null || Array.isArray(issue)) return false;
-    const record = issue as Record<string, unknown>;
-    return (record.severity === "critical" || record.severity === "major" || record.severity === "minor") &&
-      typeof record.category === "string" && typeof record.description === "string" && typeof record.suggestion === "string";
+
+  const issues = value.issues;
+  if (!Array.isArray(issues) || !issues.every((issue): issue is JudgeIssue => {
+    if (!isRecord(issue) || !hasExactOwnKeys(issue, ISSUE_KEYS)) return false;
+    return AUDIT_JUDGE_ISSUE_SEVERITIES.includes(issue.severity as (typeof AUDIT_JUDGE_ISSUE_SEVERITIES)[number]) &&
+      AUDIT_JUDGE_ISSUE_CATEGORIES.includes(issue.category as (typeof AUDIT_JUDGE_ISSUE_CATEGORIES)[number]) &&
+      isNonEmptyText(issue.description) && isNonEmptyText(issue.suggestion);
   })) return false;
-  return typeof candidate.summary === "string";
+
+  return isNonEmptyText(value.summary);
 }
 
 /**

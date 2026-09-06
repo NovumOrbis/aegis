@@ -13,7 +13,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { executeNode } from "./execute-node.js";
+import { executeNode as governedExecuteNode } from "./execute-node.js";
 import { AuditLog, type AuditEvent } from "./audit-log.js";
 import { computePlanHash, saveDecision, decisionPath } from "./decision-store.js";
 import {
@@ -23,6 +23,9 @@ import type { AgentExecutor, ExecutorResult } from "./subagent-bridge.js";
 import type { DAGPlan, DAGNode } from "./decomposer.js";
 import type { PolicyDecision, NodePolicy, ExecutableDecision } from "./policy-gate.js";
 import { resolveLocalExecutorIdentity } from "./executor-identity.js";
+import { contextForProject, ensureProjectDirs, type ProjectContext } from "./project-context.js";
+import { createRun, patchRun } from "./run-store.js";
+import { dagFromPlanGraph, planGraphFromDAG } from "./plan-graph.js";
 
 /** C3: every executable decision must name an approved executor. Node's own
  * binary is a stable, real, absolute executable — no fixture file to manage. */
@@ -34,6 +37,7 @@ let outputsDir: string;
 let approvalsDir: string;
 let decisionsDir: string;
 let auditLog: AuditLog;
+let authorityContext: ProjectContext;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "aegis-enf-"));
@@ -42,6 +46,19 @@ beforeEach(() => {
   decisionsDir = join(dir, "decisions");
   mkdirSync(outputsDir, { recursive: true });
   auditLog = new AuditLog(join(dir, "audit.jsonl"), "test-secret");
+  const baseContext = contextForProject("test", dir);
+  authorityContext = {
+    ...baseContext,
+    root: dir,
+    auditLogPath: join(dir, "audit.jsonl"),
+    outputsDir,
+    approvalsDir,
+    decisionsDir,
+    runsDir: join(dir, "runs"),
+    graphsDir: join(dir, "graphs"),
+    projectIdentity: { name: "test", canonicalRoot: "/test" },
+  };
+  ensureProjectDirs(authorityContext);
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -56,7 +73,8 @@ function stubExecutor(calls: Call[]): AgentExecutor {
 function node(overrides: Partial<DAGNode> = {}): DAGNode {
   return {
     id: "n2", name: "Implement API", description: "Build the CRUD handlers",
-    type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 3000, ...overrides,
+    type: "implement", depends_on: [], risk_level: "L2", estimated_tokens: 3000,
+    required_capabilities: ["fileRead"], ...overrides,
   };
 }
 function plan(n: DAGNode, risk: DAGPlan["risk_level"] = "L2"): DAGPlan {
@@ -64,10 +82,46 @@ function plan(n: DAGNode, risk: DAGPlan["risk_level"] = "L2"): DAGPlan {
 }
 function events(): AuditEvent[] { return auditLog.read(EXEC); }
 
+/** Keep legacy fixture calls on the governed API while supplying the same
+ * persisted RunRecord → PlanGraph source that production runWaves supplies. */
+async function executeNode(
+  params: Parameters<typeof governedExecuteNode>[0],
+): ReturnType<typeof governedExecuteNode> {
+  if (params.enforcePolicy !== true || (params.projectCtx && params.authoritativeRunId)) {
+    return governedExecuteNode(params);
+  }
+  const graph = planGraphFromDAG(params.plan, { project: authorityContext.name });
+  const persistedPlan = dagFromPlanGraph(graph);
+  const run = createRun(authorityContext, graph, { autonomy: "full", strategy: "fixed" }, persistedPlan.goal);
+  patchRun(authorityContext, run.id, { executionId: params.executionId, status: "running", graphId: graph.id });
+  if (params.decision !== undefined) {
+    try {
+      saveDecision(decisionPath(authorityContext.decisionsDir, params.executionId), params.decision as ExecutableDecision, {
+        planHash: computePlanHash(persistedPlan)!,
+      });
+    } catch {
+      // Preserve malformed in-memory fixtures as malformed persisted input so
+      // the production loader, not the test wrapper, classifies the refusal.
+      writeFileSync(
+        decisionPath(authorityContext.decisionsDir, params.executionId),
+        JSON.stringify(params.decision),
+        "utf8",
+      );
+    }
+  }
+  return governedExecuteNode({
+    ...params,
+    projectCtx: authorityContext,
+    authoritativeRunId: run.id,
+    decisionsDir: authorityContext.decisionsDir,
+    projectIdentity: authorityContext.projectIdentity,
+  });
+}
+
 function nodePolicy(overrides: Partial<NodePolicy> = {}): NodePolicy {
   return {
     nodeId: "n2", nodeType: "implement", effectiveRisk: "L2",
-    allowFileWrite: true, allowShell: true, allowNetwork: true, allowGitOps: false,
+    allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
     requireHumanApproval: false, modelTier: "sonnet", provenance: {},
     harness: "claude", provider: null, modelId: "claude-sonnet-4-6",
     ...overrides,
@@ -116,17 +170,73 @@ async function runPersisted(executionPlan: DAGPlan, calls: Call[] = []): Promise
   });
 }
 
+describe("R3 — execution authority is mandatory", () => {
+  it("fails closed when the enforcement flag is omitted at the runtime boundary", async () => {
+    const calls: Call[] = [];
+    const withoutFlag = {
+      plan: plan(node()), nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+      executor: stubExecutor(calls), omnigentActive: false,
+    } as unknown as Parameters<typeof executeNode>[0];
+    await expect(executeNode(withoutFlag)).rejects.toThrow(/authoritative policy-bound execution is required/);
+    expect(calls).toHaveLength(0);
+    expect(events().some((event) => event.event === "NODE_STARTED")).toBe(false);
+  });
+
+  it("fails closed without an authoritative policy-bound decision", async () => {
+    const calls: Call[] = [];
+    await expect(executeNode({
+      plan: plan(node()), nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+      enforcePolicy: false, executor: stubExecutor(calls), omnigentActive: false,
+    })).rejects.toThrow(/authoritative policy-bound execution is required/);
+    expect(calls).toHaveLength(0);
+    expect(events().some((event) => event.event === "NODE_STARTED")).toBe(false);
+    expect(events().some((event) => event.event === "AUDIT_FAIL" && event["policy_deny_code"] === "decision_incomplete")).toBe(true);
+  });
+
+  it.each([
+    ["model_hint", { model_hint: "claude-opus-4-8" }],
+    ["harness_hint", { harness_hint: "deepseek" }],
+    ["provider route hints", { model_hint: "sonnet", harness_hint: "deepseek" }],
+  ])("does not treat planner %s as execution authority", async (_label, hints) => {
+    const calls: Call[] = [];
+    await expect(executeNode({
+      plan: plan(node(hints)), nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+      enforcePolicy: false, executor: stubExecutor(calls), omnigentActive: false,
+    })).rejects.toThrow(/authoritative policy-bound execution is required/);
+    expect(calls).toHaveLength(0);
+    expect(events().some((event) => event.event === "NODE_STARTED")).toBe(false);
+  });
+
+  it("authoritative model and harness win over conflicting planner hints", async () => {
+    const calls: Call[] = [];
+    const executionPlan = plan(node({ model_hint: "haiku", harness_hint: "deepseek" }));
+    persist(executionPlan, decision(nodePolicy({ modelTier: "sonnet", modelId: "claude-sonnet-4-6", harness: "claude", provider: null })));
+    const result = await executeNode({
+      plan: executionPlan,
+      nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+      enforcePolicy: true, testExecutorTransport: stubExecutor(calls), omnigentActive: false,
+      decisionsDir,
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
+    });
+    expect(result.model_id).toBe("claude-sonnet-4-6");
+    expect(result.harness).toBe("claude");
+    expect(calls[0]?.model).toBe("claude-sonnet-4-6");
+  });
+});
+
 // ─── C1: capability grants reach the spawned sub-agent ─────────────────────────
 
 describe("C1 — capability enforcement", () => {
   it("routes an enforced worker through the Alpha adapter with truthful provenance", async () => {
     const calls: Call[] = [];
+    const executionPlan = plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1");
+    persist(executionPlan, decision(nodePolicy({ allowShell: false, allowFileWrite: false })));
     await executeNode({
-      plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
+      plan: executionPlan,
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
       testExecutorTransport: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true,
-      decision: decision(nodePolicy({ allowShell: false, allowFileWrite: false })),
+      decisionsDir,
       projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
 
@@ -150,54 +260,50 @@ describe("C1 — capability enforcement", () => {
 
   it("filters the sub-agent's tools to the approved grants (no shell, no write)", async () => {
     const calls: Call[] = [];
+    const executionPlan = plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1");
+    persist(executionPlan, decision(nodePolicy({ allowShell: false, allowFileWrite: false })));
     await executeNode({
-      plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
+      plan: executionPlan,
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
       testExecutorTransport: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true,
-      decision: decision(nodePolicy({ allowShell: false, allowFileWrite: false })),
+      decisionsDir,
       projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
-    // implement allowlist is [Read, Write, Edit, Bash]; with shell+write denied → [Read].
+    // Public Alpha implement allowlist is [Read, Write, Edit]; with write denied → [Read].
     expect(calls[0]!.tools).toEqual(["Read"]);
   });
 
-  it("passes the full allowlist when the grant permits it", async () => {
+  it("keeps the Public Alpha implement allowlist free of Bash", async () => {
     const calls: Call[] = [];
+    const executionPlan = plan(node({ model_hint: "haiku", risk_level: "L1", required_capabilities: ["fileRead", "fileWrite"] }), "L1");
+    persist(executionPlan, decision(nodePolicy({ allowFileWrite: true })));
     await executeNode({
+      plan: executionPlan,
+      nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
+      testExecutorTransport: stubExecutor(calls), omnigentActive: false,
+      enforcePolicy: true,
+      // U026 remains defense-in-depth, and the Public Alpha implement profile
+      // contains no Bash candidate. A synthetic shell/network/git grant is an
+      // overbroad authority artifact and must be rejected before dispatch.
+      decisionsDir,
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
+    });
+    expect(calls[0]!.tools).toEqual(["Read", "Write", "Edit"]);
+  });
+
+  it("rejects a synthetic shell grant outside the canonical implement profile (U026)", async () => {
+    const calls: Call[] = [];
+    await expect(executeNode({
       plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
       testExecutorTransport: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true,
-      // U026: Bash requires the FULL transitive set, because a shell can do
-      // file-write, network and git regardless of how those are flagged.
-      decision: decision(nodePolicy({
-        allowShell: true, allowFileWrite: true, allowNetwork: true, allowGitOps: true,
-      })),
+      decision: decision(nodePolicy({ allowFileWrite: true, allowShell: true })),
       projectIdentity: { name: "test", canonicalRoot: "/test" },
-    });
-    expect(calls[0]!.tools).toEqual(["Read", "Write", "Edit", "Bash"]);
-  });
-
-  it("withholds Bash when shell is granted but a transitive capability is denied (U026)", async () => {
-    // Granting shell while denying file-write is incoherent: the node would
-    // have Write/Edit stripped but could write through the shell anyway.
-    for (const denied of ["allowFileWrite", "allowNetwork", "allowGitOps"] as const) {
-      const calls: Call[] = [];
-      await executeNode({
-        plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
-        nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-        testExecutorTransport: stubExecutor(calls), omnigentActive: false,
-        enforcePolicy: true,
-        decision: decision(nodePolicy({
-          allowShell: true, allowFileWrite: true, allowNetwork: true, allowGitOps: true,
-          [denied]: false,
-        })),
-        projectIdentity: { name: "test", canonicalRoot: "/test" },
-      });
-      expect(calls[0]!.tools, `Bash must be withheld when ${denied} is denied`)
-        .not.toContain("Bash");
-    }
+    })).rejects.toThrow(/capability_feasibility_failed/);
+    expect(calls).toHaveLength(0);
+    expect(events().some((event) => event.event === "NODE_STARTED")).toBe(false);
   });
 
   it("loads the persisted decision from decisionsDir and applies its grants", async () => {
@@ -219,15 +325,75 @@ describe("C1 — capability enforcement", () => {
     expect(calls[0]!.tools).toEqual(["Read"]);
   });
 
-  it("does NOT enforce when enforcePolicy is unset (backward-compatible default)", async () => {
+  it("fails closed when enforcement is explicitly disabled", async () => {
     const calls: Call[] = [];
-    await executeNode({
+    await expect(executeNode({
       plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-      executor: stubExecutor(calls), omnigentActive: false,
-      // no enforcePolicy, no decision → full allowlist, today's behavior.
+      enforcePolicy: false, executor: stubExecutor(calls), omnigentActive: false,
+    })).rejects.toThrow(/authoritative policy-bound execution is required/);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("P1-A — execution-boundary capability feasibility", () => {
+  it.each([
+    ["test", "fileWrite"],
+    ["test", "shell"],
+    ["research", "fileWrite"],
+    ["review", "fileWrite"],
+    ["deliver", "shell"],
+    ["implement", "shell"],
+  ] as const)("rejects direct executeNode for %s + %s before NODE_STARTED", async (nodeType, capability) => {
+    const calls: Call[] = [];
+    const executionPlan = plan(node({
+      type: nodeType,
+      required_capabilities: ["fileRead", capability],
+    }));
+
+    await expect(executeNode({
+      plan: executionPlan,
+      nodeId: "n2",
+      executionId: EXEC,
+      auditLog,
+      outputsDir,
+      testExecutorTransport: stubExecutor(calls),
+      omnigentActive: false,
+      enforcePolicy: true,
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
+      decision: decision(nodePolicy({ nodeType })),
+    })).rejects.toThrow(/capability_feasibility_failed/);
+
+    expect(calls).toHaveLength(0);
+    const recorded = events();
+    expect(recorded.some((event) => event.event === "NODE_STARTED")).toBe(false);
+    expect(recorded.some((event) => event.event === "NODE_FAILED")).toBe(true);
+    expect(recorded.find((event) => event.event === "AUDIT_FAIL")).toMatchObject({
+      node_id: "n2",
+      audit_layer: "capability_feasibility",
+      policy_deny_code: "CAPABILITY_FEASIBILITY_FAILED",
     });
-    expect(calls[0]!.tools).toEqual(["Read", "Write", "Edit", "Bash"]);
+  });
+
+  it("permits implement + fileWrite only when the decision authorizes file writing", async () => {
+    const calls: Call[] = [];
+    const executionPlan = plan(node({ required_capabilities: ["fileRead", "fileWrite"] }));
+    persist(executionPlan, decision(nodePolicy({ allowFileWrite: true })));
+    await executeNode({
+      plan: executionPlan,
+      nodeId: "n2",
+      executionId: EXEC,
+      auditLog,
+      outputsDir,
+      testExecutorTransport: stubExecutor(calls),
+      omnigentActive: false,
+      enforcePolicy: true,
+      projectIdentity: { name: "test", canonicalRoot: "/test" },
+      decisionsDir,
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(events().some((event) => event.event === "NODE_STARTED")).toBe(true);
   });
 });
 
@@ -269,12 +435,14 @@ describe("C1 — requireHumanApproval gate", () => {
   it("runs the node when a scoped approval record exists", async () => {
     const calls: Call[] = [];
     grantOnce("n2");
+    const executionPlan = plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1");
+    persist(executionPlan, decision(nodePolicy({ requireHumanApproval: true })));
     const r = await executeNode({
-      plan: plan(node({ model_hint: "haiku", risk_level: "L1" }), "L1"),
+      plan: executionPlan,
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
       testExecutorTransport: stubExecutor(calls), omnigentActive: false,
       enforcePolicy: true, approvalsDir,
-      decision: decision(nodePolicy({ requireHumanApproval: true })),
+      decisionsDir,
       projectIdentity: { name: "test", canonicalRoot: "/test" },
     });
     expect(r.status).toBe("completed");
@@ -333,15 +501,14 @@ describe("C3 — hard floor at the execution path", () => {
     expect(calls).toHaveLength(1);
   });
 
-  it("does NOT block a hard-floor node when enforcement is off (default)", async () => {
+  it("fails closed for a hard-floor node when enforcement is disabled", async () => {
     const calls: Call[] = [];
-    const r = await executeNode({
+    await expect(executeNode({
       plan: plan(node({ name: "Ship it", description: "deploy to production", risk_level: "L2", model_hint: "haiku" })),
       nodeId: "n2", executionId: EXEC, auditLog, outputsDir,
-      executor: stubExecutor(calls), omnigentActive: false,
-      // enforcePolicy unset → today's (pre-fix) behavior, for backward compat.
-    });
-    expect(r.status).toBe("completed");
+      enforcePolicy: false, executor: stubExecutor(calls), omnigentActive: false,
+    })).rejects.toThrow(/authoritative policy-bound execution is required/);
+    expect(calls).toHaveLength(0);
   });
 });
 

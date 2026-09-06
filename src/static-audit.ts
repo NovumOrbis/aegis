@@ -24,6 +24,7 @@ export interface StaticAuditResult {
 type Check = {
   id: string;
   description: string;
+  failureDescription?: string;
   fn: (output: string, nodeType: NodeType) => boolean;
 };
 
@@ -31,16 +32,19 @@ const UNIVERSAL_CHECKS: Check[] = [
   {
     id: "non_empty",
     description: "Output is not empty",
+    failureDescription: "Output is empty",
     fn: (out) => out.trim().length > 0,
   },
   {
     id: "min_length",
     description: "Output length > 50 characters",
+    failureDescription: "Output is shorter than the 50-character minimum",
     fn: (out) => out.trim().length > 50,
   },
   {
     id: "no_errors",
     description: 'No raw error strings ("Error:", "Traceback", "undefined", "null")',
+    failureDescription: "Output contains a raw error string",
     fn: (out) => {
       const errorPatterns = [
         /^Error:/m,
@@ -60,6 +64,7 @@ const NODE_TYPE_CHECKS: Record<NodeType, Check[]> = {
     {
       id: "mentions_file",
       description: "Implementation output references at least one file path",
+      failureDescription: "Implementation output does not reference a relevant file path",
       fn: (out) => /\.(ts|js|py|go|rs|java|cs|rb|php|md|json|yaml|yml)\b/.test(out),
     },
   ],
@@ -67,6 +72,7 @@ const NODE_TYPE_CHECKS: Record<NodeType, Check[]> = {
     {
       id: "has_result",
       description: "Test output contains pass/fail indication",
+      failureDescription: "Test output contains no pass/fail indication",
       fn: (out) => {
         return (
           /\bpass(ed|ing)?\b/i.test(out) ||
@@ -82,6 +88,7 @@ const NODE_TYPE_CHECKS: Record<NodeType, Check[]> = {
     {
       id: "has_findings",
       description: "Review output contains findings or explicit all-clear",
+      failureDescription: "Review output contains no findings or explicit all-clear",
       fn: (out) => {
         const lower = out.toLowerCase();
         return (
@@ -101,6 +108,7 @@ const NODE_TYPE_CHECKS: Record<NodeType, Check[]> = {
     {
       id: "has_summary",
       description: "Delivery output contains a summary or conclusion",
+      failureDescription: "Delivery output contains no summary or conclusion",
       fn: (out) => {
         const lower = out.toLowerCase();
         return (
@@ -138,7 +146,10 @@ export function runStaticAudit(
     checks_passed: passed,
     checks_failed: failed,
     reason: failed.length > 0
-      ? failed.map(id => checks.find(c => c.id === id)?.description ?? id).join("; ")
+      ? failed.map(id => {
+          const check = checks.find(c => c.id === id);
+          return check?.failureDescription ?? `Check failed: ${check?.description ?? id}`;
+        }).join("; ")
       : undefined,
   };
 }

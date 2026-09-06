@@ -11,11 +11,29 @@ import type { NodeExecutionPlan, SubTaskSpec, SubAgentRole } from "./node-execut
 import { getHarnessProfile } from "./harness-registry.js";
 import { resolveAnthropicKey, resolveAnthropicBaseUrl } from "./env-config.js";
 import { isCapabilityEnabled } from "./capability-profile.js";
+import { isPlannerCapability, type PlannerCapability } from "./node-capability-authority.js";
+import {
+  PLAN_AGENT_API_OUTPUT_CONFIG,
+  PLAN_AGENT_ROLE_CONTRACT,
+  PLAN_AGENT_SYSTEM,
+  PLAN_NODE_TYPES,
+  PLAN_RISK_LEVELS,
+  validatePlanAgentStructure,
+} from "./planner-contract.js";
+
+export {
+  PLAN_AGENT_API_OUTPUT_CONFIG,
+  PLAN_AGENT_JSON_SCHEMA,
+  PLAN_AGENT_ROLE_CONTRACT,
+  PLAN_AGENT_CONTRACT_ID,
+  PLAN_AGENT_SYSTEM_PROMPT_ID,
+  PLAN_AGENT_SYSTEM,
+} from "./planner-contract.js";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
-export type NodeType = "research" | "implement" | "review" | "test" | "deliver";
-export type RiskLevel = "L1" | "L2" | "L3" | "L4";
+export type NodeType = typeof PLAN_NODE_TYPES[number];
+export type RiskLevel = typeof PLAN_RISK_LEVELS[number];
 
 /**
  * Numeric severity for each risk level, so callers compare risk by magnitude
@@ -42,23 +60,25 @@ export interface DAGNode {
   depends_on: string[];
   risk_level: RiskLevel;
   estimated_tokens: number;
+  /** v2 planner requirements: effects needed by this node, never grants. */
+  required_capabilities?: readonly PlannerCapability[];
   /**
-   * Preferred model hint set by the P4 strategy adapter from learned patterns.
-   * Optional and additive — absent on freshly decomposed plans.
+   * Internal model hint set by the P4 strategy adapter from learned patterns.
+   * It is deliberately not part of the Plan Agent wire contract.
    */
   preferredModel?: string;
   /**
-   * v4.2 intelligent selection (design §D.1). The Plan Agent's per-node
-   * suggestions, all optional/additive: a model tier ("opus"|"sonnet"|"haiku"),
-   * a harness id, and the one-line reasoning that justified them. Resolved
-   * (and possibly raised/overridden) downstream by PolicyGate (§D.4).
+   * v4.2 intelligent selection (design §D.1). Optional Plan Agent advisory
+   * suggestions: a model tier, a harness id, and the one-line reasoning that
+   * justified them. Resolved (and possibly raised/overridden) downstream by
+   * PolicyGate (§D.4); none of these fields grants execution authority.
    */
   model_hint?: string;
   harness_hint?: string;
   model_rationale?: string;
   /**
-   * Optional intra-node execution plan annotation (v3.2 multi-agent). Absent on
-   * legacy plans, which therefore behave exactly as before (strategy "single").
+   * Optional user/editor/runtime execution annotation (v3.2 multi-agent).
+   * It is not accepted from the structured Plan Agent wire contract.
    */
   executionPlan?: NodeExecutionAnnotation;
 }
@@ -108,19 +128,6 @@ export interface DecomposerOptions {
 
 // ─── System prompt ──────────────────────────────────────────────────────────
 
-const DECOMPOSE_SYSTEM = `You are a task decomposition engine. Given a goal, output a JSON DAG plan.
-
-Rules:
-- Between 2 and 12 nodes
-- Each node: id (n1, n2...), name (short), description (what it does), type (research|implement|review|test|deliver), depends_on (array of node IDs), risk_level (L1-L4), estimated_tokens (integer)
-- No cycles in depends_on
-- All depends_on references must be valid node IDs in this plan
-- Prefer parallel nodes where possible (depends_on: [])
-- risk_level: L1=trivial/single-file, L2=low/<5 files reversible, L3=medium/multi-module, L4=high/deploy/secrets
-
-Respond with ONLY valid JSON, no markdown fences, no explanation:
-{"goal":"...","risk_level":"L2","nodes":[{"id":"n1","name":"...","description":"...","type":"research","depends_on":[],"risk_level":"L1","estimated_tokens":2000}]}`;
-
 // ─── Validation ─────────────────────────────────────────────────────────────
 
 const KNOWN_MODEL_HINTS: ReadonlySet<string> = new Set(["opus", "sonnet", "haiku"]);
@@ -135,8 +142,8 @@ export function isKnownHarnessHint(harness: string): boolean {
   return getHarnessProfile(harness) !== null;
 }
 
-const VALID_NODE_TYPES: ReadonlySet<string> = new Set<NodeType>(["research", "implement", "review", "test", "deliver"]);
-const VALID_RISK_LEVELS: ReadonlySet<string> = new Set<RiskLevel>(["L1", "L2", "L3", "L4"]);
+const VALID_NODE_TYPES: ReadonlySet<string> = new Set<NodeType>(PLAN_NODE_TYPES);
+const VALID_RISK_LEVELS: ReadonlySet<string> = new Set<RiskLevel>(PLAN_RISK_LEVELS);
 const VALID_STRATEGIES: ReadonlySet<string> = new Set(["single", "parallel-split", "sequential-pipeline", "debate", "moa"]);
 const VALID_MERGE_STRATEGIES: ReadonlySet<string> = new Set(["concat", "synthesize", "vote"]);
 
@@ -242,6 +249,26 @@ export function validateDAG(plan: DAGPlan): ValidationResult {
       errors.push(`Node ${node.id} has invalid risk_level "${String(node.risk_level)}" (expected L1|L2|L3|L4)`);
     }
 
+    // v2: requirements are structured data, not prose to be inferred from the
+    // description.  Presence remains optional for legacy in-memory library
+    // plans; governed planner output and approval paths enforce presence in
+    // validatePlanCapabilityFeasibility().
+    if (node.required_capabilities !== undefined) {
+      if (!Array.isArray(node.required_capabilities)) {
+        errors.push(`Node ${node.id} required_capabilities must be an array`);
+      } else {
+        const seen = new Set<string>();
+        for (const capability of node.required_capabilities) {
+          if (!isPlannerCapability(capability)) {
+            errors.push(`Node ${node.id} has unsupported required capability "${String(capability)}"`);
+          } else if (seen.has(capability)) {
+            errors.push(`Node ${node.id} has duplicate required capability "${capability}"`);
+          }
+          seen.add(String(capability));
+        }
+      }
+    }
+
     // v3.2: validate the optional intra-node execution annotation if present.
     if (node.executionPlan !== undefined) {
       errors.push(...validateExecutionPlan(node.id, node.executionPlan));
@@ -327,6 +354,9 @@ export function savePlanToYaml(plan: DAGPlan, path: string): void {
     lines.push(`    depends_on: [${n.depends_on.join(", ")}]`);
     lines.push(`    risk_level: ${n.risk_level}`);
     lines.push(`    estimated_tokens: ${n.estimated_tokens}`);
+    if (n.required_capabilities !== undefined) {
+      lines.push(`    required_capabilities: [${n.required_capabilities.join(", ")}]`);
+    }
     // v4.2: round-trip the optional intelligent-selection hints (design §D.1).
     if (n.model_hint !== undefined) lines.push(`    model_hint: ${n.model_hint}`);
     if (n.harness_hint !== undefined) lines.push(`    harness_hint: ${n.harness_hint}`);
@@ -472,6 +502,9 @@ function parseYaml(content: string): DAGPlan {
     else if (line.startsWith("depends_on:")) cur.depends_on = parseList(line.slice("depends_on:".length));
     else if (line.startsWith("risk_level:")) cur.risk_level = unquote(line.slice("risk_level:".length)) as RiskLevel;
     else if (line.startsWith("estimated_tokens:")) cur.estimated_tokens = parseInt(unquote(line.slice("estimated_tokens:".length)), 10);
+    else if (line.startsWith("required_capabilities:")) {
+      cur.required_capabilities = parseList(line.slice("required_capabilities:".length)) as PlannerCapability[];
+    }
     else if (line.startsWith("model_hint:")) cur.model_hint = unquote(line.slice("model_hint:".length));
     else if (line.startsWith("harness_hint:")) cur.harness_hint = unquote(line.slice("harness_hint:".length));
     else if (line.startsWith("model_rationale:")) cur.model_rationale = unquote(line.slice("model_rationale:".length));
@@ -496,8 +529,8 @@ function parseYaml(content: string): DAGPlan {
 
 /**
  * Strict structural validation for a freshly-parsed node (fix M3). A
- * downstream unknown `type` would otherwise yield `undefined` from
- * `TOOL_ALLOWLIST[type]` deep inside the sub-agent bridge — fail loudly here,
+ * downstream unknown `type` would otherwise yield no authoritative profile
+ * deep inside the sub-agent bridge — fail loudly here,
  * at the parse boundary, with an actionable message instead.
  */
 function finishNode(p: Partial<DAGNode>): DAGNode {
@@ -529,6 +562,7 @@ function finishNode(p: Partial<DAGNode>): DAGNode {
     depends_on: p.depends_on ?? [],
     risk_level: p.risk_level,
     estimated_tokens: p.estimated_tokens ?? 1000,
+    ...(p.required_capabilities !== undefined ? { required_capabilities: p.required_capabilities } : {}),
     // Preserve an optional v3.2 execution annotation when present (omit the key
     // entirely otherwise — exactOptionalPropertyTypes).
     ...(p.executionPlan !== undefined ? { executionPlan: p.executionPlan } : {}),
@@ -548,13 +582,19 @@ function finishNode(p: Partial<DAGNode>): DAGNode {
  * existing DAG output contract and never performs transport or selection.
  */
 export function parsePlanAgentOutput(text: string): DAGPlan {
-  let plan: DAGPlan;
+  let parsed: unknown;
   try {
-    plan = JSON.parse(text) as DAGPlan;
+    parsed = JSON.parse(text);
   } catch {
     throw new Error(`Failed to parse DAG JSON from model response: ${text.slice(0, 300)}`);
   }
 
+  const structure = validatePlanAgentStructure(parsed);
+  if (!structure.valid) {
+    throw new Error(`Invalid planner structure: ${structure.errors.join("; ")}`);
+  }
+
+  const plan = parsed as DAGPlan;
   const v = validateDAG(plan);
   if (!v.valid) throw new Error(`Invalid DAG returned by model: ${v.errors.join("; ")}`);
   return plan;
@@ -583,7 +623,8 @@ export async function decomposeTask(
     body: JSON.stringify({
       model,
       max_tokens: 2048,
-      system: DECOMPOSE_SYSTEM,
+      system: PLAN_AGENT_ROLE_CONTRACT.instructions,
+      output_config: PLAN_AGENT_API_OUTPUT_CONFIG,
       messages: [{ role: "user", content: `Decompose this task into a DAG: ${goal}` }],
     }),
   });

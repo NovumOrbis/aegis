@@ -63,6 +63,30 @@ function failHarness(): FailHarness {
   return new Function(src)() as FailHarness;
 }
 
+interface HeroHarness {
+  app: { eventsFor: Record<string, unknown[]> };
+  runAttention: (sum: unknown, det: unknown) => { kind: string; head: string } | null;
+  overviewTriage: (items: unknown[]) => {
+    approvals: unknown[]; reviews: unknown[]; recent: unknown[]; hero: string;
+  };
+}
+function heroHarness(): HeroHarness {
+  const src = [
+    "const app = { eventsFor: {} };",
+    fnSource("reality"),
+    constLineSource("LAYERS"),
+    fnSource("evidenceOf"),
+    fnSource("runFacts"),
+    fnSource("specPhase"),
+    fnSource("runAttention"),
+    constLineSource("isSettled"),
+    fnSource("attentionBucket"),
+    fnSource("overviewTriage"),
+    "return { app, runAttention, overviewTriage };",
+  ].join("\n");
+  return new Function(src)() as HeroHarness;
+}
+
 // ─── real projections ────────────────────────────────────────────────────────
 
 /** A run still being clarified: SPEC_* only, no PLAN_CREATED, zero tasks. */
@@ -83,6 +107,17 @@ function awaitingApprovalRun() {
     ev("POLICY_DECISION", 2, { risk_level: "L4", auto_execute: false, require_execution_approval: true,
       rationale: "n3 performs an irreversible production write." }),
     ev("SCHEDULE_DECISION", 3, { gate: "plan_approval", outcome: "pending", reason: "requireExecutionApproval" }),
+  ], { executionId: "exec_truth_0001" });
+}
+
+/** A skip-spec run with a real plan waiting for terminal approval. */
+function skippedSpecAwaitingApprovalRun() {
+  return buildDashboardState([
+    ev("SPEC_SKIPPED", 1, { reason: "RunConfig.skipSpec", goal: "Ship the thing" }),
+    ev("PLAN_CREATED", 2, { goal: "Ship the thing", risk_level: "L2", node_count: 2, nodes: ["n1", "n2"], approved_by: "human" }),
+    ev("POLICY_DECISION", 3, { risk_level: "L2", auto_execute: false, require_execution_approval: true,
+      rationale: "The plan requires terminal approval." }),
+    ev("SCHEDULE_DECISION", 4, { gate: "plan_approval", outcome: "pending", reason: "requireExecutionApproval" }),
   ], { executionId: "exec_truth_0001" });
 }
 
@@ -109,6 +144,81 @@ function incidentRun() {
     ev("NODE_FAILED", 8, { node_id: "n3", node_name: "Publish", error: "timeout" }),
   ], { executionId: "exec_truth_0001" });
 }
+
+/** A completed run whose audit evidence contains a review finding. */
+function completedReviewRun() {
+  return buildDashboardState([
+    ev("PLAN_CREATED", 1, { goal: "Review the release notes", risk_level: "L2", node_count: 1, nodes: ["n1"], approved_by: "auto" }),
+    ev("EXECUTION_STARTED", 2, {}),
+    ev("NODE_STARTED", 3, { node_id: "n1", node_name: "Draft notes", node_type: "docs", model: "m" }),
+    ev("NODE_COMPLETED", 4, { node_id: "n1", node_name: "Draft notes", status: "success", tokens_used: 10 }),
+    ev("AUDIT_FAIL", 5, { node_id: "n1", audit_layer: "static", checks_failed: ["no_errors"],
+      reason: "The output contains an unresolved issue.", remediation_action: "human_required" }),
+    ev("EXECUTION_COMPLETED", 6, { total_tokens: 10, duration_seconds: 1, nodes_completed: 1, nodes_failed: 0 }),
+  ], { executionId: "exec_truth_0001" });
+}
+
+function summaryFor(st: { executionId: string; plan: { goal: string; riskLevel: string; nodeCount: number } }, status: string) {
+  return { executionId: st.executionId, status, goal: st.plan.goal, riskLevel: st.plan.riskLevel,
+    nodeCount: st.plan.nodeCount };
+}
+
+describe("D0C-HERO — Home maps human attention to truthful wording", () => {
+  it("keeps a genuine waiting_for_approval run in the terminal-approval bucket", () => {
+    const h = heroHarness();
+    const st = awaitingApprovalRun();
+    h.app.eventsFor[st.executionId] = [];
+    const sum = summaryFor(st, "waiting");
+    const attention = h.runAttention(sum, st);
+    expect(attention).toMatchObject({ kind: "hum", head: "Awaiting terminal approval" });
+
+    const triage = h.overviewTriage([{ s: sum, d: st, a: attention }]);
+    expect(triage.approvals).toHaveLength(1);
+    expect(triage.reviews).toHaveLength(0);
+    expect(triage.hero).toContain("awaiting terminal approval");
+  });
+
+  it("maps skip-spec waiting_for_approval to terminal approval, not clarification", () => {
+    const h = heroHarness();
+    const st = skippedSpecAwaitingApprovalRun();
+    h.app.eventsFor[st.executionId] = [];
+    const sum = summaryFor(st, "waiting");
+    const attention = h.runAttention(sum, st);
+
+    expect(attention).toMatchObject({ kind: "hum", head: "Awaiting terminal approval" });
+    expect(attention).not.toMatchObject({ head: "Clarifying the objective", act: "Answer" });
+
+    const triage = h.overviewTriage([{ s: sum, d: st, a: attention }]);
+    expect(triage.approvals).toHaveLength(1);
+    expect(triage.reviews).toHaveLength(0);
+    expect(triage.hero).toContain("awaiting terminal approval");
+  });
+
+  it("keeps genuine active clarification on the clarification surface", () => {
+    const h = heroHarness();
+    const st = clarifyingRun();
+    h.app.eventsFor[st.executionId] = [];
+    const sum = summaryFor(st, "waiting");
+    const attention = h.runAttention(sum, st);
+
+    expect(attention).toMatchObject({ kind: "hum", head: "Clarifying the objective", act: "Answer" });
+  });
+
+  it("keeps a completed review finding settled while removing approval wording", () => {
+    const h = heroHarness();
+    const st = completedReviewRun();
+    const sum = summaryFor(st, "completed");
+    const attention = h.runAttention(sum, st);
+    expect(attention).toMatchObject({ kind: "hum", head: "A review rejected output" });
+
+    const triage = h.overviewTriage([{ s: sum, d: st, a: attention }]);
+    expect(triage.approvals).toHaveLength(0);
+    expect(triage.reviews).toHaveLength(1);
+    expect(triage.recent).toHaveLength(1);
+    expect(triage.hero).toBe("1 review needs attention");
+    expect(triage.hero).not.toContain("awaiting terminal approval");
+  });
+});
 
 // ═════════════════════════════════════════════════════════════════════════════
 describe("CLARIFY-01 — clarification with zero tasks renders planning, never authorise", () => {

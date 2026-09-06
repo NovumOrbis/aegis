@@ -37,8 +37,8 @@ function samplePlan(goal: string): DAGPlan {
     goal,
     risk_level: "L2",
     nodes: [
-      { id: "n1", name: "research", description: "Research phase", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100 },
-      { id: "n2", name: "implement", description: "Implement phase", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 500 },
+      { id: "n1", name: "research", description: "Research phase", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
+      { id: "n2", name: "implement", description: "Implement phase", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 500, required_capabilities: ["fileRead", "fileWrite"] },
     ],
   };
 }
@@ -55,7 +55,7 @@ function stubExecutor(): AgentExecutor {
 
 function makeHandler(extra: Partial<ServeOptions> = {}) {
   return createServeHandler(ctx(), {
-    decompose: { apiKey: "k", fetcher: stubFetcher(samplePlan("test")) },
+    decompose: { apiKey: "k", fetcher: stubFetcher(samplePlan(REQUEST_GOAL)) },
     testExecutorTransport: stubExecutor(),
     token: TOKEN,
     ...extra,
@@ -100,8 +100,14 @@ class MockRes extends EventEmitter {
   }
 }
 
+// The canonical run goal serve-handler derives (see serve-handler.ts's
+// request parsing) is the last user message's content — the stub plan's
+// goal must match it exactly, or the production exact-goal guard rejects
+// the plan with a 500 (working as intended, not a bug in the guard).
+const REQUEST_GOAL = "hi";
+
 function jsonBody() {
-  return JSON.stringify({ model: "aegis", messages: [{ role: "user", content: "hi" }] });
+  return JSON.stringify({ model: "aegis", messages: [{ role: "user", content: REQUEST_GOAL }] });
 }
 
 async function fire(
@@ -288,7 +294,7 @@ describe("CS-01 item 15: AEGIS_SERVE_TOKEN env var", () => {
     // This test covers the env path via startServeServer by checking the token is at least
     // accepted by a handler created with that token explicitly set.
     const h = createServeHandler(ctx(), {
-      decompose: { apiKey: "k", fetcher: stubFetcher(samplePlan("t")) },
+      decompose: { apiKey: "k", fetcher: stubFetcher(samplePlan(REQUEST_GOAL)) },
       testExecutorTransport: stubExecutor(),
       token: "env-token-value",
     });

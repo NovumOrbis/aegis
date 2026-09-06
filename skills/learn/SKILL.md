@@ -155,7 +155,8 @@ test            7         800           840      ×1.05   → stable
 deliver         4         500           440      ×0.88   ↓ slight under
 
 Recommendation: apply calibration factors when estimating new plans.
-Use /aegis:orchestrate — calibration is applied automatically.
+Use `aegis run --goal "..."` — calibration is applied automatically on the
+supported governed path.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
@@ -164,6 +165,6 @@ Use /aegis:orchestrate — calibration is applied automatically.
 ## Error handling
 
 - No `.aegis/patterns.jsonl`: print "No patterns yet. Run
-  `/aegis:orchestrate` to start learning from executions."
+  `aegis run --goal "..."` to start a supported execution."
 - Empty file: print "Pattern store is empty."
 - Unknown argument: show usage examples above.

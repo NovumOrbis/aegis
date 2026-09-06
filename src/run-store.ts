@@ -84,6 +84,47 @@ export interface RunRecord {
     pid?: number;
     executorType: "in_process" | "spawned";
   };
+  /**
+   * Immutable run-scoped workspace authority, resolved from project config at
+   * run-start time (before the plan becomes approval-eligible). Once set, no
+   * mutable project-level field may retarget this run's execution root.
+   *
+   * Semantics:
+   *   - undefined : no workspace registered; workers run in process.cwd()
+   *   - string    : absolute, canonical path; MUST exist at resume time or the
+   *                 run fails closed (workspace_missing) with no NODE_STARTED
+   *
+   * This field is written exactly once (the first call to startRun) and is
+   * never overwritten by subsequent calls, project config edits, or resume.
+   */
+  boundWorkspace?: string;
+}
+
+export const RUN_GRAPH_GOAL_MISMATCH = "RUN_GRAPH_GOAL_MISMATCH" as const;
+
+export type RunGraphGoalBinding =
+  | { ok: true }
+  | { ok: false; code: typeof RUN_GRAPH_GOAL_MISMATCH; reason: string };
+
+/**
+ * The persisted RunRecord owns task identity. A PlanGraph may be used as
+ * execution authority only when it carries that exact same goal.
+ *
+ * This deliberately performs no normalization or semantic comparison: a
+ * persisted mismatch is an integrity failure, never a repair opportunity.
+ */
+export function assertRunGraphGoalBinding(
+  run: Pick<RunRecord, "id" | "goal">,
+  graph: Pick<PlanGraph, "id" | "goal">,
+): RunGraphGoalBinding {
+  if (graph.goal === run.goal) return { ok: true };
+  return {
+    ok: false,
+    code: RUN_GRAPH_GOAL_MISMATCH,
+    reason:
+      `Run "${run.id}" goal does not exactly match PlanGraph "${graph.id}" goal; ` +
+      "the persisted graph cannot be used as execution authority",
+  };
 }
 
 // ─── Validation ─────────────────────────────────────────────────────────────
@@ -149,8 +190,13 @@ export function createRun(
   config: RunConfig,
   goal: string
 ): RunRecord {
+  const runId = `run_${randomUUID()}`;
+  if (graph !== null) {
+    const binding = assertRunGraphGoalBinding({ id: runId, goal }, graph);
+    if (!binding.ok) throw new Error(`${binding.code}: ${binding.reason}`);
+  }
   const run: RunRecord = {
-    id: `run_${randomUUID()}`,
+    id: runId,
     project: ctx.name,
     goal,
     status: "draft",

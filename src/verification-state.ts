@@ -303,7 +303,7 @@ function invalidTerminalReason(event: VerificationEvidence): VerificationReasonC
 }
 
 function compatible(state: VerificationState, reason: VerificationReasonCode): boolean {
-  if (state === "VERIFIED") return reason === "verified_pass" || reason === "verified_fail";
+  if (state === "VERIFIED") return reason === "verified_pass";
   if (state === "SKIPPED") return reason === "policy_layer2_not_required" || reason === "precondition_failed_static";
   if (state === "UNVERIFIED") return OPERATIONAL_UNVERIFIED_CODES.has(reason);
   return reason === "legacy_no_evidence";
@@ -394,8 +394,14 @@ function deriveNodeVerificationFromInput(input: NodeVerificationInput): NodeVeri
   const state = stateFromEvent(terminal);
   const reason = reasonFromEvent(terminal);
   if (state !== undefined && reason !== undefined && compatible(state, reason)) {
+    // A completed review can produce a substantive negative verdict. Keep the
+    // reason code, but normalize the persisted success-shaped state before it
+    // reaches state-based score, badge, dashboard, or learning consumers.
+    const normalizedState: VerificationState = state === "VERIFIED" && reason === "verified_fail"
+      ? "UNVERIFIED"
+      : state;
     return {
-      state,
+      state: normalizedState,
       reasonCode: reason,
       requiredLayers,
       layersRun,
@@ -468,6 +474,32 @@ function deriveExecutionFromInput(input: ExecutionVerificationInput): ExecutionV
   const requiredLayers = normalizeLayers(nodeResults.flatMap((result) => result.requiredLayers));
   const layersRun = normalizeLayers(nodeResults.flatMap((result) => result.layersRun));
 
+  // Negative evidence is terminal semantic evidence, not an operational
+  // uncertainty. It must be checked before unresolved or skipped scopes so a
+  // later positive event cannot turn a failed execution into verified-pass.
+  // Consistency is whole-execution evidence and therefore must be inspected
+  // from the original event stream rather than only from per-node results.
+  const events = asEvents(input);
+  const hasVerifiedFailure = nodeResults.some(
+    (result) => result.reasonCode === "verified_fail",
+  ) || events.some(
+    (event) => eventLayer(event) === "llm_judge" &&
+      reasonFromEvent(event) === "verified_fail",
+  );
+  const hasConsistencyFailure = events.some(
+    (event) => eventLayer(event) === "consistency" && event.event === "AUDIT_FAIL",
+  );
+  if (hasVerifiedFailure || hasConsistencyFailure) {
+    return {
+      state: "UNVERIFIED",
+      reasonCode: "verified_fail",
+      requiredLayers,
+      layersRun,
+      nodeResults,
+      complete: nodeResults.length > 0 && nodeResults.every((result) => result.complete),
+    };
+  }
+
   const unverified = nodeResults.find((result) => result.state === "UNVERIFIED");
   if (unverified !== undefined) {
     return {
@@ -500,10 +532,13 @@ function deriveExecutionFromInput(input: ExecutionVerificationInput): ExecutionV
       complete: false,
     };
   }
-  const allSkipped = nodeResults.every((result) => result.state === "SKIPPED");
+  // A skipped/uncertain scope has not earned an execution-level verified pass.
+  // Preserve the existing SKIPPED vocabulary and reason so product surfaces
+  // remain unchanged, but make it absorbing when mixed with verified scopes.
+  const skipped = nodeResults.find((result) => result.state === "SKIPPED");
   return {
-    state: allSkipped ? "SKIPPED" : "VERIFIED",
-    reasonCode: allSkipped ? "policy_layer2_not_required" : "verified_pass",
+    state: skipped !== undefined ? "SKIPPED" : "VERIFIED",
+    reasonCode: skipped?.reasonCode ?? "verified_pass",
     requiredLayers,
     layersRun,
     nodeResults,

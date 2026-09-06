@@ -17,6 +17,7 @@ import {
   applyVerificationCap,
   badgeEligibility,
   deriveExecutionVerification,
+  deriveNodeVerification,
 } from "./verification-state.js";
 import { BADGE_THRESHOLDS } from "./quality-thresholds.js";
 export { BADGE_THRESHOLDS } from "./quality-thresholds.js";
@@ -55,6 +56,60 @@ function authorityForEvents(
     events: events as readonly VerificationEvidence[],
     ...(requiredNodeIds === undefined ? {} : { requiredNodeIds }),
   });
+}
+
+/**
+ * Events "in scope" for a single node: the node's own events, plus any
+ * consistency-layer evidence with no node_id or the wildcard node_id "*".
+ * Mirrors verification-state.ts's own (unexported) per-node scoping rule so
+ * this stays a node-scoped view of the same evidence, not a divergent one.
+ */
+function nodeScopedEvents(nodeId: string, events: readonly AuditEvent[]): AuditEvent[] {
+  return events.filter((event) => {
+    const eventNodeId = (event as typeof event & { node_id?: unknown }).node_id;
+    const layer = (event as typeof event & { audit_layer?: unknown }).audit_layer;
+    return eventNodeId === nodeId || (layer === "consistency" && (eventNodeId === undefined || eventNodeId === "*"));
+  });
+}
+
+/**
+ * Authoritative per-node success predicate for profile/history consumers.
+ *
+ * `deriveNodeVerification` alone is not sufficient here: it never inspects
+ * the consistency layer at all (that veto lives only in
+ * `deriveExecutionVerification`'s whole-stream scan), and its own
+ * `compatible()` gate does not recognize a directly-persisted
+ * UNVERIFIED/verified_fail pair without explicit required-layers metadata —
+ * it falls through to a SKIPPED/policy_layer2_not_required default instead.
+ * `deriveExecutionVerification` recognizes both correctly, but only as a
+ * whole-execution veto that would contaminate every sibling node.
+ *
+ * This reproduces the SAME two negative-evidence checks
+ * `deriveExecutionVerification` applies (a substantive verified_fail verdict,
+ * or a consistency AUDIT_FAIL), at the SAME precedence, but scoped to this
+ * node's own evidence via nodeScopedEvents — so node-local negative evidence
+ * affects only that node, and "*" consistency evidence still reaches every
+ * node, without treating every consistency failure as execution-wide.
+ */
+function nodeVerifiedSuccess(nodeId: string, events: readonly AuditEvent[]): boolean {
+  const scoped = nodeScopedEvents(nodeId, events);
+
+  const hasVerifiedFailure = scoped.some((event) => {
+    const layer = (event as typeof event & { audit_layer?: unknown }).audit_layer;
+    const reason = (event as typeof event & { reason_code?: unknown }).reason_code;
+    return layer === "llm_judge" && reason === "verified_fail";
+  });
+  const hasConsistencyFailure = scoped.some((event) =>
+    (event as typeof event & { audit_layer?: unknown }).audit_layer === "consistency" &&
+    event.event === "AUDIT_FAIL"
+  );
+  if (hasVerifiedFailure || hasConsistencyFailure) return false;
+
+  const nodeVerification = deriveNodeVerification({ nodeId, events: events as readonly VerificationEvidence[] });
+  return (
+    (nodeVerification.state === "VERIFIED" && nodeVerification.reasonCode === "verified_pass") ||
+    (nodeVerification.state === "SKIPPED" && nodeVerification.reasonCode === "policy_layer2_not_required")
+  );
 }
 
 // ─── Standalone scorer ────────────────────────────────────────────────────────
@@ -283,27 +338,40 @@ export class QualityScorer {
     };
   }
 
-  /** Build a profile of an agent's performance across executions. */
+  /**
+   * Build a profile of an agent's performance across executions.
+   *
+   * `agentName` is matched against `NODE_STARTED.model` — the only per-node
+   * identity field production events actually carry (see
+   * `pattern-extractor.ts`'s `AgentAssignment{type, model}`, reconstructed
+   * from this same field, and `StrategyAdapter.agentPreferences[nodeType] ->
+   * model`, which is the sole existing "which agent should run this task
+   * type" routing concept in the codebase). A `NODE_STARTED` without a
+   * `model` never matches any requested `agentName` — missing identity must
+   * not be silently attributed to every profile.
+   */
   getAgentProfile(agentName: string, nodeType?: string): AgentProfile {
     const executions = this.auditLog.listExecutions();
     const outcomes: { success: boolean; duration: number; tokens: number; type: string }[] = [];
 
     for (const execId of executions) {
       const events = this.auditLog.read(execId);
+
       for (const event of events) {
         if (event.event === "NODE_STARTED") {
-          const ns = event as typeof event & { node_type?: string };
+          const ns = event as typeof event & { node_type?: string; model?: string; node_id?: string };
           if (nodeType && ns.node_type !== nodeType) continue;
-          // Track success by subsequent COMPLETED vs FAILED
+          if (ns.model !== agentName) continue;
+          const nodeId = ns.node_id;
           const hasCompleted = events.some(e =>
-            e.event === "NODE_COMPLETED" && (e as typeof e & { node_id?: string }).node_id === (ns as typeof ns & { node_id?: string }).node_id
+            e.event === "NODE_COMPLETED" && (e as typeof e & { node_id?: string }).node_id === nodeId
           );
           if (hasCompleted) {
             const completed = events.find(e =>
-              e.event === "NODE_COMPLETED" && (e as typeof e & { node_id?: string }).node_id === (ns as typeof ns & { node_id?: string }).node_id
+              e.event === "NODE_COMPLETED" && (e as typeof e & { node_id?: string }).node_id === nodeId
             ) as typeof event & { duration_seconds?: number; tokens_used?: number } | undefined;
             outcomes.push({
-              success: true,
+              success: nodeId !== undefined && nodeVerifiedSuccess(nodeId, events),
               duration: (completed?.duration_seconds ?? 0) * 1000,
               tokens: completed?.tokens_used ?? 0,
               type: ns.node_type ?? "unknown",

@@ -10,8 +10,8 @@
  *   • inside a git repo → a real `git worktree` on branch `aegis/<execution_id>`
  *   • otherwise         → a plain directory under the project's workspaces/ root
  *
- * File-writing nodes (implement, deliver) run with cwd set to the workspace;
- * read-only nodes (research, review, test) don't need one. All writes are
+ * File-writing nodes (implement) run with cwd set to the workspace;
+ * read-only nodes (research, review, test, deliver) don't need one. All writes are
  * confined to the workspace by the same SEC-3 guard the delivery adapters use
  * (safePath, reused here as safeWorkspacePath).
  *
@@ -45,6 +45,7 @@ import {
 import { assertValidExecutionId, assertValidNodeId } from "./execution-id.js";
 import { type CapabilityRecord } from "./platform-capabilities.js";
 import { requireFilesystemCapabilities } from "./platform-capability-enforcement.js";
+import { policyCapabilitiesForNodeType } from "./node-capability-authority.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -136,13 +137,11 @@ export interface CleanupWorktreeOptions {
   approvedRoot?: string;
 }
 
-// ─── Node-type heuristics (mirrors PolicyGate FILEWRITE_TYPES) ────────────────
+// ─── Node-type workspace projection ─────────────────────────────────────────
 
-const FILEWRITE_NODE_TYPES: ReadonlySet<string> = new Set(["implement", "deliver"]);
-
-/** True when a node writes files (implement | deliver) and so needs a workspace. */
+/** True when the canonical node profile permits file writes and so needs a workspace. */
 export function isFileWritingNode(node: Pick<DAGNode, "type">): boolean {
-  return FILEWRITE_NODE_TYPES.has(node.type);
+  return policyCapabilitiesForNodeType(node.type).includes("fileWrite");
 }
 
 /** True when a plan contains at least one file-writing node. */

@@ -3,7 +3,8 @@ import { existsSync, rmSync } from "fs";
 import { StrategyAdapter } from "./strategy-adapter.js";
 import { PatternStore } from "./pattern-store.js";
 import type { DAGPlan } from "./decomposer.js";
-import type { AgentProfile } from "./quality-scorer.js";
+import { QualityScorer, type AgentProfile } from "./quality-scorer.js";
+import type { AuditEvent, AuditLog } from "./audit-log.js";
 
 const STORE_PATH = ".aegis/test-strategy-patterns.jsonl";
 
@@ -101,6 +102,46 @@ describe("StrategyAdapter.adaptScheduling", () => {
     const suggestions = adapter.adaptScheduling(PLAN, profiles);
     const researchSug = suggestions.find(s => s.field === "node_n1_agent");
     expect(researchSug?.confidence).toBe(0.8);
+  });
+});
+
+// ─── adaptScheduling — real QualityScorer.getAgentProfile consumer ────────────
+
+function profileLog(events: AuditEvent[]): AuditLog {
+  return {
+    append: () => { throw new Error("append"); },
+    read: (execId?: string) => (execId ? events.filter(e => e.execution_id === execId) : events),
+    listExecutions: () => ["e1"],
+    verify: () => ({ valid: true }),
+  } as unknown as AuditLog;
+}
+
+describe("StrategyAdapter.adaptScheduling — real getAgentProfile consumer", () => {
+  it("does not penalize a successful agent because a sibling node's agent failed, and does not report the failing agent as 100% success", () => {
+    const events: AuditEvent[] = [
+      { ts: "t", event: "PLAN_CREATED", execution_id: "e1", seq: 1, hmac: "h" } as unknown as AuditEvent,
+      { ts: "t", event: "NODE_STARTED", execution_id: "e1", seq: 2, hmac: "h", node_id: "n1", node_type: "research", model: "agentA" } as unknown as AuditEvent,
+      { ts: "t", event: "NODE_COMPLETED", execution_id: "e1", seq: 3, hmac: "h", node_id: "n1", node_type: "research", tokens_used: 100, duration_seconds: 5 } as unknown as AuditEvent,
+      { ts: "t", event: "AUDIT_PASS", execution_id: "e1", seq: 4, hmac: "h", node_id: "n1", audit_layer: "llm_judge", verification_state: "VERIFIED", reason_code: "verified_pass" } as unknown as AuditEvent,
+      { ts: "t", event: "NODE_STARTED", execution_id: "e1", seq: 5, hmac: "h", node_id: "n2", node_type: "research", model: "agentB" } as unknown as AuditEvent,
+      { ts: "t", event: "NODE_COMPLETED", execution_id: "e1", seq: 6, hmac: "h", node_id: "n2", node_type: "research", tokens_used: 100, duration_seconds: 5 } as unknown as AuditEvent,
+      { ts: "t", event: "AUDIT_FAIL", execution_id: "e1", seq: 7, hmac: "h", node_id: "n2", audit_layer: "llm_judge", verification_state: "UNVERIFIED", reason_code: "verified_fail" } as unknown as AuditEvent,
+    ];
+    const scorer = new QualityScorer(profileLog(events));
+    const profileA = scorer.getAgentProfile("agentA");
+    const profileB = scorer.getAgentProfile("agentB");
+
+    // The two agents ran sibling nodes in the SAME execution — a whole-
+    // execution success predicate would contaminate both to the same value.
+    expect(profileA.successRate).toBe(1);
+    expect(profileB.successRate).toBe(0);
+
+    const store = new PatternStore(STORE_PATH);
+    const adapter = new StrategyAdapter(store);
+    const suggestions = adapter.adaptScheduling(PLAN, [profileA, profileB]);
+    const researchSug = suggestions.find(s => s.field === "node_n1_agent");
+    expect(researchSug?.suggested).toBe("agentA");
+    expect(researchSug?.confidence).toBe(1);
   });
 });
 

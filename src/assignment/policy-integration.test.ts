@@ -206,7 +206,7 @@ describe("AM-18 — NodePolicy.modelId is the AssignmentResult.modelId", () => {
     // candidate (all catalog capabilities are UNKNOWN) and throw
     // UNKNOWN_REQUIRED_CAPABILITY.
     const np = policyFor(node({ type: "implement", risk_level: "L3" }), { modelStrategy: "intelligent" });
-    expect(np.allowShell).toBe(true);
+    expect(np.allowShell).toBe(false); // Public Alpha has no generic worker shell
     expect(np.modelId).toBe(DEFAULT_MODEL_IDS.sonnet);
   });
 });
@@ -356,7 +356,7 @@ describe("T13 / AM-7' — unengaged NodePolicy: all pre-existing fields unchange
     expect(noCarrierNp.harness).toBe("claude");
     expect(noCarrierNp.provider).toBeNull();
     expect(noCarrierNp.allowFileWrite).toBe(true);
-    expect(noCarrierNp.allowShell).toBe(true);
+    expect(noCarrierNp.allowShell).toBe(false); // Public Alpha has no generic worker shell
     // assignment is present but purely descriptive
     expect(noCarrierNp.assignment!.engaged).toBe(false);
   });

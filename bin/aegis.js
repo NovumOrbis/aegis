@@ -25,7 +25,7 @@ import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile, doctor] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile, doctor, plannerFeasibility] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -62,6 +62,7 @@ async function loadEngine() {
       import("../dist/platform-capabilities.js"),
       import("../dist/capability-profile.js"),
       import("../dist/doctor.js"),
+      import("../dist/planner-feasibility.js"),
     ]);
     return {
       ...executionIdMod,
@@ -74,7 +75,7 @@ async function loadEngine() {
       ...specState, ...specTrigger, ...specAgent, ...decisionStore,
       ...memoryStore, ...memoryAgent, ...memoryContext,
       ...orchestrationRuntime, ...runStore, ...planGraph, ...platformCapabilities, ...capabilityProfile,
-      ...doctor,
+      ...doctor, ...plannerFeasibility,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -185,6 +186,10 @@ async function cmdSchedule(engine, args, ctx) {
         projectIdentity: ctx.projectIdentity,
         policySource: policyResult.policySource,
       });
+      const feasibility = engine.validatePlanCapabilityFeasibility(plan, decision);
+      if (!feasibility.feasible) {
+        fail(`capability feasibility failed:\n  - ${feasibility.errors.join("\n  - ")}`);
+      }
       if (schedExecId) decision.executionId = schedExecId;
       const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
       const planHash = engine.computePlanHash(plan);
@@ -505,6 +510,34 @@ async function cmdExecuteNode(engine, args, ctx) {
   // Make sure outputs/ (and the project root) exist before reading deps / saving.
   engine.ensureProjectDirs(ctx);
 
+  // The legacy stepwise CLI predates RunRecord/PlanGraph persistence. Materialize
+  // that identity here so execute-node can use the same persisted source as the
+  // integrated run/resume path. The plan remains only the expected input: the
+  // governed engine reloads the graph and bound decision before dispatch and
+  // rejects any hash or identity mismatch.
+  const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
+  const authorityCtx = decisionsDir === ctx.decisionsDir
+    ? ctx
+    : { ...ctx, decisionsDir };
+  engine.ensureProjectDirs(authorityCtx);
+  let authorityRun = engine.listRuns(authorityCtx)
+    .find((candidate) => candidate.executionId === executionId && candidate.graphId !== undefined);
+  if (!authorityRun) {
+    const graph = engine.planGraphFromDAG(plan, { project: authorityCtx.name });
+    authorityRun = engine.createRun(
+      authorityCtx,
+      graph,
+      { autonomy: "full", strategy: "fixed" },
+      graph.goal,
+    );
+    engine.patchRun(authorityCtx, authorityRun.id, {
+      executionId,
+      status: "running",
+      graphId: graph.id,
+    });
+    authorityRun = engine.getRun(authorityCtx, authorityRun.id) ?? authorityRun;
+  }
+
   const auditLog = new engine.AuditLog(process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath);
   // CS-03 §6: no execution-time policy reload; decisionsDir carries the authority.
   const ledger = new engine.CostLedger(ctx.costLedgerPath);
@@ -526,9 +559,11 @@ async function cmdExecuteNode(engine, args, ctx) {
     // by `schedule`/`policy-eval`); per-node capability grants
     // are applied and unapproved approval-required / hard-floor nodes hard-fail.
     enforcePolicy: true,
-    decisionsDir: process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir,
+    decisionsDir,
     approvalsDir: process.env.AEGIS_APPROVALS_DIR ?? ctx.approvalsDir,
     projectIdentity: ctx.projectIdentity,  // F-3, F-4
+    projectCtx: authorityCtx,
+    authoritativeRunId: authorityRun.id,
     patternStore,
     ...(modelOverride ? { modelOverride } : {}),
     ...(workspace ? { workspace } : {}),
@@ -634,6 +669,11 @@ async function cmdPolicyEval(engine, args, ctx) {
     projectIdentity: ctx.projectIdentity,
     policySource: policyResult.policySource,
   });
+
+  const feasibility = engine.validatePlanCapabilityFeasibility(plan, decision);
+  if (!feasibility.feasible) {
+    fail(`capability feasibility failed:\n  - ${feasibility.errors.join("\n  - ")}`);
+  }
 
   const execIdx = args.indexOf("--exec");
   if (execIdx >= 0 && args[execIdx + 1]) decision.executionId = args[execIdx + 1];
@@ -758,24 +798,21 @@ async function cmdDashboard(_engine, args, ctx) {
 }
 
 /**
- * serve [--port 8088] — OpenAI-compatible API server.
+ * serve [--port 8088] — legacy compatibility command, unavailable in Public Alpha.
  *
- * Runs in-process through startServeServer, so it uses the same project
- * context and orchestration runtime as the CLI without spawning another
- * `aegis` process. The server binds 127.0.0.1 only.
+ * The implementation remains in src/serve-handler.ts for compatibility and
+ * focused handler tests. The supported CLI must never enter that execution
+ * path because its approval contract differs from the canonical run flow.
  */
 async function cmdServe(_engine, args, ctx) {
-  const rawPort = flagValue(args, "--port") ?? "8088";
-  const port = Number(rawPort);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    fail(`invalid --port ${rawPort} (expected integer 0-65535)`);
-  }
-  const serveHandler = await import("../dist/serve-handler.js");
-  const { url, port: boundPort } = await serveHandler.startServeServer(ctx, port);
-  console.log(JSON.stringify({ url, port: boundPort, project: ctx.name }));
-  console.log(`aegis serve listening at ${url} (project: ${ctx.name})`);
-  console.log(`POST ${url}/v1/chat/completions — model: aegis | aegis-full | aegis-careful`);
-  await new Promise(() => {});
+  void _engine;
+  void args;
+  void ctx;
+  fail(
+    "aegis serve is not a supported Public Alpha execution entrypoint; " +
+      "use `aegis run --goal \"...\"` and `aegis await-approval <exec_id>`",
+    2,
+  );
 }
 
 /**
@@ -1286,9 +1323,10 @@ async function cmdSpecConfirm(engine, args, ctx) {
  * decompose [--goal <text>] [--from-spec <exec_id>] [--plan <path>]
  *
  * Decompose a goal (given directly, or a confirmed spec's refinedGoal) into a
- * DAG plan via the LLM decomposer, save it to <plan> (default
+ * DAG plan via the governed Plan adapter, save it to <plan> (default
  * .aegis/current-plan.yml — matching the existing flat-layout convention used
- * by schedule/execute-node), and print a human-readable summary table.
+ * by schedule/execute-node), and print a human-readable planning summary.
+ * This command prepares a plan only; it does not approve or execute a run.
  */
 async function cmdDecompose(engine, args, ctx) {
   const fromSpecId = flagValue(args, "--from-spec");
@@ -1325,7 +1363,7 @@ async function cmdDecompose(engine, args, ctx) {
 
   engine.savePlanToYaml(plan, planPath);
 
-  process.stdout.write(`Decomposed into ${plan.nodes.length} nodes:\n`);
+  process.stdout.write(`Prepared DAG plan with ${plan.nodes.length} nodes (planning only):\n`);
   process.stdout.write(
     renderTable(
       ["ID", "Name", "Type", "Risk", "Depends"],
@@ -1333,7 +1371,8 @@ async function cmdDecompose(engine, args, ctx) {
     ) + "\n"
   );
   process.stdout.write(`\nSaved plan to ${planPath}\n`);
-  process.stdout.write(`Next: aegis policy-eval --project ${ctx.name}\n`);
+  process.stdout.write("\nPlanning only: no execution authority, human approval, or full-run provenance was created.\n");
+  process.stdout.write(`Next planning step: aegis policy-eval --project ${ctx.name}\n`);
 }
 
 // ─── Orchestration runtime (v0.4.1) ────────────────────────────────────────
@@ -1774,8 +1813,6 @@ Commands:
   pattern share <pattern-id>      promote a project pattern into the shared store
   cost-summary <execution_id>     human-readable per-model/harness cost breakdown (--json)
   finalize-cost <execution_id>    roll up NODE_COMPLETED into a COST_SUMMARY event (v4.2 §C)
-  execute-node <node_id>          forced-spawn one node (--plan, --model, --exec, --workspace); JSON result
-                                   (approved local Claude Code CLI executor; no API fallback)
   workspace create <exec_id>      create an isolated worktree/dir (--target, --in-place)
   workspace list <exec_id>        show the workspace path for an execution
   workspace clean <exec_id>       remove the workspace (--force)
@@ -1786,7 +1823,6 @@ Commands:
   policy-eval <plan.yml>          run PolicyGate, print decision + per-node table (v3.0.0)
   policy-sign [policy.json]       write policy.json.sig so PolicyGate trusts the file
   dashboard [--exec <id>]         launch dashboard: canvas of all executions, or one (v4.1.0)
-  serve [--port 8088]             OpenAI-compatible API server on 127.0.0.1
   await-approval <exec_id>        block until Go/Abort decision in terminal
   resume <exec_id>                list checkpoint evidence; continuation disabled in Public Alpha
   spec <goal>                     start spec refinement (--exec, --max-rounds N, --spec/--no-spec)
@@ -1850,6 +1886,8 @@ async function main() {
     case "policy-eval": return cmdPolicyEval(engine, args, ctx);
     case "policy-sign": return cmdPolicySign(engine, args, ctx);
     case "dashboard": return cmdDashboard(engine, args, ctx);
+    // Retained as a fail-closed compatibility command, but deliberately absent
+    // from supported help and never reaches the serve listener.
     case "serve": return cmdServe(engine, args, ctx);
     case "await-approval": return cmdAwaitApproval(engine, args, ctx);
     case "resume": return cmdResume(engine, args, ctx);

@@ -338,6 +338,21 @@ export function loadProjectConfig(ctx: ProjectContext): ProjectConfig {
   return JSON.parse(readFileSync(path, "utf8")) as ProjectConfig;
 }
 
+/**
+ * `loadProjectConfig` without the throw: `undefined` when `project.json` does
+ * not exist (an unmigrated/legacy context, or a test `ProjectContext` built
+ * with `contextForProject` but never initialized via `project init` /
+ * `saveProjectConfig`). Callers that only need an optional field — e.g. the
+ * orchestration runtime resolving a registered `workingDirectory` before
+ * dispatching a wave — use this instead of requiring project init as a
+ * precondition of every execution.
+ */
+export function tryLoadProjectConfig(ctx: ProjectContext): ProjectConfig | undefined {
+  const path = join(ctx.root, "project.json");
+  if (!existsSync(path)) return undefined;
+  return JSON.parse(readFileSync(path, "utf8")) as ProjectConfig;
+}
+
 export function saveProjectConfig(ctx: ProjectContext, config: ProjectConfig): void {
   if (!existsSync(ctx.root)) mkdirSync(ctx.root, { recursive: true, mode: 0o700 });
   writeFileSync(join(ctx.root, "project.json"), JSON.stringify(config, null, 2), "utf8");

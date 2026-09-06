@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, afterEach } from "vitest";
 import {
   SubAgentBridge,
   type AgentExecutor,
@@ -11,6 +11,7 @@ import { buildDashboardState } from "./dashboard-state.js";
 import { scoreExecution } from "./quality-scorer.js";
 import type { AuditEvent, AuditLog } from "./audit-log.js";
 import { deriveExecutionVerification, type VerificationEvidence } from "./verification-state.js";
+import { cleanupTestAuthorities, persistTestAuthority } from "./test-authority-fixtures.js";
 
 const EXECUTION_ID = "exec_p4c_truth";
 const GOOD_OUTPUT =
@@ -32,7 +33,7 @@ function report(): JudgeReport {
   };
 }
 
-function decision(): PolicyDecision {
+function decision(overrides: Partial<PolicyDecision> = {}): PolicyDecision {
   return {
     executionId: EXECUTION_ID,
     riskLevel: "L2",
@@ -71,6 +72,7 @@ function decision(): PolicyDecision {
       },
     },
     decisionId: "decision-p4-c",
+    ...overrides,
   } as PolicyDecision & { decisionId: string };
 }
 
@@ -85,30 +87,48 @@ function capture() {
   return { events, auditLog: auditLog as any };
 }
 
+afterEach(() => cleanupTestAuthorities());
+
 describe("P4-C truthfulness and conditional provenance", () => {
   it("records conditional provenance for the bridge 403 producer without secrets", async () => {
     const { events, auditLog } = capture();
     const judge: AuditJudge = async () => {
       throw new JudgeApiError(403, "secret-key-fragment should never be persisted");
     };
+    const plan = {
+      goal: "g",
+      risk_level: "L2" as const,
+      nodes: [{
+        id: "n1",
+        name: "research",
+        description: "research",
+        type: "research" as const,
+        depends_on: [] as string[],
+        risk_level: "L1" as const,
+        estimated_tokens: 100,
+        required_capabilities: ["fileRead" as const],
+      }],
+    };
+    const authority = persistTestAuthority(
+      decision({
+        nodes: {
+          n1: {
+            ...decision().nodes.n1!,
+            allowNetwork: false,
+          },
+        },
+      }),
+      plan,
+      "aegis-p4c-authority-",
+    );
     const bridge = new SubAgentBridge(EXECUTION_ID, {
       executor: executor(),
       judge,
       auditLog,
-      decision: decision(),
-      plan: {
-        goal: "g",
-        risk_level: "L2",
-        nodes: [{
-          id: "n1",
-          name: "research",
-          description: "research",
-          type: "research",
-          depends_on: [],
-          risk_level: "L1",
-          estimated_tokens: 100,
-        }],
-      },
+      decision: authority.decision,
+      plan,
+      authoritativeProjectContext: authority.projectContext,
+      authoritativeRunId: authority.runId,
     });
 
     await bridge.execute({
@@ -234,7 +254,7 @@ function projectionCase(
   const fields = kind === "verified_pass"
     ? { verification_state: "VERIFIED", reason_code: "verified_pass" }
     : kind === "verified_fail"
-      ? { verification_state: "VERIFIED", reason_code: "verified_fail" }
+      ? { verification_state: "UNVERIFIED", reason_code: "verified_fail" }
       : kind === "unverified"
         ? {
             verification_state: "UNVERIFIED",
@@ -257,6 +277,59 @@ function projectionCase(
 }
 
 describe("P4-F projection convergence", () => {
+  it("C1-C5: a substantive failure cannot receive score, badge, standing, or learning success treatment", () => {
+    const events = [
+      projectionEvent(1, "PLAN_CREATED", { goal: "authority matrix", risk_level: "L2", node_count: 1, nodes: ["n1"] }),
+      projectionEvent(2, "NODE_COMPLETED", { node_id: "n1", tokens_used: 100 }),
+      ...Array.from({ length: 10 }, (_, index) => projectionEvent(index + 3, "AUDIT_PASS", {
+        node_id: "n1",
+        audit_layer: "static",
+      })),
+      projectionEvent(13, "AUDIT_FAIL", {
+        node_id: "n1",
+        audit_layer: "llm_judge",
+        verification_state: "UNVERIFIED",
+        reason_code: "verified_fail",
+        required_layers: ["static", "llm_judge", "consistency"],
+        layers_run: ["static", "llm_judge"],
+      }),
+      projectionEvent(14, "EXECUTION_COMPLETED"),
+    ];
+    const quality = scoreExecution("exec_p4f_projection", projectionLog(events));
+    const canvasState = buildCanvasState(events, "p4f");
+    const canvas = canvasState.executions[0]!;
+    const dashboard = buildDashboardState(events, {
+      badge: {
+        badge: "Platinum",
+        score: 100,
+        auditPassRate: 1,
+        remediationCount: 0,
+        humanInterventions: 0,
+        costVariance: 0,
+      },
+    });
+
+    expect(quality).toMatchObject({
+      score: 89,
+      badge: "Gold",
+      verificationState: "UNVERIFIED",
+      reasonCode: "verified_fail",
+    });
+    expect(canvas).toMatchObject({
+      qualityScore: 89,
+      badge: "Gold",
+      verificationState: "UNVERIFIED",
+      reasonCode: "verified_fail",
+    });
+    expect(canvasState.patternsLearned).toBe(0);
+    expect(dashboard.badge).toMatchObject({
+      score: 89,
+      badge: "Gold",
+      verificationState: "UNVERIFIED",
+      reasonCode: "verified_fail",
+    });
+  });
+
   it("caps UNVERIFIED below Platinum in all three projections", () => {
     const events = projectionEvents("unverified");
     const quality = scoreExecution("exec_p4f_projection", projectionLog(events));

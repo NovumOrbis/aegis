@@ -32,14 +32,21 @@ const RUNTIME_OUTPUT =
   "Implemented src/policy-gate.ts with bounded behavior and covered it with the requested verification evidence.";
 
 function node(overrides: Partial<DAGNode> = {}): DAGNode {
+  const type = overrides.type ?? "implement";
+  const defaultCapabilities = type === "research" || type === "review"
+    ? ["fileRead"] as const
+    : type === "implement"
+      ? ["fileRead", "fileWrite"] as const
+      : [] as const;
   return {
     id: "n1",
     name: "Implement Alpha-A1 behavior",
     description: "Implement and verify the Alpha-A1 behavior.",
-    type: "implement",
+    type,
     depends_on: [],
     risk_level: "L2",
     estimated_tokens: 100,
+    required_capabilities: defaultCapabilities,
     ...overrides,
   };
 }
@@ -287,7 +294,7 @@ describe("Alpha-A1 default governed reviewer derivation", () => {
     try {
       const policy = defaultDecision(root).nodes.n1!;
       expect(policy.allowFileWrite).toBe(true);
-      expect(policy.allowShell).toBe(true);
+      expect(policy.allowShell).toBe(false); // Public Alpha has no generic worker shell
       expect(policy.allowNetwork).toBe(false);
       expect(policy.allowGitOps).toBe(false);
       expect(policy.requireHumanApproval).toBe(false);
@@ -360,7 +367,7 @@ describe("Alpha-A1 downstream governed verification", () => {
     expect(event?.reviewer_model).toBe(provenance.reviewer_model_id_invoked);
   });
 
-  it("A1-12: a valid reviewer FAIL report produces VERIFIED + verified_fail", async () => {
+  it("A1-12: a valid reviewer FAIL report produces UNVERIFIED + verified_fail", async () => {
     const report: JudgeReport = {
       passed: false,
       overallScore: 35,
@@ -380,7 +387,7 @@ describe("Alpha-A1 downstream governed verification", () => {
     );
 
     expect(event).toMatchObject({
-      verification_state: "VERIFIED",
+      verification_state: "UNVERIFIED",
       reason_code: "verified_fail",
     });
     expect(event?.reviewer_provenance).toBeDefined();

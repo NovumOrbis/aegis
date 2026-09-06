@@ -28,11 +28,12 @@ import {
 } from "./decision-store.js";
 import { computeDecisionId, validateDecision } from "./policy-decision-guard.js";
 import { resolveLocalExecutorIdentity, type LocalExecutorIdentity } from "./executor-identity.js";
-import { executeNode } from "./execute-node.js";
+import { executeNode as governedExecuteNode } from "./execute-node.js";
 import { AuditLog } from "./audit-log.js";
 import type { ExecutableDecision, NodePolicy, PolicyDecision } from "./policy-gate.js";
 import type { DAGPlan } from "./decomposer.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
+import { persistTestAuthority, cleanupTestAuthorities } from "./test-authority-fixtures.js";
 
 const EXEC = "exec_c3_authority_0001";
 let dir: string;
@@ -54,8 +55,50 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
+  cleanupTestAuthorities();
   delete process.env.AEGIS_EXECUTOR;
 });
+
+/** Materialize the persisted graph/run source expected by the governed API;
+ * the decision bytes in the test's original decisionsDir remain the fixture
+ * under test. */
+async function executeNode(
+  params: Parameters<typeof governedExecuteNode>[0],
+): ReturnType<typeof governedExecuteNode> {
+  if (params.enforcePolicy !== true || (params.projectCtx && params.authoritativeRunId)) {
+    return governedExecuteNode(params);
+  }
+  const firstNode = params.plan.nodes[0];
+  const fallback: ExecutableDecision = {
+    ...baseDecision({
+      nodes: {
+        [firstNode?.id ?? "n1"]: nodePolicy({
+          nodeId: firstNode?.id ?? "n1",
+          nodeType: firstNode?.type ?? "research",
+        }),
+      },
+    }),
+    executionId: params.executionId,
+    projectIdentity: params.projectIdentity ?? { name: "c3", canonicalRoot: dir },
+  };
+  const authority = persistTestAuthority(params.decision ?? fallback, params.plan, "aegis-c3-execute-authority-");
+  if (params.decision === undefined && params.decisionsDir !== undefined) {
+    const existingPath = decisionPath(params.decisionsDir, params.executionId);
+    try {
+      writeFileSync(authority.path, require("fs").readFileSync(existingPath, "utf8"), "utf8");
+    } catch {
+      // The production loader will classify an absent decision from the new
+      // source; no fallback decision is an authority substitute.
+    }
+  }
+  return governedExecuteNode({
+    ...params,
+    projectCtx: authority.projectContext,
+    authoritativeRunId: authority.runId,
+    decisionsDir: authority.projectContext.decisionsDir,
+    ...(params.projectIdentity !== undefined ? { projectIdentity: params.projectIdentity } : {}),
+  });
+}
 
 function nodePolicy(over: Partial<NodePolicy> = {}): NodePolicy {
   return {
@@ -99,7 +142,7 @@ function plan(): DAGPlan {
   return {
     goal: "c3",
     risk_level: "L1",
-    nodes: [{ id: "n1", name: "N1", type: "research", description: "d", depends_on: [], risk_level: "L1" }],
+    nodes: [{ id: "n1", name: "N1", type: "research", description: "d", depends_on: [], risk_level: "L1", estimated_tokens: 1000, required_capabilities: ["fileRead"] }],
   } as unknown as DAGPlan;
 }
 

@@ -10,11 +10,6 @@
   "license": "MIT",
   "skills": [
     {
-      "name": "orchestrate",
-      "path": "skills/orchestrate/SKILL.md",
-      "command": "/aegis:orchestrate"
-    },
-    {
       "name": "audit-report",
       "path": "skills/audit-report/SKILL.md",
       "command": "/aegis:audit-report"
