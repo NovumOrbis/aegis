@@ -12,16 +12,10 @@
  */
 
 import {
-  chmodSync,
   closeSync,
   constants,
-  existsSync,
   fstatSync,
-  mkdirSync,
-  openSync,
   readFileSync,
-  readSync,
-  statSync,
   unlinkSync,
   utimesSync,
   writeSync,
@@ -59,8 +53,15 @@ import {
 import { dirname, join } from "path";
 import { requireFilesystemCapabilities } from "./platform-capability-enforcement.js";
 import { ensureProtectedParent, exclusiveCreateFile } from "./atomic-file.js";
-import { securePersistedSnapshot } from "./persisted-append.js";
+import { inspectPersistedLeaf, securePersistedSnapshot } from "./persisted-append.js";
 import { observeIdentity, sameObject, type IdentitySnapshot } from "./output-paths.js";
+import {
+  ACCEPTANCE_RECORDED_EVENT,
+  assertAcceptanceAppendBinding,
+  normalizeAcceptanceEventFields,
+} from "./acceptance-record.js";
+
+import { admitHumanEvidence, isHumanEvidenceEvent } from "./human-governance.js";
 
 // ─── Types ────────────────────────────────────────────────
 
@@ -100,9 +101,12 @@ export type EventType =
   // ── v4.4 autonomy policy (design §9) ──
   | "AUTONOMY_DECISION"       // a shouldPause() outcome (pause or proceed), or a level change
   | "BATCH_APPROVAL"          // resolution of a batch/scoped approval prompt
-  // ── v4.5 real-time execution control (dashboard pause/resume) ──
-  | "NODE_PAUSED"             // a human paused a running node from the dashboard
-  | "NODE_RESUMED"            // a paused node was resumed from the dashboard
+  // ── v4.5 dashboard pause/resume — HISTORICAL ONLY (ADR-007 G0) ──
+  // No longer written. Kept so existing HMAC chains still parse and verify.
+  // The runtime never honoured these requests; they are not evidence that a
+  // node was paused.
+  | "NODE_PAUSED"             // historical: unenforced dashboard pause request
+  | "NODE_RESUMED"            // historical: unenforced dashboard resume request
   // ── v4.3 spec refinement (design docs/design/spec-refinement.md §7) ──
   | "SPEC_STARTED"            // refinement engaged: goal + deterministic trigger score
   | "SPEC_QUESTION"           // the Spec Agent asked a round of clarifying questions
@@ -114,6 +118,17 @@ export type EventType =
   | "EXECUTION_RESUMED"       // a whole DAG execution was resumed from a checkpoint
   // ── v0.4.1 orchestration runtime ──
   | "EXECUTION_STARTED"       // emitted after POLICY_DECISION; maps to "running" in deriveStatus (H3-4)
+  | "EXECUTION_DISPATCH_CLAIMED" // HMAC-covered durable dispatch-owner claim
+  // ── ADR-007 G2 cooperative cancellation evidence ──
+  | "CANCELLATION_REQUESTED"
+  | "INVOCATION_COVERAGE_ESTABLISHED"
+  | "INVOCATION_ADMITTED"
+  | "INVOCATION_SETTLED"
+  | "CANCELLATION_SETTLED"
+  // ── ADR-007 G5 evaluation-only evidence ──
+  | "OPERATOR_FEEDBACK_RECORDED"
+  | "OWNER_SIGNOFF_RECORDED"
+  | "ACCEPTANCE_RECORDED"      // immutable evaluation evidence; never authority
   // ── S2 recursive child-link audit contract (schema-only; no producers) ──
   | "CHILD_RUN_CREATE_REQUESTED"
   | "CHILD_RUN_CREATED"
@@ -171,6 +186,32 @@ export interface AuditLogHooks {
     phase: "create" | "break-stale" | "heartbeat" | "release",
     path: string
   ) => void;
+}
+
+/**
+ * A synchronous, side-effect-free admission predicate evaluated while the
+ * verified audit snapshot and append lock are held. Returning false denies the
+ * append without advancing the sequence, HMAC chain, or any projection.
+ */
+export type AuditAppendGuard = (events: readonly AuditEvent[]) => boolean;
+
+export class AuditAppendGuardReentrancyError extends Error {
+  readonly code = "AUDIT_APPEND_GUARD_REENTRANT" as const;
+
+  constructor() {
+    super("audit-log: appendGuarded guard re-entered appendGuarded on the same log");
+    this.name = "AuditAppendGuardReentrancyError";
+  }
+}
+
+/** General append APIs may not mint acceptance evidence. */
+export class AcceptanceAppendBoundaryError extends Error {
+  readonly code = "ACCEPTANCE_APPEND_BOUNDARY" as const;
+
+  constructor() {
+    super("ACCEPTANCE_RECORDED must be written through the evidence-bound acceptance writer");
+    this.name = "AcceptanceAppendBoundaryError";
+  }
 }
 
 export interface PlanCreatedFields {
@@ -757,16 +798,26 @@ function processAlive(pid: number): boolean {
 export class AuditLog {
   private readonly path: string;
   private readonly secret: string;
+  private readonly readOnly: boolean;
   private seq = 0;
   private prevHash = "genesis";
   private readonly hooks: AuditLogHooks;
+  private guardRunning = false;
 
-  constructor(logPath = ".aegis/audit-log.jsonl", secret?: string, hooks: AuditLogHooks = {}) {
+  constructor(
+    logPath = ".aegis/audit-log.jsonl",
+    secret?: string,
+    hooks: AuditLogHooks = {},
+    options: { readOnly?: boolean } = {},
+  ) {
     this.path = logPath;
     this.hooks = hooks;
-    this.ensureDir();
-    this.secret = this.resolveSecret(secret);
-    this.loadState();
+    this.readOnly = options.readOnly === true;
+    if (!this.readOnly) this.ensureDir();
+    this.secret = this.readOnly
+      ? resolveHmacSecretReadOnly(dirname(this.path), secret)
+      : this.resolveSecret(secret);
+    if (!this.readOnly) this.loadState();
   }
 
   // ── Public API ──────────────────────────────────────────
@@ -779,7 +830,7 @@ export class AuditLog {
    * the append critical section, not just at construction. A long-lived
    * instance (the orchestrator holds one across an entire run) therefore
    * self-heals after any out-of-band append (cancelRun's ABORTED, the
-   * dashboard's NODE_PAUSED / EXECUTION_RESUMED) instead of writing a
+   * dashboard's EXECUTION_RESUMED) instead of writing a
    * duplicate seq HMAC-chained to the wrong predecessor. The critical
    * section (tail-read → compose → write) is serialized by an advisory
    * lock file:
@@ -789,6 +840,69 @@ export class AuditLog {
    *     redundant there but harmless.
    */
   append(event: EventType, executionId: string, fields: Record<string, unknown>): AuditEvent {
+    if (isHumanEvidenceEvent(event)) throw new Error("HUMAN_EVIDENCE_APPEND_BOUNDARY");
+    if (event === ACCEPTANCE_RECORDED_EVENT) throw new AcceptanceAppendBoundaryError();
+    return this.appendInternal(event, executionId, fields)!;
+  }
+
+  /**
+   * Append only when `guard` authorizes the append against the verified event
+   * list materialized inside the current append critical section. The guard is
+   * deliberately synchronous and receives no mutable store or I/O capability.
+   * A denied append returns null and mutates neither durable audit state nor
+   * the caller's RunRecord projection.
+   */
+  appendGuarded(
+    event: EventType,
+    executionId: string,
+    fields: Record<string, unknown>,
+    guard: AuditAppendGuard,
+  ): AuditEvent | null {
+    if (isHumanEvidenceEvent(event)) throw new Error("HUMAN_EVIDENCE_APPEND_BOUNDARY");
+    if (event === ACCEPTANCE_RECORDED_EVENT) throw new AcceptanceAppendBoundaryError();
+    return this.appendInternal(event, executionId, fields, guard);
+  }
+
+  /**
+   * The sole acceptance append boundary.  Acceptance evidence is independently
+   * re-derived from a verified audit snapshot before any append-side mutation
+   * and again while the normal append lock is held.  The optional guard is
+   * evaluated only after that validation, so it can deny but never relax it.
+   */
+  appendAcceptance(
+    executionId: string,
+    fields: Record<string, unknown>,
+    guard?: AuditAppendGuard,
+  ): AuditEvent | null {
+    // Perform an admission check before capture/preflight/lock acquisition so
+    // forged acceptance fields cannot reach the durable append boundary.  The
+    // same check is repeated inside appendInternal for TOCTOU protection.
+    assertValidExecutionId(executionId, "acceptance append");
+    const normalizedFields = normalizeAuditFields(fields);
+    const persistedFields = normalizeAcceptanceEventFields(normalizedFields, executionId);
+    const verified = this.verifiedRead();
+    if (!verified.valid) throw new AuditIntegrityError(verified.reason, verified.brokenAt);
+    assertAcceptanceAppendBinding(persistedFields, verified.events, executionId);
+    return this.appendInternal(ACCEPTANCE_RECORDED_EVENT, executionId, fields, guard, true);
+  }
+
+  /** Opaque, single-use admission issued only by the authenticated domain writer. */
+  appendHumanEvidence(event: "OPERATOR_FEEDBACK_RECORDED" | "OWNER_SIGNOFF_RECORDED", executionId: string, admission: object): AuditEvent {
+    return this.appendInternal(event, executionId, {}, undefined, false, admission)!;
+  }
+
+  private appendInternal(
+    event: EventType,
+    executionId: string,
+    fields: Record<string, unknown>,
+    guard?: AuditAppendGuard,
+    allowAcceptance = false,
+    humanAdmission?: object,
+  ): AuditEvent | null {
+    if (this.readOnly) throw new Error("audit-log: read-only instance cannot append");
+    if (isHumanEvidenceEvent(event) && humanAdmission === undefined) throw new Error("HUMAN_EVIDENCE_APPEND_BOUNDARY");
+    if (event === ACCEPTANCE_RECORDED_EVENT && !allowAcceptance) throw new AcceptanceAppendBoundaryError();
+    if (this.guardRunning) throw new AuditAppendGuardReentrancyError();
     // U005: reject an unsafe execution id at the append boundary, BEFORE the
     // lock, the sequence increment, or any byte reaches disk. An invalid id
     // therefore writes zero bytes and acquires no lock.
@@ -797,7 +911,15 @@ export class AuditLog {
     // covers exactly what JSON persistence will retain and an unpersistable
     // payload is rejected before any lock, sequence increment, or file
     // mutation happens (pre-I/O enforcement).
-    const persistedFields = normalizeAuditFields(fields);
+    const normalizedFields = normalizeAuditFields(fields);
+    // G5 acceptance payloads are structurally validated before any audit
+    // domain capture, capability probe, lock acquisition, sequence increment,
+    // or byte write.  The validator also materializes missing G4 attribution
+    // as explicit unknown attribution, so every persisted acceptance event
+    // has the required provenance field without changing G1/G2 semantics.
+    let persistedFields = event === ACCEPTANCE_RECORDED_EVENT
+      ? normalizeAcceptanceEventFields(normalizedFields, executionId)
+      : normalizedFields;
     // The immutable audit-domain snapshot is established BEFORE the capability
     // preflight. The preflight probe writes real objects inside the root it is
     // handed, so probing a lexical `dirname(this.path)` would mutate whatever a
@@ -819,7 +941,36 @@ export class AuditLog {
     revalidateAuditDomain(domain);
     this.acquireAppendLock(domain);
     try {
-      const needsSeparator = this.reseedFromTail(domain);
+      const snapshot = this.readVerifiedSnapshot(domain);
+      if (!snapshot.result.valid) {
+        throw new AuditIntegrityError(snapshot.result.reason, snapshot.result.brokenAt);
+      }
+      if (isHumanEvidenceEvent(event)) {
+        persistedFields = normalizeAuditFields(admitHumanEvidence(humanAdmission!, this, event, executionId, snapshot.result.events));
+      }
+      if (event === ACCEPTANCE_RECORDED_EVENT) {
+        // This is the durable boundary's authoritative admission check.  It
+        // does not trust the caller's guard or the preflight result; it derives
+        // the target artifact and all snapshot state from this verified chain.
+        assertAcceptanceAppendBinding(persistedFields, snapshot.result.events, executionId);
+      }
+      if (guard !== undefined) {
+        if (this.guardRunning) throw new AuditAppendGuardReentrancyError();
+        this.guardRunning = true;
+        let allowed = false;
+        try {
+          allowed = guard(snapshot.result.events);
+        } finally {
+          this.guardRunning = false;
+        }
+        if (!allowed) return null;
+      }
+      const tail = snapshot.result.events.at(-1);
+      if (tail !== undefined) {
+        this.seq = safeSeq(tail.seq);
+        this.prevHash = tail.hmac;
+      }
+      const needsSeparator = snapshot.needsSeparator;
       this.seq += 1;
       const entry: AuditEvent = {
         ...persistedFields,
@@ -864,7 +1015,7 @@ export class AuditLog {
    * authority. Authority callers must use read()/verifiedRead().
    */
   readWithWarnings(executionId?: string): UntrustedAuditDiagnostic {
-    const snapshot = secureAuditSnapshot(this.path);
+    const snapshot = this.readSnapshot();
     if (snapshot.length === 0) return { trusted: false, events: [], warnings: [] };
     const lines = snapshot.toString("utf8")
       .split("\n")
@@ -920,7 +1071,7 @@ export class AuditLog {
     result: VerifiedAuditRead;
     needsSeparator: boolean;
   } {
-    const bytes = secureAuditSnapshot(this.path, domain);
+    const bytes = domain === undefined ? this.readSnapshot() : secureAuditSnapshot(this.path, domain);
     const lines = bytes.toString("utf8").split("\n").filter(Boolean);
     const needsSeparator = bytes.length > 0 && bytes[bytes.length - 1] !== 0x0a;
     if (lines.length === 0) return { result: { valid: true, events: [] }, needsSeparator };
@@ -939,6 +1090,18 @@ export class AuditLog {
       result: { valid: true, events: lines.map((line) => JSON.parse(line) as AuditEvent) },
       needsSeparator,
     };
+  }
+
+  /** Read without allowing a missing audit parent or leaf to be initialized. */
+  private readSnapshot(): Buffer {
+    if (this.readOnly) {
+      const leaf = inspectPersistedLeaf(this.path);
+      if (leaf.kind === "absent") return Buffer.alloc(0);
+      if (leaf.kind === "contradiction") {
+        throw new AuditAuthorityError(leaf.reason, this.path);
+      }
+    }
+    return secureAuditSnapshot(this.path);
   }
 
   /**
@@ -1372,6 +1535,28 @@ export function resolveHmacSecret(dir = ".aegis", explicit?: string): string {
   return loadOrCreateKeyfile(dir);
 }
 
+/** Resolve an existing HMAC secret without creating a parent or keyfile. */
+function resolveHmacSecretReadOnly(dir: string, explicit?: string): string {
+  if (explicit && explicit.length > 0) return explicit;
+  const fromEnv = process.env.AEGIS_HMAC_SECRET;
+  if (fromEnv && fromEnv.length > 0) return fromEnv;
+
+  const keyPath = join(dir, "keyfile");
+  const leaf = inspectPersistedLeaf(keyPath);
+  if (leaf.kind === "absent") return "";
+  if (leaf.kind === "contradiction") {
+    throw new Error(`Aegis: cannot read HMAC keyfile at ${keyPath}: ${leaf.reason}`);
+  }
+  const snapshot = securePersistedSnapshot(keyPath, "audit-keyfile-read-only");
+  if (snapshot === null) return "";
+  const secret = snapshot.toString("utf8").trim();
+  if (secret.length === 0) {
+    throw new Error("existing keyfile is empty; refusing to interpret an unowned leaf");
+  }
+  warnKeyfileInUse(keyPath);
+  return secret;
+}
+
 /**
  * Whether the once-per-process keyfile security warning has already been
  * emitted. The keyfile is the LAST-RESORT key source — using it means the HMAC
@@ -1437,4 +1622,9 @@ export function newExecutionId(): string {
 
 export function newAuditLog(path?: string): AuditLog {
   return new AuditLog(path);
+}
+
+/** Open an audit log for verified reads without initializing persistent storage. */
+export function newReadOnlyAuditLog(path?: string, secret?: string): AuditLog {
+  return new AuditLog(path, secret, {}, { readOnly: true });
 }

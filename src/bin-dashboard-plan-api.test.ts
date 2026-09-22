@@ -6,11 +6,14 @@
  * is resolved relative to cwd, mirroring bin-dashboard-cli.test.ts's harness.
  */
 import { describe, it, expect, beforeAll, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync, existsSync, statSync } from "fs";
+import { mkdtempSync, writeFileSync, mkdirSync, realpathSync, rmSync, existsSync, statSync } from "fs";
 import { execFileSync, ChildProcess, spawn } from "child_process";
 import { tmpdir } from "os";
 import { join } from "path";
 import http from "http";
+import { writeSignedAuditFixture } from "./test-audit-fixtures.js";
+import { stampDecision } from "./decision-store.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis-dashboard.js");
@@ -63,6 +66,40 @@ function validPlan(goal = "Build a thing") {
       },
     ],
   };
+}
+
+function makeDecisionRecord(tmpDir: string, execId: string) {
+  const canonicalRoot = realpathSync(join(tmpDir, ".aegis"));
+  return stampDecision({
+    executionId: execId,
+    riskLevel: "L2" as const,
+    autoExecute: false,
+    maxConcurrency: 1,
+    nodes: {
+      n1: {
+        nodeId: "n1", nodeType: "research", effectiveRisk: "L1" as const,
+        allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
+        requireHumanApproval: true, modelTier: "sonnet" as const,
+        harness: "claude", provider: null, modelId: "claude-sonnet-4-6", provenance: {},
+      },
+      n2: {
+        nodeId: "n2", nodeType: "implement", effectiveRisk: "L2" as const,
+        allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
+        requireHumanApproval: true, modelTier: "sonnet" as const,
+        harness: "claude", provider: null, modelId: "claude-sonnet-4-6", provenance: {},
+      },
+    },
+    requireExecutionApproval: true,
+    executor: "claude" as const,
+    approvedExecutor: resolveLocalExecutorIdentity({ command: process.execPath }),
+    projectIdentity: { name: "default", canonicalRoot },
+    policySource: {
+      path: join(canonicalRoot, "policy.json"), present: false, sha256: null, signature: "absent" as const,
+    },
+    providerEndpoints: {},
+    rationale: "plan-api approval fixture",
+    decidedAt: new Date().toISOString(),
+  }, "test-plan-hash");
 }
 
 function spawnDashboard(tmpDir: string, execId: string): Promise<CliHandle> {
@@ -298,18 +335,22 @@ describe("aegis dashboard: /api/plan endpoints (v4.9 DAG editor)", () => {
     writeFileSync(planPath, JSON.stringify(validPlan()), "utf8");
     const execId = "exec_plan_locked";
 
-    // CS-07: write a PLAN_CREATED event so requirePositiveExecutionEvidence() passes.
+    // CS-07 / ADR-007 G1: signed PLAN_CREATED + pending gate evidence and a
+    // complete executable decision so the strict approval gate is live.
     const auditLog = join(tmpDir, "audit-log.jsonl");
-    writeFileSync(auditLog, JSON.stringify({
-      event: "PLAN_CREATED", execution_id: execId, seq: 1,
-      ts: "2026-01-01T00:00:00Z", goal: "Build a thing",
-      risk_level: "L2", node_count: 2, nodes: ["n1", "n2"], hmac: "x",
-    }) + "\n");
+    const decision = makeDecisionRecord(tmpDir, execId);
+    writeSignedAuditFixture(auditLog, [{
+      event: "PLAN_CREATED", execution_id: execId, goal: "Build a thing",
+      risk_level: "L2", node_count: 2, nodes: ["n1", "n2"],
+    }, {
+      event: "SCHEDULE_DECISION", execution_id: execId, gate: "plan_approval", outcome: "pending",
+      plan_hash: decision.planHash, decision_id: decision.decisionId,
+    }], "test-secret-for-plan-api-tests");
 
     // CS-07: write a decision record so the challenge flow can proceed.
     const decisionsDir = join(tmpDir, ".aegis", "decisions");
     mkdirSync(decisionsDir, { recursive: true });
-    writeFileSync(join(decisionsDir, `${execId}.json`), JSON.stringify({ planHash: "test-plan-hash", decisionId: "test-decision-id" }));
+    writeFileSync(join(decisionsDir, `${execId}.json`), JSON.stringify(decision));
 
     handle = await spawnDashboard(tmpDir, execId);
 

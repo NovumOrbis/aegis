@@ -106,20 +106,11 @@ describe("dashboard execution-id validator agrees with the canonical one (U063)"
 });
 
 describe("dashboard approval sink is guarded (U064)", () => {
-  it("writeApproval validates before building a path or creating a directory", () => {
-    const fn = dashboardSource.slice(
-      dashboardSource.indexOf("function writeApproval("),
-      dashboardSource.indexOf("// ─── LogTailer")
-    );
-    const assertIdx = fn.indexOf("assertValidDashboardExecutionId");
-    const mkdirIdx = fn.indexOf("fs.mkdirSync");
-    const joinIdx = fn.indexOf("path.join");
-
-    expect(assertIdx, "writeApproval must validate its execution id").toBeGreaterThan(-1);
-    // Ordering is the property: validation must precede BOTH the directory
-    // creation and the path construction (pre-I/O enforcement).
-    expect(assertIdx).toBeLessThan(mkdirIdx);
-    expect(assertIdx).toBeLessThan(joinIdx);
+  it("the dashboard has no approval sink of its own (ADR-007 G1)", () => {
+    // The only approval writer is recordPlanApproval in src/plan-approval.ts,
+    // whose pre-I/O id validation is exercised in plan-approval.test.ts.
+    expect(dashboardSource).not.toMatch(/function writeApproval\(/);
+    expect(dashboardSource).toMatch(/recordPlanApproval\(/);
   });
 
   it("the canvas /approve route rejects an invalid id before the sink", () => {
@@ -145,17 +136,19 @@ describe("CLI execution-id boundaries (U065, U072)", () => {
     expect(fn.indexOf("isValidExecutionId")).toBeLessThan(fn.indexOf("log.append"));
   });
 
-  it("await-approval validates before building the approval path", () => {
-    const fn = cliSource.slice(
-      cliSource.indexOf("async function cmdAwaitApproval("),
-      cliSource.indexOf("async function cmdAwaitApproval(") + 1600
-    );
+  it("await-approval validates before any approval-store access", () => {
+    const start = cliSource.indexOf("async function cmdAwaitApproval(");
+    const fn = cliSource.slice(start, cliSource.indexOf("\n}\n", start));
     const guard = fn.indexOf("isValidExecutionId(executionId)");
-    const mkdir = fn.indexOf("mkdirSync(approvalsDir");
-    const join_ = fn.indexOf("join(approvalsDir");
+    const firstStoreUse = Math.min(
+      ...["readPlanApprovalRecord(", "checkPlanApprovalAdmission(", "mkdirSync(stores.approvalsDir"]
+        .map((needle) => fn.indexOf(needle))
+        .filter((idx) => idx > -1)
+    );
     expect(guard).toBeGreaterThan(-1);
-    expect(guard).toBeLessThan(mkdir);
-    expect(guard).toBeLessThan(join_);
+    expect(guard).toBeLessThan(firstStoreUse);
+    // ADR-007 G1: the CLI serializes no approval record itself.
+    expect(fn).not.toMatch(/writeFileSync/);
   });
 
   it("the engine bundle exposes the canonical validator to bin/", () => {

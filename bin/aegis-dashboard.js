@@ -111,7 +111,7 @@ const PROJECT_NAME = process.env.AEGIS_PROJECT_NAME ?? "default";
 // page the user is visiting from POSTing to it (DNS rebinding makes the page's
 // own origin resolve to 127.0.0.1; the browser then sends the request with the
 // attacker's Host/Origin). Because the dashboard's POST endpoints are the human
-// APPROVAL surface (approve/abort a plan, resume an execution, pause a node), an
+// APPROVAL surface (approve/abort a plan, cancel a run), an
 // unguarded POST lets a malicious site approve work on the user's behalf.
 //
 // Defense: every state-changing POST must carry a loopback Host header, and any
@@ -222,6 +222,32 @@ function isAuthenticated(req) {
   return bearerMatches(req.headers["authorization"]) || cookieMatches(req.headers["cookie"]);
 }
 
+/** Record only which shared dashboard credential channel authenticated a request. */
+function dashboardAuthenticationMethod(req) {
+  return typeof req.headers["authorization"] === "string" && req.headers["authorization"].startsWith("Bearer ")
+    ? "dashboard_shared_bearer"
+    : "dashboard_shared_cookie";
+}
+
+/** Keep browser approval payloads display-only, including attribution. */
+function browserApprovalRecord(record, safeProjection) {
+  const browserRecord = {
+    decision: record.decision,
+    source: record.source,
+    decidedAt: record.decidedAt ?? null,
+  };
+  const attribution = record?.attribution;
+  if (attribution && typeof safeProjection === "function") {
+    const requestedBy = attribution.requested_by;
+    const decidedBy = attribution.decided_by;
+    browserRecord.attribution = {
+      requestedBy: safeProjection(requestedBy),
+      decidedBy: safeProjection(decidedBy),
+    };
+  }
+  return browserRecord;
+}
+
 function denyIfNotAuthenticated(req, res) {
   if (!isAuthenticated(req)) {
     res.writeHead(401, { "Content-Type": "application/json", "WWW-Authenticate": "Bearer" });
@@ -266,36 +292,38 @@ function denyIfMutationBoundaryFails(req, res) {
 const DECISIONS_DIR = process.env["AEGIS_DECISIONS_DIR"] ?? ".aegis/decisions";
 
 /**
- * Load the persisted PolicyDecision record for an execution. Uses O_NOFOLLOW to
- * avoid following a symlink planted in the decisions directory. Returns null when
- * no record exists or the file is unreadable.
+ * ADR-007 G1: approval preconditions (gate liveness, persisted decision
+ * binding, finality) are decided by the core primitive in
+ * `src/plan-approval.ts`, shared with `aegis await-approval`. The dashboard
+ * adds only transport guards (loopback boundary, X-Aegis-Request, one-time
+ * challenge) and maps a core denial onto its HTTP contract.
  */
-function loadDecisionRecordFrom(decisionsDir, execId) {
-  assertValidDashboardExecutionId(execId, "loadDecisionRecord");
-  const filePath = path.join(decisionsDir, `${execId}.json`);
-  let fd;
-  try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  } catch {
-    return null;
+function sendPlanApprovalDenial(res, denial, extra = {}, safeProjection) {
+  const status = denial.code === "invalid_execution_id" || denial.code === "invalid_decision" ? 400 : 409;
+  // The only binding a dashboard request carries is the one its challenge captured.
+  const error = denial.code === "binding_stale" ? "challenge_stale" : denial.code;
+  const body = { error, ...extra };
+  if (denial.code === "already_decided") {
+    body.existing = denial.existing?.kind === "valid"
+      ? browserApprovalRecord(denial.existing.record, safeProjection)
+      : null;
   }
-  try {
-    return JSON.parse(fs.readFileSync(fd, "utf8"));
-  } catch {
-    return null;
-  } finally {
-    try { fs.closeSync(fd); } catch { /* ignore */ }
-  }
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
 }
 
-/**
- * Startup-scoped convenience wrapper. Governance MUTATION surfaces must not use
- * this — they resolve the decisions directory from the request's project
- * context, because the project the operator is viewing is not necessarily the
- * project the server was started on (R2 P1-B).
- */
-function loadDecisionRecord(execId) {
-  return loadDecisionRecordFrom(DECISIONS_DIR, execId);
+function parseExpectedBinding(value) {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+      typeof value.planHash !== "string" || value.planHash.length === 0 ||
+      typeof value.decisionId !== "string" || value.decisionId.length === 0) {
+    return null;
+  }
+  return { planHash: value.planHash, decisionId: value.decisionId };
+}
+
+function sameApprovalBinding(a, b) {
+  return a?.planHash === b?.planHash && a?.decisionId === b?.decisionId;
 }
 
 // ─── One-time approval challenge (CS-07) ──────────────────────────────────────
@@ -467,6 +495,13 @@ async function loadEngine() {
       executionIdMod,
       capabilityMod,
       feasibilityMod,
+      planApprovalMod,
+      cancellationMod,
+      acceptanceRecordMod,
+      governanceViewMod,
+      operatorAttributionMod,
+      humanGovernanceMod,
+      principalMod,
     ] = await Promise.all([
       import("../dist/dashboard-state.js"),
       import("../dist/audit-log.js"),
@@ -485,6 +520,13 @@ async function loadEngine() {
       import("../dist/execution-id.js"),
       import("../dist/capability-profile.js"),
       import("../dist/planner-feasibility.js"),
+      import("../dist/plan-approval.js"),
+      import("../dist/cancellation.js"),
+      import("../dist/acceptance-record.js"),
+      import("../dist/governance-view.js"),
+      import("../dist/operator-attribution.js"),
+      import("../dist/human-governance.js"),
+      import("../dist/operator-principal.js"),
     ]);
     return {
       ...dashState,
@@ -504,51 +546,19 @@ async function loadEngine() {
       ...executionIdMod,
       ...capabilityMod,
       ...feasibilityMod,
+      ...planApprovalMod,
+      ...cancellationMod,
+      ...acceptanceRecordMod,
+      ...governanceViewMod,
+      ...operatorAttributionMod,
+      ...humanGovernanceMod,
+      ...principalMod,
     };
   } catch (err) {
     process.stderr.write(
       `aegis-dashboard: engine not built — run \`npm run build\` first.\n${err?.message ?? err}\n`
     );
     process.exit(2);
-  }
-}
-
-// ─── ApprovalBroker ──────────────────────────────────────────────────────────
-/**
- * Write an approval record atomically (O_EXCL). Returns { accepted, record }.
- * If a decision already exists, returns { accepted: false, record: <existing> }.
- */
-function writeApproval(approvalsDir, execId, decision, source, binding = {}) {
-  // U064: validate at the SINK, before any path is built or any directory is
-  // created. `execId` reaches here straight from an HTTP request body in
-  // canvas mode, so a value like "../../evil" would otherwise write an
-  // approval record outside the approvals directory.
-  assertValidDashboardExecutionId(execId, "writeApproval");
-  fs.mkdirSync(approvalsDir, { recursive: true });
-  const filePath = path.join(approvalsDir, `${execId}.json`);
-  const record = {
-    decision,
-    source,
-    decidedAt: new Date().toISOString(),
-    ...binding,
-  };
-  try {
-    fs.writeFileSync(filePath, JSON.stringify(record), { flag: "wx" }); // O_EXCL
-    return { accepted: true, record };
-  } catch (err) {
-    if (err.code === "EEXIST") {
-      // Re-open with O_NOFOLLOW to avoid following a symlink that may have
-      // been planted between the O_EXCL write attempt and this read.
-      const rfd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-      let existing;
-      try {
-        existing = JSON.parse(fs.readFileSync(rfd, "utf8"));
-      } finally {
-        try { fs.closeSync(rfd); } catch { /* ignore */ }
-      }
-      return { accepted: false, record: existing };
-    }
-    throw err;
   }
 }
 
@@ -769,8 +779,20 @@ async function startServer(server, port, maxAttempts = MAX_PORT_ATTEMPTS) {
 }
 
 // ─── SSE formatting ───────────────────────────────────────────────────────────
+function browserSafeSseMessage(msg) {
+  if (msg?.type !== "event" || msg.event === null || typeof msg.event !== "object") return msg;
+  const event = { ...msg.event };
+  // Attribution is available through the safe governance projection. Audit
+  // timeline messages must not forward authentication or legacy fingerprint
+  // fields directly to the browser.
+  delete event.attribution;
+  delete event.requested_by;
+  delete event.operator_fingerprint;
+  return { ...msg, event };
+}
+
 function formatSseMessage(msg, id) {
-  const data = JSON.stringify(msg);
+  const data = JSON.stringify(browserSafeSseMessage(msg));
   let frame = "";
   if (id !== undefined) frame += `id: ${id}\n`;
   frame += `event: message\n`;
@@ -836,10 +858,15 @@ function createRunApi(engine) {
     isLegacyLayout,
     validateProjectName,
     cancelRun,
+    reconcileCancellation,
     getRunState,
+    rebuildRun,
     resolveGate,
+    resolvePlanApprovalForExecution,
+    appendRunTerminal,
     loadSpecState,
     AuditLog,
+    dashboardAttribution,
   } = engine;
 
   /** @type {Map<string, import('child_process').ChildProcess>} runId → spawned `aegis run` child. */
@@ -906,42 +933,19 @@ function createRunApi(engine) {
       return { resumed: false, reason: "project_unresolvable", message: err?.message ?? String(err) };
     }
 
-    let run;
+    // ADR-007 G1: the gate hand-back is the shared runtime path that
+    // `aegis await-approval` uses too. Only spawning the worker is dashboard-side.
+    let handBack;
     try {
-      run = listRuns(ctx).find((r) => r.executionId === executionId);
+      handBack = await resolvePlanApprovalForExecution(ctx, executionId);
     } catch (err) {
-      return { resumed: false, reason: "run_lookup_failed", message: err?.message ?? String(err) };
+      return { resumed: false, reason: "run_lookup_failed", project: ctx.name, message: err?.message ?? String(err) };
     }
-    // Legitimate: CLI-driven and fixture executions exist in the audit log with
-    // no RunRecord. The broker file is the whole contract for those (that is
-    // what `aegis await-approval` consumes), so this is not an error — but the
-    // caller must not report a runtime resume that did not happen.
-    if (!run) return { resumed: false, reason: "no_run_for_execution", project: ctx.name };
-    if (run.status !== "waiting_for_approval") {
-      return { resumed: false, reason: "gate_not_live", project: ctx.name, runId: run.id, status: run.status };
-    }
-
-    try {
-      await resolveGate(ctx, { gateId: "plan_approval", runId: run.id, decision: "proceed" });
-    } catch (err) {
-      return {
-        resumed: false, reason: "gate_resolution_failed", project: ctx.name,
-        runId: run.id, message: err?.message ?? String(err),
-      };
-    }
-
-    const after = getRun(ctx, run.id);
-    const status = after?.status ?? "unknown";
-    // The runtime re-read the broker and did not consume it — e.g. the approval
-    // was written to a directory this context does not resolve to. Say so
-    // rather than reporting success.
-    if (status === "waiting_for_approval") {
-      return { resumed: false, reason: "runtime_did_not_consume_approval", project: ctx.name, runId: run.id, status };
-    }
+    if (!handBack.resumed) return { ...handBack, project: ctx.name };
     // Only an APPROVED gate reaches "running"; a rejection is already terminal
     // and needs no executor.
-    if (status === "running") spawnRunner(ctx, run.id, spawnProject);
-    return { resumed: true, project: ctx.name, runId: run.id, status };
+    if (handBack.status === "running") spawnRunner(ctx, handBack.runId, spawnProject);
+    return { resumed: true, project: ctx.name, runId: handBack.runId, status: handBack.status };
   }
 
   function runBelongsToContext(run, ctx) {
@@ -1007,19 +1011,21 @@ function createRunApi(engine) {
     child.stdout.on("data", (chunk) => process.stderr.write(`[run ${runId}] ${chunk}`));
     child.stderr.on("data", (chunk) => process.stderr.write(`[run ${runId}] ${chunk}`));
     spawnedProcesses.set(runId, child);
-    // H3-5: if the child exits uncleanly while the run is still non-terminal,
-    // append ABORTED so deriveStatus resolves to "failed" instead of "running".
+    // H3-5/G2: if the child exits uncleanly while the run is still non-terminal,
+    // publish the failure through the same guarded audit terminal path. A
+    // cancellation request wins the audit race and leaves the run in its
+    // cancellation evidence state; it is never converted into a failure here.
     child.on("exit", (code, signal) => {
       spawnedProcesses.delete(runId);
       if (code !== 0 || signal) {
-        const run = getRun(ctx, runId);
+        const run = getRunState(ctx, runId)?.run ?? getRun(ctx, runId);
         const terminal = run && (run.status === "completed" || run.status === "failed" || run.status === "cancelled");
         if (run && !terminal && run.executionId) {
           const log = new AuditLog(ctx.auditLogPath);
-          log.append("ABORTED", run.executionId, {
+          const appended = appendRunTerminal(log, "ABORTED", run.executionId, {
             reason: `runner exited unexpectedly: code=${code ?? "null"} signal=${signal ?? "null"}`,
           });
-          patchRun(ctx, runId, { status: "failed" });
+          if (appended !== null) rebuildRun(ctx, runId);
         }
       }
     });
@@ -1174,7 +1180,20 @@ function createRunApi(engine) {
 
   function handleCancelRun(req, res, runId, parsedUrl) {
     if (denyIfMutationBoundaryFails(req, res)) return;
-    readBodyCapped(req, res, async () => {
+    readBodyCapped(req, res, async (body) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_json" }));
+        return;
+      }
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_json", message: "cancellation request body must be a JSON object" }));
+        return;
+      }
       const resolved = ctxForRequest(parsedUrl, res);
       if (!resolved) return;
       const { ctx } = resolved;
@@ -1183,25 +1202,53 @@ function createRunApi(engine) {
         notFoundRun(res, runId, ctx.name);
         return;
       }
-      try {
-        await cancelRun(ctx, runId);
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "cancel_failed", message: err?.message ?? String(err) }));
+      if (Object.prototype.hasOwnProperty.call(parsed, "executionId") && parsed.executionId !== run.executionId) {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "execution_mismatch", run_id: runId }));
         return;
       }
-      const proc = spawnedProcesses.get(runId);
-      if (proc) {
-        try { proc.kill("SIGTERM"); } catch { /* already exited */ }
-        spawnedProcesses.delete(runId);
-      } else if (run.processInfo?.pid) {
-        // H3-6: fall back to pid from RunRecord when the Map doesn't have this
-        // child (e.g. after a dashboard restart — orphaned children survive restarts).
-        try { process.kill(run.processInfo.pid, "SIGTERM"); } catch { /* already gone */ }
+      let current;
+      try {
+        current = getRunState(ctx, runId).run;
+      } catch (err) {
+        if (err?.code === "AUDIT_CHAIN_INVALID" || err?.name === "AuditIntegrityError") {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "audit_integrity_failed" }));
+          return;
+        }
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "cancel_failed" }));
+        return;
       }
-      const updated = getRun(ctx, runId);
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ run_id: runId, project: ctx.name, status: updated?.status ?? "cancelled" }));
+      if (current.status === "completed" || current.status === "failed" || current.status === "cancelled") {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "already_terminal", run_id: runId, project: ctx.name, status: current.status }));
+        return;
+      }
+      let cancellation;
+      try {
+        cancellation = await cancelRun(ctx, runId, "dashboard", dashboardAttribution(dashboardAuthenticationMethod(req)));
+      } catch (err) {
+        if (err?.code === "AUDIT_CHAIN_INVALID" || err?.name === "AuditIntegrityError") {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "audit_integrity_failed" }));
+          return;
+        }
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "cancel_failed" }));
+        return;
+      }
+      const httpStatus = cancellation.outcome === "already_terminal"
+        ? 409
+        : cancellation.status === "cancelled" ? 200 : 202;
+      res.writeHead(httpStatus, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        run_id: runId,
+        project: ctx.name,
+        status: cancellation.status,
+        outcome: cancellation.outcome,
+        cancel_request_id: cancellation.cancelRequestId ?? null,
+      }));
     });
   }
 
@@ -1523,6 +1570,240 @@ function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
     }
   }
   return false;
+}
+
+// ─── Acceptance API (ADR-007 G7-A, server-only adapter) ─────────────────────
+// The Dashboard transports only the evaluator's action and the exact target
+// assertion it received from the read projection. The acceptance domain owns
+// target derivation, verification admission, finality, and the append.
+function createAcceptanceApi(engine) {
+  const {
+    AuditLog,
+    AuditIntegrityError,
+    AcceptanceBindingError,
+    AcceptanceFinalityError,
+    AcceptanceRecordValidationError,
+    AcceptanceTargetStaleError,
+    recordAcceptance,
+    projectGovernanceView,
+    dashboardAttribution,
+    safeAttributionProjection,
+  } = engine;
+
+  const selectorToken = /^[A-Za-z0-9_.:@+-]{1,256}$/;
+  const digest = /^[0-9a-f]{64}$/;
+
+  function sendJson(res, status, body) {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(body));
+  }
+
+  function parseRequestBody(body) {
+    let parsed;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return { error: "invalid_json" };
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: "invalid_acceptance_request" };
+    }
+    const topKeys = Object.keys(parsed);
+    if (topKeys.length !== 2 || !topKeys.includes("action") || !topKeys.includes("review_target")) {
+      return { error: "invalid_acceptance_request" };
+    }
+    if (parsed.action !== "accept" && parsed.action !== "reject") {
+      return { error: "invalid_acceptance_action" };
+    }
+
+    const target = parsed.review_target;
+    if (target === null || typeof target !== "object" || Array.isArray(target)) {
+      return { error: "invalid_review_target" };
+    }
+    const targetKeys = Object.keys(target);
+    if (targetKeys.length !== 2 || !targetKeys.includes("target_artifact") || !targetKeys.includes("target_snapshot")) {
+      return { error: "invalid_review_target" };
+    }
+
+    const artifact = target.target_artifact;
+    if (artifact === null || typeof artifact !== "object" || Array.isArray(artifact)) {
+      return { error: "invalid_review_target" };
+    }
+    const artifactKeys = Object.keys(artifact);
+    if (artifactKeys.length !== 2 || !artifactKeys.includes("artifact_id") || !artifactKeys.includes("artifact_digest")) {
+      return { error: "invalid_review_target" };
+    }
+    if (!selectorToken.test(artifact.artifact_id) || !digest.test(artifact.artifact_digest)) {
+      return { error: "invalid_review_target" };
+    }
+
+    const snapshot = target.target_snapshot;
+    if (snapshot === null || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+      return { error: "invalid_review_target" };
+    }
+    const snapshotKeys = Object.keys(snapshot);
+    if (snapshotKeys.length !== 1 || snapshotKeys[0] !== "snapshot_digest" || !digest.test(snapshot.snapshot_digest)) {
+      return { error: "invalid_review_target" };
+    }
+
+    return {
+      action: parsed.action,
+      artifactId: artifact.artifact_id,
+      artifactDigest: artifact.artifact_digest,
+      snapshotDigest: snapshot.snapshot_digest,
+    };
+  }
+
+  function sendDomainFailure(res, error) {
+    if (error instanceof AuditIntegrityError || error?.code === "AUDIT_CHAIN_INVALID") {
+      sendJson(res, 409, { error: "audit_integrity_failed" });
+      return;
+    }
+    if (
+      error instanceof AcceptanceBindingError ||
+      error instanceof AcceptanceFinalityError ||
+      error instanceof AcceptanceRecordValidationError ||
+      error instanceof AcceptanceTargetStaleError ||
+      error?.code === "ACCEPTANCE_TARGET_BINDING_FAILED" ||
+      error?.code === "ACCEPTANCE_FINALITY_VIOLATION" ||
+      error?.code === "ACCEPTANCE_TARGET_STALE" ||
+      error?.code === "INVALID_ACCEPTANCE_RECORD"
+    ) {
+      sendJson(res, 409, { error: error.code ?? "acceptance_conflict" });
+      return;
+    }
+    sendJson(res, 500, { error: "acceptance_write_failed" });
+  }
+
+  function handleRecordAcceptance(req, res, executionId, resolveSelection) {
+    if (denyIfMutationBoundaryFails(req, res)) return;
+    if (!isValidDashboardExecutionId(executionId)) {
+      sendJson(res, 400, { error: "invalid_execution_id" });
+      return;
+    }
+
+    readBodyCapped(req, res, async (body) => {
+      const request = parseRequestBody(body);
+      if (request.error) {
+        sendJson(res, 400, { error: request.error });
+        return;
+      }
+
+      let selection;
+      try {
+        selection = resolveSelection();
+      } catch {
+        sendJson(res, 404, { error: "project_not_found" });
+        return;
+      }
+      if (!selection) return;
+
+      let events;
+      try {
+        events = new AuditLog(selection.auditLogPath).read(executionId);
+      } catch (error) {
+        sendDomainFailure(res, error);
+        return;
+      }
+      if (events.length === 0) {
+        sendJson(res, 404, { error: "execution_not_found", executionId, project: selection.name });
+        return;
+      }
+
+      const evaluationResult = request.action === "accept"
+        ? "accepted_by_evaluator"
+        : "rejected_by_evaluator";
+      let written;
+      try {
+        written = recordAcceptance(new AuditLog(selection.auditLogPath), {
+          target_execution: executionId,
+          target_artifact: {
+            artifact_id: request.artifactId,
+            artifact_digest: request.artifactDigest,
+          },
+          target_snapshot: { snapshot_digest: request.snapshotDigest },
+          evaluation_kind: "outcome",
+          evaluation_result: evaluationResult,
+          attribution: dashboardAttribution(dashboardAuthenticationMethod(req)),
+        }, undefined, {
+          expectedReviewTarget: {
+            target_execution: executionId,
+            artifact_id: request.artifactId,
+            artifact_digest: request.artifactDigest,
+            snapshot_digest: request.snapshotDigest,
+          },
+        });
+      } catch (error) {
+        sendDomainFailure(res, error);
+        return;
+      }
+
+      let governance;
+      try {
+        governance = projectGovernanceView(selection.ctx, executionId);
+      } catch {
+        sendJson(res, 500, { error: "acceptance_projection_failed" });
+        return;
+      }
+      if (governance.auditIntegrity !== "verified") {
+        sendJson(res, 500, { error: "acceptance_projection_failed" });
+        return;
+      }
+
+      sendJson(res, 201, {
+        project: selection.name,
+        executionId,
+        recorded: {
+          acceptanceId: written.record.acceptance_id,
+          targetExecution: written.record.target_execution,
+          evaluationKind: written.record.evaluation_kind,
+          evaluationResult: written.record.evaluation_result,
+          targetArtifact: {
+            artifactId: written.record.target_artifact.artifact_id,
+            artifactDigest: written.record.target_artifact.artifact_digest,
+          },
+          targetSnapshot: { snapshotDigest: written.record.target_snapshot.snapshot_digest },
+          recordedAt: written.record.recorded_at,
+          attribution: safeAttributionProjection(written.record.attribution),
+        },
+        governance,
+      });
+    });
+  }
+
+  return { handleRecordAcceptance };
+}
+
+// G7: both Dashboard modes share one server-authenticated domain adapter.
+function handleHumanGovernance(engine, req, res, executionId, operation, resolveSelection) {
+  if (denyIfMutationBoundaryFails(req, res)) return;
+  const send = (status, body) => { res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(body)); };
+  if (!isValidDashboardExecutionId(executionId)) { send(400, { error: "invalid_execution_id" }); return; }
+  readBodyCapped(req, res, body => {
+    try {
+      const input = JSON.parse(body);
+      const selection = resolveSelection();
+      if (!selection) return;
+      const credential = req.headers["x-aegis-operator-credential"];
+      if (operation === "principal") {
+        if (!input || Array.isArray(input) || typeof input !== "object" || Object.keys(input).length) { send(400, { error: "INVALID_HUMAN_REQUEST" }); return; }
+        const identity = engine.withAuthenticatedPrincipal(credential, engine.governanceProjectBinding(selection.ctx), false,
+          (principal, eligibility) => ({ principal, ownerEligible: eligibility !== null }));
+        send(200, identity); return;
+      }
+      if ((operation === "owner-signoff") !== (input?.kind === "owner_acknowledgement")) { send(400, { error: "INVALID_HUMAN_REQUEST" }); return; }
+      const recorded = engine.recordHumanEvidence(selection.ctx, executionId, credential, input);
+      send(201, { recorded, governance: engine.projectGovernanceView(selection.ctx, executionId) });
+    } catch (error) {
+      const code = error?.code;
+      const status = error instanceof SyntaxError || ["INVALID_HUMAN_REQUEST", "INVALID_REVIEW_TARGET"].includes(code) ? 400
+        : code === "PRINCIPAL_AUTH_REQUIRED" ? 401
+        : ["OWNER_INELIGIBLE", "PRINCIPAL_CONFIG_MISSING", "PRINCIPAL_CONFIG_INVALID"].includes(code) ? 403
+        : code === "EXECUTION_NOT_FOUND" ? 404
+        : ["OWNER_TARGET_STALE", "PRINCIPAL_CONFIG_BUSY", "AUDIT_CHAIN_INVALID"].includes(code) ? 409 : 500;
+      send(status, { error: code || "human_evidence_failed" });
+    }
+  });
 }
 
 // ─── Provider Settings API (Dashboard Productization PR 2) ───────────────────
@@ -2163,10 +2444,27 @@ async function runDetailMode(engine) {
     evaluatePolicy,
     PatternStore,
     validatePlanCapabilityFeasibility,
+    assessPlanApprovalGate,
+    checkPlanApprovalAdmission,
+    resolvePlanApprovalBinding,
+    recordPlanApproval,
+    projectGovernanceView,
+    dashboardAttribution,
+    safeAttributionProjection,
+    resolveProject,
   } = engine;
+  /** ADR-007 G1: the stores the shared approval primitive reads and writes in detail mode. */
+  const detailProject = resolveProject({});
+  const PLAN_APPROVAL_STORES = {
+    approvalsDir: APPROVALS_DIR,
+    decisionsDir: DECISIONS_DIR,
+    auditLogPath: AUDIT_LOG_PATH,
+    canonicalRoot: detailProject.projectIdentity.canonicalRoot,
+  };
   const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
   const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
   const runApi = createRunApi(engine);
+  const acceptanceApi = createAcceptanceApi(engine);
   const settingsApi = createProviderSettingsApi(engine);
   const graphApi = createGraphApi(engine);
 
@@ -2187,6 +2485,10 @@ async function runDetailMode(engine) {
   let badge = null;
   /** @type {number|null} The plan file's mtime — the DAG editor's optimistic-lock token */
   let planVersion = null;
+
+  function currentGovernance() {
+    return projectGovernanceView(detailProject, executionId);
+  }
 
   // Try to load the plan upfront (may not exist yet)
   function tryLoadPlan() {
@@ -2279,20 +2581,6 @@ async function runDetailMode(engine) {
     }
   }
 
-  /**
-   * Append a NODE_PAUSED/NODE_RESUMED control event to the audit log. A fresh
-   * AuditLog re-reads seq + prevHash from disk so the HMAC chain (P4) stays
-   * intact even though the orchestrator is the usual writer. The tailer then
-   * picks the new line up and propagates the state change to every SSE client.
-   */
-  function appendNodeControl(nodeId, paused) {
-    const log = new AuditLog(AUDIT_LOG_PATH);
-    return log.append(paused ? "NODE_PAUSED" : "NODE_RESUMED", executionId, {
-      node_id: nodeId,
-      source: "dashboard",
-      operator_fingerprint: SESSION_FINGERPRINT,
-    });
-  }
 
   // ── Rebuild state from current events array ──
   function rebuildState() {
@@ -2305,35 +2593,6 @@ async function runDetailMode(engine) {
       executionId,
       planVersion: planVersion ?? undefined,
     });
-  }
-
-  // ── CS-07 Final Corrective: positive execution evidence predicate ──
-  // buildDashboardState([], opts) always yields phase="review", and
-  // buildDashboardState([PLAN_CREATED, NODE_STARTED], opts) also yields
-  // phase="review" (executing phase requires opts.approval.decision="go").
-  // The phase check alone therefore cannot guard against empty-log or
-  // post-start scenarios.  This predicate supplies the missing gates:
-  //   1. At least one PLAN_CREATED event must exist for the bound execution.
-  //   2. No NODE_STARTED event may exist (execution has left the review gate).
-  // Canvas mode already applies both checks explicitly (chHasNodeStarted
-  // guard); this helper brings Detail mode to the same bar.
-  function requirePositiveExecutionEvidence() {
-    if (events.length === 0) {
-      return { status: 409, error: "no_execution_evidence" };
-    }
-    const hasPlanCreated = events.some(
-      (e) => e.event === "PLAN_CREATED" && e.execution_id === executionId
-    );
-    if (!hasPlanCreated) {
-      return { status: 409, error: "no_execution_evidence" };
-    }
-    // Mirror Canvas mode's chHasNodeStarted guard: NODE_STARTED means the
-    // execution has advanced past the review gate regardless of phase.
-    const hasNodeStarted = events.some((e) => e.event === "NODE_STARTED");
-    if (hasNodeStarted) {
-      return { status: 409, error: "not_waiting_for_approval" };
-    }
-    return null;
   }
 
   // ── Broadcast a list of SseMessages to all SSE clients ──
@@ -2491,9 +2750,9 @@ async function runDetailMode(engine) {
   }
 
   // ── v4.6: GET/POST handlers for execution-level checkpoint listing + resume.
-  // Resume appends EXECUTION_RESUMED via a *fresh* AuditLog instance, mirroring
-  // how v4.5's node pause/resume re-reads seq/prevHash from disk so the
-  // dashboard-initiated write correctly continues the orchestrator's HMAC chain.
+  // Resume appends EXECUTION_RESUMED via a *fresh* AuditLog instance, which
+  // re-reads seq/prevHash from disk so the dashboard-initiated write correctly
+  // continues the orchestrator's HMAC chain.
   function handleExecutionCheckpointApi(req, res, method, id, sub) {
     if (method === "POST") {
       if (denyIfMutationBoundaryFails(req, res)) return;
@@ -2787,7 +3046,7 @@ async function runDetailMode(engine) {
         // New client: send snapshot of current state, then replay the full
         // event history as `event` messages so the timeline is populated even
         // in replay mode (where no live events will ever stream in).
-        res.write(formatSseMessage({ type: "snapshot", state }, undefined));
+        res.write(formatSseMessage({ type: "snapshot", state: { ...state, governance: currentGovernance() } }, undefined));
         for (const event of events) {
           res.write(formatSseMessage({ type: "event", event }, event.seq));
         }
@@ -2807,7 +3066,59 @@ async function runDetailMode(engine) {
     if (method === "GET" && pathname === "/state") {
       if (denyIfCrossOrigin(req, res)) return;
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(state, null, 2));
+      res.end(JSON.stringify({ ...state, governance: currentGovernance() }, null, 2));
+      return;
+    }
+
+    // ── GET /api/execution/:id/governance → read-only G3 control projection ──
+    const governanceMatch = pathname.match(/^\/api\/execution\/([^/]+)\/governance$/);
+    if (method === "GET" && governanceMatch) {
+      if (denyIfCrossOrigin(req, res)) return;
+      const requested = decodeURIComponent(governanceMatch[1]);
+      if (!isValidDashboardExecutionId(requested) || requested !== executionId) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "execution_not_found" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ governance: currentGovernance() }));
+      return;
+    }
+
+    const humanRoute = pathname.match(/^\/api\/execution\/([^/]+)\/(principal|feedback|owner-signoff)$/);
+    if (method === "POST" && humanRoute) {
+      let requested;
+      try { requested = decodeURIComponent(humanRoute[1]); }
+      catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
+      if (requested !== executionId) { res.writeHead(404); res.end(); return; }
+      handleHumanGovernance(engine, req, res, requested, humanRoute[2], () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH }));
+      return;
+    }
+
+    // ── G7-A: POST /api/execution/:id/acceptance ──
+    // The route carries only evaluator intent plus the exact reviewed-target
+    // assertion. The domain writer derives and verifies all authoritative
+    // acceptance fields before appending anything.
+    const acceptanceRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/acceptance$/);
+    if (method === "POST" && acceptanceRouteMatch) {
+      let requested;
+      try {
+        requested = decodeURIComponent(acceptanceRouteMatch[1]);
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_execution_id" }));
+        return;
+      }
+      if (requested !== executionId) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "execution_not_found" }));
+        return;
+      }
+      acceptanceApi.handleRecordAcceptance(req, res, requested, () => ({
+        name: detailProject.name,
+        ctx: detailProject,
+        auditLogPath: AUDIT_LOG_PATH,
+      }));
       return;
     }
 
@@ -2859,34 +3170,27 @@ async function runDetailMode(engine) {
           return;
         }
         const { action } = parsed;
+        const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
+        if (expectedBinding === null) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_expected_binding" }));
+          return;
+        }
         if (action !== "go" && action !== "abort") {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "invalid_action", allowed: ["go", "abort"] }));
           return;
         }
-        // CS-07 Final Corrective: require positive PLAN_CREATED evidence before
-        // trusting the computed phase — phase defaults to "review" on empty events.
-        const evidenceErrCh = requirePositiveExecutionEvidence();
-        if (evidenceErrCh) {
-          res.writeHead(evidenceErrCh.status, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: evidenceErrCh.error }));
-          return;
-        }
-        if (state.phase !== "review") {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "not_waiting_for_approval", phase: state.phase }));
-          return;
-        }
-        const decisionRecord = loadDecisionRecord(executionId);
-        if (!decisionRecord) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "decision_record_not_found" }));
+        // ADR-007 G1: the challenge captures the binding the core primitive admits.
+        const admission = checkPlanApprovalAdmission(PLAN_APPROVAL_STORES, executionId, expectedBinding);
+        if (!admission.ok) {
+          sendPlanApprovalDenial(res, admission, { phase: state.phase }, safeAttributionProjection);
           return;
         }
         let challenge;
         try {
           challenge = issueApprovalChallenge(
-            executionId, decisionRecord.planHash, decisionRecord.decisionId, action, PROJECT_NAME
+            executionId, admission.binding.planHash, admission.binding.decisionId, action, PROJECT_NAME
           );
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
@@ -2899,7 +3203,7 @@ async function runDetailMode(engine) {
       return;
     }
 
-    // ── POST /approve → write approval (CS-07: requires challenge token) ──
+    // ── POST /approve → record approval (CS-07 challenge; ADR-007 G1 core primitive) ──
     if (method === "POST" && pathname === "/approve") {
       if (denyIfMutationBoundaryFails(req, res)) return;
       readBodyCapped(req, res, (body) => {
@@ -2913,6 +3217,12 @@ async function runDetailMode(engine) {
         }
 
         const { executionId: reqExecId, decision, challengeId } = parsed;
+        const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
+        if (expectedBinding === null) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_expected_binding" }));
+          return;
+        }
 
         // Validate executionId: must match the execution this dashboard instance owns.
         if (reqExecId !== executionId) {
@@ -2928,18 +3238,10 @@ async function runDetailMode(engine) {
           return;
         }
 
-        // CS-07: phase check — only allow approval when execution is awaiting review.
-        // CS-07 Final Corrective: require positive PLAN_CREATED evidence before
-        // trusting the computed phase — phase defaults to "review" on empty events.
-        const evidenceErrAp = requirePositiveExecutionEvidence();
-        if (evidenceErrAp) {
-          res.writeHead(evidenceErrAp.status, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: evidenceErrAp.error }));
-          return;
-        }
-        if (state.phase !== "review") {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "not_waiting_for_approval", phase: state.phase }));
+        // Gate liveness + finality come from the core primitive, not the projection.
+        const gate = assessPlanApprovalGate(PLAN_APPROVAL_STORES, executionId);
+        if (!gate.ok) {
+          sendPlanApprovalDenial(res, gate, { phase: state.phase }, safeAttributionProjection);
           return;
         }
 
@@ -2975,6 +3277,12 @@ async function runDetailMode(engine) {
           return;
         }
 
+        if (expectedBinding !== undefined && !sameApprovalBinding(expectedBinding, challenge)) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_stale" }));
+          return;
+        }
+
         if (Date.now() - new Date(challenge.issuedAt).getTime() > CHALLENGE_TTL_MS) {
           res.writeHead(409, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "challenge_expired" }));
@@ -2987,17 +3295,10 @@ async function runDetailMode(engine) {
           return;
         }
 
-        // CS-07: load decision record and verify challenge planHash/decisionId match.
-        const decisionRecord = loadDecisionRecord(executionId);
-        if (!decisionRecord) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "decision_record_not_found" }));
-          return;
-        }
-
-        if (challenge.planHash !== decisionRecord.planHash || challenge.decisionId !== decisionRecord.decisionId) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_stale" }));
+        const challengeBinding = { planHash: challenge.planHash, decisionId: challenge.decisionId };
+        const binding = checkPlanApprovalAdmission(PLAN_APPROVAL_STORES, executionId, challengeBinding);
+        if (!binding.ok) {
+          sendPlanApprovalDenial(res, binding, {}, safeAttributionProjection);
           return;
         }
 
@@ -3005,10 +3306,9 @@ async function runDetailMode(engine) {
 
         let result;
         try {
-          result = writeApproval(APPROVALS_DIR, executionId, decision, "dashboard", {
-            decisionId: decisionRecord.decisionId,
-            planHash: decisionRecord.planHash,
-            operator_fingerprint: SESSION_FINGERPRINT,
+          result = recordPlanApproval(PLAN_APPROVAL_STORES, {
+            executionId, decision, source: "dashboard", expectedBinding: challengeBinding,
+            decidedBy: dashboardAttribution(dashboardAuthenticationMethod(req)),
           });
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
@@ -3016,30 +3316,28 @@ async function runDetailMode(engine) {
           return;
         }
 
-        if (!result.accepted) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "already_decided", existing: result.record }));
+        if (result.kind === "denied") {
+          sendPlanApprovalDenial(res, result.denial, { phase: state.phase }, safeAttributionProjection);
           return;
         }
+        const browserApproval = browserApprovalRecord(result.record, safeAttributionProjection);
 
-        // R2 P1-A: same runtime hand-back as canvas mode. Detail mode serves a
-        // single execution from the startup project, so the gate is resolved in
-        // the active context. An execution with no RunRecord (CLI or fixture
-        // driven) reports `no_run_for_execution` and keeps the pre-existing
-        // broker-only contract — it does not claim a resume that did not occur.
+        // R2 P1-A: same runtime hand-back as canvas mode and `aegis await-approval`.
+        // An execution with no RunRecord (CLI or fixture driven) reports
+        // `no_run_for_execution` — it does not claim a resume that did not occur.
         runApi.resumePlanGate(undefined, executionId).then((resume) => {
-          approval = result.record;
+          approval = browserApproval;
           rebuildState();
-          broadcastRaw({ type: "approval", approval: result.record });
+          broadcastRaw({ type: "approval", approval: browserApproval });
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({
             accepted: true, decision: result.record.decision,
             source: result.record.source, runtime: resume,
           }));
         }).catch((err) => {
-          approval = result.record;
+          approval = browserApproval;
           rebuildState();
-          broadcastRaw({ type: "approval", approval: result.record });
+          broadcastRaw({ type: "approval", approval: browserApproval });
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({
             accepted: true, decision: result.record.decision, source: result.record.source,
@@ -3085,36 +3383,9 @@ async function runDetailMode(engine) {
       return;
     }
 
-    // ── POST /api/node/:id/pause | /resume → control a node (v4.5) ──
-    if (
-      method === "POST" &&
-      pathname.startsWith("/api/node/") &&
-      (pathname.endsWith("/pause") || pathname.endsWith("/resume"))
-    ) {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-      const isPause = pathname.endsWith("/pause");
-      const suffix = isPause ? "/pause" : "/resume";
-      const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -suffix.length));
-
-      if (!state.nodes[nodeId]) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "node_not_found", nodeId }));
-        return;
-      }
-
-      let ev;
-      try {
-        ev = appendNodeControl(nodeId, isPause);
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "control_write_failed", message: err?.message ?? String(err) }));
-        return;
-      }
-
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, nodeId, state: isPause ? "paused" : "running", seq: ev.seq }));
-      return;
-    }
+    // ADR-007 G0: there is no node pause/resume route. The former v4.5 control
+    // appended NODE_PAUSED/NODE_RESUMED that no runtime path consumed, so it
+    // claimed a pause that never happened. It falls through to 404.
 
     // ── 404 fallthrough ──
     res.writeHead(404, { "Content-Type": "text/plain" });
@@ -3189,10 +3460,18 @@ async function runCanvasMode(engine) {
     validateProjectName,
     isLegacyLayout,
     getAegisRoot,
+    assessPlanApprovalGate,
+    checkPlanApprovalAdmission,
+    resolvePlanApprovalBinding,
+    recordPlanApproval,
+    projectGovernanceView,
+    dashboardAttribution,
+    safeAttributionProjection,
   } = engine;
   const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
   const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
   const runApi = createRunApi(engine);
+  const acceptanceApi = createAcceptanceApi(engine);
   const settingsApi = createProviderSettingsApi(engine);
   const graphApi = createGraphApi(engine);
 
@@ -3235,6 +3514,14 @@ async function runCanvasMode(engine) {
     return "";
   }
 
+  /** Display-only phase for a denial body. Never an authority input (ADR-007 R2). */
+  function displayPhase(selection, execId, execEvents) {
+    const ds = selection.active
+      ? detailState.get(execId) ?? buildDashboardState(execEvents, { executionId: execId })
+      : buildDashboardState(execEvents, { executionId: execId });
+    return ds ? ds.phase : "unknown";
+  }
+
   function broadcastNodeOutput(execId, nodeId, msg) {
     const set = nodeOutputClients.get(outKey(execId, nodeId));
     if (!set || set.size === 0) return;
@@ -3242,15 +3529,6 @@ async function runCanvasMode(engine) {
     for (const client of set) {
       try { client.write(frame); } catch { set.delete(client); }
     }
-  }
-
-  function appendNodeControl(execId, nodeId, paused) {
-    const log = new AuditLog(AUDIT_LOG_PATH);
-    return log.append(paused ? "NODE_PAUSED" : "NODE_RESUMED", execId, {
-      node_id: nodeId,
-      source: "dashboard",
-      operator_fingerprint: SESSION_FINGERPRINT,
-    });
   }
 
   let browserIdleTimer = null;
@@ -3361,11 +3639,14 @@ async function runCanvasMode(engine) {
       }
     }
     if (projectName === undefined) {
+      const ctx = resolveProject({});
       return {
         name: PROJECT_NAME,
+        ctx,
         auditLogPath: AUDIT_LOG_PATH,
         approvalsDir: APPROVALS_DIR,
         decisionsDir: DECISIONS_DIR,
+        canonicalRoot: ctx.projectIdentity.canonicalRoot,
         projectParam: undefined,
         active: true,
       };
@@ -3375,9 +3656,11 @@ async function runCanvasMode(engine) {
     const active = samePath(ctx.auditLogPath, AUDIT_LOG_PATH);
     return {
       name: ctx.name,
+      ctx,
       auditLogPath: active ? AUDIT_LOG_PATH : ctx.auditLogPath,
       approvalsDir: active ? APPROVALS_DIR : ctx.approvalsDir,
       decisionsDir: active ? DECISIONS_DIR : ctx.decisionsDir,
+      canonicalRoot: ctx.projectIdentity.canonicalRoot,
       projectParam: legacyDefault ? undefined : projectName,
       active,
     };
@@ -3492,7 +3775,7 @@ async function runCanvasMode(engine) {
 
   // ── v4.6: GET/POST handlers for execution-level checkpoint listing + resume,
   // scoped by the :id path segment (canvas mode serves many executions, so
-  // there is no implicit ?exec= the way node pause/resume needs one).
+  // there is no implicit execution id).
   function handleExecutionCheckpointApi(req, res, method, id, sub) {
     if (method === "POST") {
       if (denyIfMutationBoundaryFails(req, res)) return;
@@ -3804,6 +4087,60 @@ async function runCanvasMode(engine) {
       if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
     }
 
+    // ── GET /api/execution/:id/governance → read-only G3 control projection ──
+    // This must precede the generic execution route below, which otherwise
+    // treats the suffix as part of the execution id.
+    const governanceRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/governance$/);
+    if (method === "GET" && governanceRouteMatch) {
+      if (denyIfCrossOrigin(req, res)) return;
+      const execId = decodeURIComponent(governanceRouteMatch[1]);
+      if (!isValidDashboardExecutionId(execId)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_execution_id" }));
+        return;
+      }
+      const selection = resolveCanvasProject(parsedUrl, res);
+      if (!selection) return;
+      const group = executionEventsForProject(selection, execId);
+      if (group.length === 0) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "execution_not_found", executionId: execId, project: selection.name }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ governance: projectGovernanceView(selection.ctx, execId) }));
+      return;
+    }
+
+    const humanRoute = pathname.match(/^\/api\/execution\/([^/]+)\/(principal|feedback|owner-signoff)$/);
+    if (method === "POST" && humanRoute) {
+      let requested;
+      try { requested = decodeURIComponent(humanRoute[1]); }
+      catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
+
+      handleHumanGovernance(engine, req, res, requested, humanRoute[2], () => resolveCanvasProject(parsedUrl, res));
+      return;
+    }
+
+    // ── G7-A: POST /api/execution/:id/acceptance ──
+    const acceptanceRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/acceptance$/);
+    if (method === "POST" && acceptanceRouteMatch) {
+      let requested;
+      try {
+        requested = decodeURIComponent(acceptanceRouteMatch[1]);
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_execution_id" }));
+        return;
+      }
+      acceptanceApi.handleRecordAcceptance(req, res, requested, () => {
+        const selection = resolveCanvasProject(parsedUrl, res);
+        if (!selection) return null;
+        return selection;
+      });
+      return;
+    }
+
     // ── GET /api/execution/:id → DashboardState JSON for one execution ──
     if (method === "GET" && pathname.startsWith("/api/execution/")) {
       if (denyIfCrossOrigin(req, res)) return;
@@ -3818,7 +4155,7 @@ async function runCanvasMode(engine) {
       }
       const ds = buildDashboardState(group, { executionId: id });
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ project: selection.name, ...ds }, null, 2));
+      res.end(JSON.stringify({ project: selection.name, ...ds, governance: projectGovernanceView(selection.ctx, id) }, null, 2));
       return;
     }
 
@@ -3867,7 +4204,11 @@ async function runCanvasMode(engine) {
         req.on("close", onClose);
         res.on("close", onClose);
 
-        res.write(formatSseMessage({ type: "snapshot", project: selection.name, state: ds }, undefined));
+        res.write(formatSseMessage({
+          type: "snapshot",
+          project: selection.name,
+          state: { ...ds, governance: projectGovernanceView(selection.ctx, execParam) },
+        }, undefined));
         for (const event of group) {
           res.write(formatSseMessage({ type: "event", project: selection.name, event }, event.seq));
         }
@@ -3928,13 +4269,16 @@ async function runCanvasMode(engine) {
         res.end(JSON.stringify({ error: "execution_not_found", executionId: execId, project: chSel.name }));
         return;
       }
-      const chHasNodeStarted = chExecEvents.some((e) => e.event === "NODE_STARTED");
-      const chDs = chSel.active
-        ? detailState.get(execId) ?? buildDashboardState(chExecEvents, { executionId: execId })
-        : buildDashboardState(chExecEvents, { executionId: execId });
-      if (chHasNodeStarted || !chDs || chDs.phase !== "review") {
-        res.writeHead(409, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "not_waiting_for_approval", phase: chDs ? chDs.phase : "unknown" }));
+      // ADR-007 G1: gate liveness + finality come from the core primitive.
+      const chStores = {
+        approvalsDir: chSel.approvalsDir,
+        decisionsDir: chSel.decisionsDir,
+        auditLogPath: chSel.auditLogPath,
+        canonicalRoot: chSel.canonicalRoot,
+      };
+      const chGate = assessPlanApprovalGate(chStores, execId);
+      if (!chGate.ok) {
+        sendPlanApprovalDenial(res, chGate, { phase: displayPhase(chSel, execId, chExecEvents) }, safeAttributionProjection);
         return;
       }
       readBodyCapped(req, res, (body) => {
@@ -3945,21 +4289,26 @@ async function runCanvasMode(engine) {
           return;
         }
         const { action } = parsed;
+        const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
+        if (expectedBinding === null) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_expected_binding" }));
+          return;
+        }
         if (action !== "go" && action !== "abort") {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "invalid_action", allowed: ["go", "abort"] }));
           return;
         }
-        const decisionRecord = loadDecisionRecordFrom(chSel.decisionsDir, execId);
-        if (!decisionRecord) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "decision_record_not_found", executionId: execId, project: chSel.name }));
+        const chBinding = checkPlanApprovalAdmission(chStores, execId, expectedBinding);
+        if (!chBinding.ok) {
+          sendPlanApprovalDenial(res, chBinding, { executionId: execId, project: chSel.name }, safeAttributionProjection);
           return;
         }
         let challenge;
         try {
           challenge = issueApprovalChallenge(
-            execId, decisionRecord.planHash, decisionRecord.decisionId, action, chSel.name
+            execId, chBinding.binding.planHash, chBinding.binding.decisionId, action, chSel.name
           );
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
@@ -3986,6 +4335,12 @@ async function runCanvasMode(engine) {
         }
 
         const { executionId: reqExecId, decision, challengeId } = parsed;
+        const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
+        if (expectedBinding === null) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_expected_binding" }));
+          return;
+        }
 
         if (typeof reqExecId !== "string" || reqExecId.length === 0) {
           res.writeHead(400, { "Content-Type": "application/json" });
@@ -4011,14 +4366,16 @@ async function runCanvasMode(engine) {
           return;
         }
 
-        // CS-07: execution must be in review phase.
-        const hasNodeStarted = execEvents.some((e) => e.event === "NODE_STARTED");
-        const ds = apSel.active
-          ? detailState.get(reqExecId) ?? buildDashboardState(execEvents, { executionId: reqExecId })
-          : buildDashboardState(execEvents, { executionId: reqExecId });
-        if (hasNodeStarted || !ds || ds.phase !== "review") {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "not_waiting_for_approval", phase: ds ? ds.phase : "unknown" }));
+        // ADR-007 G1: gate liveness + finality come from the core primitive.
+        const apStores = {
+          approvalsDir: apSel.approvalsDir,
+          decisionsDir: apSel.decisionsDir,
+          auditLogPath: apSel.auditLogPath,
+          canonicalRoot: apSel.canonicalRoot,
+        };
+        const apGate = assessPlanApprovalGate(apStores, reqExecId);
+        if (!apGate.ok) {
+          sendPlanApprovalDenial(res, apGate, { phase: displayPhase(apSel, reqExecId, execEvents) }, safeAttributionProjection);
           return;
         }
 
@@ -4060,6 +4417,12 @@ async function runCanvasMode(engine) {
           return;
         }
 
+        if (expectedBinding !== undefined && !sameApprovalBinding(expectedBinding, challenge)) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "challenge_stale" }));
+          return;
+        }
+
         // R2 P1-B: an execution id is unique within a project, not across them.
         // A challenge issued while viewing one project may never be redeemed
         // against another, even when both carry the same execution id.
@@ -4081,17 +4444,10 @@ async function runCanvasMode(engine) {
           return;
         }
 
-        // CS-07: load decision record and verify challenge planHash/decisionId match.
-        const decisionRecord = loadDecisionRecordFrom(apSel.decisionsDir, reqExecId);
-        if (!decisionRecord) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "decision_record_not_found", executionId: reqExecId, project: apSel.name }));
-          return;
-        }
-
-        if (challenge.planHash !== decisionRecord.planHash || challenge.decisionId !== decisionRecord.decisionId) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_stale" }));
+        const challengeBinding = { planHash: challenge.planHash, decisionId: challenge.decisionId };
+        const apBinding = checkPlanApprovalAdmission(apStores, reqExecId, challengeBinding);
+        if (!apBinding.ok) {
+          sendPlanApprovalDenial(res, apBinding, { executionId: reqExecId, project: apSel.name }, safeAttributionProjection);
           return;
         }
 
@@ -4099,10 +4455,9 @@ async function runCanvasMode(engine) {
 
         let result;
         try {
-          result = writeApproval(apSel.approvalsDir, reqExecId, decision, "dashboard", {
-            decisionId: decisionRecord.decisionId,
-            planHash: decisionRecord.planHash,
-            operator_fingerprint: SESSION_FINGERPRINT,
+          result = recordPlanApproval(apStores, {
+            executionId: reqExecId, decision, source: "dashboard", expectedBinding: challengeBinding,
+            decidedBy: dashboardAttribution(dashboardAuthenticationMethod(req)),
           });
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
@@ -4110,18 +4465,18 @@ async function runCanvasMode(engine) {
           return;
         }
 
-        if (!result.accepted) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "already_decided", existing: result.record }));
+        if (result.kind === "denied") {
+          sendPlanApprovalDenial(res, result.denial, { project: apSel.name }, safeAttributionProjection);
           return;
         }
+        const browserApproval = browserApprovalRecord(result.record, safeAttributionProjection);
 
         // R2 P1-A: writing the broker file is not resuming the runtime. Hand
         // the decision back to the orchestration runtime, which re-validates
         // the binding and emits the authoritative SCHEDULE_DECISION /
         // EXECUTION_STARTED. Both GO and DECLINE go through here.
         runApi.resumePlanGate(apSel.projectParam, reqExecId).then((resume) => {
-          broadcastDetail(reqExecId, [{ type: "approval", approval: result.record }], undefined);
+          broadcastDetail(reqExecId, [{ type: "approval", approval: browserApproval }], undefined);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({
             accepted: true,
@@ -4131,7 +4486,7 @@ async function runCanvasMode(engine) {
             runtime: resume,
           }));
         }).catch((err) => {
-          broadcastDetail(reqExecId, [{ type: "approval", approval: result.record }], undefined);
+          broadcastDetail(reqExecId, [{ type: "approval", approval: browserApproval }], undefined);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({
             accepted: true,
@@ -4187,40 +4542,9 @@ async function runCanvasMode(engine) {
       return;
     }
 
-    // ── POST /api/node/:id/pause | /resume?exec=<id> → control a node (v4.5) ──
-    if (
-      method === "POST" &&
-      pathname.startsWith("/api/node/") &&
-      (pathname.endsWith("/pause") || pathname.endsWith("/resume"))
-    ) {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-      const isPause = pathname.endsWith("/pause");
-      const suffix = isPause ? "/pause" : "/resume";
-      const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -suffix.length));
-      const execId = parsedUrl.searchParams.get("exec");
-      if (!execId) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "missing_exec", hint: "append ?exec=<execution_id>" }));
-        return;
-      }
-      const ds = detailState.get(execId);
-      if (!ds || !ds.nodes[nodeId]) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "node_not_found", execId, nodeId }));
-        return;
-      }
-      let ev;
-      try {
-        ev = appendNodeControl(execId, nodeId, isPause);
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "control_write_failed", message: err?.message ?? String(err) }));
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, nodeId, state: isPause ? "paused" : "running", seq: ev.seq }));
-      return;
-    }
+    // ADR-007 G0: there is no node pause/resume route. The former v4.5 control
+    // appended NODE_PAUSED/NODE_RESUMED that no runtime path consumed, so it
+    // claimed a pause that never happened. It falls through to 404.
 
     // ── 404 fallthrough ──
     res.writeHead(404, { "Content-Type": "text/plain" });

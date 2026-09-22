@@ -202,7 +202,7 @@ describe("CS-01 item 7: non-loopback Host → 403", () => {
     const h = makeHandler();
     const req = new MockReq("POST", "/v1/chat/completions", { ...goodHeaders, host: "public.example.com" });
     const res = new MockRes();
-    (h as Function)(req as unknown as IncomingMessage, res as unknown as ServerResponse);
+    h(req as unknown as IncomingMessage, res as unknown as ServerResponse);
     req.emit("end");
     const cap = await res.finished;
     expect(cap.status).toBe(403);

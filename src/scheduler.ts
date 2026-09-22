@@ -235,6 +235,29 @@ export class Scheduler {
     this.propagateBlocked();
   }
 
+  /**
+   * Restore a durable node outcome without emitting a second audit event.
+   * Recovery derives authority from the verified audit chain; this method only
+   * reconstructs the in-memory scheduling projection from that evidence.
+   */
+  restoreCompleted(id: string): void {
+    const node = this.requireNode(id);
+    if (node.state !== "PENDING") return;
+    node.state = "COMPLETED";
+    node.completedAt = Date.now();
+    this.propagateBlocked();
+  }
+
+  /** Restore a durable node failure without emitting a second audit event. */
+  restoreFailed(id: string, error: string): void {
+    const node = this.requireNode(id);
+    if (node.state !== "PENDING") return;
+    node.state = "FAILED";
+    node.error = error;
+    node.completedAt = Date.now();
+    this.propagateBlocked();
+  }
+
   /** Check for stalled nodes and return their IDs. */
   getStalledNodes(): string[] {
     const now = Date.now();

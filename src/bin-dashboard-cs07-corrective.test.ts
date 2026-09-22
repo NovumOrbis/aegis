@@ -11,15 +11,22 @@
 
 import { describe, it, expect, afterEach } from "vitest";
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   writeFileSync,
+  realpathSync,
   rmSync,
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, spawn } from "child_process";
 import http from "http";
+import { writeSignedAuditFixture } from "./test-audit-fixtures.js";
+import { stampDecision } from "./decision-store.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
+import { dashboardAttribution, unknownAttribution } from "./operator-attribution.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const STARTUP_TIMEOUT_MS = 8000;
@@ -36,18 +43,40 @@ interface ServerHandle {
 
 function spawnCanvas(
   logLines: object[] = [],
-  extraEnv: Record<string, string> = {}
+  extraEnv: Record<string, string> = {},
+  approvalFixture?: { execId: string },
 ): Promise<ServerHandle> {
   return new Promise((resolve, reject) => {
     const tmpDir = mkdtempSync(join(tmpdir(), "aegis-cs07-corr-"));
     const aegisDir = join(tmpDir, ".aegis");
     mkdirSync(aegisDir, { recursive: true });
     const logPath = join(aegisDir, "audit-log.jsonl");
-    const content =
-      logLines.map((l) => JSON.stringify({ hmac: "x", ...l })).join("\n") +
-      (logLines.length ? "\n" : "");
-    writeFileSync(logPath, content);
+    const decisionRecord = approvalFixture
+      ? makeDecisionRecord(tmpDir, approvalFixture.execId)
+      : null;
+    const lines = logLines.map((line) =>
+      decisionRecord && (line as Record<string, unknown>).execution_id === approvalFixture?.execId &&
+        (line as Record<string, unknown>).event === "SCHEDULE_DECISION"
+        ? { ...line, plan_hash: decisionRecord.planHash, decision_id: decisionRecord.decisionId }
+        : line
+    );
+    if (decisionRecord) {
+      lines.push({
+        execution_id: approvalFixture!.execId,
+        event: "SCHEDULE_DECISION",
+        gate: "plan_approval",
+        outcome: "pending",
+        plan_hash: decisionRecord.planHash,
+        decision_id: decisionRecord.decisionId,
+      });
+    }
+    writeSignedAuditFixture(logPath, lines, HMAC_SECRET);
     writeFileSync(join(aegisDir, "keyfile"), HMAC_SECRET, { mode: 0o600 });
+    if (decisionRecord) {
+      const decisionsDir = join(aegisDir, "decisions");
+      mkdirSync(decisionsDir, { recursive: true });
+      writeFileSync(join(decisionsDir, `${approvalFixture!.execId}.json`), JSON.stringify(decisionRecord));
+    }
 
     const child = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
       cwd: tmpDir,
@@ -84,6 +113,34 @@ function spawnCanvas(
     });
     child.on("error", (err) => { clearTimeout(timer); reject(err); });
   });
+}
+
+function makeDecisionRecord(tmpDir: string, execId: string) {
+  const canonicalRoot = realpathSync(join(tmpDir, ".aegis"));
+  return stampDecision({
+    executionId: execId,
+    riskLevel: "L1" as const,
+    autoExecute: false,
+    maxConcurrency: 1,
+    nodes: {
+      n1: {
+        nodeId: "n1", nodeType: "research", effectiveRisk: "L1" as const,
+        allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
+        requireHumanApproval: true, modelTier: "sonnet" as const,
+        harness: "claude", provider: null, modelId: "claude-sonnet-4-6", provenance: {},
+      },
+    },
+    requireExecutionApproval: true,
+    executor: "claude" as const,
+    approvedExecutor: resolveLocalExecutorIdentity({ command: process.execPath }),
+    projectIdentity: { name: "default", canonicalRoot },
+    policySource: {
+      path: join(canonicalRoot, "policy.json"), present: false, sha256: null, signature: "absent" as const,
+    },
+    providerEndpoints: {},
+    rationale: "canvas approval fixture",
+    decidedAt: "2026-01-01T00:00:00Z",
+  }, `hash_${execId}`);
 }
 
 function spawnDetail(
@@ -281,8 +338,8 @@ describe("CS-07 corrective: canvas challenge issuance", () => {
 
   it("CS-07-CH4: POST /api/execution/:id/challenge with invalid action → 400", async () => {
     server = await spawnCanvas([
-      { execution_id: "exec_ch4", event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "g", risk_level: "L1", nodes: [] },
-    ]);
+      { execution_id: "exec_ch4", event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "g", risk_level: "L1", nodes: ["n1"] },
+    ], {}, { execId: "exec_ch4" });
     await poll(
       () => httpGet(server!.url, "/api/canvas", goodHeaders()),
       (r) => !!(r.json as Record<string, unknown> | null)?.executions
@@ -299,14 +356,8 @@ describe("CS-07 corrective: canvas challenge issuance", () => {
 
   it("CS-07-CH5: POST /api/execution/:id/challenge with decision record → 200 returns challengeId", async () => {
     server = await spawnCanvas([
-      { execution_id: "exec_ch5", event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "g", risk_level: "L1", nodes: [] },
-    ]);
-    const decisionsDir = join(server.tmpDir, ".aegis", "decisions");
-    mkdirSync(decisionsDir, { recursive: true });
-    writeFileSync(
-      join(decisionsDir, "exec_ch5.json"),
-      JSON.stringify({ decisionId: "dec_ch5", planHash: "hash_ch5", decidedAt: "2026-01-01T00:00:00Z" })
-    );
+      { execution_id: "exec_ch5", event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "g", risk_level: "L1", nodes: ["n1"] },
+    ], {}, { execId: "exec_ch5" });
     await poll(
       () => httpGet(server!.url, "/api/canvas", goodHeaders()),
       (r) => !!(r.json as Record<string, unknown> | null)?.executions
@@ -340,14 +391,8 @@ describe("CS-07 corrective: canvas approval requires challenge", () => {
 
   async function spawnReviewCanvas(execId: string) {
     const s = await spawnCanvas([
-      { execution_id: execId, event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "g", risk_level: "L1", nodes: [] },
-    ]);
-    const decisionsDir = join(s.tmpDir, ".aegis", "decisions");
-    mkdirSync(decisionsDir, { recursive: true });
-    writeFileSync(
-      join(decisionsDir, `${execId}.json`),
-      JSON.stringify({ decisionId: `dec_${execId}`, planHash: `hash_${execId}`, decidedAt: "2026-01-01T00:00:00Z" })
-    );
+      { execution_id: execId, event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "g", risk_level: "L1", nodes: ["n1"] },
+    ], {}, { execId });
     await poll(
       () => httpPost(s.url, "/api/canvas", "{}", goodHeaders()),
       (r) => !!(r.json as Record<string, unknown> | null)?.executions
@@ -414,7 +459,7 @@ describe("CS-07 corrective: canvas approval requires challenge", () => {
     expect((json as Record<string, unknown>).error).toBe("challenge_action_mismatch");
   });
 
-  it("CS-07-A5: POST /approve with used challenge → 409 challenge_already_used", async () => {
+  it("CS-07-A5: POST /approve replaying a used challenge → 409, challenge consumed", async () => {
     server = await spawnReviewCanvas("exec_a5");
     // Issue a challenge.
     const chResp = await httpPost(
@@ -435,7 +480,10 @@ describe("CS-07 corrective: canvas approval requires challenge", () => {
     );
     expect(first.status).toBe(200);
 
-    // Second use — challenge is now used.
+    expect(existsSync(join(server.tmpDir, ".aegis", "challenges", `${challengeId}.used`))).toBe(true);
+
+    // Second use. The core approval gate (ADR-007 G1) refuses on finality
+    // before the challenge-used check is reached.
     const second = await httpPost(
       server.url,
       "/approve",
@@ -443,7 +491,7 @@ describe("CS-07 corrective: canvas approval requires challenge", () => {
       goodHeaders()
     );
     expect(second.status).toBe(409);
-    expect((second.json as Record<string, unknown>).error).toBe("challenge_already_used");
+    expect((second.json as Record<string, unknown>).error).toBe("already_decided");
   });
 
   it("CS-07-A6: challenge → approve happy path → 200 accepted", async () => {
@@ -465,6 +513,52 @@ describe("CS-07 corrective: canvas approval requires challenge", () => {
     );
     expect(status).toBe(200);
     expect((json as Record<string, unknown>).accepted).toBe(true);
+  });
+
+  it("G4-R2: already-decided denial projects approval attribution without secrets", async () => {
+    const execId = "exec_g4_denial_projection";
+    server = await spawnCanvas([
+      { execution_id: execId, event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "g", risk_level: "L1", nodes: ["n1"] },
+    ], {}, { execId });
+    await poll(
+      () => httpGet(server!.url, "/api/canvas", goodHeaders()),
+      (r) => !!(r.json as Record<string, unknown> | null)?.executions
+    );
+
+    const decision = makeDecisionRecord(server.tmpDir, execId);
+    const approvalsDir = join(server.tmpDir, ".aegis", "approvals");
+    mkdirSync(approvalsDir, { recursive: true });
+    writeFileSync(join(approvalsDir, `${execId}.json`), JSON.stringify({
+      decision: "go",
+      source: "dashboard",
+      decidedAt: "2026-01-01T00:00:00.000Z",
+      planHash: decision.planHash,
+      decisionId: decision.decisionId,
+      operator_fingerprint: "fp-secret-should-not-leak",
+      sessionFingerprint: "session-secret-should-not-leak",
+      attribution: {
+        version: 1,
+        requested_by: unknownAttribution(),
+        decided_by: dashboardAttribution("dashboard_shared_bearer"),
+      },
+    }));
+
+    const response = await httpPost(
+      server.url,
+      "/approve",
+      JSON.stringify({ executionId: execId, decision: "go" }),
+      goodHeaders(),
+    );
+    expect(response.status).toBe(409);
+    const serialized = JSON.stringify(response.json);
+    expect((response.json as Record<string, unknown>).error).toBe("already_decided");
+    expect(serialized).not.toMatch(/operator_fingerprint|sessionFingerprint|fp-secret|session-secret|dashboard_shared_bearer|bearer|cookie|token/i);
+    expect((response.json as Record<string, any>).existing?.attribution?.decidedBy).toMatchObject({
+      actorKind: "unknown",
+      evidence: "shared_credential",
+      display: "Dashboard credential context",
+    });
+    expect(readFileSync(join(approvalsDir, `${execId}.json`), "utf8")).toContain("fp-secret-should-not-leak");
   });
 });
 

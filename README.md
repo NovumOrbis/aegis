@@ -13,12 +13,17 @@ unauditable chat turn.
 Aegis is in **Public Alpha**. The Alpha is **CLI-first, local-first, and
 single-operator**:
 
-- runs are created and driven from the `aegis` CLI;
+- runs are created from the `aegis` CLI — the dashboard cannot start a new run;
 - node execution runs through the **Claude Code CLI** on this machine — that is
   the only executable runtime in this Alpha;
-- the dashboard is an **inspection surface** (run state, plan, DAG, evidence,
-  verification state, quality, audit trail, cost). It does not create runs,
-  approve plans, edit plans, control execution, or configure providers.
+- the dashboard (per [ADR-007](docs/adr/ADR-007-human-governance-ux-v1.md),
+  ratified) is the normal **human governance control plane**: plan approval,
+  cancellation, evaluator accept/reject, operator feedback, and owner
+  acknowledgement can all be done from it, each routed through the same
+  governance-core primitive the CLI uses (`src/plan-approval.ts`,
+  `src/acceptance-record.ts`, …) — the dashboard has no separate authority
+  semantics. It still cannot create a run; plan/DAG editing and provider
+  configuration are not implemented as supported product controls.
 
 The supported execution path is `aegis run` → governed assignment → persisted
 `PolicyDecision` → terminal human approval → bound Claude Code execution. The
@@ -30,6 +35,10 @@ Not available in Public Alpha: multi-provider execution (OpenAI / DeepSeek /
 Ollama / any OpenAI-compatible API, including `aegis serve`), remote execution,
 checkpoint resume, automatic retry, MoA (Mixture-of-Agents), and recursive
 orchestration.
+
+For a complete end-to-end walkthrough — bootstrap through final governance
+evidence, real-host and deterministic modes both covered — see
+[`docs/demo.md`](docs/demo.md). Quick Start below stays intentionally short.
 
 ## Quick Start
 
@@ -87,7 +96,11 @@ built, plan approval decides **how** — and at what cost.
 aegis await-approval <execution_id>
 ```
 
-Type `go` to proceed or `abort` to cancel.
+Type `go` to proceed or `abort` to cancel. The dashboard's **Approve**
+control (`aegis dashboard --canvas`) does the same thing through the same
+governance primitive — pick whichever surface you have open; a decision on
+either one is final and the other will refuse a second decision on the same
+gate.
 
 ### 5. Continue the run
 
@@ -103,11 +116,17 @@ Check `.aegis/projects/<name>/` for:
 - Audit log in `audit-log.jsonl`
 - Cost breakdown in the final `COST_SUMMARY` event
 
-Optionally open the read-only dashboard:
+Optionally open the dashboard — inspection, plus the governance controls from
+step 4 if you'd rather use those than the CLI:
 
 ```bash
 aegis dashboard --exec <execution_id>
 ```
+
+Or stay in the terminal: `aegis governance-status <execution_id>` prints the
+same plan-approval, cancellation, evaluator-acceptance, operator-feedback,
+and owner-acknowledgement state the dashboard shows — read-only, no need to
+open a browser just to check where a run stands.
 
 ## Execution runtime
 
@@ -178,7 +197,8 @@ by `aegis await-approval` for execution (see Quick Start above).
 - `.aegis/projects/` — per-project execution state, memory, audit logs
 - `src/` — source code (TypeScript)
 - `bin/` — CLI (`aegis`) + Dashboard server (`aegis-dashboard`)
-- `bin/dashboard.html` — single-file dashboard UI (read-only inspection)
+- `bin/dashboard.html` — single-file dashboard UI (inspection + human
+  governance: plan approval, cancellation, evaluator accept/reject)
 - `skills/` — exported inspection skills plus the legacy orchestrate source
   (not exported in Public Alpha)
 - `docs/` — architecture, design, external references
@@ -196,9 +216,11 @@ by `aegis await-approval` for execution (see Quick Start above).
   `AgentExecutor` interface, and the model catalog carries metadata for
   providers beyond Anthropic. Knowing about a provider is not the same as
   executing on one: **Public Alpha executes on the Claude Code CLI only.**
-- **Read-Only Dashboard** — live token progress, streaming output, DAG view,
-  audit layers, verification state, cost breakdown. Inspection only; runs are
-  created, approved and controlled from the CLI.
+- **Dashboard Governance** — live token progress, streaming output, DAG view,
+  audit layers, verification state, cost breakdown, plus the ADR-007 human
+  governance control plane: plan approval, cancellation, evaluator
+  accept/reject, operator feedback, and owner acknowledgement. Runs are still
+  only *created* from the CLI.
 - **Cost Tracking** — 100% measured, by-model and by-provider breakdown.
 - **Memory System** — project and personal memory, learns conventions and
   successful patterns from past runs.
@@ -221,7 +243,9 @@ substrate. None of them is available to you in this Alpha:
 | Automatic retry | Not implemented as a product behavior. |
 | MoA (Mixture-of-Agents) | Disabled by the same capability profile; it cannot be opted into. |
 | Recursive orchestration | Not part of the Alpha surface. |
-| Dashboard run creation, plan approval, plan editing, execution control, provider configuration | CLI-only in Public Alpha. |
+| Dashboard run creation | CLI-only in Public Alpha. |
+| Plan/DAG editing | Not implemented as a supported product control. |
+| Provider configuration | Not implemented as a supported product control. |
 
 ## Publication status
 

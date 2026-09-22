@@ -892,9 +892,9 @@ select{appearance:none;padding-right:var(--x8);cursor:pointer;
 <a class="sr" href="#main">Skip to content</a>
 <div id="app"></div>
 <template id="public-alpha-read-only-contract">
-  <button type="button" id="nav-settings" disabled title="Provider configuration is not part of Public Alpha">Settings</button>
+  <button type="button" id="nav-settings" disabled title="Provider configuration is not implemented as a supported product control">Settings</button>
   <span>Runs are CLI-only in Public Alpha — start with <code>aegis run --goal &quot;…&quot;</code></span>
-  <span>Plan approval is CLI-only in Public Alpha</span>
+  <span>Plan approval is available from this dashboard through the shared governance primitive</span>
   <span>Read-only in Public Alpha</span>
   <span>Resume is not available in Public Alpha</span>
   <div id="exec-grid"></div><div id="policy-tbody"></div><svg id="dag-svg"></svg>
@@ -966,6 +966,8 @@ const app = {
   providers: null,
   palette: { open:false, q:'', cur:0 },
   approvalPending: false,
+  governance: null,
+  governanceMessage: null,
   // R2 P1-C: 'idle' | 'loading' | 'ready' | 'error' — a failed plan fetch must
   // be distinguishable from one still in flight, and neither may unlock Authorise.
   planState: 'idle',
@@ -1091,7 +1093,31 @@ const PLAN_BLOCK_TEXT = {
  * The decision is offered only when the projection says the run awaits one AND
  * the canonical plan for that exact execution is on screen (R2 P1-C).
  */
-const canDecide = (st) => !!st && st.phase === 'review' && planGateBlock() === null;
+// Governance authority is supplied by the server projection.  The browser may
+// explain the run with phase/plan data, but it never reconstructs control
+// enablement from those presentation fields.
+const canDecide = () => !!(app.governance && app.governance.controls &&
+  (app.governance.controls.approve.enabled || app.governance.controls.reject.enabled));
+
+/**
+ * Approval controls are bound to the exact governance context rendered beside
+ * them.  The projection remains the authority, while these attributes keep a
+ * later click from silently switching to a newer, unseen binding.
+ */
+function renderedApprovalBinding(plan){
+  if(!plan || typeof plan.planHash!=='string' || !plan.planHash ||
+     typeof plan.decisionId!=='string' || !plan.decisionId) return null;
+  return { planHash:plan.planHash, decisionId:plan.decisionId };
+}
+function approvalBindingAttrs(binding){
+  return binding
+    ? ` data-plan-hash="${esc(binding.planHash)}" data-decision-id="${esc(binding.decisionId)}"`
+    : '';
+}
+function approvalEnabled(control, binding, planBlock){
+  return !!(control && control.enabled && planBlock===null && binding &&
+    binding.planHash && binding.decisionId && !app.approvalPending);
+}
 
 /**
  * Whether per-task policy fields are real data.
@@ -1745,8 +1771,8 @@ function narrate(e, st_){
       return `<b>${esc(nm(e.node_id))}</b> never started${by}`;
     }
     case 'NODE_TIMEOUT':   return `<b>${esc(nm(e.node_id))}</b> timed out`;
-    case 'NODE_PAUSED':    return `<span class="hum">You</span> paused <b>${esc(nm(e.node_id))}</b>${e.reason?` — ${esc(e.reason)}`:''}`;
-    case 'NODE_RESUMED':   return `<span class="hum">You</span> resumed <b>${esc(nm(e.node_id))}</b>`;
+    case 'NODE_PAUSED':    return `A pause of <b>${esc(nm(e.node_id))}</b> was requested from the dashboard. The runtime never enforced it.`;
+    case 'NODE_RESUMED':   return `A resume of <b>${esc(nm(e.node_id))}</b> was requested from the dashboard. The runtime never enforced it.`;
     case 'EXECUTION_RESUMED': return `<span class="hum">You</span> resumed this run from a checkpoint`;
     case 'EXECUTION_COMPLETED': return `Run finished${e.quality_score!=null?` — quality ${e.quality_score}`:''}`;
     case 'ABORTED':        return `<span class="hum">You</span> stopped this run${e.reason?` — ${esc(e.reason)}`:''}`;
@@ -2132,11 +2158,13 @@ function viewFirstRun(){
       <div class="ico">${svg('shield')}</div>
       <h3>Inspect supervised agent work</h3>
       <p>Aegis shows the plan, execution status, audit evidence, verification state, and recorded
-         decisions. Public Alpha runs are started and approved from the Claude Code CLI.</p>
+         decisions. Public Alpha runs are started from the Claude Code CLI.</p>
       <p class="t-meta" style="margin-top:20px">Start with <code>aegis run --goal &quot;…&quot;</code>, then
-         review the resulting run here.</p>
+         review and govern the resulting run here — approve or cancel it, and record
+         evaluator/operator/owner decisions once it finishes.</p>
       <p style="margin-top:20px;font-size:12.5px">
-        This dashboard is read-only: it does not create runs or make approval decisions.
+        This dashboard cannot create a run. Plan/DAG editing and provider configuration are not implemented
+        as supported product controls.
       </p>
     </div>
   </div></div>`;
@@ -2200,6 +2228,8 @@ function viewRun(){
   const acts = app.events.filter(e=>app.showRaw||!NOISY.has(e.event)).length;
 
   return `${runHeader(s, mode, r)}
+    ${governanceStatusBanner()}
+    ${humanGovernancePanel()}
     <div class="subnav" role="tablist">
       ${SUBS.map(([k,l])=>`<button role="tab" class="${app.sub===k?'on':''}" data-sub="${k}" aria-selected="${app.sub===k}">
         ${l}${k==='lead'?'':''}${k==='activity'?`<span class="n">${acts}</span>`:''}${k==='plan'&&r.nodes.length?`<span class="n">${r.nodes.length}</span>`:''}</button>`).join('')}
@@ -2209,6 +2239,120 @@ function viewRun(){
       ${app.selected ? ctxPanel(s) : (companionFor(s, mode) || '')}
     </div>
     ${mode==='authorise'&&app.sub==='lead'?decisionBar(s):''}`;
+}
+
+/**
+ * Governance failures and cancellation outcomes belong to the run workspace,
+ * not only to the approval column.  A running page must never make a failed
+ * mutation or a failed audit read disappear just because approval is closed.
+ */
+// G7 credentials live only in this page's memory, never localStorage, URLs or audit.
+let operatorCredential = '';
+let operatorIdentity = null;
+let operatorIdentityScope = '';
+let humanComment = '';
+let humanStale = false;
+let humanBusy = false;
+function humanGovernancePanel(){
+  const g = app.governance;
+  if(!g) return '';
+  const scope = JSON.stringify([app.projectEpoch, app.runId]);
+  const identity = operatorIdentityScope === scope ? operatorIdentity : null;
+  const targets = g.reviewTargets || [];
+  const evidence = g.humanEvidence || {feedback:[],ownerAcknowledgements:[],integrity:'valid'};
+  const disabled = humanBusy || humanStale || g.auditIntegrity !== 'verified';
+  return `<section class="band tight" aria-label="Human governance">
+    <h2>Human governance</h2>
+    <p>Evaluator acceptance, operator feedback and owner acknowledgement are separate evidence. They do not approve execution, establish verification or authorise release.</p>
+    <p><strong>Evaluator acceptance:</strong> ${esc(g.acceptance?.semantic?.status || 'no_evaluation')}
+    ${g.acceptance?.conflicts?' · Conflicting evaluations; no winner':''}${g.acceptance?.untrusted?' · Includes untrusted evidence':''}</p>
+    ${g.acceptance?.staleWarning?`<p>${esc(g.acceptance.staleWarning)}</p>`:''}
+    <details><summary>Inspect evaluator records</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(g.acceptance?.records || [],null,2))}</pre></details>
+    <h3>Exact current evidence</h3>
+    ${!targets.length?'<p>No reviewable artifact evidence is available.</p>':''}
+    ${targets.map(t=>{
+      const review = JSON.stringify({target_artifact:{artifact_id:t.artifact.artifact_id,artifact_digest:t.artifact.artifact_digest},target_snapshot:{snapshot_digest:t.snapshot.snapshot_digest}});
+      return `<article style="margin:16px 0;overflow-wrap:anywhere">
+        <p><strong>${esc(t.artifact.artifact_path || t.artifact.artifact_id)}</strong><br>Artifact: ${esc(t.artifact.artifact_id)}<br>SHA-256: ${esc(t.artifact.artifact_digest)}<br>Review snapshot: ${esc(t.snapshot.snapshot_digest)}<br>Verification: ${esc(t.snapshot.verification_state)} · Execution: ${esc(t.snapshot.execution_state)}</p>
+        <button class="b b-sec b-sm" data-human="accept" data-review="${esc(review)}" ${disabled?'disabled':''}>Accept as evaluator</button>
+        <button class="b b-sec b-sm" data-human="reject" data-review="${esc(review)}" ${disabled?'disabled':''}>Reject as evaluator</button>
+        <button class="b b-sec b-sm" data-human="owner-signoff" data-review="${esc(review)}" ${disabled||!identity?.ownerEligible?'disabled':''}>Record owner acknowledgement</button>
+      </article>`;
+    }).join('')}
+    <h3>Stable operator identity</h3>
+    <label>Operator credential <input id="operator-credential" type="password" autocomplete="off" placeholder="Paste provisioned credential"></label>
+    <button class="b b-sec b-sm" data-human="principal" ${humanBusy?'disabled':''}>Authenticate</button>
+    <button class="b b-gho b-sm" data-human="forget">Forget credential</button>
+    <p>${identity?`${esc(identity.principal.display_name)} · ${esc(identity.principal.principal_id)} · ${identity.ownerEligible?'Eligible project owner':'Not eligible for owner acknowledgement'}`:'Authenticate for feedback or owner acknowledgement. Dashboard access alone is insufficient.'}</p>
+    <label>Feedback / acknowledgement comment <textarea id="human-comment" maxlength="4000">${esc(humanComment)}</textarea></label>
+    <button class="b b-sec b-sm" data-human="feedback" data-kind="operator" ${disabled||!identity?'disabled':''}>Submit operator feedback</button>
+    <button class="b b-sec b-sm" data-human="feedback" data-kind="pilot" ${disabled||!identity?'disabled':''}>Submit pilot feedback</button>
+    <button class="b b-sec b-sm" data-human="refresh" ${humanBusy?'disabled':''}>Refresh review evidence</button>
+    ${humanStale?'<p role="alert">The reviewed evidence changed. Refresh and inspect it before trying again.</p>':''}
+    <p>Evidence integrity: ${esc(evidence.integrity)}. Corrections are new records.</p>
+    <details><summary>Operator feedback (${evidence.feedback.length})</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(evidence.feedback,null,2))}</pre></details>
+    <details><summary>Owner acknowledgements (${evidence.ownerAcknowledgements.length})</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(evidence.ownerAcknowledgements,null,2))}</pre></details>
+  </section>`;
+}
+async function submitHumanGovernance(button){
+  const action=button.dataset.human;
+  if(action==='forget'){ operatorCredential=''; operatorIdentity=null; render(); return; }
+  if(humanBusy) return;
+  if(action==='refresh'){ await loadGovernance(app.runId); humanStale=false; render(); return; }
+  const execution=app.runId, epoch=app.projectEpoch, scope=JSON.stringify([epoch,execution]);
+  if(!execution) return;
+  if(action==='principal') operatorCredential=document.getElementById('operator-credential')?.value || '';
+  const comment=document.getElementById('human-comment')?.value || humanComment;
+  let body={}, operation=action;
+  if(action==='accept'||action==='reject'){ operation='acceptance'; body={action,review_target:JSON.parse(button.dataset.review)}; }
+  if(action==='feedback') body={kind:button.dataset.kind,comment};
+  if(action==='owner-signoff'){
+    const target=JSON.parse(button.dataset.review);
+    body={kind:'owner_acknowledgement',comment,review_target:{target_execution:execution,...target.target_artifact,...target.target_snapshot}};
+  }
+  humanBusy=true;
+  button.disabled=true;
+  const url=withProject(`/api/execution/${encodeURIComponent(execution)}/${operation}`);
+  const response=await postMutation(url, body, operation==='acceptance'?'':operatorCredential);
+  humanBusy=false;
+  if(epoch!==app.projectEpoch||execution!==app.runId) return;
+  const code=response.body?.error;
+  if(action==='principal'){
+    operatorIdentity=response.ok?response.body:null; operatorIdentityScope=scope;
+    if(!response.ok) operatorCredential='';
+  }
+  if(['OWNER_TARGET_STALE','ACCEPTANCE_TARGET_STALE'].includes(code)) humanStale=true;
+  app.governanceMessage={tone:response.ok?'neutral':'bad',code:code||null,text:response.ok?(action==='principal'?'Operator authenticated.':'Immutable evidence recorded.'):(code==='OWNER_INELIGIBLE'?'This principal is not an eligible owner of this project.':humanStale?'The reviewed evidence changed. Refresh and inspect it before trying again.':`Request refused: ${code||response.status}`)};
+  if(response.ok&&action!=='principal') humanComment='';
+  await loadGovernance(app.runId); render();
+}
+
+
+function governanceStatusBanner(){
+  const g = app.governance;
+  const notices = [];
+  if(g && (g.state==='audit_integrity_failed' || g.auditIntegrityCode==='audit_integrity_failed'))
+    notices.push({ tone:'bad', title:'Audit integrity failed', code:'audit_integrity_failed', text:'The audit chain could not be verified. Governance controls remain disabled.' });
+  if(g && g.state==='cancelling')
+    notices.push({ tone:'hum', title:'Cancellation requested', code:'cancelling', text:'Waiting for the authoritative cancellation settlement.' });
+  if(g && g.state==='cancellation_unconfirmed')
+    notices.push({ tone:'bad', title:'Cancellation not confirmed', code:'cancellation_unconfirmed', text:'The cancellation request was not confirmed by the runtime. The Dashboard will not claim success.' });
+  if(g && g.state==='cancelled')
+    notices.push({ tone:'dim', title:'Cancelled', code:'cancelled', text:'The authoritative run projection confirms cancellation.' });
+  if(app.governanceMessage)
+    notices.push({
+      tone:app.governanceMessage.tone==='bad'?'bad':'hum',
+      title:app.governanceMessage.tone==='bad'?'Mutation refused':'Governance update',
+      code:app.governanceMessage.code || null,
+      text:app.governanceMessage.text,
+    });
+  if(!notices.length) return '';
+  return `<section class="band tight governance-status" aria-live="polite">
+    ${notices.map(n=>`<div class="note ${n.tone==='bad'?'bad':n.tone==='hum'?'hum':'agt'}">
+      <div class="spread"><b>${esc(n.title)}</b>${n.code?`<span class="chip mono">${esc(n.code)}</span>`:''}</div>
+      <span class="t-meta" style="display:block;margin-top:var(--x3)">${esc(n.text||'')}</span>
+    </div>`).join('')}
+  </section>`;
 }
 
 /**
@@ -2236,6 +2380,9 @@ function runHeader(s, mode, r){
     incident:['g-bad','Failed'], outcome:['g-ok','Finished'], stopped:['g-stop','Stopped'],
     clarify:['g-plan','Clarifying the objective'],
     loading:['g-idle','Loading'] }[mode];
+  if(app.governance && app.governance.state==='cancelling') badge[0]='g-wait', badge[1]='Cancellation pending';
+  if(app.governance && app.governance.state==='cancellation_unconfirmed') badge[0]='g-bad', badge[1]='Cancellation unconfirmed';
+  if(app.governance && app.governance.state==='cancelled') badge[0]='g-stop', badge[1]='Cancelled';
   // A run a person has paused is not "Working", whatever its nodes still say.
   if(mode==='supervise' && live==='held') badge[0]='g-pause', badge[1]='Held for you';
   const ev = runEvidence(s);
@@ -2492,11 +2639,21 @@ function decisionColumn(s){
   const b = blastRadius(s, app.events);
   const gate = gatedTasks(s);
   const planBlock = planGateBlock();
-  const decidable = canDecide(s);
+  const g = app.governance;
+  const controls = g && g.controls ? g.controls : {};
+  const approval = g && g.approval;
+  const plan = g && g.plan ? g.plan : null;
+  const binding = renderedApprovalBinding(plan);
+  const bindingAttrs = approvalBindingAttrs(binding);
   const firstStage = (()=>{ const st = (app.planFor===app.runId && app.plan) ? stagesFromPlan(app.plan, s) : null;
     if(st && st.length) return st[0];
     const w = stagesOf(s); return w.length?w[0]:null; })();
-  const planId = app.plan && app.plan.graphId ? app.plan.graphId : null;
+  const controlReason = (c) => c && c.reason ? `<span class="t-meta" style="display:block;margin-top:var(--x3)">${esc(c.reason)}</span>` : '';
+  const decisionButtons = (controls.approve && controls.approve.visible) || (controls.reject && controls.reject.visible)
+    ? `<div class="row wrap" style="gap:var(--x4);margin-top:var(--x5)">
+        ${controls.approve && controls.approve.visible ? `<button class="b b-agt" data-act="approve" data-decision="go"${bindingAttrs} ${approvalEnabled(controls.approve,binding,planBlock)?'':'disabled'} title="${esc(controls.approve.reason||'')}" >Approve</button>` : ''}
+        ${controls.reject && controls.reject.visible ? `<button class="b b-sec" data-act="reject" data-decision="abort"${bindingAttrs} ${approvalEnabled(controls.reject,binding,planBlock)?'':'disabled'} title="${esc(controls.reject.reason||'')}" >Reject</button>` : ''}
+      </div>` : '';
   return `<aside class="ctx dcol ${app.decisionOpen?'on':''}" aria-label="Terminal approval">
     <div class="dcol-in">
       <div class="ctx-hd">
@@ -2531,19 +2688,25 @@ function decisionColumn(s){
         <span class="t-cap">What the decision binds to</span>
         <p class="t-meta" style="margin-bottom:var(--x4)">The terminal decision is recorded against this exact plan. If the plan changes, the decision does not carry over.</p>
         <dl class="pl">
-          <div class="p"><dt>Run</dt><dd class="mono sm">${esc(String(app.runId||'').slice(0,18))}…</dd></div>
-          ${planId?`<div class="p"><dt>Plan</dt><dd class="mono sm">${esc(planId.slice(0,20))}…</dd></div>`:''}
+          <div class="p"><dt>Execution</dt><dd class="mono sm">${esc(String(g&&g.executionId||app.runId||''))}</dd></div>
+          <div class="p"><dt>Run</dt><dd class="mono sm">${esc(String(g&&g.runId||''))}</dd></div>
+          <div class="p"><dt>Project</dt><dd>${esc(String(g&&g.project||app.project||'default'))}</dd></div>
+          <div class="p"><dt>Plan hash</dt><dd class="mono sm">${esc(String(plan&&plan.planHash||'not available'))}</dd></div>
+          <div class="p"><dt>Decision id</dt><dd class="mono sm">${esc(String(plan&&plan.decisionId||'not available'))}</dd></div>
+          <div class="p"><dt>Risk</dt><dd>${esc(String(plan&&plan.risk||b.risk||'not recorded'))}</dd></div>
+          <div class="p"><dt>Nodes</dt><dd>${esc(String(plan&&plan.nodeCount!=null?plan.nodeCount:b.taskCount))}</dd></div>
         </dl>
+        ${plan&&plan.requiredCapabilities&&plan.requiredCapabilities.length ? `<p class="t-meta" style="margin-top:var(--x4)"><b>Required capabilities</b> — requirements ceiling; not an authority grant<br>${plan.requiredCapabilities.map(esc).join(', ')}</p>` : '<p class="t-meta" style="margin-top:var(--x4)"><b>Required capabilities</b> — requirements ceiling; not an authority grant</p>'}
+        ${plan&&plan.nodes&&plan.nodes.length ? `<div class="stack" style="gap:var(--x3);margin-top:var(--x4)">${plan.nodes.map(n=>`<div class="t-meta"><b>${esc(n.name||n.id)}</b> · ${esc(n.risk||'risk not recorded')}${n.requiredCapabilities&&n.requiredCapabilities.length?` · ${esc(n.requiredCapabilities.join(', '))}`:''}</div>`).join('')}</div>` : ''}
       </section>
 
       <div class="dcol-act">
-        <div class="note agt approval-note">
-          Plan approval is CLI-only in Public Alpha. Review the plan above, then run
-          <code>aegis await-approval &lt;execution_id&gt;</code> and type <code>go</code> or
-          <code>abort</code>. The recorded decision appears here.
-        </div>
-        ${s.approval?`<div class="note ${s.approval.decision==='go'?'agt':'bad'}" style="margin-top:var(--x5)">
-          Decision recorded: <b>${s.approval.decision==='go'?'approved':'declined'}</b> from ${esc(s.approval.source||'CLI')} at ${esc(hhmm(s.approval.decidedAt))}.</div>`:''}
+        ${g&&g.state==='waiting_for_approval' ? `<div class="note agt approval-note">Review the exact plan context above. The shared governance core will re-check the plan hash and decision id before recording the Dashboard decision.</div>` : `<div class="note">${esc(g&&g.state ? `Governance state: ${g.state}.` : 'Governance state is loading; controls remain disabled.')}</div>`}
+        ${decisionButtons}
+        ${controlReason(controls.approve)}
+        ${app.governanceMessage?`<div class="note ${app.governanceMessage.tone==='bad'?'bad':'agt'}" style="margin-top:var(--x5)">${esc(app.governanceMessage.text)}</div>`:''}
+        ${approval?`<div class="note ${approval.decision==='go'?'agt':'bad'}" style="margin-top:var(--x5)">
+          Decision recorded: <b>${approval.decision==='go'?'approved':'rejected'}</b> from ${esc(approval.source||'dashboard')} at ${esc(hhmm(approval.decidedAt))}.</div>`:''}
       </div>
     </div>
   </aside>`;
@@ -2557,14 +2720,22 @@ function decisionColumn(s){
 function decisionBar(s){
   const b = blastRadius(s, app.events);
   const gate = gatedTasks(s);
+  const g = app.governance;
+  const c = g&&g.controls||{};
+  const planBlock = planGateBlock();
+  const binding = renderedApprovalBinding(g&&g.plan);
+  const bindingAttrs = approvalBindingAttrs(binding);
+  const buttons = (c.approve&&c.approve.visible)||(c.reject&&c.reject.visible)
+    ? `<div class="row wrap" style="gap:var(--x3)">
+        ${c.approve&&c.approve.visible?`<button class="b b-agt b-sm" data-act="approve" data-decision="go"${bindingAttrs} ${approvalEnabled(c.approve,binding,planBlock)?'':'disabled'}>Approve</button>`:''}
+        ${c.reject&&c.reject.visible?`<button class="b b-sec b-sm" data-act="reject" data-decision="abort"${bindingAttrs} ${approvalEnabled(c.reject,binding,planBlock)?'':'disabled'}>Reject</button>`:''}
+      </div>` : '';
   return `<div class="dbar" role="region" aria-label="Terminal approval">
     <div class="dbar-s">
       <span class="l1"><span class="txt">Plan awaiting terminal approval</span>${riskMeter(b.risk,{word:false})}</span>
       <span class="l2">${gate.length?`Stops again at ${esc(gate[0].name)}`:'No further stops planned'} · terminal approval only</span>
     </div>
-    <div class="dbar-b t-meta approval-instruction">
-      Run <code>aegis await-approval &lt;execution_id&gt;</code> to record <code>go</code> or <code>abort</code>.
-    </div>
+    <div class="dbar-b t-meta approval-instruction">${buttons}${app.governanceMessage?`<span style="display:block;margin-top:var(--x3)">${esc(app.governanceMessage.text)}</span>`:''}</div>
   </div>`;
 }
 
@@ -2635,7 +2806,15 @@ function stageLabelFor(group){
 function leadSupervise(s, r){
   const total = s.plan.nodeCount || r.nodes.length;
   const needs = [...r.paused, ...r.done.filter(n=>evidenceOf(n, s).failedN>0)];
+  const g = app.governance;
+  const cancel = g&&g.controls&&g.controls.cancel;
+  const cancellationState = g&&['cancelling','cancellation_unconfirmed','cancelled'].includes(g.state) ? g.state : null;
   return `<div class="pad lead-col">
+    ${cancel&&cancel.visible ? `<section class="asec"><div class="note ${cancellationState==='cancellation_unconfirmed'?'bad':'hum'}">
+      <div class="spread"><span><b>${cancellationState==='cancelling'?'Cancellation requested':cancellationState==='cancellation_unconfirmed'?'Cancellation not confirmed':cancellationState==='cancelled'?'Cancelled':'Running'}</b></span>
+      ${cancellationState?'' : `<button class="b b-sec b-sm" data-act="cancelrun" ${cancel.enabled&&!app.approvalPending?'':'disabled'} title="${esc(cancel.reason||'')}">Cancel</button>`}</div>
+      <span class="t-meta" style="display:block;margin-top:var(--x3)">${esc(cancellationState==='cancelling'?'Waiting for the authoritative cancellation settlement.':cancellationState==='cancellation_unconfirmed'?'The cancellation request was not confirmed by the runtime. The Dashboard will not claim success.':cancellationState==='cancelled'?'The authoritative run projection confirms cancellation.':cancel.reason||'Cancellation is available while this execution is running.')}</span>
+    </div></section>` : ''}
     <section class="asec">
       <div class="mission">
         <div class="m-hd">
@@ -3035,11 +3214,13 @@ function layerVerdict(l){
 
 function leadStopped(s, r){
   const abort = (app.events||[]).slice().reverse().find(e=>e.event==='ABORTED');
+  const cancelled = app.governance && app.governance.state==='cancelled';
+  const unconfirmed = app.governance && app.governance.state==='cancellation_unconfirmed';
   return `<div class="pad lead-col">
     <section class="asec">
-      <div class="call dim">
-        <div class="row" style="gap:10px;margin-bottom:8px"><span class="gl g-stop"></span><span class="t-cap">Stopped</span></div>
-        <div class="t-panel">This run was stopped before it finished.</div>
+      <div class="call ${unconfirmed?'bad':'dim'}">
+        <div class="row" style="gap:10px;margin-bottom:8px"><span class="gl ${unconfirmed?'g-bad':'g-stop'}"></span><span class="t-cap">${cancelled?'Cancelled':unconfirmed?'Cancellation not confirmed':'Stopped'}</span></div>
+        <div class="t-panel">${cancelled?'The authoritative run projection confirms cancellation.':unconfirmed?'The cancellation request was not confirmed by the runtime.':'This run was stopped before it finished.'}</div>
         <p class="t-body" style="color:var(--tx2);margin-top:8px">${r.done.length} task${r.done.length===1?'':'s'} completed before it was stopped.</p>
         ${abort&&abort.reason?record(abort.reason, `ABORTED · seq ${esc(String(abort.seq))}`, ''):''}
       </div>
@@ -3330,7 +3511,7 @@ function createRunning(c){
 // ═══ SETTINGS ══════════════════════════════════════════════════════════════
 function viewSettings(){
   return `<div class="band tight"><h1 class="t-sec">Settings</h1>
-    <p class="t-meta" style="margin-top:4px">Provider configuration is not part of Public Alpha.
+    <p class="t-meta" style="margin-top:4px">Provider configuration is not implemented as a supported product control.
       Execution runs on the Claude Code CLI only.</p></div>`;
 }
 function providerCard(p){
@@ -3413,6 +3594,57 @@ function withProject(url){
 const MUT_HEADERS = { 'Content-Type':'application/json', 'X-Aegis-Request':'1' };
 
 async function jget(url){ try{ const r = await fetch(url); if(!r.ok) return null; return await r.json(); }catch{ return null; } }
+async function jsonRequest(url, options){
+  try{
+    const r = await fetch(url, options);
+    let body = null;
+    try{ body = await r.json(); }catch{}
+    return { ok:r.ok, status:r.status, body };
+  }catch{ return { ok:false, status:0, body:null }; }
+}
+
+/** C1 browser mutation boundary: challenge, approval, and exact run cancel. */
+function mutationPath(url){
+  try{ return new URL(url, location.href).pathname; }catch{ return ''; }
+}
+function mutationAllowed(path){
+  return path === '/challenge' ||
+    /^\/api\/execution\/[^/]+\/challenge$/.test(path) ||
+    path === '/approve' ||
+    /^\/api\/run\/[^/]+\/cancel$/.test(path) ||
+    /^\/api\/execution\/[^/]+\/(acceptance|principal|feedback|owner-signoff)$/.test(path);
+}
+async function postMutation(url, body, credential){
+  if(!mutationAllowed(mutationPath(url)))
+    return { ok:false, status:403, body:{ error:'mutation_not_allowed' } };
+  return jsonRequest(url, {
+    method:'POST', headers:{...MUT_HEADERS,...(credential && /^\/api\/execution\/[^/]+\/(principal|feedback|owner-signoff)$/.test(mutationPath(url))?{'X-Aegis-Operator-Credential':credential}:{})}, body:JSON.stringify(body),
+  });
+}
+
+/** Re-read the server-owned governance projection after every mutation/event. */
+async function loadGovernance(execId){
+  if(!execId) return null;
+  const epoch = app.projectEpoch;
+  const url = app.mode==='canvas'
+    ? withProject(`/api/execution/${encodeURIComponent(execId)}/governance`)
+    : `/api/execution/${encodeURIComponent(execId)}/governance`;
+  const response = await jsonRequest(url);
+  if(epoch!==app.projectEpoch || app.runId!==execId) return app.governance;
+  if(response.ok && response.body){
+    app.governance = response.body.governance || response.body;
+  }else{
+    // A failed projection must fail closed. Do not retain controls from a
+    // previous execution while the current execution is unresolved.
+    app.governance = null;
+    app.governanceMessage = {
+      tone:'bad', code:'governance_projection_unavailable',
+      text:'The authoritative governance projection could not be loaded; controls remain disabled.',
+    };
+  }
+  scheduleRender();
+  return app.governance;
+}
 
 async function loadProjects(){
   const b = await jget('/api/projects'); if(!b) return;
@@ -3428,6 +3660,7 @@ const projOptValue = (p)=> p.legacy ? LEGACY : (p.projectParam || p.name);
 function clearProjectScopedState(){
   app.runs = []; app.runDetail = {}; app.eventsFor = {};
   app.run = null; app.runId = null; app.events = []; app.selected = null;
+  app.governance = null; app.governanceMessage = null;
   app.checkpoints = []; app.checkpointSel = null; app.providers = null;
   app.create = null;
   detailFetch.active.clear(); detailFetch.again.clear();
@@ -3599,7 +3832,7 @@ function connectRun(execId){
   disconnectRun();
   app.runId = execId; app.events = []; app.selected = null; app.output=''; app.outputFor=null;
   app.plan = null; app.planFor = null; app.planLoadingFor = null;
-  app.planState = 'idle'; app.decisionError = null;
+  app.planState = 'idle'; app.decisionError = null; app.governance = null; app.governanceMessage = null;
   app.conn = 'connecting';
   const url = app.mode==='canvas' && execId
     ? withProject(`/events?exec=${encodeURIComponent(execId)}`) : '/events';
@@ -3614,12 +3847,17 @@ function connectRun(execId){
   };
   loadCheckpoints(execId);
   loadRunPlan().then(()=>render());
+  loadGovernance(execId);
 }
 function disconnectRun(){ if(detailES){ try{detailES.close()}catch{}; detailES=null; }
   if(detailRetry){ clearTimeout(detailRetry); detailRetry=null; } disconnectOutput(); }
 
 function handleRunMessage(msg){
-  if(msg.type==='snapshot'){ app.run = msg.state; app.conn='connected'; adoptCheckpoints(msg.state); scheduleRender(); return; }
+  if(msg.type==='snapshot'){
+    app.run = msg.state; app.conn='connected'; adoptCheckpoints(msg.state);
+    if(msg.state && msg.state.governance) app.governance = msg.state.governance;
+    scheduleRender(); return;
+  }
   if(msg.type==='event'){ app.events.push(msg.event); scheduleRender(); return; }
   // R2: the projection's phase is authoritative and arrives on its own message,
   // because the transition that matters (EXECUTION_STARTED closing the plan
@@ -3639,7 +3877,12 @@ function handleRunMessage(msg){
     if(msg.badge) app.run.badge = msg.badge;
     scheduleRender(); return;
   }
-  if(msg.type==='approval'){ if(app.run) app.run.approval = msg.approval; app.approvalPending=false; scheduleRender(); return; }
+  if(msg.type==='approval'){
+    if(app.run) app.run.approval = msg.approval;
+    app.approvalPending=false;
+    loadGovernance(app.runId);
+    scheduleRender(); return;
+  }
   if(msg.type==='shutdown'){ app.conn='disconnected'; scheduleRender(); return; }
   if(msg.type==='checkpoints'){ app.checkpoints = msg.checkpoints; scheduleRender(); return; }
   if(msg.type==='resumed'){ scheduleRender(); return; }
@@ -3743,7 +3986,35 @@ function disconnectOutput(){ if(outES){ try{outES.close()}catch{}; outES=null; }
  * anything. The two-step exchange below is what makes the button real, and it is
  * also what binds the decision to the exact plan the operator reviewed.
  */
-// Dashboard approval is intentionally read-only in Public Alpha.
+async function requestApproval(decision, renderedBinding){
+  const g = app.governance;
+  const control = g&&g.controls ? (decision==='go'?g.controls.approve:g.controls.reject) : null;
+  const binding = renderedBinding;
+  if(!control || !control.enabled || planGateBlock()!==null || !binding ||
+     !binding.planHash || !binding.decisionId || !app.runId || app.approvalPending) return;
+  const runId = app.runId;
+  app.approvalPending = true;
+  app.governanceMessage = { tone:'neutral', text:'Decision submitted; checking authoritative governance state…' };
+  render();
+  try{
+    const challengeUrl = app.mode==='canvas'
+      ? withProject(`/api/execution/${encodeURIComponent(runId)}/challenge`) : '/challenge';
+    const challengeResponse = await postMutation(challengeUrl, { action:decision, expectedBinding:binding });
+    if(!challengeResponse.ok || !challengeResponse.body || !challengeResponse.body.challengeId){
+      app.governanceMessage = { tone:'bad', code:challengeResponse.body&&challengeResponse.body.error || null, text:decisionErrorText(challengeResponse.body&&challengeResponse.body.error, challengeResponse.status) };
+      await loadGovernance(runId);
+      return;
+    }
+    const approvalResponse = await postMutation(withProject('/approve'), { executionId:runId, decision, challengeId:challengeResponse.body.challengeId, expectedBinding:binding });
+    app.governanceMessage = approvalResponse.ok
+      ? { tone:'neutral', text:'Decision submitted; waiting for the authoritative run state to change.' }
+      : { tone:'bad', code:approvalResponse.body&&approvalResponse.body.error || null, text:decisionErrorText(approvalResponse.body&&approvalResponse.body.error, approvalResponse.status) };
+    await loadGovernance(runId);
+  } finally {
+    app.approvalPending = false;
+    render();
+  }
+}
 
 /**
  * The decision was recorded but the orchestration runtime did not consume it.
@@ -3767,7 +4038,9 @@ function resumeFailureText(rt){
 /** Server error codes, in the operator's terms. */
 function decisionErrorText(code, status){
   switch(code){
+    case 'already_decided': return 'A decision has already been recorded for this plan.';
     case 'challenge_stale':
+    case 'binding_stale':
       return 'The plan changed since this page was loaded. Reload and review the current plan before authorising.';
     case 'not_waiting_for_approval':
       return 'This run is no longer waiting for a decision.';
@@ -3777,8 +4050,23 @@ function decisionErrorText(code, status){
     case 'challenge_already_used': return 'That authorisation was already used.';
     case 'challenge_session_mismatch': return 'This dashboard session cannot authorise that request. Reload and try again.';
     case 'execution_not_found':    return 'This execution is not known to the server in the selected project.';
+    case 'run_not_found':
+    case 'no_run_for_execution': return 'The execution has no matching run in this project.';
     case 'challenge_project_mismatch': return 'That authorisation was issued for a different project. Reload and try again.';
-    default: return `Could not record the decision (${code || status}).`;
+    case 'already_terminal': return 'This execution is already terminal; no further Dashboard mutation is available.';
+    case 'audit_integrity_failed': return 'The audit chain could not be verified. Controls are disabled until the record is repaired.';
+    case 'execution_mismatch': return 'The requested execution does not match the run being changed.';
+    case 'challenge_action_mismatch': return 'The authorisation action no longer matches this control. Reload and try again.';
+    case 'challenge_not_found':
+    case 'missing_challenge': return 'The authorisation challenge is unavailable. Reload and try again.';
+    case 'invalid_json':
+    case 'invalid_expected_binding': return 'The Dashboard could not submit a valid governance binding.';
+    case 'forbidden_cross_origin':
+    case 'unauthorized':
+    case 'forbidden': return 'The Dashboard session was refused by the security boundary.';
+    case 'unsupported_media_type':
+    case 'missing_custom_header': return 'The Dashboard request did not meet the mutation security boundary.';
+    default: return status ? 'The Dashboard could not record that decision. The current governance state was reloaded.' : 'The Dashboard could not reach the governance service.';
   }
 }
 // Execution and checkpoint controls are not shipped in the read-only Alpha dashboard.
@@ -3799,7 +4087,29 @@ async function specConfirm(){
   return;
 }
 async function cancelRun(){
-  return;
+  const g = app.governance;
+  const control = g&&g.controls&&g.controls.cancel;
+  if(!control || !control.enabled || !g.runId || !app.runId || app.approvalPending) return;
+  const runId = app.runId;
+  app.approvalPending = true;
+  app.governanceMessage = { tone:'neutral', text:'Cancellation requested; waiting for authoritative confirmation.' };
+  render();
+  try{
+    const response = await postMutation(withProject(`/api/run/${encodeURIComponent(g.runId)}/cancel`), { executionId:runId });
+    if(response.ok && response.status===202 && response.body &&
+       (response.body.status==='cancelling' || response.body.status==='cancellation_unconfirmed')){
+      // The 202 body is an authoritative intermediate projection.  Show it
+      // immediately; the following read reconciles it with the full view.
+      app.governance = Object.assign({}, app.governance||{}, { state:response.body.status });
+    }
+    app.governanceMessage = response.ok
+      ? { tone:'neutral', text:'Cancellation requested; waiting for authoritative confirmation.' }
+      : { tone:'bad', code:response.body&&response.body.error || null, text:decisionErrorText(response.body&&response.body.error, response.status) };
+    await loadGovernance(runId);
+  } finally {
+    app.approvalPending = false;
+    render();
+  }
 }
 
 // ═══ SHELL + ROUTER + RENDER ═══════════════════════════════════════════════
@@ -3817,7 +4127,7 @@ function shell(){
       ${nav.map(([k,l,i])=>`<button data-go="${k}" class="${r===k||(k==='runs'&&r==='run')?'on':''}"
         ${r===k?'aria-current="page"':''}>${svg(i)}${l}
         ${k==='overview'&&needs?`<span class="badge">${needs}</span>`:''}</button>`).join('')}
-      <button type="button" id="nav-settings" disabled title="Provider configuration is not part of Public Alpha">${svg('settings')}Settings</button>
+      <button type="button" id="nav-settings" disabled title="Provider configuration is not implemented as a supported product control">${svg('settings')}Settings</button>
     </nav>
     <div class="rail-foot">
       <span class="t-meta">Runs start from the Claude Code CLI.</span>
@@ -4103,6 +4413,8 @@ function selectTask(id){
   render();
 }
 
+document.addEventListener('input',event=>{if(event.target.id==='human-comment') humanComment=event.target.value;});
+document.addEventListener('click',event=>{const button=event.target.closest('[data-human]');if(button&&!button.disabled) submitHumanGovernance(button);});
 document.addEventListener('click', (e)=>{
   const t = e.target;
   const hit = (sel)=> t.closest(sel);
@@ -4143,11 +4455,21 @@ document.addEventListener('click', (e)=>{
   const act = hit('[data-act]');
   if(act){
     const a = act.dataset.act;
-    if(a==='approve' || a==='decline' || a==='pausenode' || a==='resumenode' || a==='resume') return;
+    if(a==='approve' || a==='reject'){
+      e.preventDefault();
+      requestApproval(act.dataset.decision || (a==='approve'?'go':'abort'), {
+        planHash:act.dataset.planHash || '', decisionId:act.dataset.decisionId || '',
+      });
+    }
+    else if(a==='cancelrun'){
+      e.preventDefault();
+      cancelRun();
+    }
+    else if(a==='pausenode' || a==='resumenode' || a==='resume') return;
     else if(a==='toggleraw'){ app.showRaw = !app.showRaw; render(); }
     else if(a==='closectx'){ app.ctxOpen=false; app.decisionOpen=false; app.selected=null; disconnectOutput(); render(); }
     else if(a==='opendecision'){ app.decisionOpen=true; render(); }
-    else if(a==='startrun' || a==='specreply' || a==='specconfirm' || a==='cancelrun' || a==='reloadproviders' || a==='saveprov' || a==='probeprov') return;
+    else if(a==='startrun' || a==='specreply' || a==='specconfirm' || a==='reloadproviders' || a==='saveprov' || a==='probeprov') return;
     return; }
 });
 
@@ -4212,7 +4534,7 @@ async function boot(){
   if(app.mode === 'detail'){
     // single-run server: go straight to that run
     const s = await jget('/state');
-    if(s){ app.run = s; app.runId = s.executionId; }
+    if(s){ app.run = s; app.runId = s.executionId; app.governance = s.governance || null; }
     app.route = { name:'run', id: app.runId };
     connectRun(app.runId);
     render();

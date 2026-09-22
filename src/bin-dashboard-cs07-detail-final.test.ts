@@ -1,8 +1,9 @@
 /**
  * CS-07 Detail-mode Final Corrective — 14 deterministic production-path tests.
  *
- * Each test exercises the requirePositiveExecutionEvidence() predicate that
- * guards /challenge and /approve in Detail mode, ensuring that an empty or
+ * Each test exercises the positive-evidence gate that guards /challenge and
+ * /approve in Detail mode (since ADR-007 G1, the shared core primitive
+ * `assessPlanApprovalGate` in src/plan-approval.ts), ensuring that an empty or
  * evidence-free audit log can never supply approval authority regardless of
  * whether a decision record or challenge file has been planted.
  *
@@ -24,12 +25,17 @@ import {
   existsSync,
   readdirSync,
   appendFileSync,
+  realpathSync,
   rmSync,
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, spawn } from "child_process";
 import http from "http";
+import { writeSignedAuditFixture } from "./test-audit-fixtures.js";
+import { AuditLog } from "./audit-log.js";
+import { stampDecision } from "./decision-store.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const STARTUP_TIMEOUT_MS = 10_000;
@@ -59,11 +65,20 @@ function spawnDetailWith(execId: string, opts: SpawnOpts = {}): Promise<ServerHa
 
     // Audit log
     const logPath = join(aegisDir, "audit-log.jsonl");
-    const lines = opts.logLines ?? [];
-    const content =
-      lines.map((l) => JSON.stringify({ hmac: "x", ...l })).join("\n") +
-      (lines.length ? "\n" : "");
-    writeFileSync(logPath, content);
+    const canonicalRoot = realpathSync(aegisDir);
+    const decisionRecord = opts.decision
+      ? makeDecisionRecord(execId, canonicalRoot, opts.decision)
+      : null;
+    const lines = (opts.logLines ?? []).map((line) =>
+      decisionRecord && (line as Record<string, unknown>).event === "SCHEDULE_DECISION"
+        ? {
+            ...line,
+            plan_hash: decisionRecord.planHash,
+            decision_id: decisionRecord.decisionId,
+          }
+        : line
+    );
+    writeSignedAuditFixture(logPath, lines, HMAC_SECRET, execId);
     writeFileSync(join(aegisDir, "keyfile"), HMAC_SECRET, { mode: 0o600 });
 
     // Decision record (optional)
@@ -72,7 +87,7 @@ function spawnDetailWith(execId: string, opts: SpawnOpts = {}): Promise<ServerHa
       mkdirSync(decisionsDir, { recursive: true });
       writeFileSync(
         join(decisionsDir, `${execId}.json`),
-        JSON.stringify(opts.decision)
+        JSON.stringify(decisionRecord)
       );
     }
 
@@ -213,6 +228,53 @@ const GOOD_DECISION = {
   decidedAt:  "2026-01-01T00:00:00Z",
 };
 
+function makeDecisionRecord(
+  execId: string,
+  canonicalRoot: string,
+  binding: { decisionId: string; planHash: string; decidedAt: string },
+) {
+  const decision = {
+    executionId: execId,
+    riskLevel: "L1" as const,
+    autoExecute: false,
+    maxConcurrency: 1,
+    nodes: {
+      n1: {
+        nodeId: "n1",
+        nodeType: "research",
+        effectiveRisk: "L1" as const,
+        allowFileWrite: false,
+        allowShell: false,
+        allowNetwork: false,
+        allowGitOps: false,
+        requireHumanApproval: true,
+        modelTier: "sonnet" as const,
+        harness: "claude",
+        provider: null,
+        modelId: "claude-sonnet-4-6",
+        provenance: {},
+      },
+    },
+    requireExecutionApproval: true,
+    executor: "claude" as const,
+    approvedExecutor: resolveLocalExecutorIdentity({ command: process.execPath }),
+    projectIdentity: { name: "default", canonicalRoot },
+    policySource: {
+      path: join(canonicalRoot, "policy.json"),
+      present: false,
+      sha256: null,
+      signature: "absent" as const,
+    },
+    providerEndpoints: {},
+    rationale: "dashboard approval fixture",
+    decidedAt: binding.decidedAt,
+  };
+  const stamped = stampDecision(decision, binding.planHash);
+  // The caller-supplied id is the historical fixture binding only. The
+  // strict admission path authorizes the recomputed identity from the record.
+  return { ...stamped, decisionId: stamped.decisionId };
+}
+
 // ─── Shared PLAN_CREATED event fixture (one node) ────────────────────────────
 
 function planCreatedEvent(execId: string) {
@@ -224,6 +286,19 @@ function planCreatedEvent(execId: string) {
     goal: "test goal",
     risk_level: "L1",
     nodes: [{ id: "n1", name: "Step", type: "research" }],
+  };
+}
+
+function pendingPlanApprovalEvent(execId: string, seq = 2) {
+  return {
+    execution_id: execId,
+    event: "SCHEDULE_DECISION",
+    seq,
+    ts: "2026-01-01T00:00:00Z",
+    gate: "plan_approval",
+    outcome: "pending",
+    plan_hash: GOOD_DECISION.planHash,
+    decision_id: GOOD_DECISION.decisionId,
   };
 }
 
@@ -294,7 +369,7 @@ describe("CS-07 Final Corrective: unrelated or malformed events + planted decisi
     expect(existsSync(join(serverUnderTest.aegisDir, "challenges"))).toBe(false);
   });
 
-  it("T4: log has only malformed JSON lines → 409 no_execution_evidence", async () => {
+  it("T4: log has only malformed JSON lines → 409 audit_integrity_failed (fail closed, ADR-007 G1)", async () => {
     // Malformed lines are silently skipped by the tailer; events[] stays empty.
     serverUnderTest = await spawnDetailWith("exec_f04", { decision: GOOD_DECISION });
     // Append malformed lines directly to the log (bypassing spawnDetailWith to
@@ -313,7 +388,9 @@ describe("CS-07 Final Corrective: unrelated or malformed events + planted decisi
       goodHeaders()
     );
     expect(status).toBe(409);
-    expect((json as Record<string, unknown>).error).toBe("no_execution_evidence");
+    // Approval admission reads the verified audit log; an unverifiable chain is
+    // refused as such rather than being read as "no evidence".
+    expect((json as Record<string, unknown>).error).toBe("audit_integrity_failed");
     expect(existsSync(join(serverUnderTest.aegisDir, "challenges"))).toBe(false);
   });
 });
@@ -384,11 +461,11 @@ describe("CS-07 Final Corrective: PLAN_CREATED for wrong execution", () => {
 // ─── Test 7: decision record absent (plan auth missing) ──────────────────────
 
 describe("CS-07 Final Corrective: decision record absent", () => {
-  it("T7: PLAN_CREATED exists but no decision record → 409 decision_record_not_found", async () => {
+  it("T7: live pending gate exists but no decision record → 409 decision_record_not_found", async () => {
     // Positive evidence passes the evidence gate; decision-record gate is the
     // next check and must reject when the authorisation file is absent.
     serverUnderTest = await spawnDetailWith("exec_f07", {
-      logLines: [planCreatedEvent("exec_f07")],
+      logLines: [planCreatedEvent("exec_f07"), pendingPlanApprovalEvent("exec_f07")],
       // No decision record planted.
     });
     const { status, json } = await httpPost(
@@ -510,7 +587,7 @@ describe("CS-07 Final Corrective: state change between issuance and consumption"
   it("T11: challenge issued in review; node starts before approval → 409 not_waiting_for_approval", { timeout: 20_000 }, async () => {
     const execId = "exec_f11";
     serverUnderTest = await spawnDetailWith(execId, {
-      logLines: [planCreatedEvent(execId)],
+      logLines: [planCreatedEvent(execId), pendingPlanApprovalEvent(execId)],
       decision: GOOD_DECISION,
     });
 
@@ -525,24 +602,15 @@ describe("CS-07 Final Corrective: state change between issuance and consumption"
     const { challengeId } = chResp.json as Record<string, unknown>;
     expect(typeof challengeId).toBe("string");
 
-    // Append a NODE_STARTED event to the audit log (bypassing HMAC — the tailer
-    // reads execution_id only; HMAC is checked by the orchestrator, not the
-    // server's read path).
+    // Append a signed NODE_STARTED event: approval admission reads the
+    // verified audit log (ADR-007 G1), exactly like the orchestrator does.
     const logPath = join(serverUnderTest.aegisDir, "audit-log.jsonl");
-    appendFileSync(
-      logPath,
-      JSON.stringify({
-        execution_id: execId,
-        event: "NODE_STARTED",
-        seq: 2,
-        ts: new Date().toISOString(),
-        node_id: "n1",
-        node_name: "Step",
-        node_type: "research",
-        model: "claude-sonnet-4-6",
-        hmac: "x",
-      }) + "\n"
-    );
+    new AuditLog(logPath, HMAC_SECRET).append("NODE_STARTED", execId, {
+      node_id: "n1",
+      node_name: "Step",
+      node_type: "research",
+      model: "claude-sonnet-4-6",
+    });
 
     // Wait for the tailer to pick up NODE_STARTED and update node status.
     // Note: buildDashboardState keeps phase="review" after NODE_STARTED
@@ -574,7 +642,7 @@ describe("CS-07 Final Corrective: state change between issuance and consumption"
   it("T12: challenge issued in review; decision record replaced before approval → 409 challenge_stale", async () => {
     const execId = "exec_f12";
     serverUnderTest = await spawnDetailWith(execId, {
-      logLines: [planCreatedEvent(execId)],
+      logLines: [planCreatedEvent(execId), pendingPlanApprovalEvent(execId)],
       decision: { decisionId: "dec_v1", planHash: "hash_v1", decidedAt: "2026-01-01T00:00:00Z" },
     });
 
@@ -593,7 +661,11 @@ describe("CS-07 Final Corrective: state change between issuance and consumption"
     mkdirSync(decisionsDir, { recursive: true });
     writeFileSync(
       join(decisionsDir, `${execId}.json`),
-      JSON.stringify({ decisionId: "dec_v2", planHash: "hash_v2", decidedAt: "2026-01-01T00:01:00Z" })
+      JSON.stringify(makeDecisionRecord(
+        execId,
+        realpathSync(serverUnderTest.aegisDir),
+        { decisionId: "dec_v2", planHash: "hash_v2", decidedAt: "2026-01-01T00:01:00Z" },
+      ))
     );
 
     // Approval must be rejected because challenge.planHash !== new decision.planHash.
@@ -617,7 +689,7 @@ describe("CS-07 Final Corrective: positive evidence — challenge issues and app
   it("T13: valid PLAN_CREATED + decision record → challenge issued (200)", async () => {
     const execId = "exec_f13";
     serverUnderTest = await spawnDetailWith(execId, {
-      logLines: [planCreatedEvent(execId)],
+      logLines: [planCreatedEvent(execId), pendingPlanApprovalEvent(execId)],
       decision: GOOD_DECISION,
     });
     const { status, json } = await httpPost(
@@ -639,7 +711,7 @@ describe("CS-07 Final Corrective: positive evidence — challenge issues and app
   it("T14: valid challenge with unchanged review state → approval succeeds once; second use rejected", async () => {
     const execId = "exec_f14";
     serverUnderTest = await spawnDetailWith(execId, {
-      logLines: [planCreatedEvent(execId)],
+      logLines: [planCreatedEvent(execId), pendingPlanApprovalEvent(execId)],
       decision: GOOD_DECISION,
     });
 
@@ -667,11 +739,9 @@ describe("CS-07 Final Corrective: positive evidence — challenge issues and app
     const approvalsDir = join(serverUnderTest.aegisDir, "approvals");
     expect(existsSync(approvalsDir)).toBe(true);
 
-    // Second approval with the same challengeId → rejected.  In Detail mode,
-    // writeApproval is followed by rebuildState() synchronously, which sets
-    // phase="executing" (approval.decision="go").  The next request hits the
-    // phase gate before the challenge-used gate, so the error is
-    // "not_waiting_for_approval" rather than "challenge_already_used".
+    // Second approval with the same challengeId → rejected. The core approval
+    // gate (ADR-007 G1) sees the recorded decision before the challenge-used
+    // check, so the error is the finality code "already_decided".
     const second = await httpPost(
       serverUnderTest.url,
       "/approve",
@@ -679,6 +749,6 @@ describe("CS-07 Final Corrective: positive evidence — challenge issues and app
       goodHeaders()
     );
     expect(second.status).toBe(409);
-    expect((second.json as Record<string, unknown>).error).toBe("not_waiting_for_approval");
+    expect((second.json as Record<string, unknown>).error).toBe("already_decided");
   });
 });

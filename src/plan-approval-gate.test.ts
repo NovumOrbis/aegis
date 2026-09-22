@@ -274,7 +274,8 @@ describe("Track-A P1 run-level plan approval gate", () => {
         AEGIS_PROJECT: "widget",
         AEGIS_APPROVALS_DIR: c.approvalsDir,
         AEGIS_DECISIONS_DIR: c.decisionsDir,
-        AEGIS_HMAC_SECRET: "p1-cli-test-secret",
+        // ADR-007 G1: the CLI verifies the same audit chain the runtime signed,
+        // so it must resolve the same key (the project keyfile), not a stray secret.
         AEGIS_AWAIT_STDIN: "1",
       },
       input: "go\n",

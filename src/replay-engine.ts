@@ -7,6 +7,12 @@
  */
 
 import type { AuditEvent, AuditLog } from "./audit-log.js";
+import {
+  readAcceptanceRecords,
+  summarizeAcceptance,
+  type AcceptanceRecord,
+  type AcceptanceSummary,
+} from "./acceptance-record.js";
 import { join, resolve } from "path";
 import { assertContained, executionScopedOutputsDir, observeIdentity } from "./output-paths.js";
 import { artifactEvidenceFor, loadVerifiedAuditSnapshot, verifyArtifact } from "./deliverable-authority.js";
@@ -34,6 +40,10 @@ export interface ExecutionSnapshot {
   parallelGroups: string[][];
   /** Human-readable summary of parallelGroups, e.g. "Wave 1: [n1,n2] parallel | Wave 2: [n3] sequential". */
   parallelSummary: string;
+  /** G5 evaluation evidence replayed from the verified audit chain. */
+  acceptanceRecords: AcceptanceRecord[];
+  /** Evaluation projection; `winner` is always null because G5 has no winner semantics. */
+  acceptance: AcceptanceSummary;
 }
 
 export interface NodeReplayState {
@@ -156,6 +166,8 @@ export class ReplayEngine {
 
   replay(executionId: string): ExecutionSnapshot {
     const events = this.auditLog.read(executionId);
+    const acceptanceRecords = readAcceptanceRecords(events, executionId);
+    const acceptance = summarizeAcceptance(acceptanceRecords);
 
     const nodeStates = new Map<string, NodeReplayState>();
     let plan = { goal: "", risk_level: "", node_count: 0 };
@@ -226,8 +238,11 @@ export class ReplayEngine {
       }
     }
 
-    const durationSeconds = events.length > 0
-      ? Math.round((new Date(events[events.length - 1]!.ts).getTime() - new Date(events[0]!.ts).getTime()) / 1000)
+    // Evaluation evidence is parallel/history-only and must not extend the
+    // lifecycle duration of the execution it evaluates.
+    const lifecycleEvents = events.filter(event => event.event !== "ACCEPTANCE_RECORDED");
+    const durationSeconds = lifecycleEvents.length > 0
+      ? Math.round((new Date(lifecycleEvents[lifecycleEvents.length - 1]!.ts).getTime() - new Date(lifecycleEvents[0]!.ts).getTime()) / 1000)
       : 0;
 
     const parallelGroups = computeParallelGroups(nodeStates);
@@ -243,6 +258,8 @@ export class ReplayEngine {
       durationSeconds,
       parallelGroups,
       parallelSummary,
+      acceptanceRecords,
+      acceptance,
     };
   }
 

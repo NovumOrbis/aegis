@@ -5,10 +5,13 @@
  */
 
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "fs";
+import { mkdtempSync, writeFileSync, mkdirSync, realpathSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, spawn } from "child_process";
+import { writeSignedAuditFixture } from "./test-audit-fixtures.js";
+import { stampDecision } from "./decision-store.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const TEST_EXEC_ID = "exec_body_limit_test";
@@ -20,6 +23,45 @@ interface ServerHandle {
   child: ChildProcess;
   url: string;
   tmpDir: string;
+}
+
+function makeDecisionRecord(tmpDir: string, execId: string) {
+  const canonicalRoot = realpathSync(join(tmpDir, ".aegis"));
+  return stampDecision({
+    executionId: execId,
+    riskLevel: "L1" as const,
+    autoExecute: false,
+    maxConcurrency: 1,
+    nodes: {
+      n1: {
+        nodeId: "n1", nodeType: "research", effectiveRisk: "L1" as const,
+        allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
+        requireHumanApproval: true, modelTier: "sonnet" as const,
+        harness: "claude", provider: null, modelId: "claude-sonnet-4-6", provenance: {},
+      },
+    },
+    requireExecutionApproval: true,
+    executor: "claude" as const,
+    approvedExecutor: resolveLocalExecutorIdentity({ command: process.execPath }),
+    projectIdentity: { name: "default", canonicalRoot },
+    policySource: {
+      path: join(canonicalRoot, "policy.json"), present: false, sha256: null, signature: "absent" as const,
+    },
+    providerEndpoints: {},
+    rationale: "body-limit approval fixture",
+    decidedAt: new Date().toISOString(),
+  }, "test-hash");
+}
+
+function writeApprovalFixture(tmpDir: string, execId: string): void {
+  const decision = makeDecisionRecord(tmpDir, execId);
+  writeSignedAuditFixture(join(tmpDir, ".aegis", "audit-log.jsonl"), [
+    { event: "PLAN_CREATED", execution_id: execId, goal: "Test", risk_level: "L1", node_count: 1, nodes: ["n1"] },
+    { event: "SCHEDULE_DECISION", execution_id: execId, gate: "plan_approval", outcome: "pending", plan_hash: decision.planHash, decision_id: decision.decisionId },
+  ], HMAC_SECRET);
+  const decisionsDir = join(tmpDir, ".aegis", "decisions");
+  mkdirSync(decisionsDir, { recursive: true });
+  writeFileSync(join(decisionsDir, `${execId}.json`), JSON.stringify(decision));
 }
 
 function spawnServer(execId: string, logContent = ""): Promise<ServerHandle> {
@@ -166,16 +208,8 @@ describe("aegis-dashboard POST body size cap (fix M5)", () => {
   });
 
   it("detail mode: a normal-sized POST /approve still works (no false positives)", async () => {
-    const planCreatedLine = JSON.stringify({
-      event: "PLAN_CREATED", execution_id: TEST_EXEC_ID, seq: 1,
-      ts: "2026-01-01T00:00:00Z", goal: "Test", risk_level: "L1",
-      node_count: 1, nodes: ["n1"], hmac: "x",
-    }) + "\n";
-    server = await spawnServer(TEST_EXEC_ID, planCreatedLine);
-    // CS-07: write a decision record and use the challenge flow.
-    const decisionsDir = join(server.tmpDir, ".aegis", "decisions");
-    mkdirSync(decisionsDir, { recursive: true });
-    writeFileSync(join(decisionsDir, `${TEST_EXEC_ID}.json`), JSON.stringify({ planHash: "test-hash", decisionId: "test-dec" }));
+    server = await spawnServer(TEST_EXEC_ID, "");
+    writeApprovalFixture(server.tmpDir, TEST_EXEC_ID);
     const chalResp = await httpRequest(server.url + "/challenge", { method: "POST", body: JSON.stringify({ action: "go" }) });
     const { challengeId } = chalResp.json as { challengeId: string };
     const resp = await httpRequest(server.url + "/approve", {

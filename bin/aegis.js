@@ -25,7 +25,7 @@ import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile, doctor, plannerFeasibility] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile, doctor, plannerFeasibility, planApproval, cancellation, operatorAttribution, governanceView] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -63,6 +63,10 @@ async function loadEngine() {
       import("../dist/capability-profile.js"),
       import("../dist/doctor.js"),
       import("../dist/planner-feasibility.js"),
+      import("../dist/plan-approval.js"),
+      import("../dist/cancellation.js"),
+      import("../dist/operator-attribution.js"),
+      import("../dist/governance-view.js"),
     ]);
     return {
       ...executionIdMod,
@@ -75,7 +79,8 @@ async function loadEngine() {
       ...specState, ...specTrigger, ...specAgent, ...decisionStore,
       ...memoryStore, ...memoryAgent, ...memoryContext,
       ...orchestrationRuntime, ...runStore, ...planGraph, ...platformCapabilities, ...capabilityProfile,
-      ...doctor, ...plannerFeasibility,
+      ...doctor, ...plannerFeasibility, ...planApproval, ...cancellation, ...operatorAttribution,
+      ...governanceView,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -818,12 +823,19 @@ async function cmdServe(_engine, args, ctx) {
 /**
  * await-approval <execution_id> — block until a terminal Go/Abort decision is made.
  *
- * Resolves via whichever fires first:
- *   (A) stdin: user types "go" or "abort" and presses Enter
- *   (B) an already-bound approval file appears
+ * ADR-007 G1: this command and the dashboard's `/approve` share one governance
+ * primitive (`src/plan-approval.ts`) for gate liveness, the persisted
+ * PolicyDecision binding, finality, and the record itself, and one runtime
+ * hand-back (`resolvePlanApprovalForExecution`) that emits the authoritative
+ * SCHEDULE_DECISION / EXECUTION_STARTED / ABORTED events.
  *
- * On resolve: writes the approval file (O_EXCL, first-writer-wins), prints
- * { decision, source } as JSON, exits 0.
+ * Resolves via whichever fires first:
+ *   (A) stdin: user types "go" or "abort" and presses Enter → recorded with
+ *       source "terminal", bound to the decision shown in the prompt
+ *   (B) a decision recorded by another surface appears
+ *
+ * A decision already on disk is final and is reported, never re-decided.
+ * On resolve: prints the record plus the runtime hand-back as JSON, exits 0.
  */
 async function cmdAwaitApproval(engine, args, ctx) {
   const executionId = args[0];
@@ -834,75 +846,63 @@ async function cmdAwaitApproval(engine, args, ctx) {
     fail(`invalid execution_id ${JSON.stringify(String(executionId))}`);
   }
 
-  const { mkdirSync, writeFileSync, readFileSync, existsSync, watch: fsWatch, watchFile } = await import("fs");
-  const { join } = await import("path");
+  const { mkdirSync, watch: fsWatch, watchFile } = await import("fs");
 
-  const approvalsDir = process.env.AEGIS_APPROVALS_DIR ?? ctx.approvalsDir;
-  const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
-  let decisionRecord;
-  try {
-    decisionRecord = engine.loadDecision(engine.decisionPath(decisionsDir, executionId));
-  } catch (err) {
-    fail(`plan approval unavailable: ${err?.message ?? String(err)}`);
-  }
-  if (
-    !decisionRecord ||
-    typeof decisionRecord.planHash !== "string" ||
-    decisionRecord.planHash.length === 0 ||
-    typeof decisionRecord.decisionId !== "string" ||
-    decisionRecord.decisionId.length === 0
-  ) {
-    fail(`plan approval unavailable: no bound policy decision for execution ${executionId}`);
-  }
-  const approvalBinding = {
-    planHash: decisionRecord.planHash,
-    decisionId: decisionRecord.decisionId,
+  const stores = {
+    approvalsDir: process.env.AEGIS_APPROVALS_DIR ?? ctx.approvalsDir,
+    decisionsDir: process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir,
+    auditLogPath: process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath,
+    canonicalRoot: ctx.projectIdentity.canonicalRoot,
   };
-  mkdirSync(approvalsDir, { recursive: true });
-  const approvalFile = join(approvalsDir, `${executionId}.json`);
 
   let resolved = false;
 
-  function writeAndExit(decision, source) {
+  async function finish(record) {
     if (resolved) return;
     resolved = true;
-    const record = { decision, source, decidedAt: new Date().toISOString(), ...approvalBinding };
+    let runtime;
     try {
-      writeFileSync(approvalFile, JSON.stringify(record), { flag: "wx" }); // O_EXCL
+      runtime = await engine.resolvePlanApprovalForExecution(ctx, executionId);
     } catch (err) {
-      if (err.code === "EEXIST") {
-        // Someone else won the race; read and report their decision.
-        try {
-          const existing = JSON.parse(readFileSync(approvalFile, "utf8"));
-          out(existing);
-          process.exit(0);
-        } catch { /* fall through */ }
-      }
-      // For any other error, still exit with the record we have.
+      runtime = { resumed: false, reason: "gate_resolution_failed", message: err?.message ?? String(err) };
     }
-    out(record);
+    out({ ...record, runtime });
     process.exit(0);
   }
 
-  // (A) Poll/watch the approval file
-  function checkFile() {
-    if (resolved) return;
-    if (existsSync(approvalFile)) {
-      try {
-        const record = JSON.parse(readFileSync(approvalFile, "utf8"));
-        if (record.decision === "go" || record.decision === "abort") {
-          if (resolved) return;
-          resolved = true;
-          out(record);
-          process.exit(0);
-        }
-      } catch { /* ignore parse errors */ }
+  function refuse(denial) {
+    resolved = true;
+    fail(`plan approval refused (${denial.code}): ${denial.reason}`);
+  }
+
+  function reportExisting(read) {
+    if (read.kind === "valid") return finish(read.record);
+    if (read.kind === "invalid") {
+      resolved = true;
+      fail(`plan approval record is invalid: ${read.reason}`);
     }
   }
 
-  checkFile(); // Check immediately in case file already exists
-  if (resolved) return;
+  // Finality: a decision already recorded by any surface is reported as-is.
+  const existing = engine.readPlanApprovalRecord(stores.approvalsDir, executionId);
+  if (existing.kind !== "missing") return reportExisting(existing);
 
+  // The same admission the dashboard applies before it issues a challenge.
+  const admission = engine.checkPlanApprovalAdmission(stores, executionId);
+  if (!admission.ok) {
+    if (admission.code === "already_decided" && admission.existing) return reportExisting(admission.existing);
+    return refuse(admission);
+  }
+  const reviewedBinding = admission.binding;
+
+  // (B) Watch for a decision recorded by another surface.
+  function checkFile() {
+    if (resolved) return;
+    const read = engine.readPlanApprovalRecord(stores.approvalsDir, executionId);
+    if (read.kind !== "missing") reportExisting(read);
+  }
+
+  mkdirSync(stores.approvalsDir, { recursive: true });
   let fileWatcher = null;
   function fallBackToPolling() {
     if (resolved) return;
@@ -910,10 +910,10 @@ async function cmdAwaitApproval(engine, args, ctx) {
       try { fileWatcher.close(); } catch { /* ignore */ }
       fileWatcher = null;
     }
-    watchFile(approvalFile, { interval: 200 }, checkFile);
+    watchFile(engine.planApprovalPath(stores.approvalsDir, executionId), { interval: 200 }, checkFile);
   }
   try {
-    fileWatcher = fsWatch(approvalsDir, (eventType, filename) => {
+    fileWatcher = fsWatch(stores.approvalsDir, (eventType, filename) => {
       if (filename === `${executionId}.json`) checkFile();
     });
     fileWatcher.on("error", fallBackToPolling);
@@ -922,17 +922,25 @@ async function cmdAwaitApproval(engine, args, ctx) {
     fallBackToPolling();
   }
 
-  // (B) Read stdin for "go" / "abort"
+  // (A) Read stdin for "go" / "abort"
   if (process.stdin.isTTY || process.env.AEGIS_AWAIT_STDIN !== "0") {
     process.stderr.write(`⏳ Waiting for approval (exec: ${executionId})\n`);
+    process.stderr.write(`   Plan ${reviewedBinding.planHash} · policy decision ${reviewedBinding.decisionId}\n`);
     process.stderr.write(`   Type "go" to proceed or "abort" to cancel, then press Enter.\n`);
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", (chunk) => {
+      if (resolved) return;
       const line = chunk.trim().toLowerCase();
-      if (line === "go" || line === "abort") {
-        if (fileWatcher) try { fileWatcher.close(); } catch { /* ignore */ }
-        writeAndExit(line, "terminal");
-      }
+      if (line !== "go" && line !== "abort") return;
+      if (fileWatcher) try { fileWatcher.close(); } catch { /* ignore */ }
+      const result = engine.recordPlanApproval(stores, {
+        executionId, decision: line, source: "terminal", expectedBinding: reviewedBinding,
+        decidedBy: engine.terminalAttribution(),
+      });
+      if (result.kind === "recorded") return finish(result.record);
+      const { denial } = result;
+      if (denial.code === "already_decided" && denial.existing) return reportExisting(denial.existing);
+      refuse(denial);
     });
   }
 
@@ -1082,6 +1090,28 @@ async function cmdAutonomyStatus(engine, args, ctx) {
     ...(alwaysConfirm ? { always_confirm: alwaysConfirm } : {}),
     pending_approvals: pending,
   });
+}
+
+/**
+ * governance-status <execution_id> — read-only projection of plan approval,
+ * cancellation, evaluator acceptance, operator feedback, and owner
+ * acknowledgement (v5.1 CLI/dashboard parity).
+ *
+ * This is the exact same read-only projection the dashboard's
+ * `GET /api/execution/:id/governance` serves (`projectGovernanceView`,
+ * ADR-007 R1–R7: one core primitive, no dashboard-only authority
+ * semantics) — a CLI-only user was previously unable to see acceptance,
+ * operator feedback, or owner signoff state without opening the dashboard.
+ * It does not write anything; recording an acceptance/feedback/signoff
+ * decision itself is still dashboard-only.
+ */
+async function cmdGovernanceStatus(engine, args, ctx) {
+  const executionId = args[0];
+  if (!executionId) fail("missing execution_id");
+  if (!engine.isValidExecutionId(executionId)) {
+    fail(`invalid execution_id ${JSON.stringify(String(executionId))}`);
+  }
+  out(engine.projectGovernanceView(ctx, executionId));
 }
 
 /**
@@ -1380,7 +1410,8 @@ async function cmdDecompose(engine, args, ctx) {
 /**
  * run --goal <text> [--autonomy <level>] [--strategy <s>] [--skip-spec] [--spec-max-rounds N]
  * run <run_id>             advance an existing run to its next gate or terminal state
- * run <run_id> --cancel    abort an in-progress run
+ * run <run_id> --cancel    request cooperative cancellation
+ * run <run_id> --reconcile-cancellation  reconcile cancellation evidence
  * run <run_id> --status    print the run's current state without advancing it
  *
  * Thin CLI driver over `OrchestrationRuntime` (design §8.1) — the process
@@ -1397,7 +1428,14 @@ async function cmdRun(engine, args, ctx) {
     if (!runIdArg) fail("missing run_id — usage: aegis run <run_id> --cancel");
     // H3-1: validate runId format before any filesystem use.
     if (!VALID_RUN_ID_RE.test(runIdArg)) fail(`invalid run_id: ${runIdArg}`);
-    await engine.cancelRun(ctx, runIdArg);
+    await engine.cancelRun(ctx, runIdArg, "terminal", engine.terminalAttribution());
+    return out(engine.getRunState(ctx, runIdArg));
+  }
+
+  if (args.includes("--reconcile-cancellation")) {
+    if (!runIdArg) fail("missing run_id — usage: aegis run <run_id> --reconcile-cancellation");
+    if (!VALID_RUN_ID_RE.test(runIdArg)) fail(`invalid run_id: ${runIdArg}`);
+    await engine.reconcileCancellation(ctx, runIdArg, "terminal");
     return out(engine.getRunState(ctx, runIdArg));
   }
 
@@ -1423,7 +1461,7 @@ async function cmdRun(engine, args, ctx) {
     runId = run.id;
   } else if (!runId) {
     fail(
-      "missing goal or run_id — usage: aegis run --goal <text> [--autonomy <level>] [--strategy <s>] [--skip-spec] | aegis run <run_id> [--cancel|--status]"
+      "missing goal or run_id — usage: aegis run --goal <text> [--autonomy <level>] [--strategy <s>] [--skip-spec] | aegis run <run_id> [--cancel|--reconcile-cancellation|--status]"
     );
   }
 
@@ -1617,7 +1655,7 @@ async function cmdWorkspace(engine, args, ctx) {
     }
     case "clean": {
       const executionId = rest[0];
-      if (!executionId) fail("missing execution_id — usage: aegis workspace clean <execution_id> [--force]");
+      if (!executionId) fail("missing execution_id — usage: aegis workspace clean <execution_id> [--force] [--accept-unproven-termination]");
       if (!rest.includes("--force")) {
         fail("refusing to remove a workspace without --force (it may hold the deliverable)");
       }
@@ -1628,6 +1666,20 @@ async function cmdWorkspace(engine, args, ctx) {
       }
       const ev = latestWorkspace(executionId, log);
       if (!ev) fail(`no workspace found for execution ${executionId}`);
+      const cancellation = engine.analyzeCancellation(log.read(), executionId);
+      const hasLegacyHumanCancellation = log.read(executionId).some((event) =>
+        engine.isHumanCancellation(event)
+      );
+      const cancellationProtected = cancellation.request !== undefined || hasLegacyHumanCancellation;
+      if (cancellationProtected && !rest.includes("--accept-unproven-termination")) {
+        fail(
+          `refusing workspace cleanup for cancelled execution ${executionId}; ` +
+          "provide --accept-unproven-termination to record an explicit operator override"
+        );
+      }
+      if (cancellation.request !== undefined && cancellation.latestSettlement?.outcome !== "confirmed") {
+        fail(`refusing workspace cleanup for ${executionId}: cancellation termination is not confirmed`);
+      }
       const targetIdx = rest.indexOf("--target");
       const targetDir = targetIdx >= 0 ? rest[targetIdx + 1] : process.cwd();
       if (!ev.workspace_authority_root) {
@@ -1655,6 +1707,11 @@ async function cmdWorkspace(engine, args, ctx) {
         outcome: outcome.status,
         ...(outcome.status === "retained" ? { reason: outcome.reason } : {}),
         ...(outcome.status === "removed" ? { entries_removed: outcome.entriesRemoved } : {}),
+        ...(cancellationProtected ? {
+          termination_scope: engine.TERMINATION_SCOPE,
+          accept_unproven_termination: true,
+          termination_proof: "explicit_operator_override",
+        } : {}),
       });
       out({
         cleaned: outcome.status === "removed",
@@ -1806,6 +1863,7 @@ Commands:
   schedule <plan.yml>             print waves + persist PolicyDecision (--autonomy <level>) (--exec <id>)
   batch-approve <exec_id>         batch-approve paused nodes (--plan, --decision, --scope-type/--scope)
   autonomy-status <exec_id>       show the autonomy level + nodes pending approval
+  governance-status <exec_id>     show plan approval, cancellation, acceptance, feedback, owner ack (read-only)
   audit-append <event.json>       append one HMAC-chained event to the audit log
   capability-record [root]       probe and render the eight-row §7 filesystem record (--json)
   doctor                          read-only first-run readiness for Public Alpha (local Claude CLI)
@@ -1815,7 +1873,7 @@ Commands:
   finalize-cost <execution_id>    roll up NODE_COMPLETED into a COST_SUMMARY event (v4.2 §C)
   workspace create <exec_id>      create an isolated worktree/dir (--target, --in-place)
   workspace list <exec_id>        show the workspace path for an execution
-  workspace clean <exec_id>       remove the workspace (--force)
+  workspace clean <exec_id>       remove the workspace (--force) [--accept-unproven-termination]
   quality-score <execution_id>    print badge and quality score (0-100)
   strategy-status <goal>          show the adapted strategy for a goal (P4)
   replay <execution_id>           reconstruct snapshot + parallel waves
@@ -1831,7 +1889,7 @@ Commands:
   spec-confirm <exec_id>          lock the spec, write SPEC_CONFIRMED, gate decomposition
   decompose                       decompose a goal into a DAG plan (--goal <text> | --from-spec <exec_id>) (--plan <path>)
   run --goal <text>               create + drive a run to its next gate or terminal state (v0.4.1)
-  run <run_id>                    advance an existing run to its next gate or terminal state (--cancel, --status)
+  run <run_id>                    advance an existing run to its next gate or terminal state (--cancel, --reconcile-cancellation, --status)
   project init <name>             create a new project (--description, --working-dir)
   project list                    list all initialized projects
   project switch <name>           set the active project
@@ -1870,6 +1928,7 @@ async function main() {
     case "schedule": return cmdSchedule(engine, args, ctx);
     case "batch-approve": return cmdBatchApprove(engine, args, ctx);
     case "autonomy-status": return cmdAutonomyStatus(engine, args, ctx);
+    case "governance-status": return cmdGovernanceStatus(engine, args, ctx);
     case "audit-append": return cmdAuditAppend(engine, args, ctx);
     case "capability-record": return cmdCapabilityRecord(engine, args, ctx);
     case "doctor": return cmdDoctor(engine, args, ctx);

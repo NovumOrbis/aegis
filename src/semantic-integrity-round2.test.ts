@@ -20,6 +20,7 @@ import {
   attachApprovedExecutor,
   computePlanHash,
   decisionPath,
+  loadDecision,
   saveDecision,
 } from "./decision-store.js";
 import { evaluatePolicyWithConfig, type PolicyDecision } from "./policy-gate.js";
@@ -145,6 +146,25 @@ describe("D0 semantic integrity Round 2 — global run/graph binding", () => {
 
   it("G4: refuses terminal plan approval for a divergent graph", async () => {
     const { projectContext, run } = divergentRun("waiting_for_approval");
+    const divergentPlan = plan("divergent graph goal B");
+    saveExecutableDecision(projectContext, EXECUTION_ID, divergentPlan);
+    const persisted = loadDecision(decisionPath(projectContext.decisionsDir, EXECUTION_ID)) as unknown as {
+      planHash: string;
+      decisionId: string;
+    };
+    const log = new AuditLog(projectContext.auditLogPath);
+    log.append("PLAN_CREATED", EXECUTION_ID, {
+      goal: run.goal,
+      risk_level: "L2",
+      node_count: 2,
+      nodes: ["n1", "n2"],
+    });
+    log.append("SCHEDULE_DECISION", EXECUTION_ID, {
+      gate: "plan_approval",
+      outcome: "pending",
+      plan_hash: persisted.planHash,
+      decision_id: persisted.decisionId,
+    });
 
     await resolveGate(projectContext, {
       gateId: "plan_approval",
@@ -155,7 +175,7 @@ describe("D0 semantic integrity Round 2 — global run/graph binding", () => {
     const final = getRun(projectContext, run.id)!;
     const events = new AuditLog(projectContext.auditLogPath).read(EXECUTION_ID);
     expect(final.status).toBe("failed");
-    expect(events.some(event => event.event === "SCHEDULE_DECISION")).toBe(false);
+    expect(events.some(event => event.event === "SCHEDULE_DECISION" && event["outcome"] === "approved")).toBe(false);
     expect(events.find(event => event.event === "AUDIT_FAIL")?.reason).toMatch(/RUN_GRAPH_GOAL_MISMATCH/);
   });
 

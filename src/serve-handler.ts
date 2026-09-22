@@ -25,6 +25,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { AuditLog, newExecutionId } from "./audit-log.js";
+import { appendRunTerminal } from "./cancellation.js";
 import { computeCostSummary } from "./cost-summary.js";
 import { loadVerifiedAuditSnapshot, resolveDeliverable } from "./deliverable-authority.js";
 import { executionScopedOutputsDir } from "./output-paths.js";
@@ -36,7 +37,7 @@ import {
   type OrchestrationRuntimeOptions,
   type RunState,
 } from "./orchestration-runtime.js";
-import { createRun, getRun, isValidRunId, patchRun, type RunConfig, type RunRecord } from "./run-store.js";
+import { createRun, getRun, isValidRunId, patchRun, rebuildRun, type RunConfig, type RunRecord } from "./run-store.js";
 import type { ProjectContext } from "./project-context.js";
 import { capabilityReport } from "./capability-profile.js";
 
@@ -570,7 +571,14 @@ export function createServeHandler(
       .catch((err: unknown) => {
         try {
           const msg = err instanceof Error ? err.message : String(err);
-          patchRun(ctx, run.id, { status: "failed", failureReason: sanitizeFailureMessage(msg) });
+          const current = getRun(ctx, run.id);
+          if (current?.executionId !== undefined) {
+            const log = new AuditLog(ctx.auditLogPath);
+            const terminal = appendRunTerminal(log, "ABORTED", current.executionId, {
+              reason: sanitizeFailureMessage(msg),
+            });
+            if (terminal !== null) rebuildRun(ctx, run.id);
+          }
         } catch {
           /* record-only path; nothing further to do */
         }

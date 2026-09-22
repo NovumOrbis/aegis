@@ -3,7 +3,7 @@
  *   POST /api/run                       (create + spawn)
  *   GET  /api/runs                       (list)
  *   GET  /api/run/:id                    (state)
- *   POST /api/run/:id/cancel             (cancel + kill spawned child)
+ *   POST /api/run/:id/cancel             (cooperative cancellation request)
  *   POST /api/run/:id/spec-reply         (answer spec questions)
  *   POST /api/run/:id/spec-confirm       (explicit confirm, never automatic)
  *   GET  /api/run/:id/stream             (SSE)
@@ -388,7 +388,7 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
 
   // ── cancel ──────────────────────────────────────────────────────────────
 
-  it("5. POST /api/run/:id/cancel cancels a run and kills its spawned process", async () => {
+  it("5. POST /api/run/:id/cancel requests cooperative cancellation through G2", async () => {
     server = await spawnDashboard("canvas");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
@@ -396,16 +396,38 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
       body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
+    const state = await httpRequest(server.url + `/api/run/${runId}?project=${PROJECT}`);
+    const executionId = ((state.json as Record<string, any>).run as Record<string, unknown>).executionId as string;
 
     const resp = await httpRequest(server.url + `/api/run/${runId}/cancel?project=${PROJECT}`, {
       method: "POST",
       headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
-      body: "{}",
+      body: JSON.stringify({ executionId }),
     });
     expect(resp.status).toBe(200);
     const json = resp.json as Record<string, unknown>;
     expect(json.run_id).toBe(runId);
     expect(json.status).toBe("cancelled");
+  });
+
+  it("5b. POST /api/run/:id/cancel rejects an execution binding mismatch", async () => {
+    server = await spawnDashboard("canvas");
+    const create = await httpRequest(server.url + "/api/run", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
+      body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
+    });
+    const runId = (create.json as Record<string, unknown>).run_id as string;
+    const state = await httpRequest(server.url + `/api/run/${runId}?project=${PROJECT}`);
+    const executionId = ((state.json as Record<string, any>).run as Record<string, unknown>).executionId as string;
+
+    const resp = await httpRequest(server.url + `/api/run/${runId}/cancel?project=${PROJECT}`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
+      body: JSON.stringify({ executionId: `${executionId}_stale` }),
+    });
+    expect(resp.status).toBe(409);
+    expect((resp.json as Record<string, unknown>).error).toBe("execution_mismatch");
   });
 
   it("6. POST /api/run/:id/cancel returns 404 for an unknown run id", async () => {

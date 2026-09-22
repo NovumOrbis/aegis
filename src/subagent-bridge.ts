@@ -21,7 +21,7 @@ import {
   type ApprovedEnvBinding,
   type LocalExecutorIdentity,
 } from "./executor-identity.js";
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { promisify } from "util";
 import { AuditLog } from "./audit-log.js";
 import { runStaticAudit, type StaticAuditResult } from "./static-audit.js";
@@ -74,6 +74,19 @@ import {
   type CheckpointCompletedRound,
 } from "./checkpoint-store.js";
 import type { ProjectContext } from "./project-context.js";
+import {
+  CancellationAdmissionBlockedError,
+  appendInvocationAdmission,
+  appendInvocationSettlement,
+  appendRunTerminal,
+  ensureCoverageAnchor,
+} from "./cancellation.js";
+
+function supportsG2Audit(log: AuditLog | undefined): log is AuditLog {
+  if (log === undefined) return false;
+  const candidate = log as unknown as { appendGuarded?: unknown; read?: unknown };
+  return typeof candidate.appendGuarded === "function" && typeof candidate.read === "function";
+}
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -823,6 +836,68 @@ export class SubAgentBridge {
     this.outputScope = OutputScope.open(this.outputDir, executionId);
   }
 
+  private bridgeRunId(): string {
+    return this.authoritativeRunId ?? `legacy_${this.executionId}`;
+  }
+
+  private g2AuditEnabled(): boolean {
+    // A direct library bridge without persisted run authority is a legacy
+    // compatibility surface, not a G2-native execution. Governed workers are
+    // admitted by execute-node; an explicitly authority-bound bridge may also
+    // opt into the same evidence path.
+    return this.authoritativeRunId !== undefined &&
+      this.authoritativeProjectContext !== undefined &&
+      supportsG2Audit(this.auditLog);
+  }
+
+  /** Establish G2 coverage and admit one direct bridge call, when audited. */
+  private admitInvocation(executionId: string, nodeId: string, role = "task_executor"): string | undefined {
+    // A few legacy unit seams provide an append-only event spy rather than a
+    // real AuditLog.  Those spies cannot establish a verified coverage
+    // snapshot and therefore remain on the pre-G2 observation path; every
+    // production AuditLog takes the guarded path below.
+    const auditLog = this.auditLog;
+    if (!this.g2AuditEnabled() || auditLog === undefined) return undefined;
+    const callId = `inv_bridge_${randomUUID().replace(/-/g, "")}`;
+    ensureCoverageAnchor(auditLog, executionId, {
+      run_id: this.bridgeRunId(),
+      role,
+      node_id: nodeId,
+    });
+    const admitted = appendInvocationAdmission(auditLog, {
+      execution_id: executionId,
+      invocation_call_id: callId,
+      role,
+      run_id: this.bridgeRunId(),
+      node_id: nodeId,
+    });
+    if (admitted === null) throw new CancellationAdmissionBlockedError(executionId, callId);
+    return callId;
+  }
+
+  private settleInvocation(
+    executionId: string,
+    callId: string | undefined,
+    nodeId: string,
+    businessOutcome: "completed" | "failed" | "skipped",
+    resourceOutcome: "spawn_failed" | "exited_and_closed" | "unknown",
+    processResult: Record<string, unknown>,
+    role = "task_executor",
+  ): void {
+    if (this.auditLog === undefined || callId === undefined) return;
+    appendInvocationSettlement(this.auditLog, {
+      execution_id: executionId,
+      invocation_call_id: callId,
+      role,
+      run_id: this.bridgeRunId(),
+      node_id: nodeId,
+      business_outcome: businessOutcome,
+      resource_outcome: resourceOutcome,
+      observed_by: "subagent_bridge",
+      process_result: processResult,
+    });
+  }
+
   /**
    * Resolve a node's authority from the configured decision, failing closed.
    *
@@ -1013,11 +1088,13 @@ export class SubAgentBridge {
     // Authority before I/O: containment and execution binding are proven
     // before the sub-agent process starts, not after its output exists.
     this.assertOutputAuthority(effectiveSpec.nodeId);
+    const invocationCallId = this.admitInvocation(executionId, effectiveSpec.nodeId);
 
     const startMs = Date.now();
 
     this.auditLog?.append("NODE_STARTED", executionId, {
       node_id: effectiveSpec.nodeId,
+      ...(invocationCallId !== undefined ? { invocation_call_id: invocationCallId } : {}),
       node_name: effectiveSpec.nodeName,
       node_type: effectiveSpec.nodeType,
       model,
@@ -1030,13 +1107,33 @@ export class SubAgentBridge {
       raw = await executor(effectiveSpec.contextPrompt ?? effectiveSpec.description, tools, model);
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
+      if (!(err instanceof CancellationAdmissionBlockedError)) {
+        this.settleInvocation(
+          executionId,
+          invocationCallId,
+          effectiveSpec.nodeId,
+          "failed",
+          "spawn_failed",
+          { kind: "executor_error", message: error },
+        );
+      }
       this.auditLog?.append("NODE_FAILED", executionId, {
         node_id: effectiveSpec.nodeId,
         node_name: effectiveSpec.nodeName,
         error,
+        ...(invocationCallId !== undefined ? { invocation_call_id: invocationCallId } : {}),
       });
       throw new Error(`Node ${effectiveSpec.nodeId} failed: ${error}`);
     }
+
+    this.settleInvocation(
+      executionId,
+      invocationCallId,
+      effectiveSpec.nodeId,
+      "completed",
+      "exited_and_closed",
+      { kind: "executor_returned", ok: true },
+    );
 
     const { output, inputTokens, outputTokens, tokensUsed, tokensEstimated } =
       resolveTokens(raw);
@@ -1046,6 +1143,7 @@ export class SubAgentBridge {
 
     this.auditLog?.append("NODE_COMPLETED", executionId, {
       node_id: effectiveSpec.nodeId,
+      ...(invocationCallId !== undefined ? { invocation_call_id: invocationCallId } : {}),
       node_name: effectiveSpec.nodeName,
       tokens_used: tokensUsed,
       input_tokens: inputTokens,
@@ -1154,6 +1252,14 @@ export class SubAgentBridge {
     // Authority before I/O — same rule as the single-node path, and it matters
     // more here because a multi-agent node spawns several sub-agents.
     this.assertOutputAuthority(node.id);
+    const g2AuditLog = this.g2AuditEnabled() ? this.auditLog : undefined;
+    if (g2AuditLog !== undefined) {
+      ensureCoverageAnchor(g2AuditLog, executionId, {
+        run_id: this.bridgeRunId(),
+        role: "task_executor",
+        node_id: node.id,
+      });
+    }
 
     const startMs = Date.now();
 
@@ -1499,8 +1605,10 @@ export class SubAgentBridge {
       }
     }
 
+    const invocationCallId = this.admitInvocation(executionId, nodeId, "task_executor");
     this.auditLog?.append("NODE_ROUND_STARTED", executionId, {
       node_id: nodeId,
+      ...(invocationCallId !== undefined ? { invocation_call_id: invocationCallId } : {}),
       round,
       total_rounds: totalRounds,
       role: sub.role,
@@ -1516,11 +1624,35 @@ export class SubAgentBridge {
       } : {}),
     });
 
-    const raw = await executor(prompt, tools, model);
+    let raw: string | ExecutorResult;
+    try {
+      raw = await executor(prompt, tools, model);
+    } catch (error) {
+      if (!(error instanceof CancellationAdmissionBlockedError)) {
+        this.settleInvocation(
+          executionId,
+          invocationCallId,
+          nodeId,
+          "failed",
+          "spawn_failed",
+          { kind: "executor_error", message: error instanceof Error ? error.message : String(error) },
+        );
+      }
+      throw error;
+    }
     const t = resolveTokens(raw);
+    this.settleInvocation(
+      executionId,
+      invocationCallId,
+      nodeId,
+      "completed",
+      "exited_and_closed",
+      { kind: "executor_returned", ok: true },
+    );
 
     this.auditLog?.append("NODE_ROUND_COMPLETED", executionId, {
       node_id: nodeId,
+      ...(invocationCallId !== undefined ? { invocation_call_id: invocationCallId } : {}),
       round,
       output_size: t.output.length,
       tokens_used: t.tokensUsed,
@@ -1954,7 +2086,7 @@ export class SubAgentBridge {
       ? Math.round((new Date(events[events.length - 1]!.ts).getTime() - new Date(events[0]!.ts).getTime()) / 1000)
       : 0;
 
-    log.append("EXECUTION_COMPLETED", executionId, {
+    const terminal = appendRunTerminal(log, "EXECUTION_COMPLETED", executionId, {
       total_tokens: totalTokens,
       duration_seconds: durationSeconds,
       nodes_completed: nodesCompleted,
@@ -1962,6 +2094,7 @@ export class SubAgentBridge {
     });
 
     const score = scoreExecution(executionId, log);
+    if (terminal === null) return { executionId, score, learned: false };
 
     // P4: learn from Gold-or-better runs only.
     if (

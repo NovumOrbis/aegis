@@ -121,7 +121,11 @@ function skippedSpecAwaitingApprovalRun() {
   ], { executionId: "exec_truth_0001" });
 }
 
-/** A run a human paused: the node keeps status RUNNING and gains paused:true. */
+/**
+ * A run whose history holds an unenforced dashboard NODE_PAUSED request.
+ * The runtime never paused the node, so the projection must not either
+ * (ADR-007 G0).
+ */
 function pausedRun() {
   return buildDashboardState([
     ev("PLAN_CREATED", 1, { goal: "Assemble dispute evidence", risk_level: "L4", node_count: 2, nodes: ["n1","n2"], approved_by: "auto" }),
@@ -306,22 +310,22 @@ describe("CLARIFY-02 — a real approval still renders authorise", () => {
   });
 });
 
-describe("PAUSE-01 — a human-held run never presents machine Working / Live", () => {
-  it("a paused node is not counted as acting", () => {
+describe("PAUSE-01 — an unenforced historical pause request never presents a node as held (ADR-007 G0)", () => {
+  it("a historical NODE_PAUSED leaves the node acting", () => {
     const h = modeHarness();
     const r = h.reality(pausedRun());
-    expect(r.running).toHaveLength(1);       // it does still hold its slot
-    expect(r.paused).toHaveLength(1);
-    expect(r.acting).toHaveLength(0);        // but nothing is acting
+    expect(r.running).toHaveLength(1);
+    expect(r.paused).toHaveLength(0);
+    expect(r.acting).toHaveLength(1);
   });
 
-  it("its presentation state is held, and it is not live", () => {
+  it("its presentation state stays executing and live", () => {
     const h = modeHarness();
-    expect(h.runLiveness(pausedRun())).toBe("held");
-    expect(h.runIsLive(pausedRun())).toBe(false);
+    expect(h.runLiveness(pausedRun())).toBe("executing");
+    expect(h.runIsLive(pausedRun())).toBe(true);
   });
 
-  it("resuming it makes it live again", () => {
+  it("a historical pause/resume pair changes nothing either", () => {
     const h = modeHarness();
     const resumed = buildDashboardState([
       ev("PLAN_CREATED", 1, { goal: "g", risk_level: "L2", node_count: 1, nodes: ["n1"], approved_by: "auto" }),
@@ -351,33 +355,25 @@ describe("PAUSE-01 — a human-held run never presents machine Working / Live", 
     ], { executionId: "exec_truth_0001" });
 
     const states = [h.runLiveness(done), h.runLiveness(aborted), h.runLiveness(incidentRun()),
-                    h.runLiveness(pausedRun()), h.runLiveness(clarifyingRun())];
+                    h.runLiveness(awaitingApprovalRun()), h.runLiveness(clarifyingRun())];
     expect(states).toEqual(["settled", "stopped", "stalled", "held", "planning"]);
     expect(new Set(states).size).toBe(5);                       // all semantically distinct
     expect(states.some((x) => x === "executing")).toBe(false);   // none claims machine execution
-    for (const st of [done, aborted, incidentRun(), pausedRun(), clarifyingRun()]) {
+    for (const st of [done, aborted, incidentRun(), awaitingApprovalRun(), clarifyingRun()]) {
       expect(h.runIsLive(st)).toBe(false);
     }
   });
 });
 
-describe("PAUSE-02 — the custody spine does not show machine custody for held work", () => {
-  it("a paused stage reads held, and an acting stage reads act", () => {
+describe("PAUSE-02 — the custody spine does not invent human custody from an unenforced pause (ADR-007 G0)", () => {
+  it("a stage whose history holds NODE_PAUSED still reads act", () => {
     const src = [
       "const app = { runId:null, plan:null, planFor:null };",
       fnSource("reality"), constLineSource("LAYERS"), fnSource("evidenceOf"), fnSource("custodyOf"),
       "return { custodyOf };",
     ].join("\n");
     const h = new Function(src)() as { custodyOf: (st: unknown, ids: string[]) => string };
-    expect(h.custodyOf(pausedRun(), ["n1"])).toBe("held");
-
-    const acting = buildDashboardState([
-      ev("PLAN_CREATED", 1, { goal: "g", risk_level: "L2", node_count: 1, nodes: ["n1"], approved_by: "auto" }),
-      ev("EXECUTION_STARTED", 2, {}),
-      ev("NODE_STARTED", 3, { node_id: "n1", node_name: "One", node_type: "code", model: "m" }),
-    ], { executionId: "exec_truth_0001" });
-    expect(h.custodyOf(acting, ["n1"])).toBe("act");
-    expect(h.custodyOf(pausedRun(), ["n1"])).not.toBe(h.custodyOf(acting, ["n1"]));
+    expect(h.custodyOf(pausedRun(), ["n1"])).toBe("act");
   });
 });
 

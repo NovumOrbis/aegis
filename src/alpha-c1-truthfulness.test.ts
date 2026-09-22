@@ -25,6 +25,7 @@ const README = read("README.md");
 const CHANGELOG = read("CHANGELOG.md");
 const ARCHITECTURE = read("docs/ARCHITECTURE.md");
 const ROADMAP = read("docs/ROADMAP.md");
+const DEMO = read("docs/demo.md");
 
 function collectSkillDocs(dir: string, prefix = "skills"): ReadonlyArray<readonly [string, string]> {
   return readdirSync(dir).sort().flatMap((entry) => {
@@ -43,6 +44,7 @@ const CURRENT_DOCS: ReadonlyArray<readonly [string, string]> = [
   ["CHANGELOG.md", CHANGELOG],
   ["docs/ARCHITECTURE.md", ARCHITECTURE],
   ["docs/ROADMAP.md", ROADMAP],
+  ["docs/demo.md", DEMO],
   ...CURRENT_SKILLS,
 ];
 
@@ -57,6 +59,49 @@ describe("C3-10 truthfulness sweep coverage includes shipped skills", () => {
 const DASHBOARD_JS = [...DASHBOARD.matchAll(/<script>([\s\S]*?)<\/script>/g)]
   .map((m) => m[1] ?? "")
   .join("\n");
+
+/** Extract balanced JavaScript call expressions for a narrow source guard. */
+function extractCalls(source: string, callee: string): string[] {
+  const marker = `${callee}(`;
+  const calls: string[] = [];
+  let cursor = 0;
+  while (true) {
+    const start = source.indexOf(marker, cursor);
+    if (start < 0) break;
+    let depth = 0;
+    let quote: "'" | '"' | "`" | null = null;
+    let escaped = false;
+    let end = -1;
+    for (let i = start + callee.length; i < source.length; i += 1) {
+      const char = source[i] ?? "";
+      if (quote !== null) {
+        if (escaped) {
+          escaped = false;
+        } else if (char === "\\") {
+          escaped = true;
+        } else if (char === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (char === "'" || char === '"' || char === "`") {
+        quote = char;
+      } else if (char === "(") {
+        depth += 1;
+      } else if (char === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end < 0) break;
+    calls.push(source.slice(start, end));
+    cursor = end;
+  }
+  return calls;
+}
 
 /** Markup only — the part of the page a user can see and click. */
 /**
@@ -90,9 +135,9 @@ describe("C1-01 dashboard does not present unsupported New Run as functional", (
     expect(DASHBOARD).not.toContain("startNewRun");
   });
 
-  it("never calls the run-lifecycle endpoints from the browser", () => {
+  it("only calls the exact approved cancellation endpoint from the browser", () => {
     expect(DASHBOARD).not.toContain("'/api/run'");
-    expect(DASHBOARD).not.toContain("/api/run/");
+    expect(DASHBOARD).toContain("/api/run/${encodeURIComponent(g.runId)}/cancel");
     expect(DASHBOARD).not.toContain("/spec-reply");
     expect(DASHBOARD).not.toContain("/spec-confirm");
   });
@@ -152,11 +197,38 @@ describe("C1-03 dashboard still exposes the supported inspection surfaces", () =
     expect(DASHBOARD).toContain("EventSource");
   });
 
-  it("issues no state-changing request of any kind", () => {
-    const mutating = [...DASHBOARD_JS.matchAll(/fetch\([\s\S]{0,300}?\)/g)]
-      .map((m) => m[0])
-      .filter((call) => /method\s*:\s*['"](POST|PUT|PATCH|DELETE)['"]/i.test(call));
-    expect(mutating).toEqual([]);
+  it("keeps the C1 mutation helper and explicit G7 evidence extension", () => {
+    expect(DASHBOARD_JS).toContain("requestApproval");
+    expect(DASHBOARD_JS).toContain("cancelRun");
+    expect(DASHBOARD_JS).toContain("const MUT_HEADERS");
+
+    const postMutationCalls = extractCalls(DASHBOARD_JS, "postMutation");
+    const postMutationCallSites = postMutationCalls.filter(
+      (call) => !call.startsWith("postMutation(url, body, credential)"),
+    );
+    expect(postMutationCallSites).toHaveLength(4);
+    expect(DASHBOARD_JS).toContain("postMutation(challengeUrl,");
+    expect(DASHBOARD_JS).toContain("postMutation(withProject('/approve'),");
+    expect(DASHBOARD_JS).toContain(
+      "postMutation(withProject(`/api/run/${encodeURIComponent(g.runId)}/cancel`),",
+    );
+
+    expect(DASHBOARD_JS).toContain("postMutation(url, body, operation===");
+
+    // Every mutating request is funneled through the one POST helper. Any
+    // additional POST/PUT/PATCH/DELETE request or arbitrary optioned fetch is
+    // a C1 surface expansion and must fail this guard.
+    const mutationMethods = [...DASHBOARD_JS.matchAll(
+      /\bmethod\s*:\s*['"](POST|PUT|PATCH|DELETE)['"]/gi,
+    )].map((match) => match[1]?.toUpperCase());
+    expect(mutationMethods).toEqual(["POST"]);
+
+    const optionedFetches = extractCalls(DASHBOARD_JS, "fetch")
+      .filter((call) => call.includes(","));
+    expect(optionedFetches).toEqual(["fetch(url, options)"]);
+
+    expect(DASHBOARD_JS).not.toContain("/api/execution/${encodeURIComponent(runId)}/cancel");
+    expect(DASHBOARD_JS).not.toContain("/api/run/${encodeURIComponent(runId)}/spec-");
   });
 
   it("presents no execution-control or plan-write affordance", () => {
@@ -175,7 +247,10 @@ describe("C1-03 dashboard still exposes the supported inspection surfaces", () =
   });
 
   it("labels the surviving surfaces truthfully", () => {
-    expect(DASHBOARD_MARKUP).toContain("Plan approval is CLI-only in Public Alpha");
+    expect(DASHBOARD).toContain("Approve");
+    expect(DASHBOARD).toContain("Reject");
+    expect(DASHBOARD).toContain("Required capabilities");
+    expect(DASHBOARD).toContain("requirements ceiling; not an authority grant");
     expect(DASHBOARD_MARKUP).toContain("Resume is not available in Public Alpha");
     expect(DASHBOARD_MARKUP).toContain("Read-only in Public Alpha");
   });
@@ -266,10 +341,39 @@ describe("C1-06 README Quick Start includes plan approval", () => {
     expect(README).toMatch(/spec confirmation decides \*\*what\*\* is\s*\n?built, plan approval decides \*\*how\*\*/);
   });
 
-  it("does not claim the dashboard can create or approve a run", () => {
+  it("states the actual unsupported-control boundary", () => {
     expect(README).toContain(
-      "It does not create runs,\n  approve plans, edit plans, control execution, or configure providers.",
+      "runs are created from the `aegis` CLI — the dashboard cannot start a new run",
     );
+    expect(README).toContain(
+      "It still cannot create a run; plan/DAG editing and provider\n  configuration are not implemented as supported product controls.",
+    );
+  });
+
+  it("does not describe plan editing or provider configuration as CLI-supported", () => {
+    for (const [name, text] of [
+      ["README.md", README],
+      ["CHANGELOG.md", CHANGELOG],
+      ["docs/ROADMAP.md", ROADMAP],
+      ["docs/demo.md", DEMO],
+    ] as const) {
+      expect(text, `${name} must not claim plan editing is CLI-only`).not.toMatch(
+        /(?:plan(?:\/DAG)? editing|DAG editing)[^.]{0,120}\bCLI[- ]only\b/i,
+      );
+      expect(text, `${name} must not claim provider configuration is CLI-only`).not.toMatch(
+        /provider configuration[^.]{0,120}\bCLI[- ]only\b/i,
+      );
+    }
+    expect(DASHBOARD).not.toMatch(/(?:plan(?:\/DAG)? editing|provider configuration)[^\n.]{0,120}\bCLI[- ]only\b/i);
+    expect(DASHBOARD).toContain("Plan/DAG editing and provider configuration are not implemented");
+    expect(DEMO).toContain("Plan/DAG editing and provider configuration are not implemented as supported");
+  });
+
+  it("describes feedback evidence separately from reviewed-artifact binding", () => {
+    expect(CHANGELOG).toMatch(/Acceptance records carry their exact target\s+artifact and snapshot bindings/);
+    expect(CHANGELOG).toMatch(/owner signoff carries the exact reviewed\s+target plus eligibility evidence/i);
+    expect(CHANGELOG).toMatch(/operator feedback carries project,\s+execution, principal, kind, and comment evidence with its own digest/);
+    expect(CHANGELOG).not.toContain("each bound to the exact reviewed artifact and\n  its digest at signoff time");
   });
 
   it("does not imply a public clone is available", () => {

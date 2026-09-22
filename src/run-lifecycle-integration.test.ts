@@ -24,7 +24,7 @@
  * approved absolute path.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
-import { chmodSync, existsSync, rmSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "fs";
+import { appendFileSync, chmodSync, existsSync, rmSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "fs";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "child_process";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
@@ -174,9 +174,10 @@ describe("cancelRun — mid-execution (not just from draft)", () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a pipeline");
 
-    // Mirror bin/aegis-dashboard.js appendNodeControl exactly: a fresh
-    // AuditLog instance appends NODE_PAUSED while the orchestrator's
-    // long-lived instance has n1 in flight.
+    // Mirrors the historical dashboard pause write (removed by ADR-007 G0):
+    // a fresh AuditLog instance appends out-of-band while the orchestrator's
+    // long-lived instance has n1 in flight. The chain property still matters
+    // for any out-of-band append.
     let paused = false;
     const pauseDuringN1: AgentExecutor = async (prompt: string) => {
       if (prompt.includes("alpha") && !paused) {
@@ -383,11 +384,22 @@ async function httpRequest(
   });
 }
 
+/**
+ * Polls `fn` until `ok` accepts its result, throwing if the budget is
+ * exhausted first. A poll that returns whatever it last saw — including a
+ * terminal state `ok` never accepted — lets an unrelated failure upstream
+ * (e.g. a rejected plan) masquerade as an unrelated crash at the call site
+ * that trusts the polled value (previously an ENOENT reading a decision file
+ * for a run that never reached `waiting_for_approval` at all).
+ */
 async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 60, gapMs = 200): Promise<T> {
   let last = await fn();
   for (let i = 0; i < tries && !ok(last); i++) {
     await new Promise((r) => setTimeout(r, gapMs));
     last = await fn();
+  }
+  if (!ok(last)) {
+    throw new Error(`poll: condition not met after ${tries} tries (${tries * gapMs}ms): ${JSON.stringify(last)}`);
   }
   return last;
 }
@@ -485,6 +497,27 @@ describe("dashboard run API — corrupt cache degrades gracefully (not a 500 cra
     expect(resp.status).toBe(404);
     expect((resp.json as Record<string, unknown>).error).toBe("run_not_found");
   });
+
+  it("POST /api/run/:id/cancel returns a bounded 409 when the audit chain is broken", async () => {
+    server = await spawnDashboard();
+    const create = await httpRequest(server.url + "/api/run", {
+      method: "POST",
+      body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
+    });
+    const runId = (create.json as Record<string, unknown>).run_id as string;
+    await poll(
+      async () => (await httpRequest(server!.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
+      (s) => typeof s?.run?.executionId === "string",
+    );
+    appendFileSync(join(server.aegisRoot, "projects", PROJECT, "audit-log.jsonl"), "{\"event\":\"FORGED\"}\n");
+
+    const resp = await httpRequest(server.url + `/api/run/${runId}/cancel?project=${PROJECT}`, {
+      method: "POST",
+      body: "{}",
+    });
+    expect(resp.status).toBe(409);
+    expect((resp.json as Record<string, unknown>).error).toBe("audit_integrity_failed");
+  });
 });
 
 describe("dashboard-spawned run — full lifecycle to a real 'completed' terminal state", () => {
@@ -551,7 +584,13 @@ describe("dashboard-spawned run — full lifecycle to a real 'completed' termina
           openQuestions: [],
         },
       }),
-      AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify(chainPlan("ship the widget")),
+      // The decomposer's stubbed plan.goal must exactly match the run's own
+      // goal (orchestration-runtime.ts rejects a planner that rewrites the
+      // canonical task identity, even to the spec's refined phrasing) — so
+      // this has to be the literal goal passed to POST /api/run below, not
+      // the refinedGoal above or the unrelated "ship the widget" used by the
+      // other test in this file.
+      AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify(chainPlan("build a new analytics platform")),
     });
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
@@ -577,7 +616,7 @@ describe("dashboard-spawned run — full lifecycle to a real 'completed' termina
     expect((confirm.json as Record<string, unknown>).status).toBe("spec_confirmed");
 
     await approveSpawnedPlan(server, runId);
-    resumeSpawnedRun(server, runId, "ship the widget");
+    resumeSpawnedRun(server, runId, "build a new analytics platform");
 
     const final = await poll(
       async () => (await httpRequest(server!.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,

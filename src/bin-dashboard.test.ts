@@ -10,11 +10,14 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
-  mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync, rmSync,
+  mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync, realpathSync, rmSync,
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, spawn } from "child_process";
+import { writeSignedAuditFixture } from "./test-audit-fixtures.js";
+import { stampDecision } from "./decision-store.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 
 // ── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -40,7 +43,8 @@ interface ServerHandle {
 function spawnServer(
   execId: string,
   logLines: object[],
-  extraEnv: Record<string, string> = {}
+  extraEnv: Record<string, string> = {},
+  approvalFixture = false,
 ): Promise<ServerHandle> {
   return new Promise((resolve, reject) => {
     const tmpDir = mkdtempSync(join(tmpdir(), "aegis-dash-test-"));
@@ -50,10 +54,19 @@ function spawnServer(
     // Write a minimal audit log
     const logPath = join(aegisDir, "audit-log.jsonl");
     const hmacSecret = "test-secret-for-dashboard-tests";
-    const logContent = logLines
-      .map((l) => JSON.stringify({ ...l, execution_id: execId, hmac: "x" }))
-      .join("\n") + (logLines.length ? "\n" : "");
-    writeFileSync(logPath, logContent);
+    const approvalRecord = approvalFixture ? makeDecisionRecord(tmpDir, execId) : null;
+    const auditLines: object[] = logLines.map((l) => ({ ...l, execution_id: execId }));
+    if (approvalRecord) {
+      auditLines.push({
+        execution_id: execId,
+        event: "SCHEDULE_DECISION",
+        gate: "plan_approval",
+        outcome: "pending",
+        plan_hash: approvalRecord.planHash,
+        decision_id: approvalRecord.decisionId,
+      });
+    }
+    writeSignedAuditFixture(logPath, auditLines, hmacSecret);
 
     // Write a minimal plan YAML
     const planYaml = `goal: "Test plan"\nrisk_level: L1\nnodes:\n  - id: n1\n    name: "Step one"\n    description: "do something"\n    type: research\n    depends_on: []\n    risk_level: L1\n    estimated_tokens: 100\n  - id: n2\n    name: "Step two"\n    description: "do more"\n    type: implement\n    depends_on: [n1]\n    risk_level: L1\n    estimated_tokens: 200\n`;
@@ -162,7 +175,41 @@ async function httpRequest(
 function writeDecisionRecord(tmpDir: string, execId: string): void {
   const decisionsDir = join(tmpDir, ".aegis", "decisions");
   mkdirSync(decisionsDir, { recursive: true });
-  writeFileSync(join(decisionsDir, `${execId}.json`), JSON.stringify({ planHash: "test-plan-hash", decisionId: "test-decision-id" }));
+  writeFileSync(join(decisionsDir, `${execId}.json`), JSON.stringify(makeDecisionRecord(tmpDir, execId)));
+}
+
+function makeDecisionRecord(tmpDir: string, execId: string) {
+  const canonicalRoot = realpathSync(join(tmpDir, ".aegis"));
+  return stampDecision({
+    executionId: execId,
+    riskLevel: "L1" as const,
+    autoExecute: false,
+    maxConcurrency: 1,
+    nodes: {
+      n1: {
+        nodeId: "n1", nodeType: "research", effectiveRisk: "L1" as const,
+        allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
+        requireHumanApproval: true, modelTier: "sonnet" as const,
+        harness: "claude", provider: null, modelId: "claude-sonnet-4-6", provenance: {},
+      },
+      n2: {
+        nodeId: "n2", nodeType: "implement", effectiveRisk: "L1" as const,
+        allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
+        requireHumanApproval: true, modelTier: "sonnet" as const,
+        harness: "claude", provider: null, modelId: "claude-sonnet-4-6", provenance: {},
+      },
+    },
+    requireExecutionApproval: true,
+    executor: "claude" as const,
+    approvedExecutor: resolveLocalExecutorIdentity({ command: process.execPath }),
+    projectIdentity: { name: "default", canonicalRoot },
+    policySource: {
+      path: join(canonicalRoot, "policy.json"), present: false, sha256: null, signature: "absent" as const,
+    },
+    providerEndpoints: {},
+    rationale: "dashboard approval fixture",
+    decidedAt: "2026-01-01T00:00:00Z",
+  }, "test-plan-hash");
 }
 
 /** Obtain a one-time challenge token from the detail-mode dashboard (CS-07). */
@@ -294,7 +341,7 @@ describe("aegis-dashboard server", () => {
 
   // ── 8. POST /approve writes O_EXCL approval file on "go" ─────────────────
   it("POST /approve 'go' creates the approval file", async () => {
-    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT]);
+    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT], {}, true);
     writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
     const challengeId = await obtainChallenge(server.url, "go");
     const resp = await httpRequest(server.url + "/approve", {
@@ -316,7 +363,7 @@ describe("aegis-dashboard server", () => {
 
   // ── 9. POST /approve returns 409 if phase is no longer review ───────────
   it("POST /approve returns 409 on second call (already decided)", async () => {
-    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT]);
+    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT], {}, true);
     writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
     // First call: go through challenge flow → 200 (phase transitions to executing).
     const challengeId = await obtainChallenge(server.url, "go");
@@ -324,19 +371,19 @@ describe("aegis-dashboard server", () => {
       method: "POST",
       body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go", challengeId }),
     });
-    // Second call: phase is now "executing" (not "review") → 409.
+    // Second call: a decision is recorded; the core gate refuses on finality → 409.
     const resp = await httpRequest(server.url + "/approve", {
       method: "POST",
       body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "abort" }),
     });
     expect(resp.status).toBe(409);
     const json = resp.json as Record<string, unknown>;
-    expect(json.error).toBe("not_waiting_for_approval");
+    expect(json.error).toBe("already_decided");
   });
 
   // ── 10. POST /approve "abort" also writes approval file ───────────────────
   it("POST /approve 'abort' creates the approval file with abort decision", async () => {
-    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT]);
+    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT], {}, true);
     writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
     const challengeId = await obtainChallenge(server.url, "abort");
     const resp = await httpRequest(server.url + "/approve", {
@@ -379,7 +426,7 @@ describe("aegis-dashboard server", () => {
   it("POST /approve go transitions state.phase to executing", async () => {
     server = await spawnServer(TEST_EXEC_ID, [
       { event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "Test plan", risk_level: "L1", node_count: 2, nodes: ["n1","n2"] },
-    ]);
+    ], {}, true);
     writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
     const challengeId = await obtainChallenge(server.url, "go");
     await httpRequest(server.url + "/approve", {
@@ -498,7 +545,7 @@ describe("aegis-dashboard server", () => {
   });
 
   it("POST /approve succeeds with a same-origin loopback Origin header", async () => {
-    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT]);
+    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT], {}, true);
     writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
     const challengeId = await obtainChallenge(server.url, "go");
     const resp = await httpRequest(server.url + "/approve", {
@@ -511,7 +558,7 @@ describe("aegis-dashboard server", () => {
   });
 
   it("POST /approve still works for a CLI caller that sends no Origin", async () => {
-    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT]);
+    server = await spawnServer(TEST_EXEC_ID, [PLAN_CREATED_EVENT], {}, true);
     writeDecisionRecord(server.tmpDir, TEST_EXEC_ID);
     const challengeId = await obtainChallenge(server.url, "go");
     const resp = await httpRequest(server.url + "/approve", {

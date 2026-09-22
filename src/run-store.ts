@@ -13,7 +13,8 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { randomUUID } from "crypto";
 import { join } from "path";
-import { AuditLog, type AuditEvent } from "./audit-log.js";
+import { AuditLog, newReadOnlyAuditLog, type AuditEvent } from "./audit-log.js";
+import { analyzeCancellation } from "./cancellation.js";
 import { scoreExecution } from "./quality-scorer.js";
 import type { CostSummaryFields } from "./audit-log.js";
 import type { PlanGraph } from "./plan-graph.js";
@@ -31,6 +32,8 @@ export type RunStatus =
   | "completed"
   | "failed"
   | "cancelled"
+  | "cancelling"
+  | "cancellation_unconfirmed"
   // ── reserved: defined now, no transitions implemented in v0.4.1 ──
   | "waiting_for_approval"
   | "waiting_for_human_edit"
@@ -294,9 +297,10 @@ interface NodeEventOrder {
  * canvas-state.ts. `fallback` is returned when the events carry no signal
  * (e.g. a run that exists but hasn't started yet).
  */
-function isHumanCancellation(e: AuditEvent): boolean {
+export function isHumanCancellation(e: AuditEvent): boolean {
   if (e.event !== "ABORTED") return false;
-  if (e["cancelled"] === true || e["user_cancelled"] === true || e["human_cancelled"] === true) return true;
+  if (e["cancelled"] === true || e["user_cancelled"] === true || e["human_cancelled"] === true ||
+      e["cause"] === "human_cancellation") return true;
   const reason = typeof e["reason"] === "string" ? e["reason"].toLowerCase() : "";
   return (
     reason.includes("human cancel") ||
@@ -316,6 +320,12 @@ function lastEvent(events: AuditEvent[], eventName: AuditEvent["event"]): AuditE
 }
 
 function deriveStatus(events: AuditEvent[], fallback: RunStatus): RunStatus {
+  const cancellation = analyzeCancellation(events);
+  if (cancellation.request !== undefined) {
+    if (cancellation.latestSettlement?.["outcome"] === "confirmed") return "cancelled";
+    if (cancellation.latestSettlement?.["outcome"] === "unconfirmed") return "cancellation_unconfirmed";
+    return "cancelling";
+  }
   const aborted = lastEvent(events, "ABORTED");
   if (aborted !== undefined) return isHumanCancellation(aborted) ? "cancelled" : "failed";
   if (events.some(e => e.event === "EXECUTION_COMPLETED")) return "completed";
@@ -388,7 +398,7 @@ export function rebuildRunReadOnly(ctx: ProjectContext, runId: string): RunRecor
   if (cached === null) return null;
   if (cached.executionId === undefined) return cached;
 
-  const log = new AuditLog(ctx.auditLogPath);
+  const log = newReadOnlyAuditLog(ctx.auditLogPath);
   const events = log.read(cached.executionId);
 
   const rebuilt: RunRecord = { ...cached, status: deriveStatus(events, cached.status) };
@@ -398,7 +408,10 @@ export function rebuildRunReadOnly(ctx: ProjectContext, runId: string): RunRecor
   );
   if (firstSignal !== undefined) rebuilt.startedAt = firstSignal.ts;
 
-  const terminal = events.find(e => e.event === "EXECUTION_COMPLETED" || e.event === "ABORTED");
+  const terminal = events.find(e =>
+    e.event === "EXECUTION_COMPLETED" || e.event === "ABORTED" ||
+    (e.event === "CANCELLATION_SETTLED" && e["outcome"] === "confirmed")
+  );
   if (terminal !== undefined) rebuilt.completedAt = terminal.ts;
 
   const costEvents = events.filter(e => e.event === "COST_SUMMARY");
@@ -444,7 +457,10 @@ export function rebuildRun(ctx: ProjectContext, runId: string): RunRecord | null
   );
   if (firstSignal !== undefined) rebuilt.startedAt = firstSignal.ts;
 
-  const terminal = events.find(e => e.event === "EXECUTION_COMPLETED" || e.event === "ABORTED");
+  const terminal = events.find(e =>
+    e.event === "EXECUTION_COMPLETED" || e.event === "ABORTED" ||
+    (e.event === "CANCELLATION_SETTLED" && e["outcome"] === "confirmed")
+  );
   if (terminal !== undefined) rebuilt.completedAt = terminal.ts;
 
   const costEvents = events.filter(e => e.event === "COST_SUMMARY");

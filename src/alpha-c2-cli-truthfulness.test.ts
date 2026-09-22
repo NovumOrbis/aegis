@@ -8,6 +8,7 @@ const BIN = join(ROOT, "bin", "aegis.js");
 const ORCHESTRATE = readFileSync(join(ROOT, "skills", "orchestrate", "SKILL.md"), "utf8");
 const CLAUDE = readFileSync(join(ROOT, "CLAUDE.md"), "utf8");
 const EXECUTION_PLAN = readFileSync(join(ROOT, "docs", "EXECUTION_PLAN.md"), "utf8");
+const DEMO = readFileSync(join(ROOT, "docs", "demo.md"), "utf8");
 const PLUGIN = JSON.parse(readFileSync(join(ROOT, ".claude-plugin", "plugin.json"), "utf8")) as {
   skills: Array<{ name: string; path: string; command: string }>;
 };
@@ -73,5 +74,21 @@ describe("Alpha-C2 CLI truthfulness closure", () => {
     expect(doctor).toContain("resolveLocalExecutorIdentity({ command: selectedCommand })");
     expect(readiness).toContain("defaultExecutorCommand()");
     expect(readiness).toContain("resolveLocalExecutorIdentity(...)");
+  });
+
+  it("describes runtime identity as discovery evidence, not authentication proof", () => {
+    expect(DEMO).toMatch(/runtime-executable`\/`runtime-identity` rows describe runtime\s+discovery and executable identity only; they do not prove authentication/i);
+    expect(DEMO).toContain("`credential-auth` remains `NOT_PROVABLE`");
+    expect(DEMO).not.toMatch(/runtime-executable.*rows confirm[^\n]*authentication/i);
+    expect(DEMO).not.toMatch(/runtime-identity.*proves?[^\n]*authentication/i);
+  });
+
+  it("keeps deterministic demo-smoke claims narrow", () => {
+    expect(DEMO).toMatch(/development\/CI plumbing validation/i);
+    expect(DEMO).toMatch(/existing integration\/test seams/i);
+    expect(DEMO).toMatch(/compiled stub\s+executor/i);
+    expect(DEMO).toMatch(/not prove[s]?\s+general multi-round spec convergence/i);
+    expect(DEMO).toContain("does not exercise the complete evaluator-feedback-owner");
+    expect(DEMO).toMatch(/C\s+compiler/i);
   });
 });

@@ -42,13 +42,14 @@ describe("Public Alpha approval presentation", () => {
     expect(cssRule(".dbar-b code")).toContain("overflow-wrap:anywhere");
   });
 
-  it("keeps the surface inspection-only and preserves the complete CLI command", () => {
-    expect(HTML).toContain("Plan approval is CLI-only in Public Alpha.");
-    expect(HTML).toContain("aegis await-approval &lt;execution_id&gt;");
-    expect(HTML).toContain("type <code>go</code> or");
-    expect(HTML).toContain("<code>abort</code>");
-    expect(HTML).not.toContain('data-act="approve"');
-    expect(HTML).not.toContain('data-act="decline"');
+  it("keeps the decision controls bound to the displayed governance context", () => {
+    expect(HTML).toContain('data-act="approve"');
+    expect(HTML).toContain('data-act="reject"');
+    expect(HTML).toContain('data-decision="go"');
+    expect(HTML).toContain('data-decision="abort"');
+    expect(HTML).toContain("planHash");
+    expect(HTML).toContain("decisionId");
+    expect(HTML).toContain("requirements ceiling; not an authority grant");
   });
 
   it("makes terminal ownership and internal review scope explicit", () => {
@@ -71,5 +72,6 @@ describe("Public Alpha approval presentation", () => {
     expect(HTML).toContain("Aegis review evidence");
     expect(HTML).toContain("The exact worker tool envelope is not shown here");
     expect(HTML).not.toContain("<dt>Tools</dt>");
+    expect(HTML).toContain("The shared governance core will re-check the plan hash and decision id");
   });
 });

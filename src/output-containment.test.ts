@@ -376,7 +376,7 @@ describe("output containment guard (Security work C / U044)", () => {
     it("explicit false cannot restore shared authority at runtime", () => {
       const shared = join(dir, "project-outputs3");
       mkdirSync(shared, { recursive: true, mode: 0o700 });
-      expect(() => (OutputScope.open as unknown as Function)(shared, EXEC, { exclusiveToExecution: false }))
+      expect(() => (OutputScope.open as unknown as (...args: unknown[]) => unknown)(shared, EXEC, { exclusiveToExecution: false }))
         .toThrow(/only execution-scoped/);
     });
   });

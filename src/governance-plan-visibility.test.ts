@@ -58,7 +58,7 @@ function leadHarness(): { leadMode: (st: unknown) => string } {
 /** Build a live sandbox holding the page's own approval-gate logic. */
 function harness(): Harness {
   const src = [
-    "const app = { runId:null, plan:null, planFor:null, planLoadingFor:null, planState:'idle' };",
+    "const app = { runId:null, plan:null, planFor:null, planLoadingFor:null, planState:'idle', governance:null };",
     fnSource("planTasks"),
     fnSource("planGateBlock"),
     constSource("PLAN_BLOCK_TEXT"),
@@ -170,6 +170,12 @@ describe("PLAN-VISIBILITY-03 — the correct canonical plan unlocks the decision
     h.app.planState = "ready";
     h.app.planFor = "exec_vis_0001";
     h.app.plan = GOOD_PLAN;
+    // G3 keeps the plan gate as presentation context, while authoritative
+    // enablement comes from the server-owned governance projection.
+    h.app.governance = {
+      state: "waiting_for_approval",
+      controls: { approve: { enabled: true }, reject: { enabled: true } },
+    };
 
     expect(h.planGateBlock()).toBe(null);
     expect(h.canDecide(st)).toBe(true);

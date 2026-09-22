@@ -9,7 +9,9 @@ import { describe, it, expect, afterEach } from "vitest";
 import {
   mkdtempSync,
   writeFileSync,
+  readFileSync,
   mkdirSync,
+  realpathSync,
   rmSync,
   mkdirSync as mkdir,
 } from "fs";
@@ -17,6 +19,9 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, spawn } from "child_process";
 import http from "http";
+import { writeSignedAuditFixture } from "./test-audit-fixtures.js";
+import { stampDecision } from "./decision-store.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const STARTUP_TIMEOUT_MS = 8000;
@@ -24,6 +29,59 @@ const HMAC_SECRET = "sec1a-cs05-cs07-cs08-test-secret";
 const GOOD_TOKEN = "sec1a-good-token-abc123";
 const WRONG_TOKEN = "sec1a-wrong-token-xyz999";
 const TEST_EXEC_ID = "exec_sec1a_test_001";
+
+function pendingPlanApprovalEvent(execId: string, seq = 2) {
+  return {
+    execution_id: execId,
+    event: "SCHEDULE_DECISION",
+    seq,
+    ts: "2026-01-01T00:00:00Z",
+    gate: "plan_approval",
+    outcome: "pending",
+    plan_hash: "hash_abc",
+    decision_id: "dec_001",
+  };
+}
+
+function makeDecisionRecord(execId: string, canonicalRoot: string) {
+  const decision = {
+    executionId: execId,
+    riskLevel: "L1" as const,
+    autoExecute: false,
+    maxConcurrency: 1,
+    nodes: {
+      n1: {
+        nodeId: "n1",
+        nodeType: "research",
+        effectiveRisk: "L1" as const,
+        allowFileWrite: false,
+        allowShell: false,
+        allowNetwork: false,
+        allowGitOps: false,
+        requireHumanApproval: true,
+        modelTier: "sonnet" as const,
+        harness: "claude",
+        provider: null,
+        modelId: "claude-sonnet-4-6",
+        provenance: {},
+      },
+    },
+    requireExecutionApproval: true,
+    executor: "claude" as const,
+    approvedExecutor: resolveLocalExecutorIdentity({ command: process.execPath }),
+    projectIdentity: { name: "default", canonicalRoot },
+    policySource: {
+      path: join(canonicalRoot, "policy.json"),
+      present: false,
+      sha256: null,
+      signature: "absent" as const,
+    },
+    providerEndpoints: {},
+    rationale: "canvas approval fixture",
+    decidedAt: "2026-01-01T00:00:00Z",
+  };
+  return stampDecision(decision, "hash_abc");
+}
 
 interface ServerHandle {
   child: ChildProcess;
@@ -71,16 +129,42 @@ function spawnDetail(execId: string, extraEnv: Record<string, string> = {}): Pro
   });
 }
 
-function spawnCanvas(logLines: object[] = [], extraEnv: Record<string, string> = {}): Promise<ServerHandle> {
+function spawnCanvas(
+  logLines: object[] = [],
+  extraEnv: Record<string, string> = {},
+  decisionBinding?: { execId: string; planHash?: string },
+): Promise<ServerHandle> {
   return new Promise((resolve, reject) => {
     const tmpDir = mkdtempSync(join(tmpdir(), "aegis-sec1a-canvas-"));
     const aegisDir = join(tmpDir, ".aegis");
     mkdirSync(aegisDir, { recursive: true });
     const logPath = join(aegisDir, "audit-log.jsonl");
-    const content =
-      logLines.map((l) => JSON.stringify({ hmac: "x", ...l })).join("\n") + (logLines.length ? "\n" : "");
-    writeFileSync(logPath, content);
+    const canonicalRoot = realpathSync(aegisDir);
+    const decisionExecId = decisionBinding?.execId;
+    const decisionRecord = decisionBinding
+      ? makeDecisionRecord(decisionBinding.execId, canonicalRoot)
+      : null;
+    const lines = logLines.map((line) =>
+      decisionRecord && decisionExecId !== undefined &&
+        (line as Record<string, unknown>).execution_id === decisionExecId &&
+        (line as Record<string, unknown>).event === "SCHEDULE_DECISION"
+        ? {
+            ...line,
+            plan_hash: decisionRecord.planHash,
+            decision_id: decisionRecord.decisionId,
+          }
+        : line
+    );
+    writeSignedAuditFixture(logPath, lines, HMAC_SECRET);
     writeFileSync(join(aegisDir, "keyfile"), HMAC_SECRET, { mode: 0o600 });
+    if (decisionRecord) {
+      const decisionsDir = join(aegisDir, "decisions");
+      mkdirSync(decisionsDir, { recursive: true });
+      writeFileSync(
+        join(decisionsDir, `${decisionExecId}.json`),
+        JSON.stringify(decisionRecord),
+      );
+    }
 
     const child = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
       cwd: tmpDir,
@@ -342,14 +426,14 @@ describe("CS-05: dashboard mutation boundary (items 16-24)", () => {
 
   // ── Item 24 ──────────────────────────────────────────────────────────────────
 
-  it("24: POST /api/node/:id/pause without auth → 401", async () => {
+  it("24: POST /api/node/:id/pause is not a route (ADR-007 G0) → 404", async () => {
     server = await spawnDetail(TEST_EXEC_ID);
     const { status } = await httpRequest(server.url + "/api/node/n1/pause", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Aegis-Request": "1" },
       body: "{}",
     });
-    expect(status).toBe(401);
+    expect(status).toBe(404);
   });
 });
 
@@ -408,10 +492,11 @@ describe("CS-07: canvas approval state validation (items 25-30)", () => {
   // ── Item 27 ──────────────────────────────────────────────────────────────────
 
   it("27: canvas POST /api/execution/:id/challenge for execution with no decision record → 409", async () => {
-    // An execution with only PLAN_CREATED is in "review" phase but has no
-    // .aegis/decisions/<id>.json file → challenge issuance returns decision_record_not_found.
+    // A live positive pending gate advances the request to the decision-record
+    // check; PLAN_CREATED alone must fail closed earlier.
     server = await spawnCanvas([
       { execution_id: "exec_review", event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "g", risk_level: "L1", nodes: [] },
+      pendingPlanApprovalEvent("exec_review"),
     ]);
     await poll(
       () => httpRequest(server!.url + "/api/canvas", { headers: goodHeaders() }),
@@ -428,16 +513,11 @@ describe("CS-07: canvas approval state validation (items 25-30)", () => {
 
   // ── Item 28 ──────────────────────────────────────────────────────────────────
 
-  it("28: canvas challenge → approve with valid decision record stamps operator_fingerprint", async () => {
+  it("28: canvas challenge → approve records safe attribution, not operator_fingerprint", async () => {
     server = await spawnCanvas([
-      { execution_id: "exec_approve_ok", event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "g", risk_level: "L1", nodes: [] },
-    ]);
-    const decisionsDir = join(server.tmpDir, ".aegis", "decisions");
-    mkdirSync(decisionsDir, { recursive: true });
-    writeFileSync(
-      join(decisionsDir, "exec_approve_ok.json"),
-      JSON.stringify({ decisionId: "dec_001", planHash: "hash_abc", decidedAt: "2026-01-01T00:00:00Z" })
-    );
+      { execution_id: "exec_approve_ok", event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "g", risk_level: "L1", nodes: ["n1"] },
+      pendingPlanApprovalEvent("exec_approve_ok"),
+    ], {}, { execId: "exec_approve_ok" });
 
     await poll(
       () => httpRequest(server!.url + "/api/canvas", { headers: goodHeaders() }),
@@ -463,6 +543,16 @@ describe("CS-07: canvas approval state validation (items 25-30)", () => {
     expect(status).toBe(200);
     const rec = json as Record<string, unknown>;
     expect(rec.accepted).toBe(true);
+    const approval = JSON.parse(readFileSync(
+      join(server.tmpDir, ".aegis", "approvals", "exec_approve_ok.json"),
+      "utf8",
+    )) as Record<string, any>;
+    expect(approval.operator_fingerprint).toBeUndefined();
+    expect(approval.attribution).toMatchObject({
+      version: 1,
+      requested_by: { actor_kind: "unknown" },
+      decided_by: { actor_kind: "unknown", context: { evidence: "shared_credential" } },
+    });
   });
 
   // ── Item 29 ──────────────────────────────────────────────────────────────────

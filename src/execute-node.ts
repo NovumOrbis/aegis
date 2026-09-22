@@ -56,7 +56,7 @@ import {
 } from "./decision-store.js";
 import { effectiveNodePolicy, resolveNodePolicy, validateDecision } from "./policy-decision-guard.js";
 import { executionScopedOutputsDir } from "./output-paths.js";
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { realpathSync } from "fs";
 import { resolve } from "path";
 import { isPreApproved, ledgerPath, loadLedger } from "./approval-ledger.js";
@@ -66,6 +66,7 @@ import type { CostLedger } from "./cost-ledger.js";
 import type { PatternStore } from "./pattern-store.js";
 import type { ProjectContext, ProjectIdentity } from "./project-context.js";
 import { verifyPolicySource } from "./policy-source-verify.js";
+import { ExecutionDispatchOwnershipError } from "./execution-lock.js";
 import {
   canonicalExecutorIdentityMaterial,
   validateExecutorIdentity,
@@ -95,6 +96,12 @@ import {
   type WorkingDirectoryAuthority,
   type WorkerInvocationInput,
 } from "./agent-invocation.js";
+import {
+  CancellationAdmissionBlockedError,
+  appendInvocationAdmission,
+  appendInvocationSettlement,
+  ensureCoverageAnchor,
+} from "./cancellation.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -104,6 +111,12 @@ export interface ExecuteNodeParams {
   executionId: string;
   /** Audit log the NODE_STARTED / NODE_COMPLETED events are written to. */
   auditLog: AuditLog;
+  /**
+   * Runtime-owned final check immediately before NODE_STARTED and every
+   * concrete worker invocation. A lost dispatch owner must leave no invented
+   * NODE_FAILED/ABORTED evidence behind.
+   */
+  beforeWorkerInvocation?: () => void;
   /** Directory holding `<id>.txt` outputs (read deps, save this node's output). */
   outputsDir: string;
   /** Policy config that feeds model/harness resolution (modelOverrides, strategy, floors, allow-lists). */
@@ -923,6 +936,11 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
 
   const node: DAGNode | undefined = plan.nodes.find(n => n.id === nodeId);
   if (!node) throw new Error(`execute-node: node "${nodeId}" not found in plan`);
+  ensureCoverageAnchor(auditLog, executionId, {
+    run_id: params.authoritativeRunId ?? `legacy_${executionId}`,
+    role: "task_executor",
+    node_id: node.id,
+  });
 
   // 0. Policy enforcement (security fix C1/C3). Gates run BEFORE any NODE_STARTED
   //    is written. The decision (injected → persisted → re-evaluated) is also
@@ -1086,6 +1104,9 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
   let executorVerification: Extract<ExecutorIdentityVerification, { ok: true }> | undefined;
   /** Additive evidence for every concrete worker child call in this node. */
   let workerInvocationProvenance: Record<string, unknown>[] = [];
+  const admittedInvocationIds = new Set<string>();
+  const settledInvocationIds = new Set<string>();
+  let nodeInvocationCallId = `inv_direct_${randomUUID().replace(/-/g, "")}`;
   // Governed workers mark NODE_STARTED only after their concrete authority has
   // been sealed and validated. The non-governed compatibility path keeps its
   // existing single pre-dispatch event.
@@ -1315,8 +1336,33 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
         );
       }
       try {
+        params.beforeWorkerInvocation?.();
+        const admitted = appendInvocationAdmission(auditLog, {
+          execution_id: executionId,
+          invocation_call_id: authority.invocation_call_id,
+          role: authority.role,
+          run_id: authority.run_id,
+          node_id: node.id,
+        });
+        if (admitted === null) {
+          throw new CancellationAdmissionBlockedError(executionId, authority.invocation_call_id);
+        }
+        admittedInvocationIds.add(authority.invocation_call_id);
+        nodeInvocationCallId = authority.invocation_call_id;
         appendNodeStarted();
         const invocationResult = await workerRegistry.invoke(request, workerAuthority);
+        appendInvocationSettlement(auditLog, {
+          execution_id: executionId,
+          invocation_call_id: authority.invocation_call_id,
+          role: authority.role,
+          run_id: authority.run_id,
+          node_id: node.id,
+          business_outcome: "completed",
+          resource_outcome: "exited_and_closed",
+          observed_by: "worker_harness_adapter",
+          process_result: { kind: "adapter_returned", ok: true },
+        });
+        settledInvocationIds.add(authority.invocation_call_id);
         workerInvocationProvenance.push({
           ...invocationProvenanceFromResult(authority, invocationResult, "completed"),
           ...{
@@ -1335,7 +1381,27 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
           model: invocationResult.model_id_invoked ?? undefined,
         };
       } catch (error) {
-        workerInvocationProvenance.push(workerErrorProvenance(authority, node.id, error));
+        if (admittedInvocationIds.has(authority.invocation_call_id) &&
+            !settledInvocationIds.has(authority.invocation_call_id) &&
+            !(error instanceof CancellationAdmissionBlockedError)) {
+          appendInvocationSettlement(auditLog, {
+            execution_id: executionId,
+            invocation_call_id: authority.invocation_call_id,
+            role: authority.role,
+            run_id: authority.run_id,
+            node_id: node.id,
+            business_outcome: "failed",
+            resource_outcome: error instanceof AgentInvocationError && error.model_id_invoked !== null
+              ? "unknown"
+              : "spawn_failed",
+            observed_by: "worker_harness_adapter",
+            process_result: { kind: "adapter_error", message: error instanceof Error ? error.message : String(error) },
+          });
+          settledInvocationIds.add(authority.invocation_call_id);
+        }
+        if (!(error instanceof ExecutionDispatchOwnershipError)) {
+          workerInvocationProvenance.push(workerErrorProvenance(authority, node.id, error));
+        }
         throw error;
       }
     };
@@ -1413,6 +1479,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     nodeStarted = true;
     auditLog.append("NODE_STARTED", executionId, {
       node_id: node.id,
+      invocation_call_id: nodeInvocationCallId,
       node_name: node.name,
       node_type: node.type,
       model: concreteModel,
@@ -1458,7 +1525,20 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
         : {}),
     });
   };
-  if (enforcedIdentity === undefined) appendNodeStarted();
+  if (enforcedIdentity === undefined) {
+    params.beforeWorkerInvocation?.();
+    const directRunId = params.authoritativeRunId ?? `legacy_${executionId}`;
+    const admitted = appendInvocationAdmission(auditLog, {
+      execution_id: executionId,
+      invocation_call_id: nodeInvocationCallId,
+      role: "task_executor",
+      run_id: directRunId,
+      node_id: node.id,
+    });
+    if (admitted === null) throw new CancellationAdmissionBlockedError(executionId, nodeInvocationCallId);
+    admittedInvocationIds.add(nodeInvocationCallId);
+    appendNodeStarted();
+  }
 
   let result: SubAgentResult;
   try {
@@ -1479,11 +1559,27 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
       result = await bridge.executePlan(nodeForPlan, nodePlan, executionId);
     }
   } catch (err) {
+    if (err instanceof ExecutionDispatchOwnershipError || err instanceof CancellationAdmissionBlockedError) throw err;
     const error = err instanceof Error ? err.message : String(err);
+    if (admittedInvocationIds.has(nodeInvocationCallId) && !settledInvocationIds.has(nodeInvocationCallId)) {
+      appendInvocationSettlement(auditLog, {
+        execution_id: executionId,
+        invocation_call_id: nodeInvocationCallId,
+        role: "task_executor",
+        run_id: params.authoritativeRunId ?? `legacy_${executionId}`,
+        node_id: node.id,
+        business_outcome: "failed",
+        resource_outcome: "spawn_failed",
+        observed_by: "execute_node",
+        process_result: { kind: "executor_error", message: error },
+      });
+      settledInvocationIds.add(nodeInvocationCallId);
+    }
     auditLog.append("NODE_FAILED", executionId, {
       node_id: node.id,
       node_name: node.name,
       error,
+      invocation_call_id: nodeInvocationCallId,
       ...(workerInvocationProvenance.length > 0
         ? {
             invocation_provenance: workerInvocationProvenance.length === 1
@@ -1495,12 +1591,28 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     throw new Error(`execute-node: node ${node.id} failed: ${error}`);
   }
 
+  if (admittedInvocationIds.has(nodeInvocationCallId) && !settledInvocationIds.has(nodeInvocationCallId)) {
+    appendInvocationSettlement(auditLog, {
+      execution_id: executionId,
+      invocation_call_id: nodeInvocationCallId,
+      role: "task_executor",
+      run_id: params.authoritativeRunId ?? `legacy_${executionId}`,
+      node_id: node.id,
+      business_outcome: "completed",
+      resource_outcome: "exited_and_closed",
+      observed_by: "execute_node",
+      process_result: { kind: "bridge_returned", ok: true },
+    });
+    settledInvocationIds.add(nodeInvocationCallId);
+  }
+
   // 5. Cost from the model that actually ran, then write NODE_COMPLETED.
   const providerForCost = (provider !== undefined && provider !== null) ? provider : undefined;
   const cost = computeCost(result.inputTokens, result.outputTokens, concreteModel, providerForCost);
 
   auditLog.append("NODE_COMPLETED", executionId, {
     node_id: node.id,
+    invocation_call_id: nodeInvocationCallId,
     node_name: node.name,
     status: "completed",
     tokens_used: result.tokensUsed,

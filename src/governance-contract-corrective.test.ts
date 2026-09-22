@@ -122,11 +122,12 @@ describe("PLAN-02 — the frontend never resolves a plan from a global file", ()
 describe("APPROVAL-01 — the decision is bound and inspectable", () => {
   const html = readFileSync(new URL("../bin/dashboard.html", import.meta.url), "utf8");
 
-  it("does not expose a dashboard decision mutator", () => {
+  it("exposes only the shared challenge/approval mutator with the displayed binding", () => {
     expect(html).not.toContain("async function sendDecision(");
-    expect(html).not.toMatch(/method:\s*['"]POST['"][\s\S]{0,220}\/approve/);
-    expect(html).toContain("Plan approval is CLI-only in Public Alpha");
-    expect(html).toContain("aegis await-approval");
+    expect(html).toContain("requestApproval");
+    expect(html).toContain("expectedBinding:binding");
+    expect(html).toContain("withProject('/approve')");
+    expect(html).not.toContain("resolveGate({decision:");
   });
 
   it("mutating requests carry the header the server requires", () => {

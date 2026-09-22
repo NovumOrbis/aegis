@@ -20,18 +20,44 @@
  *
  * The audit log is the source of truth (R3): every status transition this
  * module makes is computed by `rebuildRun` from an audit event that was
- * already written, never invented out of thin air — the one deliberate
- * exception is `cancelRun`, which patches `status: "cancelled"` directly right
- * after appending ABORTED so cancellation is reflected immediately even while
- * a wave is still in flight (the in-flight wave's own between-wave check picks
- * up the same ABORTED event and stops dispatching further waves).
+ * already written, never invented out of thin air. Cooperative cancellation
+ * is represented by guarded audit evidence and a projection rebuild; it never
+ * kills a child process or patches a terminal status independently of the log.
  */
 
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync } from "fs";
+import { existsSync, readFileSync, statSync } from "fs";
 import { randomUUID } from "crypto";
 import { join } from "path";
 import { verifyPolicySource } from "./policy-source-verify.js";
-import { AuditLog, newExecutionId, type AuditEvent } from "./audit-log.js";
+import { AuditLog, newExecutionId, newReadOnlyAuditLog, type AuditEvent } from "./audit-log.js";
+import {
+  CANCELLATION_CONTRACT,
+  INVOCATION_COVERAGE_CONTRACT,
+  TERMINATION_SCOPE,
+  CancellationAdmissionBlockedError,
+  admissionPublicationAllowed,
+  analyzeCancellation,
+  appendInvocationAdmission,
+  appendInvocationSettlement,
+  appendRunTerminal,
+  cancellationEvidenceDigest,
+  ensureCoverageAnchor,
+  lifecyclePublicationAllowed,
+  type CancellationOutcome,
+  type CancellationSource,
+} from "./cancellation.js";
+import {
+  checkPlanApprovalAdmission,
+  readPlanApprovalRecord,
+  type PlanApprovalRead,
+  type PlanApprovalStores,
+} from "./plan-approval.js";
+import {
+  automationAttribution,
+  parseAttribution,
+  unknownAttribution,
+  type AttributionV1,
+} from "./operator-attribution.js";
 import { CostLedger } from "./cost-ledger.js";
 import {
   computePlanHash,
@@ -68,6 +94,7 @@ import {
   assertRunGraphGoalBinding,
   getGraph,
   getRun,
+  listRuns,
   patchRun,
   rebuildRun,
   rebuildRunReadOnly,
@@ -87,7 +114,6 @@ import {
 import { evaluateSpecTrigger } from "./spec-trigger.js";
 import { refineSpec, type SpecAgentOptions } from "./spec-agent.js";
 import { isCapabilityEnabled } from "./capability-profile.js";
-import { isValidExecutionId } from "./execution-id.js";
 import { STATIC_CATALOG_SOURCE } from "./model-intelligence/index.js";
 import {
   bindReviewerInvocationAuthority,
@@ -123,6 +149,15 @@ import { sha256Json } from "./agent-invocation.js";
 import { SPEC_AGENT_SYSTEM, type SpecAgentRunInput } from "./spec-agent.js";
 import { type TranscriptEntry } from "./spec-state.js";
 import { validateExecutionCapabilityFeasibility, validatePlanCapabilityFeasibility } from "./planner-feasibility.js";
+import {
+  classifyProcessLiveness,
+  dispatchLockPath,
+  ExecutionDispatchOwnershipError,
+  ExecutionLockOwnershipError,
+  lifecycleLockPath,
+  type ExecutionLockLease,
+  withExecutionLock,
+} from "./execution-lock.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -183,7 +218,7 @@ export interface OrchestrationRuntimeOptions {
 
 export interface OrchestrationRuntime {
   startRun(runId: string): Promise<void>;
-  cancelRun(runId: string): Promise<void>;
+  cancelRun(runId: string, source?: CancellationSource, attribution?: AttributionV1): Promise<CancellationCommandResult>;
   getRunState(runId: string): RunState;
   resolveGate(resolution: GateResolution): Promise<void>;
 }
@@ -192,8 +227,116 @@ export interface OrchestrationRuntime {
 
 const TERMINAL_STATUSES: ReadonlySet<RunStatus> = new Set(["completed", "failed", "cancelled"]);
 
+export interface CancellationCommandResult {
+  status: RunStatus;
+  outcome: CancellationOutcome | "already_terminal" | "cancelling";
+  run: RunRecord;
+  cancelRequestId?: string;
+}
+
 function isTerminal(status: RunStatus): boolean {
   return TERMINAL_STATUSES.has(status);
+}
+
+/** All runtime terminal producers pass through the audit/run race guard. */
+function appendRuntimeTerminal(
+  log: AuditLog,
+  event: "ABORTED" | "EXECUTION_COMPLETED",
+  executionId: string,
+  fields: Record<string, unknown>,
+): AuditEvent | null {
+  return appendRunTerminal(log, event, executionId, fields);
+}
+
+/** Lifecycle publication is denied once a durable cancellation request wins. */
+function appendRuntimeLifecycle(
+  log: AuditLog,
+  event: "EXECUTION_STARTED" | "SCHEDULE_DECISION",
+  executionId: string,
+  fields: Record<string, unknown>,
+): AuditEvent | null {
+  return log.appendGuarded(event, executionId, fields, events =>
+    lifecyclePublicationAllowed(events, executionId));
+}
+
+function appendCancellationRequest(
+  log: AuditLog,
+  executionId: string,
+  source: CancellationSource,
+  cancelRequestId: string,
+  attribution?: AttributionV1,
+): AuditEvent | null {
+  const settleDeadline = Date.now() + 30_000;
+  return log.appendGuarded("CANCELLATION_REQUESTED", executionId, {
+    source,
+    attribution: parseAttribution(attribution ?? unknownAttribution()),
+    cancel_request_id: cancelRequestId,
+    cancellation_contract: CANCELLATION_CONTRACT,
+    settle_deadline_ms: settleDeadline,
+    termination_scope: TERMINATION_SCOPE,
+  }, events => {
+    const scoped = events.filter(event => event.execution_id === executionId);
+    return !scoped.some(event => event.event === "CANCELLATION_REQUESTED") &&
+      !scoped.some(event => event.event === "EXECUTION_COMPLETED" || event.event === "ABORTED");
+  });
+}
+
+function runtimeApprovalRequester(): AttributionV1 {
+  return automationAttribution("orchestration-runtime");
+}
+
+function appendCancellationSettlement(
+  log: AuditLog,
+  executionId: string,
+): { event: AuditEvent | null; outcome: CancellationOutcome; cancelRequestId?: string } {
+  const before = log.read();
+  const analysis = analyzeCancellation(before, executionId);
+  if (analysis.request === undefined) return { event: null, outcome: "unconfirmed" };
+  const outcome: CancellationOutcome = analysis.confirmable ? "confirmed" : "unconfirmed";
+  const digest = cancellationEvidenceDigest(analysis);
+  const prior = analysis.latestSettlement;
+  // Confirmation is final and absorbing. Later append-only observations may
+  // add detail, but they must never downgrade a durable confirmed settlement
+  // to an unconfirmed projection.
+  if (analysis.latestSettlement?.["outcome"] === "confirmed") {
+    return {
+      event: prior ?? null,
+      outcome: "confirmed",
+      cancelRequestId: String(analysis.request["cancel_request_id"]),
+    };
+  }
+  if (prior?.["outcome"] === outcome && prior["evidence_digest"] === digest) {
+    return {
+      event: prior,
+      outcome,
+      cancelRequestId: String(analysis.request["cancel_request_id"]),
+    };
+  }
+  const event = log.appendGuarded("CANCELLATION_SETTLED", executionId, {
+    outcome,
+    cancellation_contract: CANCELLATION_CONTRACT,
+    cancel_request_id: analysis.request["cancel_request_id"],
+    settle_deadline_ms: analysis.request["settle_deadline_ms"],
+    termination_scope: TERMINATION_SCOPE,
+    coverage_contract: INVOCATION_COVERAGE_CONTRACT,
+    coverage_computable: analysis.computable,
+    coverage_reason: analysis.reason,
+    open_invocation_call_ids: analysis.openAdmissionIds,
+    evidence_digest: digest,
+  }, events => {
+    const latestRequest = events
+      .filter(candidate => candidate.execution_id === executionId && candidate.event === "CANCELLATION_REQUESTED")
+      .at(-1);
+    if (latestRequest === undefined || latestRequest["cancel_request_id"] !== analysis.request!["cancel_request_id"]) return false;
+    return !events.some(candidate => candidate.execution_id === executionId &&
+      candidate.event === "CANCELLATION_SETTLED" &&
+      candidate["outcome"] === outcome && candidate["evidence_digest"] === digest);
+  });
+  return {
+    event,
+    outcome,
+    cancelRequestId: String(analysis.request["cancel_request_id"]),
+  };
 }
 
 function requireRun(ctx: ProjectContext, runId: string): RunRecord {
@@ -259,6 +402,8 @@ interface GovernedPlanBoundarySeams {
   readonly legacyPlanTransport?: ClaudeAdapterTransport;
   /** Full-run audit projection; Plan-only callers do not create audit events. */
   readonly onRoleDecision?: (decision: RoleInvocationDecision) => void;
+  /** Existing full-run audit log. Plan-only callers intentionally omit it. */
+  readonly auditLog?: AuditLog;
 }
 
 class PreGraphRoleCallError extends Error {
@@ -474,6 +619,7 @@ async function invokePreGraphRole(
   input: SpecAgentInvocationInput | PlanAgentInvocationInput,
   options: OrchestrationRuntimeOptions,
   transport?: ClaudeAdapterTransport,
+  auditLog?: AuditLog,
 ): Promise<PreGraphRoleInvocation> {
   const context = createBoundedContext(roleContextValue(decision, input), 128 * 1024);
   const cwd = createEmptyRoleContext();
@@ -504,10 +650,48 @@ async function invokePreGraphRole(
     tool_capability_envelope: authority.tool_capability_envelope,
     working_directory_authority: workingDirectory,
   };
+  if (auditLog !== undefined) {
+    ensureCoverageAnchor(auditLog, authority.execution_id, { run_id: authority.run_id, role: authority.role });
+    const admitted = appendInvocationAdmission(auditLog, {
+      execution_id: authority.execution_id,
+      invocation_call_id: authority.invocation_call_id,
+      role: authority.role,
+      run_id: authority.run_id,
+    });
+    if (admitted === null) {
+      throw new CancellationAdmissionBlockedError(authority.execution_id, authority.invocation_call_id);
+    }
+  }
   try {
     const result = await roleRegistry(options, transport).invoke(request);
+    if (auditLog !== undefined) {
+      appendInvocationSettlement(auditLog, {
+        execution_id: authority.execution_id,
+        invocation_call_id: authority.invocation_call_id,
+        role: authority.role,
+        run_id: authority.run_id,
+        business_outcome: "completed",
+        resource_outcome: "exited_and_closed",
+        observed_by: "harness_adapter",
+        process_result: { kind: "adapter_returned", ok: true },
+      });
+    }
     return { authority, result };
   } catch (error) {
+    if (auditLog !== undefined && !(error instanceof CancellationAdmissionBlockedError)) {
+      appendInvocationSettlement(auditLog, {
+        execution_id: authority.execution_id,
+        invocation_call_id: authority.invocation_call_id,
+        role: authority.role,
+        run_id: authority.run_id,
+        business_outcome: "failed",
+        resource_outcome: error instanceof AgentInvocationError && error.model_id_invoked !== null
+          ? "unknown"
+          : "spawn_failed",
+        observed_by: "harness_adapter",
+        process_result: { kind: "adapter_error", message: error instanceof Error ? error.message : String(error) },
+      });
+    }
     throw new PreGraphRoleCallError(authority, error);
   }
 }
@@ -538,6 +722,7 @@ export async function invokeGovernedPlan(
   seams: GovernedPlanBoundarySeams = {},
 ): Promise<GovernedPlanResult> {
   const { runId, executionId } = planBoundaryIds(request);
+  const auditLog = seams.auditLog;
   const policyPath = options.policyConfigPath ?? ctx.policyPath;
   const policyResult = loadPolicyForDecision(policyPath, ctx.projectIdentity.canonicalRoot);
   if ("error" in policyResult) {
@@ -591,7 +776,7 @@ export async function invokeGovernedPlan(
 
   let planInvocation: PreGraphRoleInvocation;
   try {
-    planInvocation = await invokePreGraphRole(roleDecision, planInput, options, planTransport);
+    planInvocation = await invokePreGraphRole(roleDecision, planInput, options, planTransport, auditLog);
   } catch (error) {
     const authority = error instanceof PreGraphRoleCallError ? error.authority : undefined;
     const original = error instanceof PreGraphRoleCallError ? error.original : error;
@@ -651,64 +836,9 @@ export async function invokeGovernedPlan(
 
 const PLAN_APPROVAL_GATE_ID = "plan_approval" as const;
 
-interface PlanApprovalRecord {
-  decision: "go" | "abort";
-  planHash: string;
-  decisionId: string;
-  source?: string;
-}
-
-type PlanApprovalRead =
-  | { kind: "missing" }
-  | { kind: "invalid"; reason: string }
-  | { kind: "valid"; record: PlanApprovalRecord };
-
-function planApprovalPath(ctx: ProjectContext, executionId: string): string {
-  if (!isValidExecutionId(executionId)) throw new Error(`invalid execution_id ${JSON.stringify(executionId)}`);
-  return join(ctx.approvalsDir, `${executionId}.json`);
-}
-
-/** Read the existing run-level approval broker without following a leaf symlink. */
+/** Read the shared run-level approval record (ADR-007 G1: single reader in plan-approval.ts). */
 function readPlanApproval(ctx: ProjectContext, executionId: string): PlanApprovalRead {
-  const path = planApprovalPath(ctx, executionId);
-  let fd: number | undefined;
-  try {
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    if (!fstatSync(fd).isFile()) return { kind: "invalid", reason: "approval record is not a regular file" };
-    const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
-    if (parsed === null || typeof parsed !== "object") {
-      return { kind: "invalid", reason: "approval record is not an object" };
-    }
-    const record = parsed as Record<string, unknown>;
-    if (record.decision !== "go" && record.decision !== "abort") {
-      return { kind: "invalid", reason: "approval record has no valid go/abort decision" };
-    }
-    if (typeof record.planHash !== "string" || record.planHash.length === 0) {
-      return { kind: "invalid", reason: "approval record has no planHash binding" };
-    }
-    if (typeof record.decisionId !== "string" || record.decisionId.length === 0) {
-      return { kind: "invalid", reason: "approval record has no decisionId binding" };
-    }
-    return {
-      kind: "valid",
-      record: {
-        decision: record.decision,
-        planHash: record.planHash,
-        decisionId: record.decisionId,
-        ...(typeof record.source === "string" ? { source: record.source } : {}),
-      },
-    };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
-    return {
-      kind: "invalid",
-      reason: `approval record is unreadable: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* best effort */ }
-    }
-  }
+  return readPlanApprovalRecord(ctx.approvalsDir, executionId);
 }
 
 interface PlanApprovalBinding {
@@ -745,6 +875,256 @@ function currentPlanApprovalBinding(ctx: ProjectContext, run: RunRecord):
   };
 }
 
+type PlanApprovalGateState =
+  | { kind: "missing" }
+  | { kind: "invalid"; reason: string }
+  | { kind: "pending"; event: AuditEvent }
+  | { kind: "approved"; event: AuditEvent }
+  | { kind: "rejected"; event: AuditEvent };
+
+/** Read the latest verified plan-approval transition without treating cache state as authority. */
+function planApprovalGateState(log: AuditLog, executionId: string): PlanApprovalGateState {
+  const events = log.read(executionId).filter(event =>
+    event.event === "SCHEDULE_DECISION" && event["gate"] === PLAN_APPROVAL_GATE_ID
+  );
+  const event = events.at(-1);
+  if (event === undefined) return { kind: "missing" };
+  if (event["outcome"] === "approved") return { kind: "approved", event };
+  if (event["outcome"] === "rejected") return { kind: "rejected", event };
+  if (event["outcome"] !== "pending") {
+    return { kind: "invalid", reason: "the latest plan approval transition has an invalid outcome" };
+  }
+  if (typeof event["plan_hash"] !== "string" || event["plan_hash"].length === 0 ||
+      typeof event["decision_id"] !== "string" || event["decision_id"].length === 0) {
+    return { kind: "invalid", reason: "the pending plan approval transition has no complete binding" };
+  }
+  return { kind: "pending", event };
+}
+
+function gateEventMatchesBinding(event: AuditEvent, binding: PlanApprovalBinding): boolean {
+  return event["plan_hash"] === binding.planHash && event["decision_id"] === binding.decisionId;
+}
+
+export interface PlanApprovalAdmission {
+  ok: true;
+  runId: string;
+  executionId: string;
+  planHash: string;
+  decisionId: string;
+  riskLevel: PlanGraph["riskLevel"];
+}
+
+export type PlanApprovalAdmissionResult =
+  | PlanApprovalAdmission
+  | { ok: false; code: string; reason: string };
+
+/**
+ * Validate the complete, live approval object before a surface can challenge
+ * or admit a human decision.  The cache is only an index; the verified audit
+ * chain, persisted graph, and bound PolicyDecision are re-read here.
+ */
+export function validatePlanApprovalAdmission(
+  ctx: ProjectContext,
+  executionId: string,
+): PlanApprovalAdmissionResult {
+  const cached = listRuns(ctx).find(candidate => candidate.executionId === executionId);
+  if (cached === undefined) {
+    return { ok: false, code: "run_not_found", reason: "no RunRecord owns this execution" };
+  }
+  const run = rebuildRunReadOnly(ctx, cached.id) ?? cached;
+  if (run.executionId !== executionId) {
+    return { ok: false, code: "execution_mismatch", reason: "execution id does not match the run" };
+  }
+  const current = currentPlanApprovalBinding(ctx, run);
+  if (!current.ok) return { ok: false, code: "decision_binding_invalid", reason: current.reason };
+  const log = new AuditLog(ctx.auditLogPath);
+  const events = log.read(executionId);
+  if (analyzeCancellation(events, executionId).request !== undefined) {
+    return {
+      ok: false,
+      code: "cancellation_requested",
+      reason: "cancellation has closed the plan approval gate",
+    };
+  }
+  const gate = planApprovalGateState(log, executionId);
+  if (gate.kind !== "pending") {
+    return {
+      ok: false,
+      code: "plan_approval_gate_invalid",
+      reason: gate.kind === "invalid"
+        ? gate.reason
+        : "no verified pending plan approval gate exists",
+    };
+  }
+  if (!gateEventMatchesBinding(gate.event, current.binding)) {
+    return {
+      ok: false,
+      code: "plan_approval_gate_invalid",
+      reason: "the verified pending plan approval gate does not match the current PolicyDecision",
+    };
+  }
+  const planCreated = events.find(event => event.event === "PLAN_CREATED");
+  const requiredNodeIds = planCreated?.["nodes"];
+  const expectedNodeIds = current.binding.graph.nodes.map(node => node.id);
+  if (!Array.isArray(requiredNodeIds) ||
+      requiredNodeIds.length !== expectedNodeIds.length ||
+      requiredNodeIds.some((nodeId, index) => nodeId !== expectedNodeIds[index])) {
+    return {
+      ok: false,
+      code: "decision_binding_invalid",
+      reason: "PLAN_CREATED node inventory does not match the bound PlanGraph",
+    };
+  }
+  const stores: PlanApprovalStores = {
+    approvalsDir: ctx.approvalsDir,
+    decisionsDir: ctx.decisionsDir,
+    auditLogPath: ctx.auditLogPath,
+    canonicalRoot: ctx.projectIdentity.canonicalRoot,
+  };
+  const admission = checkPlanApprovalAdmission(stores, executionId, {
+    planHash: current.binding.planHash,
+    decisionId: current.binding.decisionId,
+  });
+  if (!admission.ok) {
+    return { ok: false, code: "decision_binding_invalid", reason: admission.reason };
+  }
+  return {
+    ok: true,
+    runId: run.id,
+    executionId,
+    planHash: current.binding.planHash,
+    decisionId: current.binding.decisionId,
+    riskLevel: current.binding.riskLevel,
+  };
+}
+
+function hasEvent(events: readonly AuditEvent[], eventName: AuditEvent["event"]): boolean {
+  return events.some(event => event.event === eventName);
+}
+
+function appendPlanCreatedRecovery(log: AuditLog, executionId: string, run: RunRecord, graph: PlanGraph): void {
+  log.append("PLAN_CREATED", executionId, {
+    goal: run.goal,
+    risk_level: graph.riskLevel,
+    node_count: graph.nodes.length,
+    nodes: graph.nodes.map(node => node.id),
+    approved_by: "auto",
+    recovered: true,
+  });
+}
+
+function appendPolicyDecisionRecovery(log: AuditLog, executionId: string, decision: ExecutableDecision): void {
+  const catalog = STATIC_CATALOG_SOURCE.identity();
+  log.append("POLICY_DECISION", executionId, {
+    risk_level: decision.riskLevel,
+    auto_execute: decision.autoExecute,
+    max_concurrency: decision.maxConcurrency,
+    require_execution_approval: decision.requireExecutionApproval,
+    rationale: decision.rationale,
+    nodes: decision.nodes,
+    catalog_id: catalog.catalogId,
+    catalog_version: catalog.catalogVersion,
+    catalog_digest: catalog.digest,
+    catalog_verified_on: catalog.verifiedOn,
+    recovered: true,
+  });
+}
+
+/** Recover the durable pre-approval phase without invoking the planner twice. */
+function recoverDurablePlanGate(
+  ctx: ProjectContext,
+  run: RunRecord,
+  log: AuditLog,
+  requirePlanApproval = true,
+): RunRecord {
+  const executionId = run.executionId as string;
+  if (run.graphId === undefined) {
+    abortForPlanApprovalFailure(ctx, run, log, "durable plan evidence has no graph binding");
+    return requireRun(ctx, run.id);
+  }
+  const graph = getGraph(ctx, run.graphId);
+  if (graph === null) {
+    abortForPlanApprovalFailure(ctx, run, log, "durable plan evidence has no resolvable PlanGraph");
+    return requireRun(ctx, run.id);
+  }
+  const goalBinding = assertRunGraphGoalBinding(run, graph);
+  if (!goalBinding.ok) {
+    abortForPlanApprovalFailure(ctx, run, log, `${goalBinding.code}: ${goalBinding.reason}`);
+    return requireRun(ctx, run.id);
+  }
+  const dag = dagFromPlanGraph(graph);
+  const planHash = computePlanHash(dag);
+  if (planHash === undefined) {
+    abortForPlanApprovalFailure(ctx, run, log, "cannot establish recovered plan identity");
+    return requireRun(ctx, run.id);
+  }
+  const decisionPathForRun = decisionPath(ctx.decisionsDir, executionId);
+  const loaded = loadBoundDecision(decisionPathForRun, {
+    executionId,
+    planHash,
+    maxAgeMs: MAX_ENFORCEMENT_DECISION_AGE_MS,
+    requiredNodeIds: dag.nodes.map(node => node.id),
+    canonicalRoot: ctx.projectIdentity.canonicalRoot,
+  });
+  if (!loaded.ok) {
+    abortForPlanApprovalFailure(ctx, run, log, `recovered policy decision refused (${loaded.code}): ${loaded.reason}`);
+    return requireRun(ctx, run.id);
+  }
+  let events = log.read(executionId);
+  if (!hasEvent(events, "PLAN_CREATED")) {
+    appendPlanCreatedRecovery(log, executionId, run, graph);
+    events = log.read(executionId);
+  }
+  if (!hasEvent(events, "POLICY_DECISION")) {
+    appendPolicyDecisionRecovery(log, executionId, loaded.decision as ExecutableDecision);
+    events = log.read(executionId);
+  }
+  const gate = planApprovalGateState(log, executionId);
+  if (!requirePlanApproval) {
+    if (gate.kind === "approved" || gate.kind === "rejected" || gate.kind === "pending" || gate.kind === "invalid") {
+      abortForPlanApprovalFailure(ctx, run, log, "durable run has an unexpected plan approval transition");
+      return requireRun(ctx, run.id);
+    }
+    if (!hasEvent(events, "EXECUTION_STARTED")) {
+      const started = appendRuntimeLifecycle(log, "EXECUTION_STARTED", executionId, {
+        goal: run.goal,
+        graph_id: graph.id,
+        plan_hash: planHash,
+        decision_id: loaded.decisionId,
+        recovered: true,
+      });
+      if (started === null) {
+        rebuildRun(ctx, run.id);
+        return requireRun(ctx, run.id);
+      }
+    }
+    patchRun(ctx, run.id, { graphId: graph.id, status: "running" });
+    return requireRun(ctx, run.id);
+  }
+  if (gate.kind === "missing") {
+    const pending = appendRuntimeLifecycle(log, "SCHEDULE_DECISION", executionId, {
+      gate: PLAN_APPROVAL_GATE_ID,
+      outcome: "pending",
+      method: "human",
+      risk_level: graph.riskLevel,
+      plan_hash: planHash,
+      decision_id: loaded.decisionId,
+      reason: "human_plan_approval_required",
+      requested_by: runtimeApprovalRequester(),
+      recovered: true,
+    });
+    if (pending === null) {
+      rebuildRun(ctx, run.id);
+      return requireRun(ctx, run.id);
+    }
+  } else if (gate.kind === "invalid") {
+    abortForPlanApprovalFailure(ctx, run, log, gate.reason);
+    return requireRun(ctx, run.id);
+  }
+  patchRun(ctx, run.id, { graphId: graph.id, status: "waiting_for_approval" });
+  return requireRun(ctx, run.id);
+}
+
 function abortForPlanApprovalFailure(
   ctx: ProjectContext,
   run: RunRecord,
@@ -753,6 +1133,11 @@ function abortForPlanApprovalFailure(
   fields: Record<string, unknown> = {}
 ): RunRecord {
   const executionId = run.executionId as string;
+  const existing = log.read(executionId);
+  if (hasEvent(existing, "ABORTED")) {
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
   log.append("AUDIT_FAIL", executionId, {
     node_id: "*",
     audit_layer: "plan_approval",
@@ -760,7 +1145,7 @@ function abortForPlanApprovalFailure(
     remediation_action: "human_required",
     ...fields,
   });
-  log.append("ABORTED", executionId, {
+  appendRuntimeTerminal(log, "ABORTED", executionId, {
     reason: `plan approval refused: ${reason}`,
     ...fields,
   });
@@ -771,19 +1156,81 @@ function abortForPlanApprovalFailure(
 /** Resolve the shared run-level approval record; missing approval remains pending. */
 function resolvePlanApproval(ctx: ProjectContext, run: RunRecord, log: AuditLog): RunRecord {
   const executionId = run.executionId as string;
+  let events = log.read(executionId);
+  if (analyzeCancellation(events, executionId).request !== undefined) {
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
+  if (hasEvent(events, "ABORTED") || hasEvent(events, "EXECUTION_COMPLETED")) {
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
   const current = currentPlanApprovalBinding(ctx, run);
   if (!current.ok) return abortForPlanApprovalFailure(ctx, run, log, current.reason);
+
+  const gate = planApprovalGateState(log, executionId);
+  const { binding } = current;
+  if (gate.kind === "approved") {
+    if (!gateEventMatchesBinding(gate.event, binding)) {
+      return abortForPlanApprovalFailure(ctx, run, log, "approved plan approval transition does not match the current PolicyDecision");
+    }
+    // A crash after the durable schedule decision is recovered by appending
+    // only the missing transition.  The verified event is the authority, not
+    // the cached RunRecord status.
+    if (!hasEvent(events, "EXECUTION_STARTED")) {
+      const started = appendRuntimeLifecycle(log, "EXECUTION_STARTED", executionId, {
+        goal: run.goal,
+        graph_id: binding.graph.id,
+        plan_hash: binding.planHash,
+        decision_id: binding.decisionId,
+      });
+      if (started === null) {
+        rebuildRun(ctx, run.id);
+        return requireRun(ctx, run.id);
+      }
+    }
+    patchRun(ctx, run.id, { status: "running", graphId: binding.graph.id });
+    return requireRun(ctx, run.id);
+  }
+  if (gate.kind === "rejected") {
+    if (!gateEventMatchesBinding(gate.event, binding)) {
+      return abortForPlanApprovalFailure(ctx, run, log, "rejected plan approval transition does not match the current PolicyDecision");
+    }
+    if (!hasEvent(events, "ABORTED")) {
+      appendRuntimeTerminal(log, "ABORTED", executionId, {
+        reason: "plan approval rejected",
+        plan_hash: binding.planHash,
+        decision_id: binding.decisionId,
+      });
+    }
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
+  if (gate.kind === "missing") {
+    return abortForPlanApprovalFailure(ctx, run, log, "no verified pending plan approval gate");
+  }
+  if (gate.kind === "invalid") {
+    return abortForPlanApprovalFailure(ctx, run, log, gate.reason);
+  }
+  if (gate.event["plan_hash"] !== binding.planHash || gate.event["decision_id"] !== binding.decisionId) {
+    return abortForPlanApprovalFailure(ctx, run, log, "pending plan approval gate does not match the current PolicyDecision");
+  }
 
   const approval = readPlanApproval(ctx, executionId);
   if (approval.kind === "missing") return requireRun(ctx, run.id);
   if (approval.kind === "invalid") return abortForPlanApprovalFailure(ctx, run, log, approval.reason);
 
-  const { binding } = current;
+  events = log.read(executionId);
+  if (hasEvent(events, "ABORTED") || hasEvent(events, "EXECUTION_COMPLETED")) {
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
   const approvalFields = {
     plan_hash: binding.planHash,
     decision_id: binding.decisionId,
     source: approval.record.source ?? "unknown",
     risk_level: binding.riskLevel,
+    ...(approval.record.attribution !== undefined ? { attribution: approval.record.attribution } : {}),
   };
   if (approval.record.planHash !== binding.planHash) {
     return abortForPlanApprovalFailure(ctx, run, log, "approval record planHash does not match the current plan", {
@@ -799,28 +1246,44 @@ function resolvePlanApproval(ctx: ProjectContext, run: RunRecord, log: AuditLog)
   }
 
   if (approval.record.decision === "abort") {
-    log.append("SCHEDULE_DECISION", executionId, {
-      gate: PLAN_APPROVAL_GATE_ID,
-      outcome: "rejected",
-      method: "human",
-      ...approvalFields,
-    });
-    log.append("ABORTED", executionId, { reason: "plan approval rejected", ...approvalFields });
+    if (!hasEvent(events, "SCHEDULE_DECISION") || planApprovalGateState(log, executionId).kind === "pending") {
+      appendRuntimeLifecycle(log, "SCHEDULE_DECISION", executionId, {
+        gate: PLAN_APPROVAL_GATE_ID,
+        outcome: "rejected",
+        method: "human",
+        ...approvalFields,
+      });
+    }
+    if (!hasEvent(log.read(executionId), "ABORTED")) {
+      appendRuntimeTerminal(log, "ABORTED", executionId, { reason: "plan approval rejected", ...approvalFields });
+    }
     rebuildRun(ctx, run.id);
     return requireRun(ctx, run.id);
   }
 
-  log.append("SCHEDULE_DECISION", executionId, {
-    gate: PLAN_APPROVAL_GATE_ID,
-    outcome: "approved",
-    method: "human",
-    ...approvalFields,
-  });
-  log.append("EXECUTION_STARTED", executionId, {
-    goal: run.goal,
-    graph_id: binding.graph.id,
-    ...approvalFields,
-  });
+  if (planApprovalGateState(log, executionId).kind === "pending") {
+    const approved = appendRuntimeLifecycle(log, "SCHEDULE_DECISION", executionId, {
+      gate: PLAN_APPROVAL_GATE_ID,
+      outcome: "approved",
+      method: "human",
+      ...approvalFields,
+    });
+    if (approved === null) {
+      rebuildRun(ctx, run.id);
+      return requireRun(ctx, run.id);
+    }
+  }
+  if (!hasEvent(log.read(executionId), "EXECUTION_STARTED")) {
+    const started = appendRuntimeLifecycle(log, "EXECUTION_STARTED", executionId, {
+      goal: run.goal,
+      graph_id: binding.graph.id,
+      ...approvalFields,
+    });
+    if (started === null) {
+      rebuildRun(ctx, run.id);
+      return requireRun(ctx, run.id);
+    }
+  }
   patchRun(ctx, run.id, { status: "running", graphId: binding.graph.id });
   return requireRun(ctx, run.id);
 }
@@ -862,7 +1325,7 @@ async function engageSpecOrSkip(
       policy_deny_code: policyResult.code,
       remediation_action: "human_required",
     });
-    log.append("ABORTED", executionId, {
+    appendRuntimeTerminal(log, "ABORTED", executionId, {
       reason: `pre-graph Spec policy decision refused (${policyResult.code}): ${policyResult.error}`,
     });
     rebuildRun(ctx, run.id);
@@ -896,7 +1359,7 @@ async function engageSpecOrSkip(
       reason: rawMsg,
       remediation_action: "human_required",
     });
-    log.append("ABORTED", executionId, {
+    appendRuntimeTerminal(log, "ABORTED", executionId, {
       reason: `pre-graph Spec authority refused: ${sanitizeFailureMessage(rawMsg)}`,
     });
     rebuildRun(ctx, run.id);
@@ -970,6 +1433,7 @@ async function decomposeAndPolicy(
       {
         ...(legacyPlanTransport !== undefined ? { legacyPlanTransport } : {}),
         onRoleDecision: decision => appendRoleDecisionEvent(log, executionId, decision),
+        auditLog: log,
       },
     );
   } catch (error) {
@@ -985,7 +1449,7 @@ async function decomposeAndPolicy(
         policy_deny_code: failure.failureCode,
         remediation_action: "human_required",
       });
-      log.append("ABORTED", executionId, {
+      appendRuntimeTerminal(log, "ABORTED", executionId, {
         reason: `pre-graph Plan policy decision refused (${failure.failureCode}): ${rawMsg}`,
       });
     } else if (failure?.stage === "authority") {
@@ -995,11 +1459,11 @@ async function decomposeAndPolicy(
         reason: rawMsg,
         remediation_action: "human_required",
       });
-      log.append("ABORTED", executionId, {
+      appendRuntimeTerminal(log, "ABORTED", executionId, {
         reason: `pre-graph Plan authority refused: ${sanitizeFailureMessage(rawMsg)}`,
       });
     } else {
-      log.append("ABORTED", executionId, {
+      appendRuntimeTerminal(log, "ABORTED", executionId, {
         reason: `${failure?.stage === "output" ? "Plan output rejected" : "decompose failed"}: ${sanitizeFailureMessage(rawMsg)}`,
         ...(failure?.authority !== undefined
           ? {
@@ -1023,6 +1487,14 @@ async function decomposeAndPolicy(
     return requireRun(ctx, run.id);
   }
 
+  // The Plan invocation may have been admitted before a cancellation request
+  // won the audit lock. Its truthful settlement is already durable; do not
+  // turn that late result into a new graph, approval, or dispatch lifecycle.
+  if (analyzeCancellation(log.read(), executionId).request !== undefined) {
+    rebuildRun(ctx, run.id);
+    return requireRun(ctx, run.id);
+  }
+
   const {
     plan: dag,
     roleDecision,
@@ -1032,7 +1504,7 @@ async function decomposeAndPolicy(
   } = governedPlan;
 
   if (!isCapabilityEnabled("moa") && dag.nodes.some(node => node.executionPlan?.strategy === "moa")) {
-    log.append("ABORTED", executionId, {
+    appendRuntimeTerminal(log, "ABORTED", executionId, {
       reason: "capability_disabled: capability \"moa\" is disabled in this build",
       invocation_provenance: roleResultProvenance(planInvocation, "rejected_output", "POLICY_REJECTED"),
     });
@@ -1060,7 +1532,7 @@ async function decomposeAndPolicy(
       policy_deny_code: "CAPABILITY_FEASIBILITY_FAILED",
       remediation_action: "human_required",
     });
-    log.append("ABORTED", executionId, {
+    appendRuntimeTerminal(log, "ABORTED", executionId, {
       reason: `pre-approval capability feasibility refused: ${sanitizeFailureMessage(reason)}`,
     });
     rebuildRun(ctx, run.id);
@@ -1072,15 +1544,21 @@ async function decomposeAndPolicy(
     ...(run.specId !== undefined ? { specId: run.specId } : {}),
   });
   saveGraph(ctx, graph);
-  log.append("PLAN_CREATED", executionId, {
-    goal: run.goal,
-    risk_level: graph.riskLevel,
-    node_count: graph.nodes.length,
-    nodes: graph.nodes.map(n => n.id),
-    approved_by: "auto",
-    role_invocation_decision_id: roleDecision.role_invocation_decision_id,
-    invocation_provenance: roleResultProvenance(planInvocation, "completed"),
-  });
+  // Persist the graph binding before its audit evidence.  If the process dies
+  // between these writes, the next lifecycle owner can recover this exact graph
+  // instead of invoking the planner a second time.
+  patchRun(ctx, run.id, { graphId: graph.id });
+  if (!hasEvent(log.read(executionId), "PLAN_CREATED")) {
+    log.append("PLAN_CREATED", executionId, {
+      goal: run.goal,
+      risk_level: graph.riskLevel,
+      node_count: graph.nodes.length,
+      nodes: graph.nodes.map(n => n.id),
+      approved_by: "auto",
+      role_invocation_decision_id: roleDecision.role_invocation_decision_id,
+      invocation_provenance: roleResultProvenance(planInvocation, "completed"),
+    });
+  }
 
   if (options.decompose?.savePath !== undefined) savePlanToYaml(dag, options.decompose.savePath);
   const planHash = computePlanHash(dag);
@@ -1105,48 +1583,65 @@ async function decomposeAndPolicy(
       policy_deny_code: boundDecision.code,
       remediation_action: "human_required",
     });
-    log.append("ABORTED", executionId, {
+    appendRuntimeTerminal(log, "ABORTED", executionId, {
       reason: `policy decision refused (${boundDecision.code}): ${boundDecision.reason}`,
     });
     rebuildRun(ctx, run.id);
     return requireRun(ctx, run.id);
   }
   const _catalogIdentity = STATIC_CATALOG_SOURCE.identity();
-  log.append("POLICY_DECISION", executionId, {
-    risk_level: decision.riskLevel,
-    auto_execute: decision.autoExecute,
-    max_concurrency: decision.maxConcurrency,
-    require_execution_approval: decision.requireExecutionApproval,
-    rationale: decision.rationale,
-    nodes: decision.nodes,
-    // ── P3-D additive ──
-    catalog_id: _catalogIdentity.catalogId,
-    catalog_version: _catalogIdentity.catalogVersion,
-    catalog_digest: _catalogIdentity.digest,
-    catalog_verified_on: _catalogIdentity.verifiedOn,
-  });
+  if (!hasEvent(log.read(executionId), "POLICY_DECISION")) {
+    log.append("POLICY_DECISION", executionId, {
+      risk_level: decision.riskLevel,
+      auto_execute: decision.autoExecute,
+      max_concurrency: decision.maxConcurrency,
+      require_execution_approval: decision.requireExecutionApproval,
+      rationale: decision.rationale,
+      nodes: decision.nodes,
+      // ── P3-D additive ──
+      catalog_id: _catalogIdentity.catalogId,
+      catalog_version: _catalogIdentity.catalogVersion,
+      catalog_digest: _catalogIdentity.digest,
+      catalog_verified_on: _catalogIdentity.verifiedOn,
+    });
+  }
 
   if (options.requirePlanApproval === false) {
     // The existing non-gated product surface remains on the same policy,
     // executor-identity, and per-node enforcement path. This option only
     // scopes the run-level plan-approval product moment.
-    log.append("EXECUTION_STARTED", executionId, {
-      goal: run.goal,
-      graph_id: graph.id,
-    });
+    if (!hasEvent(log.read(executionId), "EXECUTION_STARTED")) {
+      const started = appendRuntimeLifecycle(log, "EXECUTION_STARTED", executionId, {
+        goal: run.goal,
+        graph_id: graph.id,
+        plan_hash: planHash,
+        decision_id: boundDecision.decisionId,
+      });
+      if (started === null) {
+        rebuildRun(ctx, run.id);
+        return requireRun(ctx, run.id);
+      }
+    }
     patchRun(ctx, run.id, { status: "running", graphId: graph.id });
     return requireRun(ctx, run.id);
   }
 
-  log.append("SCHEDULE_DECISION", executionId, {
-    gate: PLAN_APPROVAL_GATE_ID,
-    outcome: "pending",
-    method: "human",
-    risk_level: graph.riskLevel,
-    plan_hash: planHash,
-    decision_id: boundDecision.decisionId,
-    reason: "human_plan_approval_required",
-  });
+  if (planApprovalGateState(log, executionId).kind === "missing") {
+    const pending = appendRuntimeLifecycle(log, "SCHEDULE_DECISION", executionId, {
+      gate: PLAN_APPROVAL_GATE_ID,
+      outcome: "pending",
+      method: "human",
+      risk_level: graph.riskLevel,
+      plan_hash: planHash,
+      decision_id: boundDecision.decisionId,
+      reason: "human_plan_approval_required",
+      requested_by: runtimeApprovalRequester(),
+    });
+    if (pending === null) {
+      rebuildRun(ctx, run.id);
+      return requireRun(ctx, run.id);
+    }
+  }
   patchRun(ctx, run.id, { status: "waiting_for_approval", graphId: graph.id });
   return requireRun(ctx, run.id);
 }
@@ -1453,6 +1948,16 @@ async function runPostWaveAudit(
     let invocationResult: AgentInvocationResult | undefined;
     let injectedJudge: JudgeReport | undefined;
     let judge: JudgeReport;
+    const admittedJudge = appendInvocationAdmission(log, {
+      execution_id: executionId,
+      invocation_call_id: prepared.authority.invocation_call_id,
+      role: prepared.authority.role,
+      run_id: runId,
+      node_id: nodeId,
+    });
+    if (admittedJudge === null) {
+      throw new CancellationAdmissionBlockedError(executionId, prepared.authority.invocation_call_id);
+    }
     try {
       const transport = options.judge !== undefined
         ? async () => {
@@ -1472,7 +1977,29 @@ async function runPostWaveAudit(
       invocationResult = await roleRegistry(options, transport).invoke(prepared.request);
       const parsedJudge = parseJudgeAgentOutput(invocationResult.output, reviewerAssignment.modelId);
       judge = injectedJudge ?? parsedJudge;
+      appendInvocationSettlement(log, {
+        execution_id: executionId,
+        invocation_call_id: prepared.authority.invocation_call_id,
+        role: prepared.authority.role,
+        run_id: runId,
+        node_id: nodeId,
+        business_outcome: "completed",
+        resource_outcome: "exited_and_closed",
+        observed_by: "audit_judge_adapter",
+        process_result: { kind: "adapter_returned", ok: true },
+      });
     } catch (err) {
+      appendInvocationSettlement(log, {
+        execution_id: executionId,
+        invocation_call_id: prepared.authority.invocation_call_id,
+        role: prepared.authority.role,
+        run_id: runId,
+        node_id: nodeId,
+        business_outcome: "failed",
+        resource_outcome: invocationResult !== undefined || reviewerWasInvoked(err) ? "unknown" : "spawn_failed",
+        observed_by: "audit_judge_adapter",
+        process_result: { kind: "adapter_error", message: err instanceof Error ? err.message : String(err) },
+      });
       const status = reviewerFailureStatus(err);
       let reasonCode:
         | "reviewer_unauthorized"
@@ -1605,16 +2132,259 @@ async function runPostWaveAudit(
 
 // ─── Wave-scheduled execution (running → completed|failed|cancelled) ──────
 
+type DurableNodeState = "started" | "completed" | "failed";
+
+function durableNodeStates(events: readonly AuditEvent[]): Map<string, DurableNodeState> {
+  const states = new Map<string, DurableNodeState>();
+  for (const event of events) {
+    const nodeId = typeof event["node_id"] === "string" ? event["node_id"] : undefined;
+    if (nodeId === undefined || nodeId === "*") continue;
+    if (event.event === "NODE_STARTED") states.set(nodeId, "started");
+    else if (event.event === "NODE_COMPLETED") states.set(nodeId, "completed");
+    else if (event.event === "NODE_FAILED" || event.event === "NODE_TIMEOUT") states.set(nodeId, "failed");
+  }
+  return states;
+}
+
+function restoreSchedulerFromAudit(sched: Scheduler, events: readonly AuditEvent[]): string[] {
+  const states = durableNodeStates(events);
+  const incomplete = [...states.entries()]
+    .filter(([, state]) => state === "started")
+    .map(([nodeId]) => nodeId);
+  for (const [nodeId, state] of states) {
+    if (state === "completed") sched.restoreCompleted(nodeId);
+    else if (state === "failed") {
+      const failure = [...events].reverse().find(event =>
+        event["node_id"] === nodeId && event.event === "NODE_FAILED"
+      );
+      sched.restoreFailed(
+        nodeId,
+        typeof failure?.["error"] === "string" ? failure["error"] : "durable node failure",
+      );
+    }
+  }
+  return incomplete;
+}
+
+interface DispatchClaim {
+  event: AuditEvent;
+  runId: string;
+  ownerPid: number;
+  ownerToken: string;
+  planHash: string;
+  decisionId: string;
+}
+
+type DispatchClaimRead =
+  | { kind: "missing" }
+  | { kind: "invalid"; reason: string; event: AuditEvent }
+  | { kind: "present"; claim: DispatchClaim };
+
+function latestDispatchClaim(events: readonly AuditEvent[]): DispatchClaimRead {
+  const event = [...events].reverse().find(candidate => candidate.event === "EXECUTION_DISPATCH_CLAIMED");
+  if (event === undefined) return { kind: "missing" };
+  const ownerPid = event["owner_pid"];
+  const ownerToken = event["owner_token"];
+  const runId = event["run_id"];
+  const planHash = event["plan_hash"];
+  const decisionId = event["decision_id"];
+  if (
+    typeof runId !== "string" || runId.length === 0 ||
+    typeof ownerPid !== "number" || !Number.isSafeInteger(ownerPid) || ownerPid <= 0 ||
+    typeof ownerToken !== "string" || ownerToken.length === 0 ||
+    typeof planHash !== "string" || planHash.length === 0 ||
+    typeof decisionId !== "string" || decisionId.length === 0
+  ) {
+    return { kind: "invalid", reason: "latest dispatch claim has incomplete ownership binding", event };
+  }
+  return {
+    kind: "present",
+    claim: { event, runId, ownerPid, ownerToken, planHash, decisionId },
+  };
+}
+
+function claimMatches(
+  claim: DispatchClaim,
+  runId: string,
+  planHash: string,
+  decisionId: string,
+  lease: ExecutionLockLease,
+): boolean {
+  return claim.runId === runId &&
+    claim.planHash === planHash &&
+    claim.decisionId === decisionId &&
+    claim.ownerPid === process.pid &&
+    claim.ownerToken === lease.token;
+}
+
+function dispatchOwnershipError(reason: string): ExecutionDispatchOwnershipError {
+  return new ExecutionDispatchOwnershipError(`dispatch ownership unavailable: ${reason}`);
+}
+
+/**
+ * Re-read the verified claim immediately before a node start or worker call.
+ * The claim is consumed as coordination state only; policy, approval, and
+ * executor authority remain independently validated by the existing gates.
+ */
+function assertCurrentDispatchOwnership(
+  log: AuditLog,
+  executionId: string,
+  runId: string,
+  planHash: string,
+  decisionId: string,
+  lease: ExecutionLockLease,
+): void {
+  try {
+    lease.assertOwned();
+  } catch (error) {
+    if (error instanceof ExecutionLockOwnershipError) {
+      throw dispatchOwnershipError("dispatch lock lease is no longer held");
+    }
+    throw error;
+  }
+  const events = log.read(executionId);
+  if (hasEvent(events, "ABORTED") || hasEvent(events, "EXECUTION_COMPLETED")) {
+    throw dispatchOwnershipError("a terminal execution event appeared");
+  }
+  const observed = latestDispatchClaim(events);
+  if (observed.kind === "missing") throw dispatchOwnershipError("no durable dispatch claim is present");
+  if (observed.kind === "invalid") throw dispatchOwnershipError(observed.reason);
+  if (!claimMatches(observed.claim, runId, planHash, decisionId, lease)) {
+    const liveness = classifyProcessLiveness(observed.claim.ownerPid);
+    throw dispatchOwnershipError(`latest claim belongs to another ${liveness} owner`);
+  }
+  if (classifyProcessLiveness(observed.claim.ownerPid) !== "ALIVE") {
+    throw dispatchOwnershipError("current claim owner is not provably alive");
+  }
+}
+
+/** Record a durable dispatch owner claim; the lock token is its coordination identity. */
+function appendDispatchClaim(
+  log: AuditLog,
+  executionId: string,
+  runId: string,
+  planHash: string,
+  decisionId: string,
+  lease: ExecutionLockLease,
+  claimKind: "initial" | "recovery",
+  superseded?: DispatchClaim,
+): AuditEvent {
+  return log.append("EXECUTION_DISPATCH_CLAIMED", executionId, {
+    claim_version: "aegis.dispatch-claim.v1",
+    run_id: runId,
+    owner_pid: process.pid,
+    owner_token: lease.token,
+    claimed_at: new Date().toISOString(),
+    claim_kind: claimKind,
+    recovery: claimKind === "recovery",
+    plan_hash: planHash,
+    decision_id: decisionId,
+    ...(superseded !== undefined
+      ? {
+          supersedes_claim_seq: superseded.event.seq,
+          superseded_owner_pid: superseded.ownerPid,
+          superseded_owner_token: superseded.ownerToken,
+          superseded_owner_liveness: "DEAD",
+        }
+      : {}),
+  });
+}
+
+/**
+ * Establish or recover the durable claim while holding the dispatch lock.
+ * Only a claim whose prior owner is provably DEAD may be superseded; ALIVE,
+ * UNKNOWN, malformed, or foreign bindings fail closed without ABORTED.
+ */
+function ensureDispatchClaim(
+  log: AuditLog,
+  executionId: string,
+  runId: string,
+  planHash: string,
+  decisionId: string,
+  lease: ExecutionLockLease,
+): boolean {
+  try {
+    lease.assertOwned();
+  } catch (error) {
+    if (error instanceof ExecutionLockOwnershipError) {
+      throw dispatchOwnershipError("dispatch lock lease is no longer held");
+    }
+    throw error;
+  }
+  const events = log.read(executionId);
+  if (hasEvent(events, "ABORTED") || hasEvent(events, "EXECUTION_COMPLETED")) return false;
+  const observed = latestDispatchClaim(events);
+  let previous: DispatchClaim | undefined;
+  if (observed.kind === "invalid") throw dispatchOwnershipError(observed.reason);
+  if (observed.kind === "present") {
+    previous = observed.claim;
+    if (
+      observed.claim.runId !== runId ||
+      observed.claim.planHash !== planHash ||
+      observed.claim.decisionId !== decisionId
+    ) {
+      throw dispatchOwnershipError("latest dispatch claim does not match the bound run/plan/decision");
+    }
+    if (claimMatches(observed.claim, runId, planHash, decisionId, lease)) {
+      if (classifyProcessLiveness(observed.claim.ownerPid) !== "ALIVE") {
+        throw dispatchOwnershipError("current dispatch claim owner is not provably alive");
+      }
+    } else {
+      const liveness = classifyProcessLiveness(observed.claim.ownerPid);
+      if (liveness !== "DEAD") {
+        throw dispatchOwnershipError(`latest claim belongs to another ${liveness} owner`);
+      }
+    }
+  }
+
+  if (previous === undefined || !claimMatches(previous, runId, planHash, decisionId, lease)) {
+    appendDispatchClaim(
+      log,
+      executionId,
+      runId,
+      planHash,
+      decisionId,
+      lease,
+      previous === undefined ? "initial" : "recovery",
+      previous,
+    );
+  }
+  const verified = latestDispatchClaim(log.read(executionId));
+  if (
+    verified.kind !== "present" ||
+    !claimMatches(verified.claim, runId, planHash, decisionId, lease)
+  ) {
+    throw dispatchOwnershipError("durable dispatch claim was superseded before consumption");
+  }
+  return true;
+}
+
 async function runWaves(
   ctx: ProjectContext,
   run: RunRecord,
   log: AuditLog,
-  options: OrchestrationRuntimeOptions
+  options: OrchestrationRuntimeOptions,
+  lease: ExecutionLockLease,
 ): Promise<void> {
   const executionId = run.executionId as string;
+  const reconcileIfRequested = async (): Promise<boolean> => {
+    if (analyzeCancellation(log.read(), executionId).request === undefined) return false;
+    // The dispatch owner is the natural owner of the post-admission settlement
+    // observation. It does not acquire the lifecycle/dispatch lock again; the
+    // audit append lock remains the sole cancellation serialization point.
+    await reconcileCancellation(ctx, run.id, "terminal");
+    rebuildRun(ctx, run.id);
+    return true;
+  };
+  const initialEvents = log.read(executionId);
+  if (hasEvent(initialEvents, "ABORTED") || hasEvent(initialEvents, "EXECUTION_COMPLETED")) {
+    rebuildRun(ctx, run.id);
+    return;
+  }
+  if (await reconcileIfRequested()) return;
   const graph = run.graphId !== undefined ? getGraph(ctx, run.graphId) : null;
   if (graph === null) {
-    log.append("ABORTED", executionId, { reason: "running with no resolvable PlanGraph" });
+    appendRuntimeTerminal(log, "ABORTED", executionId, { reason: "running with no resolvable PlanGraph" });
     rebuildRun(ctx, run.id);
     return;
   }
@@ -1627,7 +2397,7 @@ async function runWaves(
       reason: goalBinding.reason,
       remediation_action: "human_required",
     });
-    log.append("ABORTED", executionId, {
+    appendRuntimeTerminal(log, "ABORTED", executionId, {
       reason: `execution refused: ${goalBinding.reason}`,
       policy_deny_code: goalBinding.code,
     });
@@ -1644,7 +2414,7 @@ async function runWaves(
       reason: "cannot establish plan identity",
       remediation_action: "human_required",
     });
-    log.append("ABORTED", executionId, { reason: "policy decision refused: cannot establish plan identity" });
+    appendRuntimeTerminal(log, "ABORTED", executionId, { reason: "policy decision refused: cannot establish plan identity" });
     rebuildRun(ctx, run.id);
     return;
   }
@@ -1663,7 +2433,7 @@ async function runWaves(
       policy_deny_code: loadedDecision.code,
       remediation_action: "human_required",
     });
-    log.append("ABORTED", executionId, {
+    appendRuntimeTerminal(log, "ABORTED", executionId, {
       reason: `policy decision refused (${loadedDecision.code}): ${loadedDecision.reason}`,
     });
     rebuildRun(ctx, run.id);
@@ -1683,7 +2453,7 @@ async function runWaves(
       policy_path: policyVerify.path,
       remediation_action: "human_required",
     });
-    log.append("ABORTED", executionId, {
+    appendRuntimeTerminal(log, "ABORTED", executionId, {
       reason: `policy decision refused (${policyVerify.code}): ${policyVerify.reason}`,
     });
     rebuildRun(ctx, run.id);
@@ -1725,7 +2495,7 @@ async function runWaves(
         ...(authorityMismatch ? { authority_mismatch: true } : {}),
       });
     }
-    log.append("ABORTED", executionId, {
+    appendRuntimeTerminal(log, "ABORTED", executionId, {
       reason: `execution capability feasibility refused: ${reason}`,
     });
     rebuildRun(ctx, run.id);
@@ -1753,7 +2523,7 @@ async function runWaves(
         policy_deny_code: "WORKSPACE_AUTHORITY_CORRUPT",
         remediation_action: "human_required",
       });
-      log.append("ABORTED", executionId, {
+      appendRuntimeTerminal(log, "ABORTED", executionId, {
         reason: "execution refused: bound workspace authority is corrupt",
         policy_deny_code: "WORKSPACE_AUTHORITY_CORRUPT",
       });
@@ -1770,7 +2540,7 @@ async function runWaves(
         reason: `bound workspace "${projectWorkingDirectory}" is registered but absent on disk`,
         remediation_action: "human_required",
       });
-      log.append("ABORTED", executionId, {
+      appendRuntimeTerminal(log, "ABORTED", executionId, {
         reason: `execution refused: workspace_missing — bound workspace "${projectWorkingDirectory}" is absent`,
         policy_deny_code: "workspace_missing",
       });
@@ -1781,6 +2551,45 @@ async function runWaves(
 
   const schedNodes = dag.nodes.map(n => ({ id: n.id, depends_on: n.depends_on }));
   const sched = new Scheduler(schedNodes, { maxConcurrency: decision.maxConcurrency });
+  const incompleteNodes = restoreSchedulerFromAudit(sched, initialEvents);
+  if (incompleteNodes.length > 0) {
+    // A NODE_STARTED without a terminal node event means the prior process may
+    // have crossed the external worker boundary before it crashed.  Replaying
+    // that worker would be unsafe; close the run fail-closed rather than risk a
+    // second side effect.  Runs that crashed before dispatch have no such node
+    // and resume from the first incomplete durable phase below.
+    abortForPlanApprovalFailure(
+      ctx,
+      run,
+      log,
+      `crash recovery found an in-flight node without a terminal event: ${incompleteNodes.join(", ")}`,
+      { node_ids: incompleteNodes, recovery: "fail_closed_unknown_worker_state" },
+    );
+    return;
+  }
+  const restoredStatus = sched.getStatus();
+  if (restoredStatus.failed.length > 0 || restoredStatus.blocked.length > 0 || restoredStatus.timedOut.length > 0) {
+    // The durable failure already exists in the verified chain.  Rebuilding the
+    // materialized run is sufficient; emitting EXECUTION_COMPLETED here would
+    // incorrectly turn a recovered failure into success.
+    rebuildRun(ctx, run.id);
+    return;
+  }
+  try {
+    if (!ensureDispatchClaim(log, executionId, run.id, planHash, loadedDecision.decisionId, lease)) {
+      rebuildRun(ctx, run.id);
+      return;
+    }
+  } catch (error) {
+    if (error instanceof ExecutionDispatchOwnershipError) {
+      // A competing live owner is a truthful non-owner outcome, not a run
+      // failure. In particular, never append ABORTED merely for losing a
+      // dispatch race.
+      rebuildRun(ctx, run.id);
+      return;
+    }
+    throw error;
+  }
   const ledger = new CostLedger(ctx.costLedgerPath);
   const startedAtMs = Date.now();
   // Per-node provenance captured as nodes complete, so the post-wave audit
@@ -1789,9 +2598,27 @@ async function runWaves(
   const nodeResults = new Map<string, { outputPath: string; modelId: string }>();
 
   while (!sched.isComplete()) {
-    if (log.read(executionId).some(e => e.event === "ABORTED")) {
+    const waveEvents = log.read(executionId);
+    if (hasEvent(waveEvents, "ABORTED") || hasEvent(waveEvents, "EXECUTION_COMPLETED")) {
       rebuildRun(ctx, run.id);
       return;
+    }
+    if (await reconcileIfRequested()) return;
+    try {
+      assertCurrentDispatchOwnership(
+        log,
+        executionId,
+        run.id,
+        planHash,
+        loadedDecision.decisionId,
+        lease,
+      );
+    } catch (error) {
+      if (error instanceof ExecutionDispatchOwnershipError) {
+        rebuildRun(ctx, run.id);
+        return;
+      }
+      throw error;
     }
 
     const ready = sched.getReadyNodes();
@@ -1817,6 +2644,14 @@ async function runWaves(
           projectIdentity: ctx.projectIdentity,  // F-3, F-4
           projectCtx: ctx,
           authoritativeRunId: run.id,
+          beforeWorkerInvocation: () => assertCurrentDispatchOwnership(
+            log,
+            executionId,
+            run.id,
+            planHash,
+            loadedDecision.decisionId,
+            lease,
+          ),
           ...(projectWorkingDirectory !== undefined ? { projectWorkingDirectory } : {}),
           // CS-04: projectCtx no longer needed — endpoints come from PolicyDecision
           ...(options.testExecutorTransport !== undefined
@@ -1825,6 +2660,13 @@ async function runWaves(
         })
       )
     );
+
+    if (outcomes.some(outcome =>
+      outcome.status === "rejected" && outcome.reason instanceof ExecutionDispatchOwnershipError
+    )) {
+      rebuildRun(ctx, run.id);
+      return;
+    }
 
     let waveFailed = false;
     for (let i = 0; i < ready.length; i++) {
@@ -1840,29 +2682,84 @@ async function runWaves(
     }
 
     if (waveFailed) {
+      if (analyzeCancellation(log.read(), executionId).request !== undefined) {
+        await reconcileIfRequested();
+      }
       rebuildRun(ctx, run.id);
       return;
     }
+    if (await reconcileIfRequested()) return;
   }
 
-  finalizeCost(executionId, log);
-  await runPostWaveAudit(
-    run.id,
-    executionId,
-    log,
-    dag,
-    nodeResults,
-    decision,
-    loadedDecision.decisionId,
-    options,
-  );
+  const beforeFinalize = log.read(executionId);
+  if (hasEvent(beforeFinalize, "ABORTED") || hasEvent(beforeFinalize, "EXECUTION_COMPLETED")) {
+    rebuildRun(ctx, run.id);
+    return;
+  }
+  if (await reconcileIfRequested()) return;
+  try {
+    assertCurrentDispatchOwnership(
+      log,
+      executionId,
+      run.id,
+      planHash,
+      loadedDecision.decisionId,
+      lease,
+    );
+  } catch (error) {
+    if (error instanceof ExecutionDispatchOwnershipError) {
+      rebuildRun(ctx, run.id);
+      return;
+    }
+    throw error;
+  }
+  if (!hasEvent(beforeFinalize, "COST_SUMMARY")) finalizeCost(executionId, log);
+  try {
+    await runPostWaveAudit(
+      run.id,
+      executionId,
+      log,
+      dag,
+      nodeResults,
+      decision,
+      loadedDecision.decisionId,
+      options,
+    );
+  } catch (error) {
+    if (error instanceof CancellationAdmissionBlockedError ||
+        analyzeCancellation(log.read(), executionId).request !== undefined) {
+      await reconcileIfRequested();
+      rebuildRun(ctx, run.id);
+      return;
+    }
+    throw error;
+  }
+  if (await reconcileIfRequested()) return;
+  try {
+    assertCurrentDispatchOwnership(
+      log,
+      executionId,
+      run.id,
+      planHash,
+      loadedDecision.decisionId,
+      lease,
+    );
+  } catch (error) {
+    if (error instanceof ExecutionDispatchOwnershipError) {
+      rebuildRun(ctx, run.id);
+      return;
+    }
+    throw error;
+  }
   const status = sched.getStatus();
-  log.append("EXECUTION_COMPLETED", executionId, {
-    total_tokens: 0,
-    duration_seconds: (Date.now() - startedAtMs) / 1000,
-    nodes_completed: status.completed.length,
-    nodes_failed: status.failed.length,
-  });
+  if (!hasEvent(log.read(executionId), "EXECUTION_COMPLETED")) {
+    appendRuntimeTerminal(log, "EXECUTION_COMPLETED", executionId, {
+      total_tokens: 0,
+      duration_seconds: (Date.now() - startedAtMs) / 1000,
+      nodes_completed: status.completed.length,
+      nodes_failed: status.failed.length,
+    });
+  }
   rebuildRun(ctx, run.id);
 }
 
@@ -1880,80 +2777,198 @@ export async function startRun(
   runId: string,
   options: OrchestrationRuntimeOptions = {}
 ): Promise<void> {
-  let run = requireRun(ctx, runId);
-  if (isTerminal(run.status)) return;
+  let dispatch = false;
+  await withExecutionLock(lifecycleLockPath(ctx.runsDir, runId), async () => {
+    let run = rebuildRunReadOnly(ctx, runId) ?? requireRun(ctx, runId);
+    if (isTerminal(run.status)) return;
 
-  const log = new AuditLog(ctx.auditLogPath);
-
-  if (run.executionId === undefined) {
-    patchRun(ctx, runId, { executionId: newExecutionId() });
-    run = requireRun(ctx, runId);
-  }
-
-  // D0-C P1: bind the authoritative workspace before the run becomes
-  // approval-eligible. Written once; never overwritten on resume or restart.
-  // Project config may change after this point — those changes apply only
-  // to NEW runs, not to this immutably-bound run.
-  if (run.boundWorkspace === undefined) {
-    try {
-      const projectConfig = loadProjectConfig(ctx);
-      if (projectConfig.workingDirectory && typeof projectConfig.workingDirectory === "string") {
-        const resolved = resolveCanonicalRoot(projectConfig.workingDirectory);
-        patchRun(ctx, runId, { boundWorkspace: resolved });
-        run = requireRun(ctx, runId);
-      }
-    } catch {
-      // No project.json or no workingDirectory → run without workspace binding
+    const log = new AuditLog(ctx.auditLogPath);
+    if (run.executionId === undefined) {
+      patchRun(ctx, runId, { executionId: newExecutionId() });
+      run = requireRun(ctx, runId);
     }
-  }
-
-  if (run.status === "draft") {
-    run = await engageSpecOrSkip(ctx, run, log, options);
-  }
-
-  // spec_refining is a live gate (§7.3) — only resolveGate() can move it
-  // forward; startRun() pauses here until that happens.
-  if (run.status === "spec_refining") return;
-
-  if (run.status === "spec_confirmed") {
-    if (shouldFailClosedDashboardChild(run, options)) {
-      log.append("ABORTED", run.executionId as string, {
-        reason: "decompose failed: ANTHROPIC_API_KEY not set",
-      });
+    ensureCoverageAnchor(log, run.executionId as string, { run_id: run.id, source: "terminal" });
+    if (analyzeCancellation(log.read(), run.executionId as string).request !== undefined) {
       rebuildRun(ctx, run.id);
       return;
     }
-    run = await decomposeAndPolicy(ctx, run, log, options);
-  }
 
-  if (run.status === "waiting_for_approval") {
-    run = resolvePlanApproval(ctx, run, log);
-  }
+    // D0-C P1: bind the authoritative workspace before the run becomes
+    // approval-eligible. Written once; never overwritten on resume or restart.
+    if (run.boundWorkspace === undefined) {
+      try {
+        const projectConfig = loadProjectConfig(ctx);
+        if (projectConfig.workingDirectory && typeof projectConfig.workingDirectory === "string") {
+          const resolved = resolveCanonicalRoot(projectConfig.workingDirectory);
+          patchRun(ctx, runId, { boundWorkspace: resolved });
+          run = requireRun(ctx, runId);
+        }
+      } catch {
+        // No project.json or no workingDirectory → run without workspace binding
+      }
+    }
 
-  if (run.status !== "running") return;
+    if (run.status === "draft") {
+      run = await engageSpecOrSkip(ctx, run, log, options);
+      if (analyzeCancellation(log.read(), run.executionId as string).request !== undefined) {
+        rebuildRun(ctx, run.id);
+        return;
+      }
+    }
+    if (run.status === "spec_refining") return;
 
-  await runWaves(ctx, run, log, options);
+    if (run.status === "spec_confirmed") {
+      if (shouldFailClosedDashboardChild(run, options)) {
+        if (!hasEvent(log.read(run.executionId as string), "ABORTED")) {
+          appendRuntimeTerminal(log, "ABORTED", run.executionId as string, {
+            reason: "decompose failed: ANTHROPIC_API_KEY not set",
+          });
+        }
+        rebuildRun(ctx, run.id);
+        return;
+      }
+      // A graph binding or pre-approval event proves a prior owner reached a
+      // durable phase. Recover that exact material rather than invoking the
+      // planner a second time.
+      const durableEvents = log.read(run.executionId as string);
+      if (run.graphId !== undefined || durableEvents.some(event =>
+        event.event === "PLAN_CREATED" || event.event === "POLICY_DECISION" ||
+        event.event === "SCHEDULE_DECISION"
+      )) {
+        run = recoverDurablePlanGate(ctx, run, log, options.requirePlanApproval !== false);
+      } else {
+        run = await decomposeAndPolicy(ctx, run, log, options);
+        if (analyzeCancellation(log.read(), run.executionId as string).request !== undefined) {
+          rebuildRun(ctx, run.id);
+          return;
+        }
+      }
+    }
+
+    if (run.status === "waiting_for_approval") {
+      run = resolvePlanApproval(ctx, run, log);
+    }
+    if (run.status === "running") dispatch = true;
+  });
+
+  if (!dispatch) return;
+  // Hold this coordination lease for the complete worker phase. Its heartbeat
+  // excludes concurrent OS processes; a crashed owner leaves only a stale
+  // serialization file, after which a later owner resumes from audit evidence.
+  await withExecutionLock(dispatchLockPath(ctx.runsDir, runId), async (lease) => {
+    const run = rebuildRunReadOnly(ctx, runId) ?? requireRun(ctx, runId);
+    if (isTerminal(run.status) || run.executionId === undefined) return;
+    const log = new AuditLog(ctx.auditLogPath);
+    const events = log.read(run.executionId);
+    if (hasEvent(events, "ABORTED") || hasEvent(events, "EXECUTION_COMPLETED") ||
+        analyzeCancellation(events, run.executionId).request !== undefined) {
+      rebuildRun(ctx, run.id);
+      return;
+    }
+    await runWaves(ctx, run, log, options, lease);
+  });
 }
 
 /**
- * Requests cancellation. Appends ABORTED (the authoritative signal — §5.3: a
- * RunRecord may never record anything not also reflected by an audit event)
- * and then optimistically patches `status: "cancelled"` so the cache reflects
- * it immediately; an in-flight `startRun` wave loop independently observes
- * the same ABORTED event between waves and stops dispatching further ones.
+ * Reconcile one cooperative cancellation observation. The request itself does
+ * not acquire either lifecycle or dispatch ownership: the audit append lock is
+ * the only serialization point, so a terminal writer and a canceller have one
+ * durable winner. Existing admitted work is allowed to settle; no signal or
+ * process kill is attempted here.
  */
-export async function cancelRun(ctx: ProjectContext, runId: string): Promise<void> {
-  const run = requireRun(ctx, runId);
-  if (isTerminal(run.status)) return;
-
+export async function reconcileCancellation(
+  ctx: ProjectContext,
+  runId: string,
+  source: CancellationSource = "terminal",
+  attribution?: AttributionV1,
+): Promise<CancellationCommandResult> {
+  let run = rebuildRunReadOnly(ctx, runId) ?? requireRun(ctx, runId);
   const log = new AuditLog(ctx.auditLogPath);
   let executionId = run.executionId;
   if (executionId === undefined) {
     executionId = newExecutionId();
     patchRun(ctx, runId, { executionId });
+    run = requireRun(ctx, runId);
   }
-  log.append("ABORTED", executionId, { reason: "human cancel" });
-  patchRun(ctx, runId, { status: "cancelled" });
+
+  let events = log.read(executionId);
+  const independentTerminal = events.some(event =>
+    event.event === "EXECUTION_COMPLETED" || event.event === "ABORTED"
+  );
+  if (independentTerminal && analyzeCancellation(events, executionId).request === undefined) {
+    const rebuilt = rebuildRunReadOnly(ctx, runId) ?? run;
+    return { status: rebuilt.status, outcome: "already_terminal", run: rebuilt };
+  }
+
+  // A fresh G2-native execution may be cancelled before any invocation. A
+  // legacy execution with prior invocation evidence cannot receive a
+  // retroactive anchor and therefore remains admission-incomputable.
+  ensureCoverageAnchor(log, executionId, { run_id: runId, source });
+  events = log.read(executionId);
+  let analysis = analyzeCancellation(events, executionId);
+  let request = analysis.request;
+  let cancelRequestId: string | undefined = typeof request?.["cancel_request_id"] === "string"
+    ? request["cancel_request_id"] as string
+    : undefined;
+  if (request === undefined) {
+    cancelRequestId = `cancel_${randomUUID().replace(/-/g, "")}`;
+    const requested = appendCancellationRequest(log, executionId, source, cancelRequestId, attribution);
+    if (requested !== null) {
+      request = requested;
+    } else {
+      events = log.read(executionId);
+      analysis = analyzeCancellation(events, executionId);
+      request = analysis.request;
+      cancelRequestId = typeof request?.["cancel_request_id"] === "string"
+        ? request["cancel_request_id"] as string
+        : undefined;
+      if (request === undefined) {
+        const winner = rebuildRunReadOnly(ctx, runId) ?? run;
+        return { status: winner.status, outcome: "already_terminal", run: winner };
+      }
+    }
+  }
+
+  const settled = appendCancellationSettlement(log, executionId);
+  if (settled.outcome === "confirmed") {
+    const cancellationFields = {
+      reason: "human cancellation confirmed",
+      cause: "human_cancellation",
+      cancelled: true,
+      human_cancelled: true,
+      cancellation_contract: CANCELLATION_CONTRACT,
+      cancel_request_id: settled.cancelRequestId ?? cancelRequestId,
+      cancellation_outcome: "confirmed",
+      termination_scope: TERMINATION_SCOPE,
+    };
+    appendRuntimeTerminal(log, "ABORTED", executionId, cancellationFields);
+  }
+
+  // This command mutates the authoritative audit chain, so persist the derived
+  // RunRecord projection only after the guarded request/settlement sequence has
+  // completed. Read-only rebuilds remain reserved for GET/polling paths.
+  const rebuilt = rebuildRun(ctx, runId) ?? requireRun(ctx, runId);
+  const outcome: CancellationCommandResult["outcome"] =
+    rebuilt.status === "cancelled"
+      ? "confirmed"
+      : rebuilt.status === "cancelling"
+        ? "cancelling"
+        : "unconfirmed";
+  return {
+    status: rebuilt.status,
+    outcome,
+    run: rebuilt,
+    ...(cancelRequestId !== undefined ? { cancelRequestId: String(cancelRequestId) } : {}),
+  };
+}
+
+export async function cancelRun(
+  ctx: ProjectContext,
+  runId: string,
+  source: CancellationSource = "terminal",
+  attribution?: AttributionV1,
+): Promise<CancellationCommandResult> {
+  return reconcileCancellation(ctx, runId, source, attribution);
 }
 
 /**
@@ -1965,11 +2980,12 @@ export function getRunState(ctx: ProjectContext, runId: string): RunState {
   const cached = requireRun(ctx, runId);
   // H3-2: use read-only rebuild so the SSE poller (5×/sec) doesn't cause disk writes.
   const auditEvents: AuditEvent[] =
-    cached.executionId !== undefined ? new AuditLog(ctx.auditLogPath).read(cached.executionId) : [];
+    cached.executionId !== undefined ? newReadOnlyAuditLog(ctx.auditLogPath).read(cached.executionId) : [];
   const hasPendingPlanApproval =
     cached.status === "waiting_for_approval" &&
     auditEvents.some(e => e.event === "SCHEDULE_DECISION" && e["gate"] === PLAN_APPROVAL_GATE_ID && e["outcome"] === "pending") &&
-    !auditEvents.some(e => e.event === "EXECUTION_STARTED" || e.event === "ABORTED");
+    !auditEvents.some(e => e.event === "EXECUTION_STARTED" || e.event === "ABORTED" ||
+      e.event === "CANCELLATION_REQUESTED");
   const rebuilt = rebuildRunReadOnly(ctx, runId) ?? cached;
   // The existing reducer predates the run-level plan gate and falls back to
   // SPEC_CONFIRMED when it sees PLAN_CREATED without EXECUTION_STARTED. Keep
@@ -2035,33 +3051,54 @@ export async function resolveGate(
   options: OrchestrationRuntimeOptions = {}
 ): Promise<void> {
   if (resolution.decision === "abort" && resolution.gateId === PLAN_APPROVAL_GATE_ID) {
-    const run = requireRun(ctx, resolution.runId);
-    if (run.status !== "waiting_for_approval") {
-      throw new Error(`run ${run.id} has no live plan approval gate (status: ${run.status})`);
-    }
-    const log = new AuditLog(ctx.auditLogPath);
-    const current = currentPlanApprovalBinding(ctx, run);
-    if (!current.ok) {
-      abortForPlanApprovalFailure(ctx, run, log, current.reason);
-      return;
-    }
-    const { binding } = current;
-    log.append("SCHEDULE_DECISION", run.executionId as string, {
-      gate: PLAN_APPROVAL_GATE_ID,
-      outcome: "rejected",
-      method: "human",
-      source: "runtime",
-      risk_level: binding.riskLevel,
-      plan_hash: binding.planHash,
-      decision_id: binding.decisionId,
+    await withExecutionLock(lifecycleLockPath(ctx.runsDir, resolution.runId), async () => {
+      const run = rebuildRunReadOnly(ctx, resolution.runId) ?? requireRun(ctx, resolution.runId);
+      const log = new AuditLog(ctx.auditLogPath);
+      const executionId = run.executionId;
+      if (executionId === undefined) throw new Error(`run ${run.id} has no execution id`);
+      const events = log.read(executionId);
+      if (hasEvent(events, "ABORTED") || hasEvent(events, "EXECUTION_COMPLETED") ||
+          analyzeCancellation(events, executionId).request !== undefined) return;
+      const gate = planApprovalGateState(log, executionId);
+      if (gate.kind === "approved" || gate.kind === "rejected") {
+        // First terminal gate transition wins.  A duplicate abort request is a
+        // read-only no-op and cannot append a contradictory transition.
+        rebuildRun(ctx, run.id);
+        return;
+      }
+      if (gate.kind === "invalid" || gate.kind === "missing") {
+        abortForPlanApprovalFailure(ctx, run, log, gate.kind === "invalid" ? gate.reason : "no verified pending plan approval gate");
+        return;
+      }
+      const current = currentPlanApprovalBinding(ctx, run);
+      if (!current.ok) {
+        abortForPlanApprovalFailure(ctx, run, log, current.reason);
+        return;
+      }
+      const { binding } = current;
+      const rejected = appendRuntimeLifecycle(log, "SCHEDULE_DECISION", executionId, {
+        gate: PLAN_APPROVAL_GATE_ID,
+        outcome: "rejected",
+        method: "human",
+        source: "runtime",
+        risk_level: binding.riskLevel,
+        plan_hash: binding.planHash,
+        decision_id: binding.decisionId,
+      });
+      if (rejected === null) {
+        rebuildRun(ctx, run.id);
+        return;
+      }
+      if (!hasEvent(log.read(executionId), "ABORTED")) {
+        appendRuntimeTerminal(log, "ABORTED", executionId, {
+          reason: "plan approval rejected",
+          risk_level: binding.riskLevel,
+          plan_hash: binding.planHash,
+          decision_id: binding.decisionId,
+        });
+      }
+      rebuildRun(ctx, run.id);
     });
-    log.append("ABORTED", run.executionId as string, {
-      reason: "plan approval rejected",
-      risk_level: binding.riskLevel,
-      plan_hash: binding.planHash,
-      decision_id: binding.decisionId,
-    });
-    rebuildRun(ctx, run.id);
     return;
   }
   if (resolution.decision === "abort") {
@@ -2069,11 +3106,16 @@ export async function resolveGate(
     return;
   }
   if (resolution.gateId === PLAN_APPROVAL_GATE_ID) {
-    const run = requireRun(ctx, resolution.runId);
-    if (run.status !== "waiting_for_approval") {
-      throw new Error(`run ${run.id} has no live plan approval gate (status: ${run.status})`);
-    }
-    resolvePlanApproval(ctx, run, new AuditLog(ctx.auditLogPath));
+    await withExecutionLock(lifecycleLockPath(ctx.runsDir, resolution.runId), async () => {
+      const run = rebuildRunReadOnly(ctx, resolution.runId) ?? requireRun(ctx, resolution.runId);
+      if (run.executionId === undefined) throw new Error(`run ${run.id} has no execution id`);
+      const log = new AuditLog(ctx.auditLogPath);
+      const gate = planApprovalGateState(log, run.executionId);
+      if (gate.kind === "missing" || gate.kind === "invalid") {
+        throw new Error(gate.kind === "invalid" ? gate.reason : "no verified pending plan approval gate");
+      }
+      resolvePlanApproval(ctx, run, log);
+    });
     return;
   }
   if (resolution.gateId !== "spec") {
@@ -2095,6 +3137,11 @@ export async function resolveGate(
 
   const log = new AuditLog(ctx.auditLogPath);
   const data = specGateData(resolution.data);
+
+  if (analyzeCancellation(log.read(), run.executionId as string).request !== undefined) {
+    rebuildRun(ctx, run.id);
+    return;
+  }
 
   if (data.confirm === true) {
     if (!state.spec) throw new Error(`spec for ${run.specId} has no refined content to confirm yet`);
@@ -2129,12 +3176,16 @@ export async function resolveGate(
       (options.specRunner !== undefined
         ? makeSpecRunnerTransport(options.specRunner, specInput)
         : undefined);
-    specInvocation = await invokePreGraphRole(roleDecision, specInput, options, roleTransport);
+    specInvocation = await invokePreGraphRole(roleDecision, specInput, options, roleTransport, log);
   } catch (error) {
+    if (analyzeCancellation(log.read(), run.executionId as string).request !== undefined) {
+      rebuildRun(ctx, run.id);
+      return;
+    }
     const authority = error instanceof PreGraphRoleCallError ? error.authority : undefined;
     const original = error instanceof PreGraphRoleCallError ? error.original : error;
     const rawMsg = original instanceof Error ? original.message : String(original);
-    log.append("ABORTED", run.executionId as string, {
+    appendRuntimeTerminal(log, "ABORTED", run.executionId as string, {
       reason: `Spec invocation failed: ${sanitizeFailureMessage(rawMsg)}`,
       ...(authority !== undefined
         ? {
@@ -2151,6 +3202,11 @@ export async function resolveGate(
     return;
   }
 
+  if (analyzeCancellation(log.read(), run.executionId as string).request !== undefined) {
+    rebuildRun(ctx, run.id);
+    return;
+  }
+
   let result;
   try {
     // Keep the existing stateless Spec parser/state machine authoritative for
@@ -2163,8 +3219,12 @@ export async function resolveGate(
       { runner: async () => specInvocation.result.output },
     );
   } catch (error) {
+    if (analyzeCancellation(log.read(), run.executionId as string).request !== undefined) {
+      rebuildRun(ctx, run.id);
+      return;
+    }
     const rawMsg = error instanceof Error ? error.message : String(error);
-    log.append("ABORTED", run.executionId as string, {
+    appendRuntimeTerminal(log, "ABORTED", run.executionId as string, {
       reason: `Spec output rejected: ${sanitizeFailureMessage(rawMsg)}`,
       invocation_provenance: roleResultProvenance(
         specInvocation,
@@ -2172,6 +3232,11 @@ export async function resolveGate(
         "OUTPUT_CONTRACT_INVALID",
       ),
     });
+    rebuildRun(ctx, run.id);
+    return;
+  }
+
+  if (analyzeCancellation(log.read(), run.executionId as string).request !== undefined) {
     rebuildRun(ctx, run.id);
     return;
   }
@@ -2205,6 +3270,57 @@ export async function resolveGate(
   }
 }
 
+export type PlanApprovalHandBack =
+  | { resumed: true; runId: string; status: RunStatus }
+  | {
+      resumed: false;
+      reason: "no_run_for_execution" | "gate_not_live" | "gate_resolution_failed" | "runtime_did_not_consume_approval";
+      runId?: string;
+      status?: RunStatus;
+      message?: string;
+    };
+
+/**
+ * Hand a recorded human plan approval back to the runtime (ADR-007 G1). Both
+ * the CLI and the dashboard call this immediately after `recordPlanApproval`,
+ * so the authoritative SCHEDULE_DECISION / EXECUTION_STARTED / ABORTED events
+ * come from one path whichever surface recorded the decision.
+ *
+ * An execution with no RunRecord (fixture or legacy stepwise driving) has no
+ * runtime gate to resolve; that is reported, never claimed as a resume.
+ * Starting the worker process is the caller's concern, not an authority one.
+ */
+export async function resolvePlanApprovalForExecution(
+  ctx: ProjectContext,
+  executionId: string
+): Promise<PlanApprovalHandBack> {
+  const cached = listRuns(ctx).find((r) => r.executionId === executionId);
+  if (!cached) return { resumed: false, reason: "no_run_for_execution" };
+  const run = rebuildRunReadOnly(ctx, cached.id) ?? cached;
+  const gate = planApprovalGateState(new AuditLog(ctx.auditLogPath), executionId);
+  if (gate.kind === "missing" || gate.kind === "invalid") {
+    return { resumed: false, reason: "gate_not_live", runId: run.id, status: run.status };
+  }
+  if (gate.kind === "rejected") {
+    return { resumed: false, reason: "gate_not_live", runId: run.id, status: run.status };
+  }
+  try {
+    await resolveGate(ctx, { gateId: PLAN_APPROVAL_GATE_ID, runId: run.id, decision: "proceed" });
+  } catch (err) {
+    return {
+      resumed: false, reason: "gate_resolution_failed", runId: run.id,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+  const status = getRun(ctx, run.id)?.status;
+  // The runtime re-read the record and did not consume it, e.g. it was written
+  // to a directory this context does not resolve to. Say so.
+  if (status === undefined || status === "waiting_for_approval") {
+    return { resumed: false, reason: "runtime_did_not_consume_approval", runId: run.id, ...(status ? { status } : {}) };
+  }
+  return { resumed: true, runId: run.id, status };
+}
+
 /**
  * Binds the plain `startRun`/`cancelRun`/`getRunState`/`resolveGate`
  * functions above to one `ctx` + `options`, producing the constructed
@@ -2217,7 +3333,7 @@ export function createOrchestrationRuntime(
 ): OrchestrationRuntime {
   return {
     startRun: (runId: string) => startRun(ctx, runId, options),
-    cancelRun: (runId: string) => cancelRun(ctx, runId),
+    cancelRun: (runId: string, source: CancellationSource = "terminal", attribution?: AttributionV1) => cancelRun(ctx, runId, source, attribution),
     getRunState: (runId: string) => getRunState(ctx, runId),
     resolveGate: (resolution: GateResolution) => resolveGate(ctx, resolution, options),
   };

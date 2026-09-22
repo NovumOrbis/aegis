@@ -6,9 +6,9 @@
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync } from "fs";
+import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync, readdirSync, readlinkSync } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { join, relative } from "path";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis.js");
@@ -27,6 +27,28 @@ function runCli(args: string[], env: Record<string, string>): CliResult {
     const e = err as { status?: number; stdout?: Buffer | string; stderr?: Buffer | string };
     return { code: e.status ?? 1, stdout: e.stdout?.toString() ?? "", stderr: e.stderr?.toString() ?? "" };
   }
+}
+
+function snapshotTree(root: string): string {
+  const entries: string[] = [];
+  const visit = (directory: string): void => {
+    const children = readdirSync(directory, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const child of children) {
+      const path = join(directory, child.name);
+      const name = relative(root, path);
+      if (child.isDirectory()) {
+        entries.push(`${name}/`);
+        visit(path);
+      } else if (child.isFile()) {
+        entries.push(`${name}:${readFileSync(path).toString("base64")}`);
+      } else if (child.isSymbolicLink()) {
+        entries.push(`${name}->${readlinkSync(path, "utf8")}`);
+      }
+    }
+  };
+  visit(root);
+  return entries.join("\n");
 }
 
 describe("aegis CLI: workspace create/list/clean", () => {
@@ -49,6 +71,29 @@ describe("aegis CLI: workspace create/list/clean", () => {
     rmSync(dir, { recursive: true, force: true });
     rmSync(target, { recursive: true, force: true });
   });
+
+  function createWorkspace(executionId: string): { workspace_authority_root: string } {
+    const result = runCli(["workspace", "create", executionId, "--target", target], env);
+    expect(result.code).toBe(0);
+    const created = JSON.parse(result.stdout) as { workspace_authority_root: string };
+    writeFileSync(join(created.workspace_authority_root, "deliverable.txt"), `deliverable-${executionId}`, "utf8");
+    return created;
+  }
+
+  function appendAudit(event: string, executionId: string, fields: Record<string, unknown>): void {
+    const result = runCli(["audit-append", JSON.stringify({ event, execution_id: executionId, fields })], env);
+    expect(result.code).toBe(0);
+  }
+
+  function appendCancellationRequest(executionId: string): void {
+    appendAudit("CANCELLATION_REQUESTED", executionId, {
+      source: "terminal",
+      cancel_request_id: `cancel_${executionId}`,
+      cancellation_contract: "aegis.cancellation.v1",
+      settle_deadline_ms: Date.now() + 30_000,
+      termination_scope: "direct_owned_children",
+    });
+  }
 
   it("create makes a plain isolated directory for a non-git target", () => {
     const r = runCli(["workspace", "create", "exec_ws1", "--target", target], env);
@@ -183,5 +228,103 @@ describe("aegis CLI: workspace create/list/clean", () => {
     const clean = runCli(["workspace", "clean", "exec_wsgit", "--force", "--target", target], env);
     expect(clean.code).toBe(0);
     expect(existsSync(parsed.workspace_authority_root)).toBe(false);
+  });
+
+  it.each([
+    { label: "A", fields: { reason: "human cancel" } },
+    { label: "B", fields: { human_cancelled: true } },
+    { label: "C", fields: { user_cancelled: true } },
+  ])("$label: legacy human cancellation refuses cleanup and preserves the workspace", ({ label, fields }) => {
+    const executionId = `exec_ws_legacy_${label.toLowerCase()}`;
+    const created = createWorkspace(executionId);
+    const before = snapshotTree(created.workspace_authority_root);
+    appendAudit("ABORTED", executionId, fields);
+
+    const result = runCli(["workspace", "clean", executionId, "--force", "--target", target], env);
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("--accept-unproven-termination");
+    expect(existsSync(created.workspace_authority_root)).toBe(true);
+    expect(snapshotTree(created.workspace_authority_root)).toBe(before);
+  });
+
+  it("D: structured G2 human cancellation remains protected without termination proof", () => {
+    const executionId = "exec_ws_structured_cancel";
+    const created = createWorkspace(executionId);
+    const before = snapshotTree(created.workspace_authority_root);
+    appendAudit("ABORTED", executionId, {
+      cause: "human_cancellation",
+      cancel_request_id: `cancel_${executionId}`,
+    });
+
+    const result = runCli(["workspace", "clean", executionId, "--force", "--target", target], env);
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("--accept-unproven-termination");
+    expect(existsSync(created.workspace_authority_root)).toBe(true);
+    expect(snapshotTree(created.workspace_authority_root)).toBe(before);
+  });
+
+  it("E: an ordinary completed run keeps the pre-G2 cleanup behavior", () => {
+    const executionId = "exec_ws_completed";
+    const created = createWorkspace(executionId);
+    appendAudit("EXECUTION_COMPLETED", executionId, {
+      total_tokens: 0,
+      duration_seconds: 0,
+      nodes_completed: 1,
+      nodes_failed: 0,
+    });
+
+    const result = runCli(["workspace", "clean", executionId, "--force", "--target", target], env);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ cleaned: true, outcome: "removed" });
+    expect(existsSync(created.workspace_authority_root)).toBe(false);
+  });
+
+  it("F: an ordinary failed run keeps the pre-G2 cleanup behavior", () => {
+    const executionId = "exec_ws_failed";
+    const created = createWorkspace(executionId);
+    appendAudit("ABORTED", executionId, { reason: "runtime crash" });
+
+    const result = runCli(["workspace", "clean", executionId, "--force", "--target", target], env);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ cleaned: true, outcome: "removed" });
+    expect(existsSync(created.workspace_authority_root)).toBe(false);
+  });
+
+  it("G: the explicit legacy termination-risk override proceeds and records acknowledgement", () => {
+    const executionId = "exec_ws_legacy_override";
+    const created = createWorkspace(executionId);
+    appendAudit("ABORTED", executionId, { reason: "human cancel" });
+
+    const result = runCli([
+      "workspace", "clean", executionId, "--force", "--accept-unproven-termination", "--target", target,
+    ], env);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ cleaned: true, outcome: "removed" });
+    const cleaned = readFileSync(logPath, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .find(event => event.event === "WORKSPACE_CLEANED" && event.execution_id === executionId);
+    expect(cleaned).toMatchObject({
+      termination_scope: "direct_owned_children",
+      accept_unproven_termination: true,
+      termination_proof: "explicit_operator_override",
+    });
+    expect(existsSync(created.workspace_authority_root)).toBe(false);
+  });
+
+  it("H: the legacy override does not bypass an actively unconfirmed G2 cancellation", () => {
+    const executionId = "exec_ws_unconfirmed";
+    const created = createWorkspace(executionId);
+    const before = snapshotTree(created.workspace_authority_root);
+    appendCancellationRequest(executionId);
+
+    const result = runCli([
+      "workspace", "clean", executionId, "--force", "--accept-unproven-termination", "--target", target,
+    ], env);
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("termination is not confirmed");
+    expect(existsSync(created.workspace_authority_root)).toBe(true);
+    expect(snapshotTree(created.workspace_authority_root)).toBe(before);
   });
 });

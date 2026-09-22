@@ -112,14 +112,27 @@ const gateOutcomes = (evs: Record<string, unknown>[]) =>
 /** The browser's two-step: obtain a challenge, then post the decision. */
 async function decideViaBrowser(url: string, execId: string, project: string | null, decision: "go" | "abort") {
   const q = project ? `?project=${encodeURIComponent(project)}` : "";
+  const viewResponse = await fetch(`${url}/api/execution/${execId}/governance${q}`, {
+    headers: MUT,
+  });
+  const view = await viewResponse.json() as {
+    plan?: { planHash?: string | null; decisionId?: string | null };
+    governance?: { plan?: { planHash?: string | null; decisionId?: string | null } };
+  };
+  const plan = view.governance?.plan ?? view.plan;
+  const expectedBinding = { planHash: plan?.planHash, decisionId: plan?.decisionId };
+  if (!viewResponse.ok || typeof expectedBinding.planHash !== "string" || typeof expectedBinding.decisionId !== "string") {
+    throw new Error(`governance projection did not expose an approval binding: ${JSON.stringify(view)}`);
+  }
   const cr = await fetch(`${url}/api/execution/${execId}/challenge${q}`, {
-    method: "POST", headers: MUT, body: JSON.stringify({ executionId: execId, action: decision }),
+    method: "POST", headers: MUT,
+    body: JSON.stringify({ executionId: execId, action: decision, expectedBinding }),
   });
   const cb = await cr.json() as { challengeId?: string; error?: string };
   if (!cr.ok) return { challengeStatus: cr.status, challenge: cb, approveStatus: 0, approve: {} as Record<string, unknown> };
   const ar = await fetch(`${url}/approve${q}`, {
     method: "POST", headers: MUT,
-    body: JSON.stringify({ executionId: execId, decision, challengeId: cb.challengeId }),
+    body: JSON.stringify({ executionId: execId, decision, challengeId: cb.challengeId, expectedBinding }),
   });
   return {
     challengeStatus: cr.status, challenge: cb,

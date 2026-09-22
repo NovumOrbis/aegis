@@ -1,8 +1,7 @@
 /**
  * v4.5 integration tests for the dashboard's real-time node endpoints:
  *   GET  /api/node/:id/output   (per-node output SSE stream)
- *   POST /api/node/:id/pause    (append NODE_PAUSED)
- *   POST /api/node/:id/resume   (append NODE_RESUMED)
+ *   POST /api/node/:id/pause|resume — removed by ADR-007 G0 (must 404, append nothing)
  *
  * Each test spawns the detail-mode server against a temp audit-log fixture and
  * exercises the HTTP endpoints, mirroring bin-dashboard.test.ts.
@@ -235,58 +234,30 @@ describe("aegis-dashboard real-time node endpoints", () => {
     expect(data).toContain("UNKNOWN");
   });
 
-  it("3. POST /api/node/:id/pause on a known node returns 200 and reports paused", async () => {
+  // ── ADR-007 G0: node pause/resume is not a dashboard control ────────────
+  // The former v4.5 routes appended NODE_PAUSED/NODE_RESUMED that no runtime
+  // path consumed. They are removed; nothing may be appended through them.
+
+  for (const action of ["pause", "resume"]) {
+    it(`3. detail mode: POST /api/node/:id/${action} is not a route and appends nothing`, async () => {
+      server = await spawnServer(TEST_EXEC_ID, [
+        { event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", node_name: "Step one", node_type: "research", model: "claude-sonnet-4-6" },
+      ]);
+      const before = readFileSync(server.logPath, "utf8");
+      const resp = await httpRequest(server.url + `/api/node/n1/${action}`, { method: "POST" });
+      expect(resp.status).toBe(404);
+      expect(readFileSync(server.logPath, "utf8")).toBe(before);
+    });
+  }
+
+  it("4. a historical NODE_PAUSED event does not project the node as paused", async () => {
     server = await spawnServer(TEST_EXEC_ID, [
       { event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", node_name: "Step one", node_type: "research", model: "claude-sonnet-4-6" },
+      { event: "NODE_PAUSED", seq: 2, ts: "2026-01-01T00:00:01Z", node_id: "n1", source: "dashboard" },
     ]);
-    const resp = await httpRequest(server.url + "/api/node/n1/pause", { method: "POST" });
-    expect(resp.status).toBe(200);
-    const json = resp.json as Record<string, unknown>;
-    expect(json.ok).toBe(true);
-    expect(json.state).toBe("paused");
-    expect(json.nodeId).toBe("n1");
-  });
-
-  it("4. POST /api/node/:id/pause appends a NODE_PAUSED event to the audit log", async () => {
-    server = await spawnServer(TEST_EXEC_ID, [
-      { event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", node_name: "Step one", node_type: "research", model: "claude-sonnet-4-6" },
-    ]);
-    await httpRequest(server.url + "/api/node/n1/pause", { method: "POST" });
-    const paused = readLog(server.logPath).find((e) => e.event === "NODE_PAUSED");
-    expect(paused).toBeDefined();
-    expect(paused!.node_id).toBe("n1");
-    expect(paused!.source).toBe("dashboard");
-  });
-
-  it("5. POST /api/node/:id/resume appends a NODE_RESUMED event", async () => {
-    server = await spawnServer(TEST_EXEC_ID, [
-      { event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", node_name: "Step one", node_type: "research", model: "claude-sonnet-4-6" },
-    ]);
-    const resp = await httpRequest(server.url + "/api/node/n1/resume", { method: "POST" });
-    expect(resp.status).toBe(200);
-    expect((resp.json as Record<string, unknown>).state).toBe("running");
-    const resumed = readLog(server.logPath).find((e) => e.event === "NODE_RESUMED");
-    expect(resumed).toBeDefined();
-  });
-
-  it("6. POST /api/node/:id/pause on an unknown node returns 404", async () => {
-    server = await spawnServer(TEST_EXEC_ID, []);
-    const resp = await httpRequest(server.url + "/api/node/ghost/pause", { method: "POST" });
-    expect(resp.status).toBe(404);
-    expect((resp.json as Record<string, unknown>).error).toBe("node_not_found");
-  });
-
-  it("7. a pause propagates into /state via the tailer (node.paused becomes true)", async () => {
-    server = await spawnServer(TEST_EXEC_ID, [
-      { event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", node_name: "Step one", node_type: "research", model: "claude-sonnet-4-6" },
-    ]);
-    await httpRequest(server.url + "/api/node/n1/pause", { method: "POST" });
-    const state = await poll(
-      async () => (await httpRequest(server!.url + "/state")).json as Record<string, any>,
-      (s) => s?.nodes?.n1?.paused === true
-    );
-    expect(state.nodes.n1.paused).toBe(true);
+    const state = (await httpRequest(server.url + "/state")).json as Record<string, any>;
     expect(state.nodes.n1.status).toBe("RUNNING");
+    expect(state.nodes.n1.paused).toBe(false);
   });
 
   it("8. /state exposes nodeProgress + currentNode for a running node", async () => {
@@ -301,52 +272,19 @@ describe("aegis-dashboard real-time node endpoints", () => {
 
   // ── Canvas mode (project-wide): the same endpoints, scoped by ?exec= ──────
 
-  it("9. canvas mode: pause without ?exec returns 400 missing_exec", async () => {
-    server = await spawnCanvas(TEST_EXEC_ID, [
-      { event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", node_name: "Step one", node_type: "research", model: "claude-sonnet-4-6" },
-    ]);
-    const resp = await httpRequest(server.url + "/api/node/n1/pause", { method: "POST" });
-    expect(resp.status).toBe(400);
-    expect((resp.json as Record<string, unknown>).error).toBe("missing_exec");
-  });
-
-  it("10. canvas mode: pause with ?exec on a known node appends NODE_PAUSED", async () => {
-    server = await spawnCanvas(TEST_EXEC_ID, [
-      { event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", node_name: "Step one", node_type: "research", model: "claude-sonnet-4-6" },
-    ]);
-    const resp = await httpRequest(
-      server.url + `/api/node/n1/pause?exec=${TEST_EXEC_ID}`, { method: "POST" }
-    );
-    expect(resp.status).toBe(200);
-    expect((resp.json as Record<string, unknown>).state).toBe("paused");
-    const paused = readLog(server.logPath).find((e) => e.event === "NODE_PAUSED");
-    expect(paused).toBeDefined();
-  });
-
-  it("C1. invalid audit history refuses a dashboard pause without appending", async () => {
-    server = await spawnServer(TEST_EXEC_ID, [
-      { event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", node_name: "Step one", node_type: "research", model: "claude-sonnet-4-6" },
-    ]);
-    const tampered = JSON.parse(readFileSync(server.logPath, "utf8")) as Record<string, unknown>;
-    tampered.hmac = "0".repeat(64);
-    const invalidBytes = JSON.stringify(tampered) + "\n";
-    writeFileSync(server.logPath, invalidBytes);
-
-    const resp = await httpRequest(server.url + "/api/node/n1/pause", { method: "POST" });
-    expect(resp.status).toBe(500);
-    expect(readFileSync(server.logPath, "utf8")).toBe(invalidBytes);
-    expect(readLog(server.logPath).some((e) => e.event === "NODE_PAUSED")).toBe(false);
-  });
-
-  it("11. canvas mode: pause an unknown node returns 404", async () => {
-    server = await spawnCanvas(TEST_EXEC_ID, [
-      { event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", node_name: "Step one", node_type: "research", model: "claude-sonnet-4-6" },
-    ]);
-    const resp = await httpRequest(
-      server.url + `/api/node/ghost/pause?exec=${TEST_EXEC_ID}`, { method: "POST" }
-    );
-    expect(resp.status).toBe(404);
-  });
+  for (const action of ["pause", "resume"]) {
+    it(`9. canvas mode: POST /api/node/:id/${action}?exec= is not a route and appends nothing`, async () => {
+      server = await spawnCanvas(TEST_EXEC_ID, [
+        { event: "NODE_STARTED", seq: 1, ts: "2026-01-01T00:00:00Z", node_id: "n1", node_name: "Step one", node_type: "research", model: "claude-sonnet-4-6" },
+      ]);
+      const before = readFileSync(server.logPath, "utf8");
+      const resp = await httpRequest(
+        server.url + `/api/node/n1/${action}?exec=${TEST_EXEC_ID}`, { method: "POST" }
+      );
+      expect(resp.status).toBe(404);
+      expect(readFileSync(server.logPath, "utf8")).toBe(before);
+    });
+  }
 
   it("12. canvas mode: output stream scoped by ?exec replays the node's output", async () => {
     server = await spawnCanvas(TEST_EXEC_ID, [

@@ -79,7 +79,10 @@ export interface DashboardNodeState {
   tokensEstimate: number;    // planned token budget for the live progress bar (0 if unknown)
   liveTokens: number;        // running tally from NODE_ROUND_COMPLETED; equals tokensUsed once done
   errorStack: string | null; // full stack trace from NODE_FAILED (error panel)
-  paused: boolean;           // a human paused this node from the dashboard (NODE_PAUSED)
+  // Always false. No runtime path pauses a node. Historical NODE_PAUSED /
+  // NODE_RESUMED events were unenforced dashboard requests (ADR-007 G0), so
+  // they must not project a node as held by a person.
+  paused: boolean;
   // ── v4.2 §D.6 model decision + measured cost ──
   harness?: string;          // resolved harness (from NODE_STARTED)
   provider?: string;         // backing provider (v4.7, from NODE_STARTED — undefined for "claude")
@@ -894,21 +897,8 @@ export function buildDashboardState(
         break;
       }
 
-      case "NODE_PAUSED": {
-        const nodeId = str(e, "node_id");
-        if (!nodeId) break;
-        if (!nodes[nodeId]) nodes[nodeId] = blankNodeState(nodeId);
-        nodes[nodeId]!.paused = true;
-        break;
-      }
-
-      case "NODE_RESUMED": {
-        const nodeId = str(e, "node_id");
-        if (!nodeId) break;
-        if (!nodes[nodeId]) nodes[nodeId] = blankNodeState(nodeId);
-        nodes[nodeId]!.paused = false;
-        break;
-      }
+      // NODE_PAUSED / NODE_RESUMED stay in the activity stream as history but
+      // change no node state: the runtime never honoured them (ADR-007 G0).
 
       case "NODE_BLOCKED": {
         const nodeId = str(e, "node_id");

@@ -102,6 +102,10 @@ function makeHarness(state: FixtureState | null, plan: FixturePlan | null): Harn
     "const checkpointArgs = [];",
     "const render = () => {};",
     "const loadProjects = async () => {};",
+    // G3 governance is loaded alongside the run-scoped plan in the shipped
+    // boot path. This harness isolates plan/run binding, so keep that read
+    // deterministic without weakening the production call site.
+    "const loadGovernance = async () => {};",
     "const disconnectOutput = () => {};",
     "let detailES = null, detailRetry = null;",
     "const withProject = (url) => url;",

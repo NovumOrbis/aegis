@@ -25,6 +25,7 @@ import { dirname, isAbsolute, resolve } from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import type { AuditLog } from "./audit-log.js";
+import { appendRunTerminal } from "./cancellation.js";
 
 const BRANCH_NAME_RE = /^[a-zA-Z0-9/_.-]+$/;
 
@@ -270,7 +271,7 @@ async function deliverGit(
     const sha = commitOut.split("\n")[0] ?? "";
 
     const receipt = `git commit: ${sha} on branch ${config.branch} (${config.files.length} file(s))`;
-    auditLog?.append("EXECUTION_COMPLETED", executionId, {
+    if (auditLog) appendRunTerminal(auditLog, "EXECUTION_COMPLETED", executionId, {
       delivery_method: "git",
       branch: config.branch,
       commit: sha,
@@ -310,7 +311,7 @@ async function deliverFile(
     }
 
     const receipt = `file delivery: ${written.length} file(s) written to ${config.outputDir}`;
-    auditLog?.append("EXECUTION_COMPLETED", executionId, {
+    if (auditLog) appendRunTerminal(auditLog, "EXECUTION_COMPLETED", executionId, {
       delivery_method: "file",
       output_dir: config.outputDir,
       files: written,
@@ -350,7 +351,7 @@ async function deliverCallback(
     }
 
     const receipt = `callback: POST ${config.webhookUrl} → ${response.status}`;
-    auditLog?.append("EXECUTION_COMPLETED", executionId, {
+    if (auditLog) appendRunTerminal(auditLog, "EXECUTION_COMPLETED", executionId, {
       delivery_method: "callback",
       webhook_url: config.webhookUrl,
       http_status: response.status,

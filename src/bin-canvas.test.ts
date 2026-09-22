@@ -8,10 +8,13 @@
  */
 
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "fs";
+import { mkdtempSync, writeFileSync, mkdirSync, realpathSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, spawn } from "child_process";
+import { writeSignedAuditFixture } from "./test-audit-fixtures.js";
+import { stampDecision } from "./decision-store.js";
+import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 
 const TEST_CANVAS_TOKEN = "canvas-test-dashboard-token";
 const AUTH_HEADERS = { "Authorization": `Bearer ${TEST_CANVAS_TOKEN}`, "X-Aegis-Request": "1" };
@@ -28,6 +31,34 @@ interface ServerHandle {
   tmpDir: string;
 }
 
+function makeDecisionRecord(tmpDir: string, execId: string) {
+  const canonicalRoot = realpathSync(join(tmpDir, ".aegis"));
+  return stampDecision({
+    executionId: execId,
+    riskLevel: "L1" as const,
+    autoExecute: false,
+    maxConcurrency: 1,
+    nodes: {
+      n1: {
+        nodeId: "n1", nodeType: "research", effectiveRisk: "L1" as const,
+        allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
+        requireHumanApproval: true, modelTier: "sonnet" as const,
+        harness: "claude", provider: null, modelId: "claude-sonnet-4-6", provenance: {},
+      },
+    },
+    requireExecutionApproval: true,
+    executor: "claude" as const,
+    approvedExecutor: resolveLocalExecutorIdentity({ command: process.execPath }),
+    projectIdentity: { name: "default", canonicalRoot },
+    policySource: {
+      path: join(canonicalRoot, "policy.json"), present: false, sha256: null, signature: "absent" as const,
+    },
+    providerEndpoints: {},
+    rationale: "canvas approval fixture",
+    decidedAt: new Date().toISOString(),
+  }, `hash_${execId}`);
+}
+
 /**
  * Spawn the dashboard server in canvas mode with an isolated .aegis directory.
  * Unlike detail mode's spawnServer, log lines keep their own execution_id —
@@ -35,7 +66,8 @@ interface ServerHandle {
  */
 function spawnCanvasServer(
   logLines: object[],
-  extraEnv: Record<string, string> = {}
+  extraEnv: Record<string, string> = {},
+  approvalExecId?: string,
 ): Promise<ServerHandle> {
   return new Promise((resolve, reject) => {
     const tmpDir = mkdtempSync(join(tmpdir(), "aegis-canvas-test-"));
@@ -44,11 +76,24 @@ function spawnCanvasServer(
 
     const logPath = join(aegisDir, "audit-log.jsonl");
     const hmacSecret = "test-secret-for-canvas-tests";
-    const logContent = logLines
-      .map((l) => JSON.stringify({ ...l, hmac: "x" }))
-      .join("\n") + (logLines.length ? "\n" : "");
-    writeFileSync(logPath, logContent);
+    const decisionRecord = approvalExecId ? makeDecisionRecord(tmpDir, approvalExecId) : null;
+    const auditLines = decisionRecord
+      ? [...logLines, {
+          event: "SCHEDULE_DECISION",
+          execution_id: approvalExecId,
+          gate: "plan_approval",
+          outcome: "pending",
+          plan_hash: decisionRecord.planHash,
+          decision_id: decisionRecord.decisionId,
+        }]
+      : logLines;
+    writeSignedAuditFixture(logPath, auditLines, hmacSecret);
     writeFileSync(join(aegisDir, "keyfile"), hmacSecret, { mode: 0o600 });
+    if (decisionRecord) {
+      const decisionsDir = join(aegisDir, "decisions");
+      mkdirSync(decisionsDir, { recursive: true });
+      writeFileSync(join(decisionsDir, `${approvalExecId}.json`), JSON.stringify(decisionRecord));
+    }
 
     const child = spawn(
       process.execPath,
@@ -291,11 +336,7 @@ describe("aegis-dashboard server — canvas mode", () => {
   it("POST /approve accepts a decision for a specific executionId in canvas mode", async () => {
     server = await spawnCanvasServer([
       { event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", execution_id: "exec_a", goal: "Goal A", risk_level: "L1", node_count: 1, nodes: ["n1"] },
-    ]);
-    // CS-07: create a decision record so the challenge flow can proceed.
-    const decisionsDir = join(server.tmpDir, ".aegis", "decisions");
-    mkdirSync(decisionsDir, { recursive: true });
-    writeFileSync(join(decisionsDir, "exec_a.json"), JSON.stringify({ planHash: "test-hash-canvas-a", decisionId: "test-dec-canvas-a" }));
+    ], {}, "exec_a");
     // Obtain a one-time challenge token for the "go" decision.
     const chalResp = await httpRequest(`${server.url}/api/execution/exec_a/challenge`, {
       method: "POST",
@@ -376,11 +417,7 @@ describe("aegis-dashboard canvas — execution-ID route validation (U063, U071)"
     const execId = "exec_valid000001";
     server = await spawnCanvasServer([
       { event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", execution_id: execId, goal: "G", risk_level: "L1", node_count: 1, nodes: ["n1"] },
-    ]);
-    // CS-07: create a decision record and use the challenge flow.
-    const decisionsDir = join(server.tmpDir, ".aegis", "decisions");
-    mkdirSync(decisionsDir, { recursive: true });
-    writeFileSync(join(decisionsDir, `${execId}.json`), JSON.stringify({ planHash: "test-hash-valid", decisionId: "test-dec-valid" }));
+    ], {}, execId);
     const chalResp = await httpRequest(`${server.url}/api/execution/${execId}/challenge`, {
       method: "POST",
       body: JSON.stringify({ action: "go" }),

@@ -259,6 +259,23 @@ describe("rebuildRun", () => {
     expect(rebuilt?.failureReason).toBeUndefined();
   });
 
+  it.each([
+    ["human_cancelled", { human_cancelled: true }],
+    ["user_cancelled", { user_cancelled: true }],
+    ["structured human cancellation", { cause: "human_cancellation" }],
+  ] as const)("derives 'cancelled' from %s", (_label, fields) => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig(), "goal");
+    const executionId = `exec_abort_${_label.replaceAll(" ", "_")}`;
+    patchRun(c, run.id, { executionId, status: "running" });
+    const log = new AuditLog(c.auditLogPath);
+    log.append("ABORTED", executionId, fields);
+
+    const rebuilt = rebuildRun(c, run.id);
+    expect(rebuilt?.status).toBe("cancelled");
+    expect(rebuilt?.failureReason).toBeUndefined();
+  });
+
   it("derives 'failed' and preserves reason from a non-human ABORTED event", () => {
     const c = ctx();
     const run = createRun(c, null, defaultConfig(), "goal");
