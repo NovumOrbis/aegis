@@ -25,7 +25,7 @@ import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile, doctor, plannerFeasibility, planApproval, cancellation, operatorAttribution, governanceView] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile, doctor, plannerFeasibility, planApproval, cancellation, operatorAttribution, governanceView, specReply] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -67,6 +67,7 @@ async function loadEngine() {
       import("../dist/cancellation.js"),
       import("../dist/operator-attribution.js"),
       import("../dist/governance-view.js"),
+      import("../dist/spec-reply.js"),
     ]);
     return {
       ...executionIdMod,
@@ -80,7 +81,7 @@ async function loadEngine() {
       ...memoryStore, ...memoryAgent, ...memoryContext,
       ...orchestrationRuntime, ...runStore, ...planGraph, ...platformCapabilities, ...capabilityProfile,
       ...doctor, ...plannerFeasibility, ...planApproval, ...cancellation, ...operatorAttribution,
-      ...governanceView,
+      ...governanceView, ...specReply,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -1317,6 +1318,152 @@ async function cmdSpecStatus(engine, args, ctx) {
 }
 
 /**
+ * spec-reply <exec_id> [--turn <turn_id>] [--show] — answer the run's pending
+ * Spec Agent question (or, before the first question, ask for it).
+ *
+ * A transport adapter only: the reply goes through `submitSpecReply`, the same
+ * runtime writer the Dashboard's spec-reply route uses, which re-derives the
+ * current turn under the run's lifecycle lock and refuses a reply bound to any
+ * other turn. The answer is read from the terminal (interactive) or from stdin
+ * (piped, which then requires `--turn` so the reply names the question the
+ * caller actually saw). It is never taken from argv, so it stays out of shell
+ * history. A reply never confirms the spec or approves anything.
+ */
+async function cmdSpecReply(engine, args, ctx) {
+  const usage = "usage: aegis spec-reply <execution_id> [--turn <turn_id>] [--show]";
+  let executionId;
+  let turnArg;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--show") continue;
+    if (a === "--turn") {
+      turnArg = args[++i];
+      if (turnArg === undefined || turnArg.startsWith("--")) fail(`--turn requires a turn id — ${usage}`);
+      continue;
+    }
+    // The answer is read from the terminal or stdin only, never from argv.
+    if (a.startsWith("--") || executionId !== undefined) fail(`unexpected argument ${JSON.stringify(a)} — ${usage}`);
+    executionId = a;
+  }
+  if (!executionId) fail(`missing execution_id — ${usage}`);
+  // A terminal shows the question before reading the answer, so the reply is
+  // bound to the turn it displayed. Piped input has seen nothing: it must name
+  // its turn explicitly.
+  const tty = process.stdin.isTTY === true;
+
+  const refuse = (err) => {
+    if (err instanceof engine.SpecReplyError) fail(`spec reply refused (${err.code}): ${err.message}`);
+    if (err instanceof engine.AuditIntegrityError || err?.code === "AUDIT_CHAIN_INVALID") {
+      fail("spec reply refused (AUDIT_CHAIN_INVALID): the audit chain could not be verified");
+    }
+    throw err;
+  };
+  const project = (fn) => { try { return fn(); } catch (err) { return refuse(err); } };
+
+  let view = project(() => engine.projectSpecRefinement(ctx, executionId));
+  if (args.includes("--show")) return out(specReplyJson(view, executionId));
+
+  const submit = async (turnId, answer) => {
+    try {
+      return await engine.submitSpecReply(ctx, { executionId, turnId, ...(answer !== undefined ? { answer } : {}) });
+    } catch (err) {
+      return refuse(err);
+    }
+  };
+
+  let accepted;
+  let boundTurn = turnArg;
+  if (view.state === "awaiting_first_question") {
+    if (turnArg !== undefined && turnArg !== view.turnId) {
+      // Let the canonical writer report the exact refusal.
+      await submit(turnArg, undefined);
+    }
+    process.stderr.write("The Spec Agent has not asked a question yet — requesting it now…\n");
+    const outcome = await submit(view.turnId, undefined);
+    accepted = outcome.accepted;
+    view = outcome.view;
+    // The new question is displayed below; the answer binds to it.
+    boundTurn = undefined;
+    if (!tty || view.state !== "question_pending") {
+      return out(specReplyJson(view, executionId, accepted));
+    }
+  }
+
+  if (view.state !== "question_pending") {
+    // No answerable turn: the canonical writer names the exact reason.
+    await submit(boundTurn ?? view.turnId ?? "0".repeat(64), "");
+    return out(specReplyJson(view, executionId));
+  }
+  if (!tty && boundTurn === undefined) {
+    fail(`piped answers must name the question they answer — rerun with --turn ${view.turnId} (see \`aegis spec-reply ${executionId} --show\`)`);
+  }
+
+  const turnId = boundTurn ?? view.turnId;
+  let answer;
+  if (tty) {
+    process.stderr.write(`\nSpec refinement · question ${view.questionNumber}\n`);
+    for (const q of view.questions) process.stderr.write(`  • ${q}\n`);
+    process.stderr.write("\nType one answer covering the question(s) above and press Enter:\n> ");
+    answer = await readOneLine();
+  } else {
+    answer = await readAllStdin();
+  }
+  const outcome = await submit(turnId, answer);
+  out(specReplyJson(outcome.view, executionId, outcome.accepted));
+}
+
+function readOneLine() {
+  return new Promise((resolve) => {
+    let buf = "";
+    process.stdin.setEncoding("utf8");
+    const onData = (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) { process.stdin.off("data", onData); process.stdin.pause(); resolve(buf.slice(0, nl)); }
+    };
+    process.stdin.on("data", onData);
+    process.stdin.once("end", () => resolve(buf));
+  });
+}
+
+function readAllStdin() {
+  return new Promise((resolve) => {
+    let buf = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => { buf += chunk; });
+    process.stdin.once("end", () => resolve(buf));
+  });
+}
+
+/** CLI rendering of the canonical SpecRefinementView plus the next supported step. */
+function specReplyJson(view, executionId, accepted) {
+  const next = {
+    awaiting_first_question: `aegis spec-reply ${executionId}   # asks the Spec Agent for its first question`,
+    question_pending: `aegis spec-reply ${executionId}   # answer the question(s) above`,
+    budget_exhausted: `Spec Agent call budget exhausted. Cancel with aegis run ${view.runId} --cancel, then create a replacement run with a clearer goal.`,
+    confirmation_ready: `aegis spec-status ${executionId} to review, aegis spec-confirm ${executionId} to confirm, then aegis run ${view.runId}`,
+    not_refining: view.runStatus === "spec_confirmed" ? `aegis run ${view.runId}` : null,
+  }[view.state];
+  return {
+    execution_id: executionId,
+    run_id: view.runId,
+    run_status: view.runStatus,
+    ...(accepted ? { accepted: { turn_id: accepted.turnId, kind: accepted.kind, round: accepted.round } } : {}),
+    state: view.state,
+    turn_id: view.turnId,
+    round: view.round,
+    question_number: view.questionNumber,
+    max_rounds: view.maxRounds,
+    calls_used: view.callsUsed,
+    max_calls: view.maxCalls,
+    questions: view.questions,
+    ...(view.refinedSpec ? { refined_spec: view.refinedSpec, forced: view.forced } : {}),
+    ...(view.failure ? { failure: view.failure } : {}),
+    next_step: next ?? null,
+  };
+}
+
+/**
  * spec-confirm <exec_id> — lock the spec: stamp confirmed, compute specHash,
  * write SPEC_CONFIRMED, gate decomposition. Only an explicit confirm reaches
  * here (S5) — the agent never auto-confirms.
@@ -1325,28 +1472,15 @@ async function cmdSpecConfirm(engine, args, ctx) {
   const executionId = args[0];
   if (!executionId) fail("missing execution_id");
 
-  const state = engine.loadSpecState(ctx, executionId);
-  if (!state) fail(`no spec found for execution ${executionId}`);
-  if (!state.spec) fail(`spec for ${executionId} has no refined content to confirm yet`);
-
-  const confirmed = engine.confirmSpec(state);
-  engine.saveSpecState(ctx, state);
-
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
-  const log = new engine.AuditLog(logPath);
-  log.append("SPEC_CONFIRMED", executionId, {
-    spec: confirmed,
-    rounds: confirmed.refinementRounds,
-    spec_hash: confirmed.specHash,
-  });
-
-  out({
-    execution_id: executionId,
-    phase: state.phase,
-    confirmed: true,
-    spec_hash: confirmed.specHash,
-    rounds: confirmed.refinementRounds,
-  });
+  let confirmed;
+  try { confirmed = await engine.confirmSpecForExecution(ctx, executionId); }
+  catch (err) {
+    if (err instanceof engine.SpecReplyError) fail(`spec confirmation refused (${err.code}): ${err.message}`);
+    if (err?.code === "AUDIT_CHAIN_INVALID") fail("spec confirmation refused (AUDIT_CHAIN_INVALID)");
+    throw err;
+  }
+  out({ execution_id: executionId, phase: "confirmed", confirmed: true,
+    spec_hash: confirmed.specHash, rounds: confirmed.refinementRounds });
 }
 
 /**
@@ -1445,13 +1579,21 @@ async function cmdRun(engine, args, ctx) {
     return out(engine.getRunState(ctx, runIdArg));
   }
 
-  const goal = flagValue(args, "--goal");
+  const rawGoal = flagValue(args, "--goal");
+  let goal;
   let runId = runIdArg;
 
-  if (goal) {
+  if (rawGoal !== undefined) {
+    // Same admission rule and defaults as the dashboard's New run.
+    try {
+      goal = engine.normalizeRunGoal(rawGoal);
+    } catch (err) {
+      fail(`${err?.code ?? "RUN_GOAL_INVALID"}: ${err?.message ?? err}`);
+    }
+    const defaults = engine.defaultRunConfig();
     const config = {
-      autonomy: flagValue(args, "--autonomy") ?? "guarded",
-      strategy: flagValue(args, "--strategy") ?? "intelligent",
+      autonomy: flagValue(args, "--autonomy") ?? defaults.autonomy,
+      strategy: flagValue(args, "--strategy") ?? defaults.strategy,
     };
     if (args.includes("--skip-spec")) config.skipSpec = true;
     const maxRoundsArg = flagValue(args, "--spec-max-rounds");
@@ -1886,6 +2028,7 @@ Commands:
   spec <goal>                     start spec refinement (--exec, --max-rounds N, --spec/--no-spec)
   spec-advance <exec_id>          recompute convergence verdict + next phase (v4.3)
   spec-status <exec_id>           print the current spec, phase, open questions + transcript
+  spec-reply <exec_id>            answer the run's pending spec question (stdin/terminal; --turn, --show)
   spec-confirm <exec_id>          lock the spec, write SPEC_CONFIRMED, gate decomposition
   decompose                       decompose a goal into a DAG plan (--goal <text> | --from-spec <exec_id>) (--plan <path>)
   run --goal <text>               create + drive a run to its next gate or terminal state (v0.4.1)
@@ -1953,6 +2096,7 @@ async function main() {
     case "spec": return cmdSpec(engine, args, ctx);
     case "spec-advance": return cmdSpecAdvance(engine, args, ctx);
     case "spec-status": return cmdSpecStatus(engine, args, ctx);
+    case "spec-reply": return cmdSpecReply(engine, args, ctx);
     case "spec-confirm": return cmdSpecConfirm(engine, args, ctx);
     case "decompose": return cmdDecompose(engine, args, ctx);
     case "run": return cmdRun(engine, args, ctx);

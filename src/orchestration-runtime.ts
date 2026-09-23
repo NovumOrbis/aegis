@@ -110,7 +110,18 @@ import {
   loadSpecState,
   newSpecState,
   saveSpecState,
+  type SpecState,
 } from "./spec-state.js";
+import {
+  admitSpecReply,
+  projectSpecRefinement,
+  resolveSpecReplyTarget,
+  resolveSpecRun,
+  specCallBudget,
+  SpecReplyError,
+  type SpecRefinementView,
+  type SpecReplyRequest,
+} from "./spec-reply.js";
 import { evaluateSpecTrigger } from "./spec-trigger.js";
 import { refineSpec, type SpecAgentOptions } from "./spec-agent.js";
 import { isCapabilityEnabled } from "./capability-profile.js";
@@ -3122,52 +3133,170 @@ export async function resolveGate(
     throw new Error(`unsupported gate id: ${resolution.gateId}`);
   }
 
-  const run = requireRun(ctx, resolution.runId);
-  if (run.status !== "spec_refining") {
-    throw new Error(`run ${run.id} has no live spec gate (status: ${run.status})`);
+  const data = specGateData(resolution.data);
+  const selected = requireRun(ctx, resolution.runId);
+  if (selected.executionId === undefined) throw new SpecReplyError("INVALID_EXECUTION_ID", "run has no execution id");
+  if (data.confirm === true) {
+    await confirmSpecForExecution(ctx, selected.executionId, resolution.runId);
+    return;
   }
+  await withExecutionLock(lifecycleLockPath(ctx.runsDir, resolution.runId), async () => {
+    const target = resolveSpecReplyTarget(ctx, selected.executionId as string);
+    if (target.run.id !== resolution.runId || target.view.state === "not_refining") {
+      throw new SpecReplyError("SPEC_NOT_REFINING", "run has no live spec gate");
+    }
+    await runSpecGateStep(ctx, target.run, target.state as SpecState, data, options);
+  });
+}
+
+/**
+ * The only supported confirmation writer. Selection is not admission: all checks repeat under the lifecycle lock.
+ *
+ * `expectedTurnId`, when given, binds the confirmation to the exact converged
+ * spec a surface displayed (`SpecRefinementView.confirmTurnId`); any other
+ * turn is refused as stale before anything is written.
+ */
+export async function confirmSpecForExecution(
+  ctx: ProjectContext, executionId: string, expectedRunId?: string,
+  options: { readonly expectedTurnId?: unknown } = {},
+): Promise<NonNullable<SpecState["spec"]>> {
+  const bindsTurn = Object.prototype.hasOwnProperty.call(options, "expectedTurnId");
+  if (bindsTurn && (typeof options.expectedTurnId !== "string" || !/^[0-9a-f]{64}$/.test(options.expectedTurnId))) {
+    throw new SpecReplyError("SPEC_TURN_INVALID", "turn id must be the 64-hex id shown with the converged spec");
+  }
+  const selected = resolveSpecRun(ctx, executionId);
+  if (expectedRunId !== undefined && selected.id !== expectedRunId) {
+    throw new SpecReplyError("SPEC_STATE_INVALID", "spec confirmation run/execution binding disagrees");
+  }
+  try {
+    return await withExecutionLock(lifecycleLockPath(ctx.runsDir, selected.id), async () => {
+      const target = resolveSpecReplyTarget(ctx, executionId);
+      if (target.run.id !== selected.id || target.run.specId !== executionId) {
+        throw new SpecReplyError("SPEC_STATE_INVALID", "spec confirmation run/execution binding changed");
+      }
+      if (target.view.state === "not_refining") throw new SpecReplyError("SPEC_NOT_REFINING", "run has no live spec gate");
+      if (target.view.state !== "confirmation_ready" || !target.state?.spec) {
+        throw new SpecReplyError("SPEC_CONFIRM_NOT_READY", "spec has unresolved questions or has not converged");
+      }
+      if (bindsTurn && options.expectedTurnId !== target.view.confirmTurnId) {
+        throw new SpecReplyError("SPEC_TURN_STALE", "the spec changed since it was shown; review it again");
+      }
+      const state = target.state;
+      const confirmed = confirmSpec(state);
+      saveSpecState(ctx, state);
+      new AuditLog(ctx.auditLogPath).append("SPEC_CONFIRMED", executionId, {
+        spec: confirmed as unknown as Record<string, unknown>,
+        rounds: confirmed.refinementRounds, spec_hash: confirmed.specHash as string,
+      });
+      patchRun(ctx, target.run.id, { status: "spec_confirmed" });
+      return confirmed;
+    });
+  } catch (error) {
+    if (error instanceof Error && /could not acquire execution lock/.test(error.message)) {
+      throw new SpecReplyError("SPEC_BUSY", "another spec or lifecycle step is in progress; retry shortly");
+    }
+    throw error;
+  }
+}
+
+/**
+ * Human reply to the spec refinement dialogue (CLI `aegis spec-reply`,
+ * Dashboard `POST /api/execution/:id/spec-reply`). Both surfaces call exactly
+ * this function; neither owns any spec semantics of its own.
+ *
+ * Under the run's lifecycle lock it re-derives the current turn from durable
+ * state (`resolveSpecReplyTarget`), admits the reply only if it names that
+ * exact turn (`admitSpecReply`), and then runs the one existing spec round
+ * (`runSpecGateStep`, the same step `resolveGate` uses). A stale or invalid
+ * reply is refused before anything is appended. A reply never confirms the
+ * spec and never touches plan approval, cancellation, verification,
+ * acceptance or owner evidence.
+ */
+export async function submitSpecReply(
+  ctx: ProjectContext,
+  request: SpecReplyRequest,
+  options: OrchestrationRuntimeOptions = {}
+): Promise<SpecReplyOutcome> {
+  // Selector problems are reported before any lock path is derived from them.
+  const preview = resolveSpecReplyTarget(ctx, request.executionId);
+  let accepted: SpecReplyOutcome["accepted"] | undefined;
+  try {
+    await withExecutionLock(lifecycleLockPath(ctx.runsDir, preview.run.id), async () => {
+      const target = resolveSpecReplyTarget(ctx, request.executionId);
+      const answers = admitSpecReply(target, request);
+      accepted = {
+        turnId: target.view.turnId as string,
+        kind: answers.length === 0 ? "first_question_request" : "answer",
+        round: target.view.round,
+      };
+      await runSpecGateStep(ctx, target.run, target.state as SpecState, { answers }, options);
+    });
+  } catch (error) {
+    if (error instanceof Error && /could not acquire execution lock/.test(error.message)) {
+      throw new SpecReplyError("SPEC_BUSY", "another spec or lifecycle step for this run is in progress; retry shortly");
+    }
+    throw error;
+  }
+  const view = projectSpecRefinement(ctx, request.executionId);
+  const run = rebuildRunReadOnly(ctx, preview.run.id) ?? requireRun(ctx, preview.run.id);
+  return {
+    accepted: accepted as SpecReplyOutcome["accepted"],
+    view,
+    ...(run.failureReason !== undefined ? { failureReason: run.failureReason } : {}),
+  };
+}
+
+export interface SpecReplyOutcome {
+  /** The turn the reply was bound to and what kind of reply it was. */
+  readonly accepted: {
+    readonly turnId: string;
+    readonly kind: "answer" | "first_question_request";
+    readonly round: number;
+  };
+  /** The authoritative state after the round (next question, convergence, or a closed gate). */
+  readonly view: SpecRefinementView;
+  readonly failureReason?: string;
+}
+
+/**
+ * One Spec Agent round fed
+ * with `data.answers`. The single implementation behind both `resolveGate`
+ * and `submitSpecReply`.
+ */
+async function runSpecGateStep(
+  ctx: ProjectContext,
+  run: RunRecord,
+  state: SpecState,
+  data: { answers?: string[]; confirm?: boolean },
+  options: OrchestrationRuntimeOptions
+): Promise<void> {
   if (run.specId === undefined) {
     throw new Error(`run ${run.id} is spec_refining but has no specId`);
   }
-
-  const state = loadSpecState(ctx, run.specId);
-  if (state === null) {
-    throw new Error(`no spec state found for ${run.specId}`);
-  }
-
   const log = new AuditLog(ctx.auditLogPath);
-  const data = specGateData(resolution.data);
 
   if (analyzeCancellation(log.read(), run.executionId as string).request !== undefined) {
     rebuildRun(ctx, run.id);
     return;
   }
 
-  if (data.confirm === true) {
-    if (!state.spec) throw new Error(`spec for ${run.specId} has no refined content to confirm yet`);
-    const confirmed = confirmSpec(state);
-    saveSpecState(ctx, state);
-    log.append("SPEC_CONFIRMED", run.specId, {
-      spec: confirmed as unknown as Record<string, unknown>,
-      rounds: confirmed.refinementRounds,
-      spec_hash: confirmed.specHash as string,
-    });
-    patchRun(ctx, run.id, { status: "spec_confirmed" });
-    return;
+  const budget = specCallBudget(log.read(run.executionId as string), run.id);
+  if (budget.callsUsed >= budget.maxCalls) {
+    throw new SpecReplyError("SPEC_BUDGET_EXHAUSTED", "Spec Agent call budget exhausted; cancel this run and start a replacement with a clearer goal");
   }
 
   for (const answer of data.answers ?? []) {
     appendTranscript(ctx, state, { role: "user", content: answer });
   }
 
-  const round = (state.spec?.refinementRounds ?? 0) + 1;
+  const round = budget.callsUsed + 1;
   const roleDecision = loadRoleDecision(log, run.executionId as string, "spec_agent");
   const specInput: SpecAgentInvocationInput = {
     kind: "spec_round",
     goal: run.goal,
     transcript: state.transcript as unknown as readonly Readonly<Record<string, unknown>>[],
     round,
-    max_rounds: state.maxRounds,
+    max_rounds: budget.maxCalls,
     system_prompt_id: "aegis.spec-agent-socratic@v1",
   };
   let specInvocation: PreGraphRoleInvocation;
@@ -3216,7 +3345,7 @@ export async function resolveGate(
       run.goal,
       state.transcript,
       state,
-      { runner: async () => specInvocation.result.output },
+      { runner: async () => specInvocation.result.output, round, maxRounds: budget.maxCalls },
     );
   } catch (error) {
     if (analyzeCancellation(log.read(), run.executionId as string).request !== undefined) {
@@ -3244,7 +3373,7 @@ export async function resolveGate(
   if (result.phase === "converged" && result.updatedSpec !== undefined) {
     state.spec = result.updatedSpec;
     const verdict = advanceSpec(state);
-    state.phase = verdict.phase;
+    state.phase = verdict.converged ? "refining" : "asking";
     saveSpecState(ctx, state);
     appendTranscript(ctx, state, {
       role: "spec_agent",
@@ -3263,7 +3392,7 @@ export async function resolveGate(
     });
     saveSpecState(ctx, state);
     log.append("SPEC_QUESTION", run.specId, {
-      round: (state.spec?.refinementRounds ?? 0) + 1,
+      round,
       questions: result.questions,
       invocation_provenance: roleResultProvenance(specInvocation, "completed"),
     });

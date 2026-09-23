@@ -127,24 +127,34 @@ const DASHBOARD_MARKUP = DASHBOARD.replace(/<script>[\s\S]*?<\/script>/g, "")
 
 // ─── C1-01 ───────────────────────────────────────────────────────────────────
 
-describe("C1-01 dashboard does not present unsupported New Run as functional", () => {
-  it("has no New Run control, modal, or handler", () => {
-    expect(DASHBOARD_MARKUP).not.toMatch(/New Run/i);
+describe("C1-01 dashboard New run is goal-only; advanced run options stay in the CLI", () => {
+  it("has no legacy run wizard and no browser control over run configuration", () => {
     expect(DASHBOARD).not.toContain('id="new-run-overlay"');
     expect(DASHBOARD).not.toContain("openNewRunModal");
     expect(DASHBOARD).not.toContain("startNewRun");
+    for (const id of ["c-autonomy", "c-strategy", "c-project", "c-goal"]) expect(DASHBOARD).not.toContain(id);
+    expect(DASHBOARD).not.toMatch(/(autonomy|strategy|skipSpec|specMaxRounds|providerStrategy)\s*:/);
   });
 
-  it("only calls the exact approved cancellation endpoint from the browser", () => {
+  it("only calls the exact approved run endpoints from the browser", () => {
+    // The broad POST /api/run is not a browser surface; New run posts only the
+    // goal and its one-time submission id to the canvas-mode adapter.
     expect(DASHBOARD).not.toContain("'/api/run'");
+    expect(DASHBOARD).toContain("postMutation(withProject('/api/runs'), { goal:n.goal, submission_id:n.submissionId })");
     expect(DASHBOARD).toContain("/api/run/${encodeURIComponent(g.runId)}/cancel");
-    expect(DASHBOARD).not.toContain("/spec-reply");
-    expect(DASHBOARD).not.toContain("/spec-confirm");
+    // Spec answers and confirmation use only the execution-scoped routes shared
+    // with `aegis spec-reply` / `aegis spec-confirm`; the run-scoped spec routes
+    // are not browser surfaces.
+    expect(DASHBOARD).not.toMatch(/\/api\/run\/[^\n]*spec-reply/);
+    expect(DASHBOARD).not.toMatch(/\/api\/run\/[^\n]*spec-confirm/);
+    expect(DASHBOARD).toContain("postMutation(specUrl(execution, 'spec-reply'), body)");
+    expect(DASHBOARD).toContain("postMutation(specUrl(execution, 'spec-confirm'), { turn_id:turn })");
   });
 
-  it("points the operator at the CLI instead", () => {
-    expect(DASHBOARD_MARKUP).toContain("Runs are CLI-only in Public Alpha");
+  it("keeps the CLI as the parallel path for advanced run options", () => {
+    expect(DASHBOARD_MARKUP).toContain("New run takes only a goal; advanced run options stay in");
     expect(DASHBOARD_MARKUP).toContain("aegis run --goal");
+    expect(DASHBOARD).toContain("aegis run --goal \"…\" [--autonomy &lt;level&gt;] [--strategy &lt;s&gt;] [--skip-spec] [--spec-max-rounds N]");
   });
 });
 
@@ -197,31 +207,62 @@ describe("C1-03 dashboard still exposes the supported inspection surfaces", () =
     expect(DASHBOARD).toContain("EventSource");
   });
 
-  it("keeps the C1 mutation helper and explicit G7 evidence extension", () => {
+  it("keeps the C1 mutation helpers and the explicit G7 / operator-session extension", () => {
     expect(DASHBOARD_JS).toContain("requestApproval");
     expect(DASHBOARD_JS).toContain("cancelRun");
     expect(DASHBOARD_JS).toContain("const MUT_HEADERS");
 
-    const postMutationCalls = extractCalls(DASHBOARD_JS, "postMutation");
-    const postMutationCallSites = postMutationCalls.filter(
-      (call) => !call.startsWith("postMutation(url, body, credential)"),
-    );
-    expect(postMutationCallSites).toHaveLength(4);
-    expect(DASHBOARD_JS).toContain("postMutation(challengeUrl,");
-    expect(DASHBOARD_JS).toContain("postMutation(withProject('/approve'),");
-    expect(DASHBOARD_JS).toContain(
-      "postMutation(withProject(`/api/run/${encodeURIComponent(g.runId)}/cancel`),",
-    );
+    // Exactly two mutation helpers exist. POST carries only the shared
+    // mutation headers — no per-request credential or identity header.
+    expect(DASHBOARD_JS).toContain("async function postMutation(url, body){");
+    expect(DASHBOARD_JS).toContain("method:'POST', headers:{...MUT_HEADERS}, body:JSON.stringify(body),");
+    expect(DASHBOARD_JS).toContain("async function deleteMutation(url){");
+    // DELETE is bound to the one charter route (operator-session disconnect).
+    expect(DASHBOARD_JS).toContain("const OPERATOR_SESSION_PATH = '/api/operator-session';");
+    expect(DASHBOARD_JS).toContain("if(mutationPath(url)!==OPERATOR_SESSION_PATH)");
+    expect(DASHBOARD_JS).toContain("return jsonRequest(url, { method:'DELETE', headers:{...MUT_HEADERS} });");
 
-    expect(DASHBOARD_JS).toContain("postMutation(url, body, operation===");
+    // Every mutation call site is enumerated. A new site, or a changed
+    // target/body at an existing one, is a C1 surface expansion and must be
+    // reviewed here rather than slipping in.
+    const withoutDefinitions = DASHBOARD_JS
+      .replace("async function postMutation(url, body){", "")
+      .replace("async function deleteMutation(url){", "");
+    const EXPECTED_POST_SITES = [
+      "postMutation(challengeUrl, { action:decision, expectedBinding:binding })",
+      "postMutation(withProject('/approve'), { executionId:runId, decision, challengeId:challengeResponse.body.challengeId, expectedBinding:binding })",
+      "postMutation(withProject(`/api/run/${encodeURIComponent(g.runId)}/cancel`), { executionId:runId })",
+      // G7 feedback / owner acknowledgement / evaluator acceptance: intent-only body.
+      "postMutation(url, body)",
+      "postMutation(specUrl(execution, 'spec-reply'), body)",
+      "postMutation(specUrl(execution, 'spec-confirm'), { turn_id:turn })",
+      "postMutation(withProject('/api/runs'), { goal:n.goal, submission_id:n.submissionId })",
+      // Operator identity connect (charter §4.1): the credential's only transport.
+      "postMutation(operatorSessionUrl(), { credential })",
+    ];
+    expect(extractCalls(withoutDefinitions, "postMutation").sort()).toEqual([...EXPECTED_POST_SITES].sort());
+    // Operator identity disconnect (charter §4.3) is the only DELETE call site.
+    expect(extractCalls(withoutDefinitions, "deleteMutation")).toEqual(["deleteMutation(operatorSessionUrl())"]);
 
-    // Every mutating request is funneled through the one POST helper. Any
-    // additional POST/PUT/PATCH/DELETE request or arbitrary optioned fetch is
-    // a C1 surface expansion and must fail this guard.
+    // The browser allow-list admits the operator-session route and the
+    // execution-scoped governance/spec leaves — and no longer the retired
+    // per-run `/principal` credential route.
+    expect(DASHBOARD_JS).toContain("path === OPERATOR_SESSION_PATH ||");
+    expect(DASHBOARD_JS).toContain("/(acceptance|feedback|owner-signoff|spec-reply|spec-confirm)$/.test(path);");
+    expect(DASHBOARD_JS).not.toMatch(/\|principal\||\(principal\|/);
+
+    // The raw operator credential never rides on governance mutations.
+    expect(DASHBOARD_JS).not.toContain("X-Aegis-Operator-Credential");
+    expect(DASHBOARD_JS).not.toContain("operatorCredential");
+    expect(DASHBOARD_JS.match(/\{ credential \}/g)).toEqual(["{ credential }"]);
+
+    // Mutation methods are exactly one POST helper and one DELETE helper; any
+    // additional POST/PUT/PATCH/DELETE literal or arbitrary optioned fetch is a
+    // C1 surface expansion and must fail this guard.
     const mutationMethods = [...DASHBOARD_JS.matchAll(
       /\bmethod\s*:\s*['"](POST|PUT|PATCH|DELETE)['"]/gi,
     )].map((match) => match[1]?.toUpperCase());
-    expect(mutationMethods).toEqual(["POST"]);
+    expect(mutationMethods).toEqual(["POST", "DELETE"]);
 
     const optionedFetches = extractCalls(DASHBOARD_JS, "fetch")
       .filter((call) => call.includes(","));
@@ -342,12 +383,14 @@ describe("C1-06 README Quick Start includes plan approval", () => {
   });
 
   it("states the actual unsupported-control boundary", () => {
+    // A run starts from its goal alone on either surface; run options are CLI flags.
     expect(README).toContain(
-      "runs are created from the `aegis` CLI — the dashboard cannot start a new run",
+      "- a run starts from its goal alone — the dashboard's **New run**\n  (`aegis dashboard --canvas`) or `aegis run --goal` — and Aegis supplies the\n  run's configuration; advanced run options (autonomy, strategy, skipping spec\n  refinement, the round cap) are CLI flags;",
     );
     expect(README).toContain(
-      "It still cannot create a run; plan/DAG editing and provider\n  configuration are not implemented as supported product controls.",
+      "semantics. Plan/DAG editing and provider\n  configuration are not implemented as supported product controls.",
     );
+    expect(README).not.toContain("the dashboard cannot start a new run");
   });
 
   it("does not describe plan editing or provider configuration as CLI-supported", () => {

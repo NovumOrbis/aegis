@@ -23,7 +23,7 @@ export const SPEC_AGENT_SYSTEM = `You are the Spec Refinement Agent. Your job is
 
 Given the goal and conversation history, either:
 1. Ask 2-3 clarifying questions about scope, constraints, acceptance criteria, or edge cases
-2. If you have enough info (or round >= 5), output a complete RefinedSpec
+2. If you have enough info, output a complete RefinedSpec. The runtime limits calls; never pretend unresolved questions are answered.
 
 Output JSON:
 {
@@ -33,6 +33,43 @@ Output JSON:
 }
 
 Never guess. Always ask the user.`;
+
+/** The id a sealed spec_round invocation uses to name SPEC_AGENT_SYSTEM. */
+export const SPEC_AGENT_SYSTEM_PROMPT_ID = "aegis.spec-agent-socratic@v1" as const;
+
+const STRING_LIST = { type: "array", items: { type: "string" } } as const;
+
+/**
+ * Structured-output schema for one Spec Agent round (`aegis.spec-agent-json@v1`),
+ * handed to the Claude CLI as `--json-schema` so a round is always the JSON
+ * shape `refineSpec` parses: questions are plain strings, never objects.
+ */
+export const SPEC_AGENT_OUTPUT_SCHEMA = Object.freeze({
+  type: "object",
+  additionalProperties: false,
+  required: ["phase", "questions"],
+  properties: {
+    phase: { type: "string", enum: ["asking", "converged"] },
+    questions: { type: "array", maxItems: 5, items: { type: "string", minLength: 1 } },
+    spec: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        refinedGoal: { type: "string" },
+        scope: {
+          type: "object",
+          additionalProperties: false,
+          properties: { included: STRING_LIST, excluded: STRING_LIST },
+        },
+        acceptanceCriteria: STRING_LIST,
+        constraints: STRING_LIST,
+        edgeCases: STRING_LIST,
+        assumptions: STRING_LIST,
+        openQuestions: STRING_LIST,
+      },
+    },
+  },
+});
 
 // ─── Options / result ──────────────────────────────────────────────────────
 
@@ -45,6 +82,8 @@ export interface SpecAgentRunInput {
 }
 
 export interface SpecAgentOptions {
+  /** Runtime supplies the audit-derived 1-based invocation number. */
+  round?: number;
   maxRounds?: number;       // default from specState; falls back to 5
   model?: string;           // default opus
   apiKey?: string;
@@ -164,11 +203,9 @@ async function defaultRunner(input: SpecAgentRunInput, options: SpecAgentOptions
 // ─── refineSpec ─────────────────────────────────────────────────────────────
 
 /**
- * Run one refinement round. Returns the next questions (phase "asking") or a
- * complete RefinedSpec (phase "converged"). Convergence is *forced* when the
- * round reaches the cap, even if the model would keep asking: on cap it emits a
- * best-effort spec with any remaining items folded into `openQuestions`/
- * `assumptions` (S5/S8) — the user still must confirm.
+ * Parse one permitted refinement call. The runtime admits calls against trusted
+ * audit history before invoking the model. Budget exhaustion never fabricates
+ * a spec or convergence; unresolved questions remain unresolved.
  */
 export async function refineSpec(
   goal: string,
@@ -177,7 +214,7 @@ export async function refineSpec(
   options: SpecAgentOptions = {}
 ): Promise<SpecAgentResult> {
   const maxRounds = options.maxRounds ?? specState.maxRounds ?? 5;
-  const round = (specState.spec?.refinementRounds ?? 0) + 1;
+  const round = options.round ?? (specState.spec?.refinementRounds ?? 0) + 1;
   const executionId = specState.executionId;
 
   const runInput: SpecAgentRunInput = { goal, transcript, round, maxRounds, system: SPEC_AGENT_SYSTEM };
@@ -192,26 +229,17 @@ export async function refineSpec(
     throw new Error(`Spec Agent returned non-JSON output: ${rawText.slice(0, 200)}`);
   }
 
-  const forced = round >= maxRounds;
-  const modelConverged = raw.phase === "converged";
-  const questions = asStringArray(raw.questions);
-
-  // Converge if the model says so OR the round cap forces it.
-  if (modelConverged || forced) {
-    const spec = coerceSpec(raw.spec, goal, executionId, round);
-    // On a forced cap with unanswered questions, fold them into openQuestions so
-    // the user sees exactly what remained unresolved (S5).
-    if (forced && !modelConverged && questions.length > 0) {
-      spec.openQuestions = [...new Set([...spec.openQuestions, ...questions])];
-      if (spec.assumptions.length === 0 && spec.refinedGoal === goal) {
-        spec.assumptions = ["Spec generated at round cap; open questions remain unanswered."];
-      }
-      spec.autoAssumed = true;
-    }
-    return { questions: [], updatedSpec: spec, phase: "converged" };
+  const questions = asStringArray(raw.questions).filter((q) => q.trim() !== "");
+  if (raw.phase === "converged") {
+    return { questions: [], updatedSpec: coerceSpec(raw.spec, goal, executionId, round), phase: "converged" };
   }
+  if (raw.phase !== "asking") throw new Error("Spec Agent returned an invalid phase");
 
-  // Still asking: never attach a spec (no guessing, design §13).
+  // Still asking: never attach a spec (no guessing, design §13). A round that
+  // asks nothing answerable is a contract violation, not a pending question.
+  if (questions.length === 0) {
+    throw new Error("Spec Agent asked no answerable questions (questions must be non-empty strings)");
+  }
   return { questions, phase: "asking" };
 }
 

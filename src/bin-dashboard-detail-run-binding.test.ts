@@ -106,6 +106,10 @@ function makeHarness(state: FixtureState | null, plan: FixturePlan | null): Harn
     // boot path. This harness isolates plan/run binding, so keep that read
     // deterministic without weakening the production call site.
     "const loadGovernance = async () => {};",
+    // The spec-refinement panel loads its own server projection on connect;
+    // it is covered by dashboard-spec-reply-ui.test.ts, not this harness.
+    "const loadSpec = async () => {};",
+    "let specDraft = { text:'', turnId:null };",
     "const disconnectOutput = () => {};",
     "let detailES = null, detailRetry = null;",
     "const withProject = (url) => url;",

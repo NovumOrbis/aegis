@@ -3,7 +3,7 @@
  * these tests are pure and deterministic.
  */
 import { describe, it, expect } from "vitest";
-import { refineSpec, autoAssumedSpec, SPEC_AGENT_SYSTEM } from "./spec-agent.js";
+import { refineSpec, autoAssumedSpec, SPEC_AGENT_OUTPUT_SCHEMA, SPEC_AGENT_SYSTEM } from "./spec-agent.js";
 import { newSpecState, emptySpec, type SpecState } from "./spec-state.js";
 
 function stateWithRounds(rounds: number, maxRounds = 5): SpecState {
@@ -49,15 +49,14 @@ describe("refineSpec", () => {
     expect(r.updatedSpec!.confirmed).toBe(false);
   });
 
-  it("4. forces convergence at the round cap even if the model keeps asking", async () => {
+  it("4. does not fabricate convergence on the final allowed call", async () => {
     const runner = async () =>
       JSON.stringify({ phase: "asking", questions: ["Still unsure about Y?"] });
     // refinementRounds 4 → this is round 5 → cap reached.
     const r = await refineSpec("g", [], stateWithRounds(4, 5), { runner });
-    expect(r.phase).toBe("converged");
-    expect(r.updatedSpec).toBeDefined();
-    expect(r.updatedSpec!.openQuestions).toContain("Still unsure about Y?");
-    expect(r.updatedSpec!.autoAssumed).toBe(true);
+    expect(r.phase).toBe("asking");
+    expect(r.questions).toEqual(["Still unsure about Y?"]);
+    expect(r.updatedSpec).toBeUndefined();
   });
 
   it("5. stamps the produced spec's refinementRounds with the current round", async () => {
@@ -126,6 +125,24 @@ describe("refineSpec", () => {
     const r = await refineSpec("g", [], newSpecState("exec1", "g"), { runner });
     expect(r.phase).toBe("converged");
     expect(r.updatedSpec!.refinedGoal).toBe("fenced spec");
+  });
+
+  it("13. rejects an asking round with no answerable (string) questions instead of recording it", async () => {
+    for (const questions of [[], [{ id: 1, question: "object-shaped?" }], [""]]) {
+      const runner = async () => JSON.stringify({ phase: "asking", questions });
+      await expect(refineSpec("g", [], newSpecState("exec1", "g"), { runner }), JSON.stringify(questions))
+        .rejects.toThrow(/no answerable questions/);
+    }
+  });
+
+  it("14. the structured-output schema requires string questions and matches the parsed shape", () => {
+    const props = SPEC_AGENT_OUTPUT_SCHEMA.properties;
+    expect(SPEC_AGENT_OUTPUT_SCHEMA.required).toEqual(["phase", "questions"]);
+    expect(props.phase.enum).toEqual(["asking", "converged"]);
+    expect(props.questions.items).toEqual({ type: "string", minLength: 1 });
+    expect(Object.keys(props.spec.properties).sort()).toEqual([
+      "acceptanceCriteria", "assumptions", "constraints", "edgeCases", "openQuestions", "refinedGoal", "scope",
+    ]);
   });
 });
 

@@ -33,6 +33,7 @@ import {
 } from "./executor-identity.js";
 import { AUDIT_JUDGE_ROLE_CONTRACT } from "./audit-judge-contract.js";
 import { PLAN_AGENT_ROLE_CONTRACT } from "./planner-contract.js";
+import { SPEC_AGENT_OUTPUT_SCHEMA, SPEC_AGENT_SYSTEM, SPEC_AGENT_SYSTEM_PROMPT_ID } from "./spec-agent.js";
 import { CLAUDE_EXPLICIT_DENIAL_TOOLS } from "./node-capability-authority.js";
 import {
   existsSync,
@@ -209,6 +210,16 @@ function cliOptionsFor(request: AgentInvocation): ClaudeCliInvocationOptions | u
       jsonSchema: request.input.role_contract.json_schema,
       appendSystemPrompt: request.input.role_contract.instructions,
     };
+  }
+  // The Spec Agent's sealed input names its system prompt by id; deliver that
+  // exact prompt and the JSON output contract `refineSpec` parses. Without
+  // them a real model answers in prose (or with non-string questions) and no
+  // round yields an answerable question.
+  if (request.authority.role === "spec_agent" &&
+      request.output_contract_id === "aegis.spec-agent-json@v1" &&
+      request.input.kind === "spec_round" &&
+      request.input.system_prompt_id === SPEC_AGENT_SYSTEM_PROMPT_ID) {
+    return { jsonSchema: SPEC_AGENT_OUTPUT_SCHEMA, appendSystemPrompt: SPEC_AGENT_SYSTEM };
   }
   return undefined;
 }

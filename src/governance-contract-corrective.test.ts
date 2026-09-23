@@ -150,9 +150,10 @@ describe("CREATE-01 — the create wording matches runtime behaviour", () => {
     expect(html).not.toContain("Nothing runs yet");
   });
 
-  it("states that creation and authorisation stay in the CLI", () => {
-    expect(html).toContain("Runs are CLI-only in Public Alpha");
-    expect(html).toContain("Public Alpha does not create or start runs from this dashboard");
+  it("states that New run takes only a goal and approves nothing", () => {
+    expect(html).toContain("New run takes only a goal; advanced run options stay in");
+    expect(html).toContain("Creating a run approves nothing: the spec and the plan each need your separate confirmation.");
+    expect(html).not.toContain("Public Alpha does not create or start runs from this dashboard");
   });
 
   it("the dashboard describes the read-only machine boundary", () => {

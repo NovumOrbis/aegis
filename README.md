@@ -13,7 +13,10 @@ unauditable chat turn.
 Aegis is in **Public Alpha**. The Alpha is **CLI-first, local-first, and
 single-operator**:
 
-- runs are created from the `aegis` CLI — the dashboard cannot start a new run;
+- a run starts from its goal alone — the dashboard's **New run**
+  (`aegis dashboard --canvas`) or `aegis run --goal` — and Aegis supplies the
+  run's configuration; advanced run options (autonomy, strategy, skipping spec
+  refinement, the round cap) are CLI flags;
 - node execution runs through the **Claude Code CLI** on this machine — that is
   the only executable runtime in this Alpha;
 - the dashboard (per [ADR-007](docs/adr/ADR-007-human-governance-ux-v1.md),
@@ -22,8 +25,10 @@ single-operator**:
   acknowledgement can all be done from it, each routed through the same
   governance-core primitive the CLI uses (`src/plan-approval.ts`,
   `src/acceptance-record.ts`, …) — the dashboard has no separate authority
-  semantics. It still cannot create a run; plan/DAG editing and provider
+  semantics. Plan/DAG editing and provider
   configuration are not implemented as supported product controls.
+  Spec-refinement questions can be answered from either the CLI
+  (`aegis spec-reply`) or the dashboard, through one shared writer.
 
 The supported execution path is `aegis run` → governed assignment → persisted
 `PolicyDecision` → terminal human approval → bound Claude Code execution. The
@@ -52,9 +57,12 @@ evidence, real-host and deterministic modes both covered — see
 - **Claude Code CLI** (`npm install -g @anthropic-ai/claude-code`) — **required**.
   Node execution runs through the approved local `claude` binary; there is no
   supported HTTP-API or alternative-provider execution path in this Alpha.
-- **`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`** — required for spec
-  refinement and task decomposition (both call the Anthropic API directly), and
-  for the cross-model LLM Judge audit layer.
+- **Authentication depends on the call path.** Governed Spec Agent and
+  decomposition calls use the approved Claude Code CLI and its configured local
+  or delegated authentication. Direct Anthropic API paths (including standalone
+  helpers, fallback paths, and the cross-model LLM Judge) require explicit
+  `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` credentials. Aegis does not
+  attest how the CLI obtained its authentication.
 - Your Claude Code CLI runtime must already be authenticated. Configure runtime
   and auth **before** starting a real run; Aegis fails closed with an actionable
   error when they are absent, and never falls back to a fixture, mock, or
@@ -68,7 +76,10 @@ npm run build   # required — the CLI loads compiled output from dist/
 npm link        # or use: node bin/aegis.js
 ```
 
-### 2. Set your API key
+### 2. Configure authentication
+
+Configure Claude Code CLI authentication for governed execution. For direct API
+paths and the LLM Judge, also set either credential below:
 
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...
@@ -77,16 +88,92 @@ export ANTHROPIC_API_KEY=sk-ant-...
 
 ### 3. Start a run
 
+From the dashboard: `aegis dashboard --canvas` → **New run** → enter the goal →
+**Create run**. The dashboard records only the goal (in the project it has
+selected, with the same settings as `aegis run --goal` without flags), opens
+the new run, and the Spec refinement panel takes over. Creating a run approves
+nothing. Each form carries a one-time submission id that the run itself
+records: re-sending the same submission (same project, same id, same goal
+after trimming) returns the run it already created — also after a lost
+response, a failure after the run was written, or a dashboard restart —
+instead of creating a second one; the same id with a different goal is
+refused.
+
+Or from the terminal — the parallel, scriptable path, and the only one with
+advanced run options:
+
 ```bash
 aegis run --goal "Build a TypeScript URL parser with Zod validation"
 ```
 
-`aegis run` advances the run to its **next gate**, not to completion. It does
-spec refinement, decomposition and policy evaluation, then stops at the
-human plan-approval gate. The JSON it prints carries `status:
-"waiting_for_approval"` and the `executionId` you need for the next step.
+Both paths apply the same goal rule: non-empty after trimming, at most 4000
+characters, no NUL characters.
 
-### 4. Approve the plan (required)
+`aegis run` advances the run to its **next gate**, not to completion. The JSON
+it prints carries the run's `id`, its `executionId`, and its `status`:
+
+- `"spec_refining"` — the goal needs clarifying first. Continue with step 4.
+- `"waiting_for_approval"` — the goal was specific enough (or you passed
+  `--skip-spec`, an explicit shortcut that skips refinement); decomposition and
+  policy evaluation are done. Go to step 5.
+
+### 4. Answer spec-refinement questions (when asked)
+
+```bash
+aegis spec-reply <execution_id>
+```
+
+The first call asks the Spec Agent for its question, shows it, and reads your
+answer from the terminal (one line; Enter submits). Run it again for each
+follow-up question until it reports `"state": "confirmation_ready"`.
+
+You can also answer from the dashboard (`aegis dashboard --canvas` → open the
+run → **Spec refinement**). Both surfaces call the same writer, so answers are
+validated and persisted identically, and each answer is bound to the exact
+question it was shown: if the dialogue moved on in the meantime, the answer is
+refused (`SPEC_TURN_STALE`) and nothing is recorded. Answering never confirms
+the spec and never approves the plan.
+
+**Confirm the refined spec.** Once the spec is `confirmation_ready`, the
+dashboard's Spec refinement panel shows the full refined spec and a **Confirm
+spec and start planning** control. Confirming records the spec (WHAT is built)
+and Aegis continues the run by itself: it decomposes the spec into a plan and
+stops at plan approval (step 5) — confirming never approves the plan. The
+confirmation is bound to the exact spec the panel displayed; if the spec
+changed or was already confirmed elsewhere, it is refused
+(`SPEC_TURN_STALE` / `SPEC_NOT_REFINING`), nothing is recorded, and the panel
+reloads the current state. The terminal remains a parallel path:
+
+```bash
+aegis spec-status <execution_id>    # review the refined spec
+aegis spec-confirm <execution_id>   # confirm WHAT is built
+aegis run <run_id>                  # decompose → stops at plan approval
+```
+
+Both surfaces call the same confirmation writer. For
+scripts, `aegis spec-reply <execution_id> --show` prints the question and its
+`turn_id`, and `echo "answer" | aegis spec-reply <execution_id> --turn <turn_id>`
+submits a piped answer (answers are never taken from command-line arguments).
+
+The runtime enforces the policy's `max_calls` budget (normally 5), counting all
+trusted Spec invocation admissions, including calls that only ask questions.
+`calls_used` / `max_calls` in CLI JSON and `callsUsed` / `maxCalls` in the
+Dashboard projection report this budget. At `budget_exhausted`, further replies
+fail with `SPEC_BUDGET_EXHAUSTED` before any model call or reply write. Cancel
+and create a replacement run if refinement still has open questions. Existing
+runs use their audit admissions even if older question events report round 1;
+ambiguous or missing admission evidence fails closed (`SPEC_STATE_INVALID`).
+
+Confirmation requires a run-bound, confirmation-ready spec and shares the reply
+lifecycle lock. Standalone `aegis spec` artifacts cannot be confirmed without a
+run; use `aegis run --goal ...` for this workflow. Dashboard drafts are cleared
+when the authoritative question changes. Browser and `spec-reply` failure
+projections contain fixed categories and summaries; detailed diagnostics remain
+in the existing local audit log. An interrupted partial round may require
+cancel + replacement; it never grants confirmation or plan approval.
+
+
+### 5. Approve the plan (required)
 
 Execution does not begin until a human approves the plan. Approval is a
 separate gate from spec confirmation: spec confirmation decides **what** is
@@ -102,13 +189,13 @@ governance primitive — pick whichever surface you have open; a decision on
 either one is final and the other will refuse a second decision on the same
 gate.
 
-### 5. Continue the run
+### 6. Continue the run
 
 ```bash
 aegis run <run_id>
 ```
 
-### 6. View results
+### 7. View results
 
 Check `.aegis/projects/<name>/` for:
 
@@ -116,8 +203,8 @@ Check `.aegis/projects/<name>/` for:
 - Audit log in `audit-log.jsonl`
 - Cost breakdown in the final `COST_SUMMARY` event
 
-Optionally open the dashboard — inspection, plus the governance controls from
-step 4 if you'd rather use those than the CLI:
+Optionally open the dashboard — inspection, plus the spec-answer and
+governance controls from steps 4–5 if you'd rather use those than the CLI:
 
 ```bash
 aegis dashboard --exec <execution_id>
@@ -197,8 +284,9 @@ by `aegis await-approval` for execution (see Quick Start above).
 - `.aegis/projects/` — per-project execution state, memory, audit logs
 - `src/` — source code (TypeScript)
 - `bin/` — CLI (`aegis`) + Dashboard server (`aegis-dashboard`)
-- `bin/dashboard.html` — single-file dashboard UI (inspection + human
-  governance: plan approval, cancellation, evaluator accept/reject)
+- `bin/dashboard.html` — single-file dashboard UI (inspection, spec-refinement
+  answers, and human governance: plan approval, cancellation, evaluator
+  accept/reject)
 - `skills/` — exported inspection skills plus the legacy orchestrate source
   (not exported in Public Alpha)
 - `docs/` — architecture, design, external references
@@ -206,7 +294,9 @@ by `aegis await-approval` for execution (see Quick Start above).
 ## Features
 
 - **Spec Refinement** — Socratic dialogue before writing any code, up to 5
-  rounds, deterministic convergence.
+  Spec Agent invocations by default, including the initial question request.
+  Exhaustion stops further calls without fabricating convergence. Answer from the CLI (`aegis spec-reply`)
+  or the dashboard.
 - **Intelligent Model Selection** — right model per node (haiku for
   boilerplate, sonnet for business logic, opus for security-sensitive work),
   all token usage measured, never estimated.
@@ -218,9 +308,10 @@ by `aegis await-approval` for execution (see Quick Start above).
   executing on one: **Public Alpha executes on the Claude Code CLI only.**
 - **Dashboard Governance** — live token progress, streaming output, DAG view,
   audit layers, verification state, cost breakdown, plus the ADR-007 human
-  governance control plane: plan approval, cancellation, evaluator
-  accept/reject, operator feedback, and owner acknowledgement. Runs are still
-  only *created* from the CLI.
+  governance control plane: spec-refinement answers and spec confirmation
+  (which continues the run to its plan), plan approval, cancellation,
+  evaluator accept/reject, operator feedback, and owner acknowledgement, and
+  **New run** to start a run from its goal.
 - **Cost Tracking** — 100% measured, by-model and by-provider breakdown.
 - **Memory System** — project and personal memory, learns conventions and
   successful patterns from past runs.
@@ -243,7 +334,7 @@ substrate. None of them is available to you in this Alpha:
 | Automatic retry | Not implemented as a product behavior. |
 | MoA (Mixture-of-Agents) | Disabled by the same capability profile; it cannot be opted into. |
 | Recursive orchestration | Not part of the Alpha surface. |
-| Dashboard run creation | CLI-only in Public Alpha. |
+| Dashboard run options | New run takes only a goal; autonomy, strategy, `--skip-spec` and `--spec-max-rounds` are CLI-only. |
 | Plan/DAG editing | Not implemented as a supported product control. |
 | Provider configuration | Not implemented as a supported product control. |
 

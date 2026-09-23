@@ -23,12 +23,20 @@
  *   GET  /state       → current DashboardState as JSON
  *   GET  /events      → SSE stream (v3.1 SseMessage protocol)
  *
+ * Endpoints (both modes, spec refinement — shared with `aegis spec-reply`):
+ *   GET  /api/execution/:id/spec          → SpecRefinementView (read-only)
+ *   POST /api/execution/:id/spec-reply    → submitSpecReply({ turn_id, answer? })
+ *   POST /api/execution/:id/spec-confirm  → confirmSpecForExecution({ turn_id }),
+ *                                            then the `aegis run` continuation
+ *
  * Endpoints (canvas mode only):
  *   GET  /api/canvas         → CanvasState JSON (all executions + aggregates)
  *   GET  /api/execution/:id  → DashboardState JSON for one execution
  *   GET  /events             → canvas SSE channel (CanvasSseMessage protocol)
  *   GET  /events?exec=:id    → detail SSE channel, scoped to one execution
  *                               (same v3.1 SseMessage protocol as detail mode)
+ *   POST /api/runs           → New run { goal, submission_id }: createRun with
+ *                               server-owned defaults, then the `aegis run` child
  */
 
 import http from "http";
@@ -288,6 +296,13 @@ function denyIfMutationBoundaryFails(req, res) {
   );
 }
 
+function denyIfInvalidMutationHeader(req, res) {
+  if (req.headers["x-aegis-request"] === "1") return false;
+  res.writeHead(400, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify({ error: "invalid_custom_header" }));
+  return true;
+}
+
 // ─── Decision binding (CS-07) ─────────────────────────────────────────────────
 const DECISIONS_DIR = process.env["AEGIS_DECISIONS_DIR"] ?? ".aegis/decisions";
 
@@ -475,6 +490,7 @@ if (!canvasMode && !executionId) {
 }
 
 // ─── Engine loader ────────────────────────────────────────────────────────────
+let browserSpecProjection = (value) => value;
 async function loadEngine() {
   try {
     const [
@@ -502,6 +518,8 @@ async function loadEngine() {
       operatorAttributionMod,
       humanGovernanceMod,
       principalMod,
+      specReplyMod,
+      runAdmissionMod,
     ] = await Promise.all([
       import("../dist/dashboard-state.js"),
       import("../dist/audit-log.js"),
@@ -527,7 +545,10 @@ async function loadEngine() {
       import("../dist/operator-attribution.js"),
       import("../dist/human-governance.js"),
       import("../dist/operator-principal.js"),
+      import("../dist/spec-reply.js"),
+      import("../dist/run-admission.js"),
     ]);
+    browserSpecProjection = specReplyMod.redactSpecDiagnostics;
     return {
       ...dashState,
       ...auditLogMod,
@@ -553,6 +574,13 @@ async function loadEngine() {
       ...operatorAttributionMod,
       ...humanGovernanceMod,
       ...principalMod,
+      ...specReplyMod,
+      ...runAdmissionMod,
+      getRunState: (...args) => browserSpecProjection(orchestrationMod.getRunState(...args)),
+      getRun: (...args) => browserSpecProjection(runStoreMod.getRun(...args)),
+      listRuns: (...args) => browserSpecProjection(runStoreMod.listRuns(...args)),
+      buildDashboardState: (...args) => browserSpecProjection(dashState.buildDashboardState(...args)),
+      buildCanvasState: (...args) => browserSpecProjection(canvasMod.buildCanvasState(...args)),
     };
   } catch (err) {
     process.stderr.write(
@@ -792,7 +820,7 @@ function browserSafeSseMessage(msg) {
 }
 
 function formatSseMessage(msg, id) {
-  const data = JSON.stringify(browserSafeSseMessage(msg));
+  const data = JSON.stringify(browserSpecProjection(browserSafeSseMessage(msg)));
   let frame = "";
   if (id !== undefined) frame += `id: ${id}\n`;
   frame += `event: message\n`;
@@ -862,11 +890,15 @@ function createRunApi(engine) {
     getRunState,
     rebuildRun,
     resolveGate,
+    confirmSpecForExecution,
+    SpecReplyError,
     resolvePlanApprovalForExecution,
     appendRunTerminal,
     loadSpecState,
     AuditLog,
     dashboardAttribution,
+    admitGoalRun,
+    RunAdmissionError,
   } = engine;
 
   /** @type {Map<string, import('child_process').ChildProcess>} runId → spawned `aegis run` child. */
@@ -1124,6 +1156,121 @@ function createRunApi(engine) {
     });
   }
 
+  // ── Dashboard New run: goal-only admission (canvas mode) ──────────────────
+  //
+  // The browser supplies the goal and a one-time `submission_id`; nothing
+  // else. The project is the dashboard's server-side selection. Admission is
+  // `admitGoalRun`: it creates the run through `createRun` with
+  // `defaultRunConfig()` (exactly what `aegis run --goal` records without
+  // flags), a server-generated execution id and a durable, non-authoritative
+  // admission receipt — or, for a submission this project already admitted,
+  // answers with that same run (or refuses a different goal). The answer comes
+  // from the run records on disk, never from process memory, so a lost
+  // response, a dashboard restart, or a failure after the write is retried
+  // safely. Advanced run options (autonomy, strategy, skip-spec, round cap,
+  // provider strategy) stay CLI flags; the broader `POST /api/run` is not a
+  // browser surface.
+  const RUN_SUBMISSION_ID_RE = /^[0-9a-f]{32}$/;
+  const ADMISSION_STATUS = {
+    RUN_SUBMISSION_INVALID: 400,
+    RUN_SUBMISSION_CONFLICT: 409,
+    RUN_SUBMISSION_BUSY: 409,
+    RUN_ADMISSION_INVALID: 409,
+    AUDIT_CHAIN_INVALID: 409,
+    RUN_GOAL_INVALID: 400,
+    RUN_GOAL_EMPTY: 400,
+    RUN_GOAL_TOO_LARGE: 413,
+  };
+
+  function sendRunJson(res, status, body) {
+    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  }
+
+  function parseNewRunBody(body) {
+    let parsed;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return { error: "invalid_json" };
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: "invalid_run_create_request" };
+    }
+    const keys = Object.keys(parsed);
+    if (keys.length !== 2 || !keys.includes("goal") || !keys.includes("submission_id") ||
+        typeof parsed.submission_id !== "string" || !RUN_SUBMISSION_ID_RE.test(parsed.submission_id)) {
+      return { error: "invalid_run_create_request" };
+    }
+    return { goal: parsed.goal, submissionId: parsed.submission_id };
+  }
+
+  /** A run may only be created in a project the dashboard already lists. */
+  function isListedProject(selection) {
+    if (selection.projectParam === undefined) return true;
+    const aegisRoot = getAegisRoot();
+    if (selection.projectParam === "default" && isLegacyLayout(aegisRoot)) return true;
+    if (selection.projectParam === resolveProject({}).name) return true;
+    return Object.prototype.hasOwnProperty.call(loadGlobalConfig(aegisRoot).projects ?? {}, selection.projectParam);
+  }
+
+  function handleDashboardCreateRun(req, res, selectProject) {
+    if (denyIfMutationBoundaryFails(req, res)) return;
+    readBodyCapped(req, res, async (body) => {
+      const request = parseNewRunBody(body);
+      if (request.error) {
+        sendRunJson(res, 400, { error: request.error });
+        return;
+      }
+      const selection = selectProject();
+      if (!selection) return;
+      if (!isListedProject(selection)) {
+        sendRunJson(res, 404, { error: "project_not_found" });
+        return;
+      }
+      let admitted;
+      try {
+        admitted = await admitGoalRun(selection.ctx, { goal: request.goal, submissionId: request.submissionId });
+      } catch (err) {
+        const code = typeof err?.code === "string" && Object.prototype.hasOwnProperty.call(ADMISSION_STATUS, err.code) ? err.code : null;
+        if (code === null) process.stderr.write(`[aegis-dashboard] run admission failed: ${err?.message ?? err}\n`);
+        sendRunJson(res, code === null ? 500 : ADMISSION_STATUS[code], { error: code ?? "run_create_failed" });
+        return;
+      }
+      const { run } = admitted;
+      // Run creation is settled above; starting its runtime is separate. A
+      // draft whose runner this process is not already running gets the same
+      // `aegis run <run_id>` child every dashboard continuation uses (the
+      // runtime serializes owners under the run's lifecycle lock, so a
+      // retry after a restart cannot drive it twice). A run already past
+      // draft needs nothing.
+      let runner = "already_started";
+      if (run.status === "draft" && run.executionId !== undefined && !spawnedProcesses.has(run.id)) {
+        runner = "not_started";
+        try {
+          spawnRunner(selection.ctx, run.id, selection.projectParam);
+          runner = "started";
+        } catch (err) {
+          process.stderr.write(`[aegis-dashboard] runner spawn failed for ${run.id}: ${err?.message ?? err}\n`);
+        }
+      } else if (run.status === "draft" && run.executionId === undefined) {
+        runner = "not_started";
+      }
+      const current = getRun(selection.ctx, run.id) ?? run;
+      sendRunJson(res, admitted.created ? 201 : 200, {
+        created: admitted.created,
+        project: selection.ctx.name,
+        // The exact `--project` value a terminal recovery needs; null when the
+        // dashboard follows the active (or legacy default) project.
+        projectParam: selection.projectParam ?? null,
+        runId: current.id,
+        executionId: current.executionId ?? null,
+        status: current.status,
+        runner,
+      });
+    });
+  }
+
   function handleListRuns(req, res, parsedUrl) {
     // H3-2: GET endpoints can read sensitive run data; guard against DNS-rebinding too.
     if (denyIfCrossOrigin(req, res)) return;
@@ -1252,59 +1399,59 @@ function createRunApi(engine) {
     });
   }
 
-  function handleSpecReply(req, res, runId, parsedUrl) {
+  /**
+   * Confirm a converged spec, then hand the run back to the orchestration
+   * runtime — the one implementation behind both confirmation routes
+   * (`POST /api/run/:id/spec-confirm` and the Dashboard's execution-scoped
+   * `POST /api/execution/:id/spec-confirm`).
+   *
+   * `confirmSpecForExecution` is the only confirmation writer (shared with
+   * `aegis spec-confirm`); it re-derives readiness, the run/execution binding
+   * and, when `expectedTurnId` is given, the exact converged spec under the
+   * run's lifecycle lock. It only advances status → spec_confirmed; the
+   * continuation is the same fresh `aegis run <run_id>` child `resumePlanGate`
+   * spawns, so the runtime — not the dashboard — decides what happens next
+   * (decomposition, then the separate plan-approval gate). Domain errors
+   * propagate unchanged for the caller to map.
+   */
+  async function confirmSpecAndContinue(ctx, spawnProject, executionId, expectedRunId, writerOptions = {}) {
+    await confirmSpecForExecution(ctx, executionId, expectedRunId, writerOptions);
+    const run = getRun(ctx, expectedRunId);
+    let continuation = "not_started";
+    try {
+      spawnRunner(ctx, expectedRunId, spawnProject);
+      continuation = "started";
+    } catch (err) {
+      process.stderr.write(`[aegis-dashboard] continuation spawn failed for ${expectedRunId}: ${err?.message ?? err}\n`);
+    }
+    const confirmedSpec = run?.specId ? loadSpecState(ctx, run.specId) : null;
+    return {
+      runId: expectedRunId,
+      status: run?.status ?? null,
+      specHash: confirmedSpec?.specHash ?? null,
+      continuation,
+    };
+  }
+
+  function handleSpecConfirm(req, res, runId, parsedUrl) {
     if (denyIfMutationBoundaryFails(req, res)) return;
     readBodyCapped(req, res, async (body) => {
+      // Strict body: nothing but an optional `turn_id` binding (the converged
+      // spec the caller reviewed). The server derives everything else.
       let parsed;
       try {
-        parsed = JSON.parse(body || "{}");
+        parsed = body && body.trim() ? JSON.parse(body) : {};
       } catch {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "invalid_json" }));
         return;
       }
-      const resolved = ctxForRequest(parsedUrl, res);
-      if (!resolved) return;
-      const { ctx } = resolved;
-      const run = getRun(ctx, runId);
-      if (!run || !runBelongsToContext(run, ctx)) {
-        notFoundRun(res, runId, ctx.name);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed) ||
+          !Object.keys(parsed).every((k) => k === "turn_id")) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_spec_confirm_request" }));
         return;
       }
-      if (run.status !== "spec_refining") {
-        res.writeHead(409, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "not_spec_refining", status: run.status }));
-        return;
-      }
-
-      const answers = Array.isArray(parsed.answers) ? parsed.answers.filter((a) => typeof a === "string") : [];
-      try {
-        await resolveGate(ctx, { gateId: "spec", runId, decision: "proceed", data: { answers } });
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "spec_reply_failed", message: err?.message ?? String(err) }));
-        return;
-      }
-
-      const updated = getRun(ctx, runId);
-      const snapshot = specSnapshot(ctx, updated);
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({
-        run_id: runId,
-        project: ctx.name,
-        status: updated.status,
-        phase: snapshot.phase,
-        round: snapshot.round,
-        openQuestions: snapshot.openQuestions,
-        questions: snapshot.questions,
-        refinedGoal: snapshot.refinedGoal,
-      }));
-    });
-  }
-
-  function handleSpecConfirm(req, res, runId, parsedUrl) {
-    if (denyIfMutationBoundaryFails(req, res)) return;
-    readBodyCapped(req, res, async () => {
       const resolved = ctxForRequest(parsedUrl, res);
       if (!resolved) return;
       const { ctx, spawnProject } = resolved;
@@ -1313,40 +1460,25 @@ function createRunApi(engine) {
         notFoundRun(res, runId, ctx.name);
         return;
       }
-      if (run.status !== "spec_refining") {
-        res.writeHead(409, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "not_spec_refining", status: run.status }));
-        return;
-      }
-      const specState = run.specId ? loadSpecState(ctx, run.specId) : null;
-      // Never auto-confirm on convergence (S5) — this endpoint is the only path
-      // that may call resolveGate with `confirm:true`, and only once converged.
-      if (!specState || specState.phase !== "refining") {
-        res.writeHead(409, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "spec_not_converged", phase: specState?.phase ?? "asking" }));
-        return;
-      }
-
+      let confirmed;
       try {
-        await resolveGate(ctx, { gateId: "spec", runId, decision: "proceed", data: { confirm: true } });
+        confirmed = await confirmSpecAndContinue(ctx, spawnProject, run.executionId, runId,
+          Object.prototype.hasOwnProperty.call(parsed, "turn_id") ? { expectedTurnId: parsed.turn_id } : {});
       } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "spec_confirm_failed", message: err?.message ?? String(err) }));
+        const code = err?.code === "AUDIT_CHAIN_INVALID" ? "AUDIT_CHAIN_INVALID"
+          : err instanceof SpecReplyError ? err.code : "spec_confirm_failed";
+        const status = code === "spec_confirm_failed" ? 500 : code === "SPEC_TURN_INVALID" ? 400 : 409;
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: code }));
         return;
       }
-
-      // resolveGate only advances status → spec_confirmed; it never itself
-      // continues into decompose, so a fresh child picks the run back up.
-      spawnRunner(ctx, runId, spawnProject);
-
-      const updated = getRun(ctx, runId);
-      const confirmedSpec = updated.specId ? loadSpecState(ctx, updated.specId) : null;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
         run_id: runId,
         project: ctx.name,
-        status: updated.status,
-        specHash: confirmedSpec?.specHash ?? null,
+        status: confirmed.status,
+        specHash: confirmed.specHash,
+        continuation: confirmed.continuation,
       }));
     });
   }
@@ -1497,14 +1629,15 @@ function createRunApi(engine) {
   return {
     handleListProjects,
     handleCreateRun,
+    handleDashboardCreateRun,
     handleListRuns,
     handleGetRun,
     handleCancelRun,
-    handleSpecReply,
     handleSpecConfirm,
     handleRunStream,
     handleExecutionPlan,
     resumePlanGate,
+    confirmSpecAndContinue,
   };
 }
 
@@ -1537,7 +1670,7 @@ function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
     runApi.handleListRuns(req, res, parsedUrl);
     return true;
   }
-  const runIdMatch = pathname.match(/^\/api\/run\/([^/]+)(?:\/(cancel|spec-reply|spec-confirm|stream))?$/);
+  const runIdMatch = pathname.match(/^\/api\/run\/([^/]+)(?:\/(cancel|spec-confirm|stream))?$/);
   if (runIdMatch) {
     // H3-1: validate runId before any filesystem lookup.
     const rawRunId = decodeURIComponent(runIdMatch[1]);
@@ -1556,10 +1689,6 @@ function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
       runApi.handleCancelRun(req, res, runId, parsedUrl);
       return true;
     }
-    if (sub === "spec-reply" && method === "POST") {
-      runApi.handleSpecReply(req, res, runId, parsedUrl);
-      return true;
-    }
     if (sub === "spec-confirm" && method === "POST") {
       runApi.handleSpecConfirm(req, res, runId, parsedUrl);
       return true;
@@ -1572,11 +1701,480 @@ function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
   return false;
 }
 
+// ─── Spec reply API (server-only adapter) ────────────────────────────────────
+// The Dashboard transports only the operator's answer and the exact turn id it
+// displayed. `projectSpecRefinement` (read) and `submitSpecReply` (write) are
+// the same domain functions `aegis spec-reply` calls; this adapter derives no
+// spec state, question identity, or convergence of its own.
+//
+// Confirmation (`POST /api/execution/:id/spec-confirm`) transports only the
+// `confirmTurnId` of the converged spec the operator reviewed. The run, its
+// readiness and the continuation are derived server-side by
+// `runApi.confirmSpecAndContinue` → `confirmSpecForExecution`, the same writer
+// `aegis spec-confirm` calls.
+function createSpecReplyApi(engine, runApi) {
+  const { AuditIntegrityError, SpecReplyError, projectSpecRefinement, submitSpecReply } = engine;
+  const turnIdPattern = /^[0-9a-f]{64}$/;
+
+  function sendJson(res, status, body) {
+    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  }
+
+  const statusByCode = {
+    INVALID_EXECUTION_ID: 400,
+    SPEC_TURN_INVALID: 400,
+    SPEC_ANSWER_REQUIRED: 400,
+    SPEC_ANSWER_NOT_EXPECTED: 400,
+    SPEC_ANSWER_INVALID: 400,
+    SPEC_ANSWER_EMPTY: 400,
+    SPEC_ANSWER_TOO_LARGE: 413,
+    EXECUTION_NOT_FOUND: 404,
+    SPEC_NOT_REFINING: 409,
+    SPEC_NO_QUESTION_PENDING: 409,
+    SPEC_TURN_STALE: 409,
+    SPEC_STATE_INVALID: 409,
+    SPEC_BUSY: 409,
+    SPEC_BUDGET_EXHAUSTED: 409,
+    SPEC_CONFIRM_NOT_READY: 409,
+  };
+
+  // Domain codes are stable identifiers; messages and stacks never leave the server.
+  function sendDomainFailure(res, error, fallback) {
+    if (error instanceof AuditIntegrityError || error?.code === "AUDIT_CHAIN_INVALID") {
+      sendJson(res, 409, { error: "AUDIT_CHAIN_INVALID" });
+      return;
+    }
+    if (error instanceof SpecReplyError && statusByCode[error.code] !== undefined) {
+      sendJson(res, statusByCode[error.code], { error: error.code });
+      return;
+    }
+    sendJson(res, 500, { error: fallback });
+  }
+
+  function parseReplyBody(body) {
+    let parsed;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return { error: "invalid_json" };
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: "invalid_spec_reply_request" };
+    }
+    const keys = Object.keys(parsed);
+    const allowed = keys.every((k) => k === "turn_id" || k === "answer");
+    if (!allowed || !keys.includes("turn_id") || typeof parsed.turn_id !== "string" || !turnIdPattern.test(parsed.turn_id)) {
+      return { error: "invalid_spec_reply_request" };
+    }
+    if (keys.includes("answer") && typeof parsed.answer !== "string") {
+      return { error: "invalid_spec_reply_request" };
+    }
+    return { turnId: parsed.turn_id, ...(keys.includes("answer") ? { answer: parsed.answer } : {}) };
+  }
+
+  function parseConfirmBody(body) {
+    let parsed;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return { error: "invalid_json" };
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: "invalid_spec_confirm_request" };
+    }
+    const keys = Object.keys(parsed);
+    if (keys.length !== 1 || keys[0] !== "turn_id" || typeof parsed.turn_id !== "string" || !turnIdPattern.test(parsed.turn_id)) {
+      return { error: "invalid_spec_confirm_request" };
+    }
+    return { turnId: parsed.turn_id };
+  }
+
+  function handleGetSpec(req, res, executionId, resolveSelection) {
+    if (denyIfCrossOrigin(req, res)) return;
+    if (!isValidDashboardExecutionId(executionId)) {
+      sendJson(res, 400, { error: "invalid_execution_id" });
+      return;
+    }
+    const selection = resolveSelection();
+    if (!selection) return;
+    try {
+      sendJson(res, 200, { project: selection.name, spec: projectSpecRefinement(selection.ctx, executionId) });
+    } catch (error) {
+      sendDomainFailure(res, error, "spec_projection_failed");
+    }
+  }
+
+  function handleSpecReply(req, res, executionId, resolveSelection) {
+    if (denyIfMutationBoundaryFails(req, res)) return;
+    if (!isValidDashboardExecutionId(executionId)) {
+      sendJson(res, 400, { error: "invalid_execution_id" });
+      return;
+    }
+    readBodyCapped(req, res, async (body) => {
+      const request = parseReplyBody(body);
+      if (request.error) {
+        sendJson(res, 400, { error: request.error });
+        return;
+      }
+      const selection = resolveSelection();
+      if (!selection) return;
+      let outcome;
+      try {
+        outcome = await submitSpecReply(selection.ctx, { executionId, ...request });
+      } catch (error) {
+        sendDomainFailure(res, error, "spec_reply_failed");
+        return;
+      }
+      sendJson(res, 200, {
+        project: selection.name,
+        executionId,
+        accepted: outcome.accepted,
+        spec: outcome.view,
+        failure: outcome.view.failure ?? null,
+      });
+    });
+  }
+
+  function handleSpecConfirm(req, res, executionId, resolveSelection) {
+    if (denyIfMutationBoundaryFails(req, res)) return;
+    if (!isValidDashboardExecutionId(executionId)) {
+      sendJson(res, 400, { error: "invalid_execution_id" });
+      return;
+    }
+    readBodyCapped(req, res, async (body) => {
+      const request = parseConfirmBody(body);
+      if (request.error) {
+        sendJson(res, 400, { error: request.error });
+        return;
+      }
+      const selection = resolveSelection();
+      if (!selection) return;
+      let confirmed;
+      try {
+        // Selection only: the writer repeats the run binding, readiness and
+        // turn checks under the lifecycle lock.
+        const { runId } = projectSpecRefinement(selection.ctx, executionId);
+        confirmed = await runApi.confirmSpecAndContinue(
+          selection.ctx, selection.projectParam, executionId, runId, { expectedTurnId: request.turnId });
+      } catch (error) {
+        sendDomainFailure(res, error, "spec_confirm_failed");
+        return;
+      }
+      let spec = null;
+      try { spec = projectSpecRefinement(selection.ctx, executionId); } catch { /* reported on the next read */ }
+      sendJson(res, 200, {
+        project: selection.name,
+        executionId,
+        runId: confirmed.runId,
+        status: confirmed.status,
+        specHash: confirmed.specHash,
+        continuation: confirmed.continuation,
+        spec,
+      });
+    });
+  }
+
+  return { handleGetSpec, handleSpecReply, handleSpecConfirm };
+}
+
+// ─── Ephemeral operator session binding (ADR-007 G7, server-only adapter) ────
+// The operator registry remains the only identity authority. This process-local
+// store keeps a provisioned credential briefly so the canonical verifier can
+// re-check revocation and project eligibility on every protected write.
+const OPERATOR_BINDING_COOKIE = "aegis_operator_binding";
+const OPERATOR_IDLE_TTL_MS = 8 * 60 * 60 * 1000;
+const OPERATOR_ABSOLUTE_TTL_MS = 24 * 60 * 60 * 1000;
+const OPERATOR_BINDING_CAPACITY = 256;
+
+function readOperatorBindingCookie(req) {
+  const header = req.headers["cookie"];
+  if (typeof header !== "string") return { state: "missing" };
+  const values = [];
+  for (const part of header.split(";")) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(`${OPERATOR_BINDING_COOKIE}=`)) {
+      values.push(trimmed.slice(OPERATOR_BINDING_COOKIE.length + 1));
+    }
+  }
+  if (values.length === 0) return { state: "missing" };
+  if (values.length !== 1 || !/^[0-9a-f]{64}$/.test(values[0])) return { state: "malformed" };
+  return { state: "present", handle: values[0] };
+}
+
+function setOperatorBindingCookie(res, handle) {
+  res.setHeader("Set-Cookie", `${OPERATOR_BINDING_COOKIE}=${handle}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400`);
+}
+
+function expireOperatorBindingCookie(res) {
+  res.setHeader("Set-Cookie", `${OPERATOR_BINDING_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+}
+
+function operatorBindingCookieDigest(handle) {
+  return createHash("sha256").update(handle, "utf8").digest("hex");
+}
+
+function createOperatorBindingStore(engine) {
+  const bindings = new Map();
+
+  function isExpired(binding, now) {
+    return now - binding.last_seen_at_ms >= OPERATOR_IDLE_TTL_MS || now >= binding.absolute_expires_at_ms;
+  }
+
+  function pruneExpired(now = Date.now()) {
+    for (const [digest, binding] of bindings) {
+      if (isExpired(binding, now)) bindings.delete(digest);
+    }
+  }
+
+  function invalidateRequestBinding(req) {
+    const cookie = readOperatorBindingCookie(req);
+    if (cookie.state === "present") bindings.delete(operatorBindingCookieDigest(cookie.handle));
+  }
+
+  function resolve(req, project) {
+    const now = Date.now();
+    pruneExpired(now);
+    const cookie = readOperatorBindingCookie(req);
+    if (cookie.state === "missing") return { state: "missing" };
+    if (cookie.state !== "present") return { state: "expired", clearCookie: true };
+
+    const handleDigest = operatorBindingCookieDigest(cookie.handle);
+    const binding = bindings.get(handleDigest);
+    if (!binding) return { state: "expired", clearCookie: true };
+    try {
+      const verified = engine.withAuthenticatedPrincipal(
+        binding.credential,
+        engine.governanceProjectBinding(project),
+        false,
+        (principal, eligibility) => ({ principal, ownerEligible: eligibility !== null }),
+      );
+      return {
+        state: "connected",
+        binding,
+        principal: verified.principal,
+        ownerEligible: verified.ownerEligible,
+        expiresAt: new Date(binding.absolute_expires_at_ms).toISOString(),
+      };
+    } catch (error) {
+      const code = error?.code;
+      if (code === "PRINCIPAL_CONFIG_BUSY") return { state: "unavailable", status: 409, error: "principal_registry_busy" };
+      if (code === "PRINCIPAL_CONFIG_MISSING" || code === "PRINCIPAL_CONFIG_INVALID") {
+        return { state: "unavailable", status: 503, error: "identity_authority_unavailable" };
+      }
+      if (code === "PRINCIPAL_AUTH_REQUIRED") {
+        bindings.delete(handleDigest);
+        return { state: "expired", clearCookie: true };
+      }
+      return { state: "unavailable", status: 503, error: "identity_authority_unavailable" };
+    }
+  }
+
+  function connect(credential, project, req) {
+    if (readOperatorBindingCookie(req).state === "malformed") {
+      return { state: "error", status: 400, error: "invalid_operator_session_request" };
+    }
+    let verified;
+    try {
+      verified = engine.withAuthenticatedPrincipal(
+        credential,
+        engine.governanceProjectBinding(project),
+        false,
+        (principal, eligibility) => ({ principal, ownerEligible: eligibility !== null }),
+      );
+    } catch (error) {
+      const code = error?.code;
+      if (code === "PRINCIPAL_AUTH_REQUIRED") return { state: "error", status: 401, error: "invalid_operator_credential" };
+      if (code === "PRINCIPAL_CONFIG_BUSY") return { state: "error", status: 409, error: "principal_registry_busy" };
+      if (code === "PRINCIPAL_CONFIG_MISSING" || code === "PRINCIPAL_CONFIG_INVALID") {
+        return { state: "error", status: 503, error: "identity_authority_unavailable" };
+      }
+      return { state: "error", status: 503, error: "identity_authority_unavailable" };
+    }
+
+    const now = Date.now();
+    pruneExpired(now);
+    const currentCookie = readOperatorBindingCookie(req);
+    const previousDigest = currentCookie.state === "present"
+      ? operatorBindingCookieDigest(currentCookie.handle)
+      : null;
+    const replacesLiveBinding = previousDigest !== null && bindings.has(previousDigest);
+    if (bindings.size - (replacesLiveBinding ? 1 : 0) >= OPERATOR_BINDING_CAPACITY) {
+      return { state: "error", status: 503, error: "operator_session_capacity" };
+    }
+
+    let handle;
+    let handleDigest;
+    do {
+      handle = randomBytes(32).toString("hex");
+      handleDigest = operatorBindingCookieDigest(handle);
+    } while (bindings.has(handleDigest));
+
+    if (replacesLiveBinding) bindings.delete(previousDigest);
+    const binding = {
+      handle_digest: handleDigest,
+      credential,
+      principal: { ...verified.principal },
+      issued_at_ms: now,
+      last_seen_at_ms: now,
+      absolute_expires_at_ms: now + OPERATOR_ABSOLUTE_TTL_MS,
+    };
+    bindings.set(handleDigest, binding);
+    return {
+      state: "connected",
+      handle,
+      principal: verified.principal,
+      ownerEligible: verified.ownerEligible,
+      expiresAt: new Date(binding.absolute_expires_at_ms).toISOString(),
+    };
+  }
+
+  function touch(req, binding) {
+    const cookie = readOperatorBindingCookie(req);
+    if (cookie.state !== "present") return;
+    const handleDigest = operatorBindingCookieDigest(cookie.handle);
+    if (bindings.get(handleDigest) === binding && !isExpired(binding, Date.now())) {
+      binding.last_seen_at_ms = Date.now();
+    }
+  }
+
+  return { resolve, connect, touch, invalidateRequestBinding };
+}
+
+function createOperatorSessionApi(bindingStore) {
+  function sendJson(res, status, body) {
+    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  }
+
+  function rejectCredentialHeader(req, res) {
+    if (req.headers["x-aegis-operator-credential"] === undefined) return false;
+    sendJson(res, 400, { error: "operator_credential_header_retired" });
+    return true;
+  }
+
+  function select(resolveSelection, res) {
+    try {
+      return resolveSelection();
+    } catch {
+      sendJson(res, 404, { error: "project_not_found" });
+      return null;
+    }
+  }
+
+  function handleGet(req, res, resolveSelection) {
+    if (denyIfCrossOrigin(req, res) || denyIfNotAuthenticated(req, res) || rejectCredentialHeader(req, res)) return;
+    readBodyCapped(req, res, (body) => {
+      if (body !== "") { sendJson(res, 400, { error: "invalid_operator_session_request" }); return; }
+      const selection = select(resolveSelection, res);
+      if (!selection) return;
+      const resolved = bindingStore.resolve(req, selection.ctx);
+      if (resolved.state === "missing") { sendJson(res, 200, { state: "missing" }); return; }
+      if (resolved.state === "expired") {
+        expireOperatorBindingCookie(res);
+        sendJson(res, 200, { state: "expired" });
+        return;
+      }
+      if (resolved.state === "unavailable") { sendJson(res, resolved.status, { error: resolved.error }); return; }
+      bindingStore.touch(req, resolved.binding);
+      sendJson(res, 200, {
+        state: "connected",
+        principal: resolved.principal,
+        ownerEligible: resolved.ownerEligible,
+        expiresAt: resolved.expiresAt,
+      });
+    });
+  }
+
+  function handlePost(req, res, resolveSelection) {
+    if (denyIfMutationBoundaryFails(req, res) || denyIfInvalidMutationHeader(req, res) || rejectCredentialHeader(req, res)) return;
+    readBodyCapped(req, res, (body) => {
+      let input;
+      try { input = JSON.parse(body); }
+      catch { sendJson(res, 400, { error: "invalid_operator_session_request" }); return; }
+      if (!input || typeof input !== "object" || Array.isArray(input) ||
+          Object.keys(input).length !== 1 || Object.keys(input)[0] !== "credential" ||
+          typeof input.credential !== "string" || !/^op_[0-9a-f]{64}$/.test(input.credential)) {
+        sendJson(res, 400, { error: "invalid_operator_session_request" });
+        return;
+      }
+      const selection = select(resolveSelection, res);
+      if (!selection) return;
+      const result = bindingStore.connect(input.credential, selection.ctx, req);
+      if (result.state === "error") { sendJson(res, result.status, { error: result.error }); return; }
+      setOperatorBindingCookie(res, result.handle);
+      sendJson(res, 200, {
+        state: "connected",
+        principal: result.principal,
+        ownerEligible: result.ownerEligible,
+        expiresAt: result.expiresAt,
+      });
+    });
+  }
+
+  function handleDelete(req, res) {
+    if (denyIfMutationBoundaryFails(req, res) || denyIfInvalidMutationHeader(req, res) || rejectCredentialHeader(req, res)) return;
+    readBodyCapped(req, res, (body) => {
+      if (body !== "") { sendJson(res, 400, { error: "invalid_operator_session_request" }); return; }
+      bindingStore.invalidateRequestBinding(req);
+      res.writeHead(204, {
+        "Cache-Control": "no-store",
+        "Set-Cookie": `${OPERATOR_BINDING_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+      });
+      res.end();
+    });
+  }
+
+  function handle(req, res, method, resolveSelection) {
+    res.setHeader("Cache-Control", "no-store");
+    if (method === "GET") handleGet(req, res, resolveSelection);
+    else if (method === "POST") handlePost(req, res, resolveSelection);
+    else if (method === "DELETE") handleDelete(req, res);
+    else return false;
+    return true;
+  }
+
+  return { handle };
+}
+
+function preflightGovernanceAudit(engine, selection, executionId) {
+  let events;
+  try {
+    events = new engine.AuditLog(selection.auditLogPath).read(executionId);
+    if (events.length === 0) {
+      return { status: 404, error: "execution_not_found", executionId, project: selection.name };
+    }
+    const governance = engine.projectGovernanceView(selection.ctx, executionId);
+    if (governance.auditIntegrity !== "verified") return { status: 409, error: "audit_integrity_failed" };
+    return { events, governance };
+  } catch {
+    return { status: 409, error: "audit_integrity_failed" };
+  }
+}
+
+function requireLiveOperatorBinding(bindingStore, req, res, project, send) {
+  const identity = bindingStore.resolve(req, project);
+  if (identity.state === "missing") {
+    send(401, { error: "operator_identity_required" });
+    return null;
+  }
+  if (identity.state === "expired") {
+    expireOperatorBindingCookie(res);
+    send(401, { error: "operator_session_expired" });
+    return null;
+  }
+  if (identity.state === "unavailable") {
+    send(identity.status, { error: identity.error });
+    return null;
+  }
+  return identity;
+}
+
 // ─── Acceptance API (ADR-007 G7-A, server-only adapter) ─────────────────────
 // The Dashboard transports only the evaluator's action and the exact target
 // assertion it received from the read projection. The acceptance domain owns
 // target derivation, verification admission, finality, and the append.
-function createAcceptanceApi(engine) {
+function createAcceptanceApi(engine, operatorBindingStore) {
   const {
     AuditLog,
     AuditIntegrityError,
@@ -1594,7 +2192,7 @@ function createAcceptanceApi(engine) {
   const digest = /^[0-9a-f]{64}$/;
 
   function sendJson(res, status, body) {
-    res.writeHead(status, { "Content-Type": "application/json" });
+    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     res.end(JSON.stringify(body));
   }
 
@@ -1676,7 +2274,8 @@ function createAcceptanceApi(engine) {
   }
 
   function handleRecordAcceptance(req, res, executionId, resolveSelection) {
-    if (denyIfMutationBoundaryFails(req, res)) return;
+    res.setHeader("Cache-Control", "no-store");
+    if (denyIfMutationBoundaryFails(req, res) || denyIfInvalidMutationHeader(req, res)) return;
     if (!isValidDashboardExecutionId(executionId)) {
       sendJson(res, 400, { error: "invalid_execution_id" });
       return;
@@ -1698,17 +2297,20 @@ function createAcceptanceApi(engine) {
       }
       if (!selection) return;
 
-      let events;
-      try {
-        events = new AuditLog(selection.auditLogPath).read(executionId);
-      } catch (error) {
-        sendDomainFailure(res, error);
+      if (req.headers["x-aegis-operator-credential"] !== undefined) {
+        sendJson(res, 400, { error: "operator_credential_header_retired" });
         return;
       }
-      if (events.length === 0) {
-        sendJson(res, 404, { error: "execution_not_found", executionId, project: selection.name });
+
+      const audit = preflightGovernanceAudit(engine, selection, executionId);
+      if (audit.error) {
+        const { status, ...body } = audit;
+        sendJson(res, status, body);
         return;
       }
+      const identity = requireLiveOperatorBinding(operatorBindingStore, req, res, selection.ctx,
+        (status, body) => sendJson(res, status, body));
+      if (!identity) return;
 
       const evaluationResult = request.action === "accept"
         ? "accepted_by_evaluator"
@@ -1734,9 +2336,22 @@ function createAcceptanceApi(engine) {
           },
         });
       } catch (error) {
+        if (error?.code === "PRINCIPAL_AUTH_REQUIRED") {
+          operatorBindingStore.invalidateRequestBinding(req);
+          expireOperatorBindingCookie(res);
+          sendJson(res, 401, { error: "operator_session_expired" });
+          return;
+        }
+        if (error?.code === "PRINCIPAL_CONFIG_BUSY") { sendJson(res, 409, { error: "principal_registry_busy" }); return; }
+        if (["PRINCIPAL_CONFIG_MISSING", "PRINCIPAL_CONFIG_INVALID"].includes(error?.code)) {
+          sendJson(res, 503, { error: "identity_authority_unavailable" });
+          return;
+        }
         sendDomainFailure(res, error);
         return;
       }
+
+      operatorBindingStore.touch(req, identity.binding);
 
       let governance;
       try {
@@ -1775,33 +2390,68 @@ function createAcceptanceApi(engine) {
 }
 
 // G7: both Dashboard modes share one server-authenticated domain adapter.
-function handleHumanGovernance(engine, req, res, executionId, operation, resolveSelection) {
-  if (denyIfMutationBoundaryFails(req, res)) return;
+function handleHumanGovernance(engine, bindingStore, req, res, executionId, operation, resolveSelection) {
+  res.setHeader("Cache-Control", "no-store");
+  if (denyIfMutationBoundaryFails(req, res) || denyIfInvalidMutationHeader(req, res)) return;
   const send = (status, body) => { res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(body)); };
   if (!isValidDashboardExecutionId(executionId)) { send(400, { error: "invalid_execution_id" }); return; }
+  if (req.headers["x-aegis-operator-credential"] !== undefined) {
+    send(400, { error: "operator_credential_header_retired" });
+    return;
+  }
   readBodyCapped(req, res, body => {
+    let input;
     try {
-      const input = JSON.parse(body);
-      const selection = resolveSelection();
-      if (!selection) return;
-      const credential = req.headers["x-aegis-operator-credential"];
-      if (operation === "principal") {
-        if (!input || Array.isArray(input) || typeof input !== "object" || Object.keys(input).length) { send(400, { error: "INVALID_HUMAN_REQUEST" }); return; }
-        const identity = engine.withAuthenticatedPrincipal(credential, engine.governanceProjectBinding(selection.ctx), false,
-          (principal, eligibility) => ({ principal, ownerEligible: eligibility !== null }));
-        send(200, identity); return;
-      }
-      if ((operation === "owner-signoff") !== (input?.kind === "owner_acknowledgement")) { send(400, { error: "INVALID_HUMAN_REQUEST" }); return; }
-      const recorded = engine.recordHumanEvidence(selection.ctx, executionId, credential, input);
+      input = JSON.parse(body);
+    } catch (error) {
+      send(400, { error: "INVALID_HUMAN_REQUEST" });
+      return;
+    }
+
+    const keys = input && typeof input === "object" && !Array.isArray(input) ? Object.keys(input).sort() : [];
+    const ownerRequest = operation === "owner-signoff";
+    const expectedKeys = ownerRequest ? ["comment", "kind", "review_target"] : ["comment", "kind"];
+    if (!input || typeof input !== "object" || Array.isArray(input) ||
+        keys.join() !== expectedKeys.join() || typeof input.comment !== "string" ||
+        !input.comment.trim() || input.comment.length > 4000 ||
+        (ownerRequest ? input.kind !== "owner_acknowledgement" : !["operator", "pilot"].includes(input.kind))) {
+      send(400, { error: "INVALID_HUMAN_REQUEST" });
+      return;
+    }
+    if (ownerRequest) {
+      try { engine.parseReviewAssertion(input.review_target, executionId); }
+      catch { send(400, { error: "INVALID_REVIEW_TARGET" }); return; }
+    }
+
+    let selection;
+    try { selection = resolveSelection(); }
+    catch { send(404, { error: "project_not_found" }); return; }
+    if (!selection) return;
+
+    const audit = preflightGovernanceAudit(engine, selection, executionId);
+    if (audit.error) { send(audit.status, { error: audit.error, ...(audit.status === 404 ? { executionId, project: selection.name } : {}) }); return; }
+    const identity = requireLiveOperatorBinding(bindingStore, req, res, selection.ctx, send);
+    if (!identity) return;
+
+    try {
+      const recorded = engine.recordHumanEvidence(selection.ctx, executionId, identity.binding.credential, input);
+      bindingStore.touch(req, identity.binding);
       send(201, { recorded, governance: engine.projectGovernanceView(selection.ctx, executionId) });
     } catch (error) {
       const code = error?.code;
-      const status = error instanceof SyntaxError || ["INVALID_HUMAN_REQUEST", "INVALID_REVIEW_TARGET"].includes(code) ? 400
-        : code === "PRINCIPAL_AUTH_REQUIRED" ? 401
-        : ["OWNER_INELIGIBLE", "PRINCIPAL_CONFIG_MISSING", "PRINCIPAL_CONFIG_INVALID"].includes(code) ? 403
-        : code === "EXECUTION_NOT_FOUND" ? 404
-        : ["OWNER_TARGET_STALE", "PRINCIPAL_CONFIG_BUSY", "AUDIT_CHAIN_INVALID"].includes(code) ? 409 : 500;
-      send(status, { error: code || "human_evidence_failed" });
+      if (code === "PRINCIPAL_AUTH_REQUIRED") {
+        bindingStore.invalidateRequestBinding(req);
+        expireOperatorBindingCookie(res);
+        send(401, { error: "operator_session_expired" });
+      } else if (code === "PRINCIPAL_CONFIG_BUSY") send(409, { error: "principal_registry_busy" });
+      else if (["PRINCIPAL_CONFIG_MISSING", "PRINCIPAL_CONFIG_INVALID"].includes(code)) send(503, { error: "identity_authority_unavailable" });
+      else if (code === "OWNER_INELIGIBLE") send(403, { error: code });
+      else if (code === "EXECUTION_NOT_FOUND") send(404, { error: code });
+      else if (code === "OWNER_TARGET_STALE") send(409, { error: code });
+      else if (code === "AUDIT_CHAIN_INVALID") send(409, { error: "audit_integrity_failed" });
+      else if (["INVALID_HUMAN_REQUEST", "INVALID_REVIEW_TARGET"].includes(code)) send(400, { error: code });
+      else if (["HUMAN_EVIDENCE_INVALID", "HUMAN_EVIDENCE_APPEND_BOUNDARY"].includes(code)) send(409, { error: "human_evidence_integrity_failed" });
+      else send(500, { error: "human_evidence_failed" });
     }
   });
 }
@@ -2464,7 +3114,10 @@ async function runDetailMode(engine) {
   const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
   const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
   const runApi = createRunApi(engine);
-  const acceptanceApi = createAcceptanceApi(engine);
+  const operatorBindingStore = createOperatorBindingStore(engine);
+  const operatorSessionApi = createOperatorSessionApi(operatorBindingStore);
+  const acceptanceApi = createAcceptanceApi(engine, operatorBindingStore);
+  const specReplyApi = createSpecReplyApi(engine, runApi);
   const settingsApi = createProviderSettingsApi(engine);
   const graphApi = createGraphApi(engine);
 
@@ -2991,6 +3644,11 @@ async function runDetailMode(engine) {
     const pathname = parsedUrl.pathname;
     const method = req.method?.toUpperCase() ?? "GET";
 
+    if (pathname === "/api/operator-session") {
+      const selectDetail = () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH });
+      if (operatorSessionApi.handle(req, res, method, selectDetail)) return;
+    }
+
     // ── GET / → serve dashboard.html ──
     if (method === "GET" && pathname === "/") {
       serveHtml(res);
@@ -3085,13 +3743,31 @@ async function runDetailMode(engine) {
       return;
     }
 
-    const humanRoute = pathname.match(/^\/api\/execution\/([^/]+)\/(principal|feedback|owner-signoff)$/);
+    // ── GET /api/execution/:id/spec, POST /api/execution/:id/(spec-reply|spec-confirm) ──
+    const specRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(spec|spec-reply|spec-confirm)$/);
+    if (specRouteMatch && (specRouteMatch[2] === "spec" ? method === "GET" : method === "POST")) {
+      let requested;
+      try { requested = decodeURIComponent(specRouteMatch[1]); }
+      catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
+      if (requested !== executionId) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "execution_not_found" }));
+        return;
+      }
+      const selectDetail = () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH });
+      if (specRouteMatch[2] === "spec") specReplyApi.handleGetSpec(req, res, requested, selectDetail);
+      else if (specRouteMatch[2] === "spec-confirm") specReplyApi.handleSpecConfirm(req, res, requested, selectDetail);
+      else specReplyApi.handleSpecReply(req, res, requested, selectDetail);
+      return;
+    }
+
+    const humanRoute = pathname.match(/^\/api\/execution\/([^/]+)\/(feedback|owner-signoff)$/);
     if (method === "POST" && humanRoute) {
       let requested;
       try { requested = decodeURIComponent(humanRoute[1]); }
       catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
       if (requested !== executionId) { res.writeHead(404); res.end(); return; }
-      handleHumanGovernance(engine, req, res, requested, humanRoute[2], () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH }));
+      handleHumanGovernance(engine, operatorBindingStore, req, res, requested, humanRoute[2], () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH }));
       return;
     }
 
@@ -3148,6 +3824,15 @@ async function runDetailMode(engine) {
 
     // ── Dashboard Productization PR 3: graph API endpoints ──
     if (dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl)) return;
+
+    // ── POST /api/runs → New run is a canvas-mode surface; a detail-mode
+    // server is bound to one execution and cannot open another ──
+    if (method === "POST" && pathname === "/api/runs") {
+      if (denyIfMutationBoundaryFails(req, res)) return;
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "run_creation_requires_canvas_mode" }));
+      return;
+    }
 
     // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
     if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
@@ -3471,7 +4156,10 @@ async function runCanvasMode(engine) {
   const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
   const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
   const runApi = createRunApi(engine);
-  const acceptanceApi = createAcceptanceApi(engine);
+  const operatorBindingStore = createOperatorBindingStore(engine);
+  const operatorSessionApi = createOperatorSessionApi(operatorBindingStore);
+  const acceptanceApi = createAcceptanceApi(engine, operatorBindingStore);
+  const specReplyApi = createSpecReplyApi(engine, runApi);
   const settingsApi = createProviderSettingsApi(engine);
   const graphApi = createGraphApi(engine);
 
@@ -3883,6 +4571,11 @@ async function runCanvasMode(engine) {
     const pathname = parsedUrl.pathname;
     const method = req.method?.toUpperCase() ?? "GET";
 
+    if (pathname === "/api/operator-session") {
+      const selectCanvas = () => resolveCanvasProject(parsedUrl, res);
+      if (operatorSessionApi.handle(req, res, method, selectCanvas)) return;
+    }
+
     // ── GET / → serve dashboard.html ──
     if (method === "GET" && pathname === "/") {
       serveHtml(res);
@@ -4112,13 +4805,26 @@ async function runCanvasMode(engine) {
       return;
     }
 
-    const humanRoute = pathname.match(/^\/api\/execution\/([^/]+)\/(principal|feedback|owner-signoff)$/);
+    // ── GET /api/execution/:id/spec, POST /api/execution/:id/(spec-reply|spec-confirm) ──
+    const specRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(spec|spec-reply|spec-confirm)$/);
+    if (specRouteMatch && (specRouteMatch[2] === "spec" ? method === "GET" : method === "POST")) {
+      let requested;
+      try { requested = decodeURIComponent(specRouteMatch[1]); }
+      catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
+      const selectCanvas = () => resolveCanvasProject(parsedUrl, res);
+      if (specRouteMatch[2] === "spec") specReplyApi.handleGetSpec(req, res, requested, selectCanvas);
+      else if (specRouteMatch[2] === "spec-confirm") specReplyApi.handleSpecConfirm(req, res, requested, selectCanvas);
+      else specReplyApi.handleSpecReply(req, res, requested, selectCanvas);
+      return;
+    }
+
+    const humanRoute = pathname.match(/^\/api\/execution\/([^/]+)\/(feedback|owner-signoff)$/);
     if (method === "POST" && humanRoute) {
       let requested;
       try { requested = decodeURIComponent(humanRoute[1]); }
       catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
 
-      handleHumanGovernance(engine, req, res, requested, humanRoute[2], () => resolveCanvasProject(parsedUrl, res));
+      handleHumanGovernance(engine, operatorBindingStore, req, res, requested, humanRoute[2], () => resolveCanvasProject(parsedUrl, res));
       return;
     }
 
@@ -4237,6 +4943,12 @@ async function runCanvasMode(engine) {
 
     // ── Dashboard Productization PR 3: graph API endpoints ──
     if (dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl)) return;
+
+    // ── POST /api/runs → Dashboard New run { goal, submission_id } ──
+    if (method === "POST" && pathname === "/api/runs") {
+      runApi.handleDashboardCreateRun(req, res, () => resolveCanvasProject(parsedUrl, res));
+      return;
+    }
 
     // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
     if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;

@@ -4,7 +4,7 @@
  *   GET  /api/runs                       (list)
  *   GET  /api/run/:id                    (state)
  *   POST /api/run/:id/cancel             (cooperative cancellation request)
- *   POST /api/run/:id/spec-reply         (answer spec questions)
+ *   POST /api/execution/:id/spec-reply   (answer spec questions; shared with `aegis spec-reply`)
  *   POST /api/run/:id/spec-confirm       (explicit confirm, never automatic)
  *   GET  /api/run/:id/stream             (SSE)
  *
@@ -272,6 +272,20 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 40, 
 
 const PROJECT = "runapi_test_project";
 
+const MUTATION = { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" };
+
+/** The run's execution id plus its current server-derived spec turn. */
+async function specTurn(baseUrl: string, runId: string): Promise<{ executionId: string; spec: Record<string, any> }> {
+  // The spawned `aegis run` child assigns the execution id.
+  const state = await poll(
+    async () => (await httpRequest(baseUrl + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
+    (s) => typeof s?.run?.executionId === "string"
+  );
+  const executionId = state.run.executionId as string;
+  const view = await httpRequest(baseUrl + `/api/execution/${executionId}/spec?project=${PROJECT}`);
+  return { executionId, spec: (view.json as Record<string, any>).spec };
+}
+
 describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
   let server: ServerHandle | null = null;
 
@@ -479,10 +493,10 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
       body: "{}",
     });
     expect(resp.status).toBe(409);
-    expect((resp.json as Record<string, unknown>).error).toBe("spec_not_converged");
+    expect((resp.json as Record<string, unknown>).error).toBe("SPEC_CONFIRM_NOT_READY");
   });
 
-  it("9. POST /api/run/:id/spec-reply is rejected (409) when the run is not in spec_refining", async () => {
+  it("9. POST /api/execution/:id/spec-reply is rejected (409) when the run is not in spec_refining", async () => {
     server = await spawnDashboard("canvas");
     const create = await httpRequest(server.url + "/api/run", {
       method: "POST",
@@ -490,17 +504,18 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
       body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
     });
     const runId = (create.json as Record<string, unknown>).run_id as string;
+    const { executionId } = await specTurn(server.url, runId);
 
-    const resp = await httpRequest(server.url + `/api/run/${runId}/spec-reply?project=${PROJECT}`, {
+    const resp = await httpRequest(server.url + `/api/execution/${executionId}/spec-reply?project=${PROJECT}`, {
       method: "POST",
-      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
-      body: JSON.stringify({ answers: ["n/a"] }),
+      headers: MUTATION,
+      body: JSON.stringify({ turn_id: "0".repeat(64), answer: "n/a" }),
     });
     expect(resp.status).toBe(409);
-    expect((resp.json as Record<string, unknown>).error).toBe("not_spec_refining");
+    expect((resp.json as Record<string, unknown>).error).toBe("SPEC_NOT_REFINING");
   });
 
-  it("10. POST /api/run/:id/spec-reply answers a question and stays spec_refining while the model still asks", async () => {
+  it("10. POST /api/execution/:id/spec-reply answers a question and stays spec_refining while the model still asks", async () => {
     server = await spawnDashboard("canvas", {
       ANTHROPIC_API_KEY: "test-key",
       NODE_OPTIONS: `--require ${FETCH_STUB}`,
@@ -517,15 +532,27 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
       (s) => s?.run?.status === "spec_refining"
     );
 
-    const resp = await httpRequest(server.url + `/api/run/${runId}/spec-reply?project=${PROJECT}`, {
+    const opening = await specTurn(server.url, runId);
+    expect(opening.spec.state).toBe("awaiting_first_question");
+    const replyUrl = server.url + `/api/execution/${opening.executionId}/spec-reply?project=${PROJECT}`;
+    const first = await httpRequest(replyUrl, {
       method: "POST",
-      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
-      body: JSON.stringify({ answers: ["Busy professionals."] }),
+      headers: MUTATION,
+      body: JSON.stringify({ turn_id: opening.spec.turnId }),
+    });
+    expect(first.status).toBe(200);
+    const asked = (first.json as Record<string, any>).spec;
+    expect(asked.state).toBe("question_pending");
+
+    const resp = await httpRequest(replyUrl, {
+      method: "POST",
+      headers: MUTATION,
+      body: JSON.stringify({ turn_id: asked.turnId, answer: "Busy professionals." }),
     });
     expect(resp.status).toBe(200);
-    const json = resp.json as Record<string, unknown>;
-    expect(json.status).toBe("spec_refining");
-    expect(json.openQuestions).toBeGreaterThan(0);
+    const json = (resp.json as Record<string, any>).spec;
+    expect(json.runStatus).toBe("spec_refining");
+    expect(json.state).toBe("question_pending");
     expect(json.questions).toEqual(["Who is the target user?"]);
   });
 
@@ -558,14 +585,17 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
       (s) => s?.run?.status === "spec_refining"
     );
 
-    const reply = await httpRequest(server.url + `/api/run/${runId}/spec-reply?project=${PROJECT}`, {
+    const opening = await specTurn(server.url, runId);
+    const reply = await httpRequest(server.url + `/api/execution/${opening.executionId}/spec-reply?project=${PROJECT}`, {
       method: "POST",
-      headers: { "Authorization": `Bearer ${RUN_API_TOKEN}`, "X-Aegis-Request": "1" },
-      body: JSON.stringify({ answers: ["CRUD only, no auth."] }),
+      headers: MUTATION,
+      body: JSON.stringify({ turn_id: opening.spec.turnId }),
     });
     expect(reply.status).toBe(200);
-    expect((reply.json as Record<string, unknown>).openQuestions).toBe(0);
-    expect((reply.json as Record<string, unknown>).refinedGoal).toBe("Build a todo API with CRUD endpoints.");
+    const converged = (reply.json as Record<string, any>).spec;
+    expect(converged.state).toBe("confirmation_ready");
+    expect(converged.refinedSpec.openQuestions).toEqual([]);
+    expect(converged.refinedSpec.refinedGoal).toBe("Build a todo API with CRUD endpoints.");
 
     const specMessages = await sseCollect(server.url, `/api/run/${runId}/stream?project=${PROJECT}`, "spec");
     const spec = specMessages.find((m) => m.type === "spec");
@@ -607,11 +637,11 @@ describe("aegis-dashboard run-lifecycle API (Phase 4, v0.4.1)", () => {
     expect(resp.status).toBe(403);
   });
 
-  it("14. POST /api/run/:id/spec-reply is rejected 403 for a cross-origin request", async () => {
+  it("14. POST /api/execution/:id/spec-reply is rejected 403 for a cross-origin request", async () => {
     server = await spawnDashboard("canvas");
-    const resp = await httpRequest(server.url + `/api/run/run_x/spec-reply?project=${PROJECT}`, {
+    const resp = await httpRequest(server.url + `/api/execution/exec_x/spec-reply?project=${PROJECT}`, {
       method: "POST",
-      body: JSON.stringify({ answers: [] }),
+      body: JSON.stringify({ turn_id: "0".repeat(64), answer: "n/a" }),
       headers: { Origin: "https://evil.example.com" },
     });
     expect(resp.status).toBe(403);

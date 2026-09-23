@@ -602,18 +602,29 @@ describe("dashboard-spawned run — full lifecycle to a real 'completed' termina
       async () => (await httpRequest(server!.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
       (s) => s?.run?.status === "spec_refining"
     );
-    const reply = await httpRequest(server.url + `/api/run/${runId}/spec-reply?project=${PROJECT}`, {
+    // Answer through the supported execution-scoped route (shared with
+    // `aegis spec-reply`): the reply binds to the turn the server derived.
+    const state = await httpRequest(server.url + `/api/run/${runId}?project=${PROJECT}`);
+    const executionId = ((state.json as Record<string, any>).run as Record<string, unknown>).executionId as string;
+    const view = await httpRequest(server.url + `/api/execution/${executionId}/spec?project=${PROJECT}`);
+    const turnId = ((view.json as Record<string, any>).spec as Record<string, unknown>).turnId as string;
+    const reply = await httpRequest(server.url + `/api/execution/${executionId}/spec-reply?project=${PROJECT}`, {
       method: "POST",
-      body: JSON.stringify({ answers: ["No constraints."] }),
+      body: JSON.stringify({ turn_id: turnId }),
     });
-    expect((reply.json as Record<string, unknown>).openQuestions).toBe(0);
+    expect(reply.status).toBe(200);
+    const converged = (reply.json as Record<string, any>).spec as Record<string, unknown>;
+    expect(converged.state).toBe("confirmation_ready");
 
-    const confirm = await httpRequest(server.url + `/api/run/${runId}/spec-confirm?project=${PROJECT}`, {
+    // Confirm through the Dashboard's execution-scoped route, bound to the
+    // converged spec it displayed; the server continues the run itself.
+    const confirm = await httpRequest(server.url + `/api/execution/${executionId}/spec-confirm?project=${PROJECT}`, {
       method: "POST",
-      body: "{}",
+      body: JSON.stringify({ turn_id: converged.confirmTurnId }),
     });
     expect(confirm.status).toBe(200);
     expect((confirm.json as Record<string, unknown>).status).toBe("spec_confirmed");
+    expect((confirm.json as Record<string, unknown>).continuation).toBe("started");
 
     await approveSpawnedPlan(server, runId);
     resumeSpawnedRun(server, runId, "build a new analytics platform");

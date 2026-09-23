@@ -4,7 +4,7 @@
  * requests with 401 after the corrective pass.
  *
  * Covers the 12 routes listed in CS05-RESULT.md as STILL_REPRODUCIBLE:
- *   Run API      (4): POST /api/run, cancel, spec-reply, spec-confirm
+ *   Run API      (4): POST /api/run, cancel, execution spec-reply, spec-confirm
  *   Graph API    (3): POST /api/graphs, PUT /api/graphs/:id, POST .../validate
  *   Provider API (2): PUT /api/settings/providers/:id, POST .../probe
  *   Canvas       (3): POST /api/execution/:id/resume, POST /api/plan,
@@ -189,10 +189,10 @@ describe("CS-05 corrective: mutation routes require authentication", () => {
     expect((json as Record<string, unknown>).error).toBe("unauthorized");
   });
 
-  it("CS-05-R3: POST /api/run/:id/spec-reply without auth → 401", async () => {
+  it("CS-05-R3: POST /api/execution/:id/spec-reply without auth → 401", async () => {
     server = await spawnCanvas();
-    const { status, json } = await post(server.url, "/api/run/run_cs05_x/spec-reply",
-      JSON.stringify({ answers: ["n/a"] }),
+    const { status, json } = await post(server.url, "/api/execution/exec_cs05_x/spec-reply",
+      JSON.stringify({ turn_id: "0".repeat(64), answer: "n/a" }),
       noAuth()
     );
     expect(status).toBe(401);

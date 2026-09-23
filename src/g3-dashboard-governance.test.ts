@@ -26,8 +26,13 @@ describe("ADR-007 G3 dashboard governance authority", () => {
     expect(HTML).toContain("withProject('/approve')");
     expect(HTML).toContain("/api/run/${encodeURIComponent(g.runId)}/cancel");
     expect(HTML).not.toContain("/api/execution/${encodeURIComponent(runId)}/cancel");
-    expect(HTML).not.toContain("/spec-reply");
-    expect(HTML).not.toContain("/spec-confirm");
+    // The only spec mutations are the execution-scoped answer and confirm routes.
+    expect(HTML).not.toMatch(/\/api\/run\/[^\n]*spec-reply/);
+    expect(HTML).not.toMatch(/\/api\/run\/[^\n]*spec-confirm/);
+    expect(HTML).toContain("|spec-reply|spec-confirm)$/.test(path)");
+    // Run creation: only the goal-only New run adapter, never the broad POST /api/run.
+    expect(HTML).toContain("path === '/api/runs' ||");
+    expect(HTML).not.toContain("'/api/run'");
     expect(HTML).not.toContain("reconcileCancellation");
     expect(HTML).not.toContain("SIGTERM");
     expect(HTML).not.toContain("SIGKILL");

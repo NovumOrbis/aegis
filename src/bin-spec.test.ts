@@ -102,21 +102,19 @@ describe("aegis CLI: spec refinement", () => {
     expect(r.code).not.toBe(0);
   });
 
-  it("8. 'spec-confirm' locks a refined spec and writes SPEC_CONFIRMED", () => {
+  it("8. 'spec-confirm' refuses a standalone spec without a bound run", () => {
     writeSpecFixture("exec_g", {
       goal: "build a Todo API", refinedGoal: "A REST Todo API",
       scope: { included: ["CRUD"], excluded: [] }, acceptanceCriteria: ["create todo"],
       constraints: [], edgeCases: [], assumptions: [], openQuestions: [],
       confirmed: false, refinementRounds: 2, executionId: "exec_g",
     });
+    const before = readFileSync(join(dir, "specs", "exec_g.json"), "utf8");
     const r = runCli(["spec-confirm", "exec_g"], env);
-    expect(r.code).toBe(0);
-    const parsed = JSON.parse(r.stdout);
-    expect(parsed.confirmed).toBe(true);
-    expect(parsed.spec_hash).toMatch(/^[0-9a-f]{64}$/);
-    const confirmed = readLog().find((e) => e.event === "SPEC_CONFIRMED");
-    expect(confirmed).toBeDefined();
-    expect((confirmed!.spec as Record<string, unknown>).confirmed).toBe(true);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("EXECUTION_NOT_FOUND");
+    expect(readFileSync(join(dir, "specs", "exec_g.json"), "utf8")).toBe(before);
+    expect(readLog().filter(e => e.event === "SPEC_CONFIRMED")).toEqual([]);
   });
 
   it("9. 'spec-confirm' fails when there is no refined spec to confirm", () => {
@@ -153,7 +151,8 @@ describe("aegis CLI: spec refinement", () => {
       constraints: [], edgeCases: [], assumptions: [], openQuestions: [],
       confirmed: false, refinementRounds: 1, executionId: "exec_j",
     });
-    runCli(["spec-confirm", "exec_j"], env);
+    expect(runCli(["spec-confirm", "exec_j"], env).code).toBe(1);
+    expect(readLog().some(e => e.event === "SPEC_CONFIRMED")).toBe(false);
     const r = runCli(["verify-chain"], env);
     expect(r.code).toBe(0);
     expect(JSON.parse(r.stdout).valid).toBe(true);

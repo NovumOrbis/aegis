@@ -5,6 +5,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, spawn } from "child_process";
 import { AuditLog } from "./audit-log.js";
+import { administerPrincipal } from "./operator-principal.js";
 import { recordAcceptance } from "./acceptance-record.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
@@ -152,7 +153,7 @@ function spawnDashboard(
   });
 }
 
-async function httpRequest(url: string, options: HttpOptions = {}): Promise<{ status: number; json: any }> {
+async function httpRequest(url: string, options: HttpOptions = {}): Promise<{ status: number; json: any; headers: import("http").IncomingHttpHeaders }> {
   const parsed = new URL(url);
   const http = await import("http");
   return new Promise((resolve, reject) => {
@@ -177,13 +178,39 @@ async function httpRequest(url: string, options: HttpOptions = {}): Promise<{ st
       res.on("end", () => {
         let json: any = null;
         try { json = JSON.parse(body); } catch { /* non-JSON response */ }
-        resolve({ status: res.statusCode ?? 0, json });
+        resolve({ status: res.statusCode ?? 0, json, headers: res.headers });
       });
     });
     req.on("error", reject);
     if (options.body !== undefined) req.write(options.body);
     req.end();
   });
+}
+
+function operatorCookie(response: { headers: import("http").IncomingHttpHeaders }): string | null {
+  const setCookie = response.headers["set-cookie"];
+  const lines = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : [];
+  const match = lines.map((line) => line.match(/^aegis_operator_binding=([^;]*)/)).find(Boolean);
+  return match?.[1] || null;
+}
+
+function createOperator(server: ServerHandle) {
+  return administerPrincipal(
+    { action: "create", display_name: "G7 acceptance evaluator" },
+    join(server.tmpDir, ".aegis", "operator-principals.json"),
+  );
+}
+
+async function connectOperator(server: ServerHandle, credential: string) {
+  const response = await httpRequest(`${server.url}/api/operator-session`, {
+    method: "POST",
+    body: JSON.stringify({ credential }),
+  });
+  return { response, cookie: operatorCookie(response) };
+}
+
+function sessionCookie(cookie: string | null): Record<string, string> {
+  return cookie ? { Cookie: `aegis_operator_binding=${cookie}` } : {};
 }
 
 function auditAcceptanceEvents(logPath: string, executionId: string): any[] {
@@ -207,9 +234,27 @@ describe("ADR-007 G7-A Dashboard acceptance adapter", () => {
     server = await spawnDashboard([{ id: EXECUTION_ID }, { id: rejectId }, { id: mixedId }]);
 
     const acceptTarget = currentReviewTarget(server.logPath, EXECUTION_ID, server.tmpDir);
+    const missingSession = await httpRequest(`${server.url}/api/execution/${EXECUTION_ID}/acceptance`, {
+      method: "POST", body: bodyFor("accept", acceptTarget),
+    });
+    expect(missingSession.status).toBe(401);
+    expect(missingSession.json.error).toBe("operator_identity_required");
+    expect(auditAcceptanceEvents(server.logPath, EXECUTION_ID)).toHaveLength(0);
+
+    const evaluator = createOperator(server);
+    const connected = await connectOperator(server, evaluator.credential!);
+    expect(connected.response.status).toBe(200);
+    expect(connected.response.json).toMatchObject({
+      state: "connected",
+      principal: { principal_id: evaluator.principal_id, display_name: "G7 acceptance evaluator" },
+    });
+    expect(JSON.stringify(connected.response.json)).not.toContain(evaluator.credential!);
+    expect(connected.cookie).toMatch(/^[0-9a-f]{64}$/);
+    const session = sessionCookie(connected.cookie);
     const accepted = await httpRequest(`${server.url}/api/execution/${EXECUTION_ID}/acceptance`, {
       method: "POST",
       body: bodyFor("accept", acceptTarget),
+      headers: session,
     });
     expect(accepted.status).toBe(201);
     expect(accepted.json.recorded.evaluationKind).toBe("outcome");
@@ -224,6 +269,7 @@ describe("ADR-007 G7-A Dashboard acceptance adapter", () => {
     const rejected = await httpRequest(`${server.url}/api/execution/${rejectId}/acceptance`, {
       method: "POST",
       body: bodyFor("reject", rejectTarget),
+      headers: session,
     });
     expect(rejected.status).toBe(201);
     expect(rejected.json.recorded.evaluationKind).toBe("outcome");
@@ -232,10 +278,10 @@ describe("ADR-007 G7-A Dashboard acceptance adapter", () => {
 
     const mixedTarget = currentReviewTarget(server.logPath, mixedId, server.tmpDir);
     expect((await httpRequest(`${server.url}/api/execution/${mixedId}/acceptance`, {
-      method: "POST", body: bodyFor("accept", mixedTarget),
+      method: "POST", body: bodyFor("accept", mixedTarget), headers: session,
     })).status).toBe(201);
     const mixed = await httpRequest(`${server.url}/api/execution/${mixedId}/acceptance`, {
-      method: "POST", body: bodyFor("reject", mixedTarget),
+      method: "POST", body: bodyFor("reject", mixedTarget), headers: session,
     });
     expect(mixed.status).toBe(201);
     expect(mixed.json.governance.acceptance.semantic.status).toBe("mixed_evaluation");
@@ -248,32 +294,40 @@ describe("ADR-007 G7-A Dashboard acceptance adapter", () => {
     server = await spawnDashboard([{ id: EXECUTION_ID }]);
     const target = currentReviewTarget(server.logPath, EXECUTION_ID, server.tmpDir);
     const route = `${server.url}/api/execution/${EXECUTION_ID}/acceptance`;
+    const missingSession = await httpRequest(route, { method: "POST", body: bodyFor("accept", target) });
+    expect(missingSession.status).toBe(401);
+    expect(missingSession.json.error).toBe("operator_identity_required");
+    expect(auditAcceptanceEvents(server.logPath, EXECUTION_ID)).toHaveLength(0);
+    const evaluator = createOperator(server);
+    const connected = await connectOperator(server, evaluator.credential!);
+    expect(connected.response.status).toBe(200);
+    const session = sessionCookie(connected.cookie);
 
     expect((await httpRequest(route, {
-      method: "POST", body: bodyFor("accept", target), headers: { Authorization: undefined },
+      method: "POST", body: bodyFor("accept", target), headers: { ...session, Authorization: undefined },
     })).status).toBe(401);
     expect((await httpRequest(route, {
-      method: "POST", body: bodyFor("accept", target), headers: { Origin: "https://evil.example" },
+      method: "POST", body: bodyFor("accept", target), headers: { ...session, Origin: "https://evil.example" },
     })).status).toBe(403);
     expect((await httpRequest(route, {
-      method: "POST", body: bodyFor("accept", target), headers: { "Content-Type": "text/plain" },
+      method: "POST", body: bodyFor("accept", target), headers: { ...session, "Content-Type": "text/plain" },
     })).status).toBe(415);
     expect((await httpRequest(route, {
-      method: "POST", body: bodyFor("accept", target), headers: { "X-Aegis-Request": undefined },
+      method: "POST", body: bodyFor("accept", target), headers: { ...session, "X-Aegis-Request": undefined },
     })).status).toBe(400);
 
     const forbidden = JSON.parse(bodyFor("accept", target));
     forbidden.attribution = { actor_kind: "owner" };
-    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(forbidden) })).status).toBe(400);
+    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(forbidden), headers: session })).status).toBe(400);
     forbidden.attribution = undefined;
     forbidden.principal = { role: "owner" };
-    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(forbidden) })).status).toBe(400);
+    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(forbidden), headers: session })).status).toBe(400);
     forbidden.principal = undefined;
     forbidden.target_audit_seq = 1;
-    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(forbidden) })).status).toBe(400);
+    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(forbidden), headers: session })).status).toBe(400);
     forbidden.target_audit_seq = undefined;
     forbidden.evaluation_result = "accepted_by_evaluator";
-    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(forbidden) })).status).toBe(400);
+    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(forbidden), headers: session })).status).toBe(400);
     expect(auditAcceptanceEvents(server.logPath, EXECUTION_ID)).toHaveLength(0);
   });
 
@@ -283,21 +337,25 @@ describe("ADR-007 G7-A Dashboard acceptance adapter", () => {
     server = await spawnDashboard([{ id: EXECUTION_ID }, { id: unverifiedId, verified: false }, { id: staleId }]);
 
     const exact = currentReviewTarget(server.logPath, EXECUTION_ID, server.tmpDir);
+    const evaluator = createOperator(server);
+    const connected = await connectOperator(server, evaluator.credential!);
+    expect(connected.response.status).toBe(200);
+    const session = sessionCookie(connected.cookie);
     const route = `${server.url}/api/execution/${EXECUTION_ID}/acceptance`;
     const wrongArtifact = JSON.parse(bodyFor("accept", exact));
     wrongArtifact.review_target.target_artifact.artifact_id = "artifact:wrong:target";
-    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(wrongArtifact) })).status).toBe(409);
+    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(wrongArtifact), headers: session })).status).toBe(409);
     expect(auditAcceptanceEvents(server.logPath, EXECUTION_ID)).toHaveLength(0);
 
     const wrongDigest = JSON.parse(bodyFor("accept", exact));
     wrongDigest.review_target.target_artifact.artifact_digest = "f".repeat(64);
-    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(wrongDigest) })).status).toBe(409);
+    expect((await httpRequest(route, { method: "POST", body: JSON.stringify(wrongDigest), headers: session })).status).toBe(409);
     expect(auditAcceptanceEvents(server.logPath, EXECUTION_ID)).toHaveLength(0);
 
     const staleTarget = currentReviewTarget(server.logPath, staleId, server.tmpDir);
     new AuditLog(server.logPath, HMAC_SECRET).append("SPEC_REFINED", staleId, { round: 2 });
     const stale = await httpRequest(`${server.url}/api/execution/${staleId}/acceptance`, {
-      method: "POST", body: bodyFor("accept", staleTarget),
+      method: "POST", body: bodyFor("accept", staleTarget), headers: session,
     });
     expect(stale.status).toBe(409);
     expect(stale.json.error).toBe("ACCEPTANCE_TARGET_STALE");
@@ -305,7 +363,7 @@ describe("ADR-007 G7-A Dashboard acceptance adapter", () => {
 
     const unverifiedTarget = currentReviewTarget(server.logPath, unverifiedId, server.tmpDir);
     const unverified = await httpRequest(`${server.url}/api/execution/${unverifiedId}/acceptance`, {
-      method: "POST", body: bodyFor("accept", unverifiedTarget),
+      method: "POST", body: bodyFor("accept", unverifiedTarget), headers: session,
     });
     expect(unverified.status).toBe(409);
     expect(unverified.json.error).toBe("INVALID_ACCEPTANCE_RECORD");
@@ -315,17 +373,21 @@ describe("ADR-007 G7-A Dashboard acceptance adapter", () => {
   it("leaves canonical finality to the domain writer", async () => {
     server = await spawnDashboard([{ id: EXECUTION_ID }]);
     const target = currentReviewTarget(server.logPath, EXECUTION_ID, server.tmpDir);
+    const evaluator = createOperator(server);
+    const connected = await connectOperator(server, evaluator.credential!);
+    expect(connected.response.status).toBe(200);
+    const session = sessionCookie(connected.cookie);
     const route = `${server.url}/api/execution/${EXECUTION_ID}/acceptance`;
 
-    expect((await httpRequest(route, { method: "POST", body: bodyFor("reject", target) })).status).toBe(201);
+    expect((await httpRequest(route, { method: "POST", body: bodyFor("reject", target), headers: session })).status).toBe(201);
     const acceptedAfterTerminalReject = await httpRequest(route, {
-      method: "POST", body: bodyFor("accept", target),
+      method: "POST", body: bodyFor("accept", target), headers: session,
     });
     expect(acceptedAfterTerminalReject.status).toBe(409);
     expect(acceptedAfterTerminalReject.json.error).toBe("ACCEPTANCE_FINALITY_VIOLATION");
 
     const rejectedAfterTerminalReject = await httpRequest(route, {
-      method: "POST", body: bodyFor("reject", target),
+      method: "POST", body: bodyFor("reject", target), headers: session,
     });
     expect(rejectedAfterTerminalReject.status).toBe(409);
     expect(rejectedAfterTerminalReject.json.error).toBe("ACCEPTANCE_FINALITY_VIOLATION");

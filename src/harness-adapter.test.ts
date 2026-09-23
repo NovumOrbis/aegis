@@ -13,6 +13,7 @@ import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 import { createBoundedContext, createNoToolCapabilityEnvelope, createToolCapabilityEnvelope, createWorkingDirectoryAuthority, catalogIdentityBinding, sha256Json, sealRoleInvocationDecision, bindInvocationAuthority, bindInvocationAuthorityFromSource } from "./agent-invocation.js";
 import { PLAN_AGENT_ROLE_CONTRACT, PLAN_AGENT_SYSTEM_PROMPT_ID } from "./planner-contract.js";
 import { AUDIT_JUDGE_ROLE_CONTRACT } from "./audit-judge-contract.js";
+import { SPEC_AGENT_OUTPUT_SCHEMA, SPEC_AGENT_SYSTEM, SPEC_AGENT_SYSTEM_PROMPT_ID } from "./spec-agent.js";
 import { bindReviewerInvocationAuthority } from "./reviewer-assignment.js";
 import type { PlannerCapability, WorkerPolicyCapabilityBinding } from "./node-capability-authority.js";
 import type { DAGPlan } from "./decomposer.js";
@@ -72,6 +73,68 @@ function requestFor(cwd = createEmptyRoleContext()): AgentInvocation {
     authority,
     input,
     output_contract_id: PLAN_AGENT_ROLE_CONTRACT.contract_id,
+    bounded_context: authority.bounded_context,
+    tool_capability_envelope: authority.tool_capability_envelope,
+    working_directory_authority: authority.working_directory_authority,
+  };
+}
+
+/** A sealed Spec Agent round, built the way the runtime builds one. */
+function specRequestFor(cwd = createEmptyRoleContext("aegis-adapter-spec-")): AgentInvocation {
+  const projectRoot = process.cwd();
+  const projectDigest = sha256Json({ name: "adapter-spec-test", canonical_root: projectRoot });
+  const input = {
+    kind: "spec_round" as const,
+    goal: "build a todo api",
+    transcript: [{ role: "spec_agent", content: "Refining goal: build a todo api", round: 0 }],
+    round: 1,
+    max_rounds: 5,
+    system_prompt_id: SPEC_AGENT_SYSTEM_PROMPT_ID,
+  };
+  const context = createBoundedContext({ goal: input.goal }, 4096);
+  const assignment = {
+    role: "spec_agent" as const,
+    harness_id: "claude" as const,
+    model_id: "claude-opus-4-8",
+    model_tier: "opus" as const,
+    invocation_profile_id: "aegis:invocation-profile:default@v1",
+    catalog: catalogIdentityBinding(),
+    reason_codes: ["node_type_default"],
+    applied_constraints: {},
+  };
+  const now = new Date();
+  const decision = sealRoleInvocationDecision({
+    run_id: "run_harness_adapter_spec_test",
+    execution_id: "exec_harness_adapter_spec_test",
+    role: "spec_agent",
+    project_identity: { name: "adapter-spec-test", canonical_root: projectRoot, identity_digest: projectDigest },
+    input_digest: sha256Json(input),
+    goal_digest: sha256Json(input.goal),
+    pre_plan_risk: "L2",
+    policy_source_identity: { path: `${projectRoot}/policy.json`, present: false, sha256: null, signature: "absent" },
+    catalog_identity: catalogIdentityBinding(),
+    assignment,
+    harness_id_bound: "claude",
+    model_id_bound: assignment.model_id,
+    model_tier_bound: assignment.model_tier,
+    invocation_profile_id: assignment.invocation_profile_id,
+    approved_executor: resolveLocalExecutorIdentity({ command: process.execPath }),
+    issued_at: now.toISOString(),
+    expires_at: new Date(now.getTime() + 60_000).toISOString(),
+    call_cardinality: { mode: "single", max_calls: 1, retry_allowed: false, resume_allowed: false, call_index: 0 },
+  });
+  const cwdAuthority = createWorkingDirectoryAuthority({
+    kind: "empty_role_context",
+    cwd,
+    projectIdentityDigest: projectDigest,
+    contextManifestDigest: roleContextManifestDigest(cwd),
+    claudeMdPolicy: "reject_on_ancestry",
+  });
+  const authority = bindInvocationAuthority(decision, input, context, cwdAuthority, createNoToolCapabilityEnvelope(), 1, now);
+  return {
+    authority,
+    input,
+    output_contract_id: "aegis.spec-agent-json@v1",
     bounded_context: authority.bounded_context,
     tool_capability_envelope: authority.tool_capability_envelope,
     working_directory_authority: authority.working_directory_authority,
@@ -371,6 +434,28 @@ describe("D1 Claude harness adapter boundary", () => {
     for (const tool of ["Write", "Edit", "NotebookEdit", "Bash", "WebSearch", "WebFetch"]) {
       expect(args).toContain(tool);
     }
+  });
+
+  it("passes the Spec Agent's named system prompt and JSON output schema to Claude", async () => {
+    const request = specRequestFor();
+    let observed: readonly string[] | undefined;
+    const adapter = new ClaudeCodeAdapter({
+      transport: async ({ args }) => {
+        observed = args;
+        return JSON.stringify({ phase: "asking", questions: ["Who is the user?"] });
+      },
+    });
+    await new HarnessAdapterRegistry({ claudeAdapter: adapter }).invoke(request);
+
+    const args = observed ?? [];
+    expect(request.authority.tool_capability_envelope.allowed_tools).toEqual([]);
+    expect(args[args.indexOf("--append-system-prompt") + 1]).toBe(SPEC_AGENT_SYSTEM);
+    const schemaIndex = args.indexOf("--json-schema");
+    expect(schemaIndex).toBeGreaterThan(-1);
+    expect(JSON.parse(args[schemaIndex + 1]!)).toEqual(SPEC_AGENT_OUTPUT_SCHEMA);
+    const prompt = JSON.parse(args[args.indexOf("-p") + 1]!);
+    expect(prompt.input.system_prompt_id).toBe(SPEC_AGENT_SYSTEM_PROMPT_ID);
+    expect(args[args.indexOf("--model") + 1]).toBe("claude-opus-4-8");
   });
 
   it("rejects a CLAUDE.md ancestry before the transport seam", async () => {

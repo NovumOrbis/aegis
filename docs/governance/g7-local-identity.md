@@ -7,29 +7,48 @@ only permission to append owner-acknowledgement evidence for the bound project.
 
 ## Normal workflow
 
-Open a run in either Dashboard mode. The Human governance section shows the G6
-canonical evaluator semantics and records, artifact identity/digest, exact review
-snapshot digest, execution state, and independently derived verification state.
-Inspect the artifact using the existing run/task inspection surfaces.
+Connect a CLI-provisioned operator identity once through the Dashboard identity
+connection dialog. The browser receives only a fresh opaque
+`HttpOnly`, `SameSite=Strict` binding cookie. The credential is submitted once to
+`POST /api/operator-session` and remains in the Dashboard process memory for
+canonical revalidation. `GET /api/operator-session` returns a safe principal
+projection and current project owner eligibility. `DELETE /api/operator-session`
+disconnects and expires the cookie without revoking the provisioned credential.
+These endpoints return `Cache-Control: no-store`.
+
+The former `POST /api/execution/:id/principal` route is retired with `404`.
+Feedback, owner acknowledgement, and evaluator acceptance reject the old raw
+credential header and require the operator binding in addition to the existing
+loopback, Dashboard authentication, JSON, and `X-Aegis-Request: 1` checks.
+
+Bindings expire after 8 hours idle or 24 hours absolute, and are lost on Dashboard
+restart. Rotation or revocation invalidates a binding at the next status check or
+protected write. Reconnect through the dialog to receive a new handle. Tabs in one
+browser profile share the cookie, so disconnect affects those tabs; separate
+profiles have independent bindings. The server caps the store at 256 live
+bindings and refuses new sessions while it is full.
 
 Use **Accept as evaluator** or **Reject as evaluator** for evaluator evidence.
-These retain the existing Dashboard mutation authentication and G4 attribution;
-they do not assert a principal or owner identity. Terminal rejection remains final
-for that candidate under G5.
+These actions require a live operator binding as admission, then retain the
+existing Dashboard attribution and canonical acceptance writer. They do not
+persist `OperatorPrincipal` provenance or claim that the shared Dashboard
+credential identifies the evaluator. Terminal rejection remains final for that
+candidate under G5.
 
-For feedback or owner acknowledgement, paste a provisioned operator credential
-and select **Authenticate**. The server returns the credential's stable principal
-and current project-owner eligibility. Enter a comment (1–4000 characters), then
-submit operator/pilot feedback or record owner acknowledgement. The latter binds
-the exact displayed artifact and review snapshot. A stale review returns HTTP 409;
-select **Refresh review evidence**, inspect it, and decide again. There is no
-silent retry. An ineligible owner receives HTTP 403 even if the UI is bypassed.
+Enter a comment (1–4000 characters) to submit operator/pilot feedback or record
+owner acknowledgement. The latter binds the exact displayed artifact and review
+snapshot; the server rechecks current owner eligibility for the canonical project.
+A stale review returns HTTP 409 and requires a fresh review and human decision.
+An ineligible owner receives HTTP 403 even if the UI is bypassed. Audit integrity
+is checked before identity admission and again by the canonical writer; a
+connected session cannot authorize a governance write when the audit chain is
+invalid. Corrections to feedback or acknowledgement are new records.
 
-Credentials stay in page memory and the password input, never URLs, localStorage,
-feedback records or audit evidence. **Forget credential** clears the page's stored
-credential. Closing/reloading the page also requires authentication again. The
-server reauthenticates every protected write; displayed eligibility is advisory.
-Corrections to feedback or acknowledgement are new records.
+The raw credential is not stored in browser state, persistent browser storage,
+URLs, Run records, audit events, API projections, or logs. It exists only in the
+single connect request and short-lived process-memory binding. Displayed
+principal and owner eligibility are advisory; each protected write re-verifies
+the credential against the canonical registry.
 
 ## Advanced local provisioning
 

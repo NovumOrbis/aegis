@@ -11,9 +11,10 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "fs";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { join } from "path";
 import { AuditLog, newReadOnlyAuditLog, type AuditEvent } from "./audit-log.js";
+import { isValidExecutionId } from "./execution-id.js";
 import { analyzeCancellation } from "./cancellation.js";
 import { scoreExecution } from "./quality-scorer.js";
 import type { CostSummaryFields } from "./audit-log.js";
@@ -101,6 +102,41 @@ export interface RunRecord {
    * never overwritten by subsequent calls, project config edits, or resume.
    */
   boundWorkspace?: string;
+  /**
+   * Creation receipt of a run admitted by the dashboard's New run: which
+   * one-time submission created it, and for which (normalized) goal. Written
+   * once, in the same atomic write that creates the run, and used only to
+   * answer a retried submission with this run instead of creating another.
+   * It grants no authority, identifies no one, and selects nothing. Absent on
+   * every other run (CLI-created and historical runs).
+   */
+  admission?: RunAdmission;
+}
+
+/** See `RunRecord.admission`. */
+export interface RunAdmission {
+  readonly source: "dashboard_new_run";
+  /** Browser-generated one-time submission id (32 lowercase hex). */
+  readonly submissionId: string;
+  /** SHA-256 hex of the normalized goal the submission was admitted with. */
+  readonly goalDigest: string;
+}
+
+export const RUN_SUBMISSION_ID_RE = /^[0-9a-f]{32}$/;
+
+export function runGoalDigest(goal: string): string {
+  return createHash("sha256").update(goal, "utf8").digest("hex");
+}
+
+/** Exact shape only: no missing, extra or malformed fields. */
+export function isValidRunAdmission(value: unknown): value is RunAdmission {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  const keys = Object.keys(v).sort();
+  return keys.length === 3 && keys[0] === "goalDigest" && keys[1] === "source" && keys[2] === "submissionId" &&
+    v["source"] === "dashboard_new_run" &&
+    typeof v["submissionId"] === "string" && RUN_SUBMISSION_ID_RE.test(v["submissionId"]) &&
+    typeof v["goalDigest"] === "string" && /^[0-9a-f]{64}$/.test(v["goalDigest"]);
 }
 
 export const RUN_GRAPH_GOAL_MISMATCH = "RUN_GRAPH_GOAL_MISMATCH" as const;
@@ -184,15 +220,67 @@ function writeJsonAtomic(filePath: string, value: unknown): void {
   }
 }
 
+// ─── Goal admission ─────────────────────────────────────────────────────────
+
+/** Longest accepted run goal, in UTF-16 code units, after trimming. */
+export const MAX_RUN_GOAL_LENGTH = 4000;
+
+export type RunGoalErrorCode = "RUN_GOAL_INVALID" | "RUN_GOAL_EMPTY" | "RUN_GOAL_TOO_LARGE";
+
+export class RunGoalError extends Error {
+  constructor(readonly code: RunGoalErrorCode, message: string) {
+    super(message);
+    this.name = "RunGoalError";
+  }
+}
+
+/**
+ * The one goal admission rule for a human-started run (`aegis run --goal`,
+ * the dashboard's New run): a non-empty string of bounded length with no NUL
+ * characters, trimmed. Multiline text and any other Unicode are kept verbatim.
+ */
+export function normalizeRunGoal(goal: unknown): string {
+  if (typeof goal !== "string" || goal.includes(String.fromCharCode(0))) {
+    throw new RunGoalError("RUN_GOAL_INVALID", "goal must be text");
+  }
+  const trimmed = goal.trim();
+  if (trimmed.length === 0) throw new RunGoalError("RUN_GOAL_EMPTY", "goal must not be empty");
+  if (trimmed.length > MAX_RUN_GOAL_LENGTH) {
+    throw new RunGoalError("RUN_GOAL_TOO_LARGE", `goal exceeds ${MAX_RUN_GOAL_LENGTH} characters`);
+  }
+  return trimmed;
+}
+
+/**
+ * Server-owned configuration for a run started from a goal alone: what
+ * `aegis run --goal` records without flags, and all the dashboard's New run
+ * ever records. Advanced overrides stay CLI flags.
+ */
+export function defaultRunConfig(): RunConfig {
+  return { autonomy: "guarded", strategy: "intelligent" };
+}
+
 // ─── Runs ───────────────────────────────────────────────────────────────────
 
-/** Creates and persists a new RunRecord in "draft" status. */
+/**
+ * Creates and persists a new RunRecord in "draft" status. `options` lets a
+ * caller that must be able to rediscover the run (the dashboard's New run)
+ * include a server-generated execution id and its creation receipt in the
+ * same single atomic write.
+ */
 export function createRun(
   ctx: ProjectContext,
   graph: PlanGraph | null,
   config: RunConfig,
-  goal: string
+  goal: string,
+  options: { readonly executionId?: string; readonly admission?: RunAdmission } = {},
 ): RunRecord {
+  if (options.executionId !== undefined && !isValidExecutionId(options.executionId)) {
+    throw new Error("createRun: invalid execution id");
+  }
+  if (options.admission !== undefined && !isValidRunAdmission(options.admission)) {
+    throw new Error("createRun: invalid admission receipt");
+  }
   const runId = `run_${randomUUID()}`;
   if (graph !== null) {
     const binding = assertRunGraphGoalBinding({ id: runId, goal }, graph);
@@ -205,6 +293,10 @@ export function createRun(
     status: "draft",
     config,
     createdAt: new Date().toISOString(),
+    ...(options.executionId !== undefined ? { executionId: options.executionId } : {}),
+    ...(options.admission !== undefined
+      ? { admission: { source: options.admission.source, submissionId: options.admission.submissionId, goalDigest: options.admission.goalDigest } }
+      : {}),
   };
   if (graph !== null) {
     run.graphId = graph.id;

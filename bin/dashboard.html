@@ -800,6 +800,151 @@ select{appearance:none;padding-right:var(--x8);cursor:pointer;
 .dag-edge-path{fill:none;stroke:var(--line2);stroke-width:1.5px;transition:stroke var(--f1)}
 .dag-edge-path:hover{stroke:var(--agent)}
 
+/* ══ OPERATOR IDENTITY ══════════════════════════════════════════════════
+   A compact, Dashboard-level indicator. It reflects the server's safe
+   operator-session projection only; it is never an authority. */
+.op-wrap{position:relative;padding:0 var(--x2)}
+.op-chip{display:flex;align-items:center;gap:var(--x3);width:100%;min-height:32px;padding:var(--x2) var(--x4);
+  border:1px solid var(--line);border-radius:var(--r2);background:var(--s2);color:var(--tx2);font-size:12.5px;
+  transition:background-color var(--f1),border-color var(--f1),color var(--f1)}
+button.op-chip:hover{background:var(--s3);border-color:var(--line2);color:var(--tx)}
+.op-chip svg{width:15px;height:15px;flex-shrink:0}
+.op-chip .op-tick{width:16px;height:16px;flex-shrink:0;display:grid;place-items:center;border-radius:50%;
+  background:var(--ok-bg);color:var(--ok);font-size:10px;font-weight:700;line-height:1}
+.op-chip .op-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--tx);font-weight:550}
+.op-chip .op-caret{color:var(--tx3);transition:transform var(--f2)}
+.op-chip[aria-expanded=true] .op-caret{transform:rotate(180deg)}
+.op-chip.warn{border-color:var(--hold-line);background:var(--hold-bg);color:var(--hold)}
+.op-chip.dim{background:none;color:var(--tx3);cursor:default}
+button.op-chip.dim{cursor:pointer}
+.op-menu{position:fixed;left:var(--x5);top:92px;width:min(296px, calc(100vw - 24px));z-index:120;
+  background:var(--s1);border:1px solid var(--line2);border-radius:var(--r2);box-shadow:var(--pop);
+  padding:var(--x3);display:flex;flex-direction:column;gap:1px}
+.op-menu-hd{display:flex;flex-direction:column;gap:1px;padding:var(--x4) var(--x4) var(--x5);
+  border-bottom:1px solid var(--line);margin-bottom:var(--x2);min-width:0}
+.op-menu-hd b{font-size:13.5px;font-weight:600;color:var(--tx);overflow-wrap:anywhere}
+.op-mi{display:flex;align-items:center;justify-content:space-between;gap:var(--x4);width:100%;min-height:32px;
+  padding:var(--x3) var(--x4);border-radius:var(--r1);font-size:13px;color:var(--tx2)}
+.op-mi:hover{background:var(--s2);color:var(--tx)}
+.op-mi svg{width:14px;height:14px;flex-shrink:0;color:var(--tx3);transition:transform var(--f2)}
+.op-mi[aria-expanded=true] svg{transform:rotate(180deg)}
+.op-mi.bad{color:var(--bad)}
+.op-mi.bad:hover{background:var(--bad-bg)}
+.op-dl{display:grid;gap:var(--x2);margin:0 0 var(--x3);padding:var(--x3) var(--x4) var(--x4);font-size:12px}
+.op-dl dt{color:var(--tx3)}
+.op-dl dd{margin:0 0 var(--x3);color:var(--tx2);overflow-wrap:anywhere}
+.op-dl dd.mono{font-size:11.5px}
+
+/* connection dialog — the only place a raw credential can be typed */
+.op-dlg{margin:auto;padding:0;border:none;background:none;color:var(--tx);width:min(460px, calc(100vw - 32px));
+  max-width:none;overflow:visible}
+.op-dlg::backdrop{background:rgba(0,0,0,.66)}
+.op-dlg .mdl{max-width:none;max-height:none}
+.op-dlg .mdl-hd{display:flex;flex-direction:column;gap:var(--x2)}
+.op-dlg .mdl-bd{display:flex;flex-direction:column;gap:var(--x6)}
+.op-dlg-lead{color:var(--tx2);font-size:13.5px;line-height:1.6}
+.op-err{display:flex;gap:var(--x3);align-items:flex-start;font-size:13px;line-height:1.5;color:var(--tx);
+  padding:var(--x4) var(--x5);border:1px solid var(--bad);background:var(--bad-bg);border-radius:var(--r1)}
+.op-dlg input[aria-invalid=true]{border-color:var(--bad)}
+@media(max-width:640px){.op-dlg .mdl-ft{flex-direction:column-reverse}.op-dlg .mdl-ft .b{width:100%}}
+
+/* ══ HUMAN GOVERNANCE ═══════════════════════════════════════════════════
+   One band on the run page. Its action surface exists only when the audit
+   projection is verified AND a verified operator is connected; every other
+   state replaces it outright rather than disabling it in place. */
+.band.hg{padding-top:var(--x7);padding-bottom:var(--x7);max-height:58vh;overflow-y:auto;overscroll-behavior:contain}
+.hg-in{max-width:1080px;display:flex;flex-direction:column;gap:var(--x6)}
+.hg-hd{display:flex;align-items:baseline;gap:var(--x5);flex-wrap:wrap}
+.hg-title{font-size:15px;line-height:1.35;font-weight:600;letter-spacing:-.005em;color:var(--tx)}
+.hg-hd .t-meta{max-width:var(--measure)}
+.hg-grid{display:grid;grid-template-columns:minmax(200px,280px) minmax(0,1fr);gap:var(--x9);align-items:start}
+.hg-side{display:flex;flex-direction:column;gap:var(--x7);min-width:0}
+.hg-field{display:flex;flex-direction:column;gap:var(--x2);min-width:0}
+.hg-field>.t-cap{margin-bottom:var(--x2)}
+.hg-op{display:flex;align-items:center;gap:var(--x4);min-width:0;font-size:14.5px;font-weight:600;color:var(--tx)}
+.hg-op .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.hg-own{display:flex;align-items:center;gap:var(--x3);font-size:13.5px;font-weight:600;color:var(--tx2)}
+.hg-own.ready{color:var(--hold)}
+.hg-own.done{color:var(--ok)}
+.hg-own .gl{width:14px;height:14px}
+.hg-link{align-self:flex-start;margin-top:var(--x3);font-size:12.5px;color:var(--act);text-decoration:underline;
+  text-underline-offset:3px;text-decoration-thickness:1px}
+.hg-link:hover{color:var(--tx)}
+.hg-fb{display:flex;flex-direction:column;gap:var(--x3);min-width:0}
+.hg-fb>label{margin-bottom:var(--x2)}
+.hg-fb textarea{min-height:88px}
+.hg-fb-ft{display:flex;align-items:center;justify-content:space-between;gap:var(--x5);flex-wrap:wrap}
+.hg-count{font-variant-numeric:tabular-nums}
+.hg-gate{display:flex;align-items:center;gap:var(--x6);padding:var(--x6) var(--x7);border:1px solid var(--line);
+  border-radius:var(--r2);background:var(--s2)}
+.hg-gate.warn{border-color:var(--hold-line);background:var(--hold-bg)}
+.hg-gate.bad{border-color:var(--bad);background:var(--bad-bg)}
+.hg-gate .ico{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;flex-shrink:0;
+  background:var(--s3);color:var(--tx2)}
+.hg-gate.warn .ico{background:var(--bg);color:var(--hold)}
+.hg-gate.bad .ico{background:var(--bg);color:var(--bad)}
+.hg-gate .ico svg{width:17px;height:17px}
+.hg-gate .tx{flex:1;min-width:0}
+.hg-gate .h{font-size:14px;font-weight:600;color:var(--tx)}
+.hg-gate .p{font-size:13px;line-height:1.55;color:var(--tx2);margin-top:2px}
+.hg-gate .b{flex-shrink:0}
+.hg-msg{display:flex;align-items:flex-start;gap:var(--x4);padding:var(--x4) var(--x5);border-radius:var(--r1);
+  border:1px solid var(--line2);font-size:13px;line-height:1.5;color:var(--tx)}
+.hg-msg.ok{border-color:var(--ok);background:var(--ok-bg)}
+.hg-msg.bad{border-color:var(--bad);background:var(--bad-bg)}
+.hg-msg .tx{flex:1;min-width:0}
+.hg-msg details{margin-top:var(--x2);font-size:12px;color:var(--tx3)}
+.hg-msg summary{cursor:pointer}
+.hg-ev{border:1px solid var(--line);border-radius:var(--r2);background:var(--bg)}
+.hg-ev>summary{display:flex;align-items:center;gap:var(--x4);padding:var(--x5) var(--x6);cursor:pointer;list-style:none;
+  font-size:13px;font-weight:550;color:var(--tx);border-radius:var(--r2)}
+.hg-ev>summary::-webkit-details-marker{display:none}
+.hg-ev>summary::before{content:"▸";color:var(--tx3);transition:transform var(--f2)}
+.hg-ev[open]>summary::before{transform:rotate(90deg)}
+.hg-ev>summary:hover{background:var(--s1)}
+.hg-ev>summary .t-meta{margin-left:auto;font-weight:400}
+.hg-ev-b{border-top:1px solid var(--line);padding:var(--x6);display:flex;flex-direction:column;gap:var(--x8)}
+.hg-sec{display:flex;flex-direction:column;gap:var(--x4);min-width:0}
+.hg-sec>h3{margin-bottom:var(--x2)}
+.hg-note{max-width:var(--measure);font-size:12.5px;line-height:1.6;color:var(--tx3);padding-left:var(--x5);
+  border-left:2px dotted var(--line2)}
+.hg-tgt{border:1px solid var(--line);border-radius:var(--r2);background:var(--s1);padding:var(--x5) var(--x6);
+  display:flex;flex-direction:column;gap:var(--x5);min-width:0}
+.hg-tgt .nm{font-size:13.5px;font-weight:600;color:var(--tx);overflow-wrap:anywhere}
+.hg-kv{display:grid;grid-template-columns:128px minmax(0,1fr);gap:var(--x2) var(--x5);margin:0;font-size:12.5px}
+.hg-kv dt{color:var(--tx3)}
+.hg-kv dd{margin:0;min-width:0;color:var(--tx2);overflow-wrap:anywhere}
+.hg-kv dd.mono{font-size:11.5px}
+.hg-acts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--x3)}
+.hg-ack{display:flex;flex-direction:column;gap:var(--x3);padding:var(--x5);border:1px solid var(--hold-line);
+  border-radius:var(--r2);background:var(--hold-bg)}
+.hg-ack label{font-size:12.5px;color:var(--tx2)}
+.hg-ack textarea{min-height:64px;background:var(--bg)}
+.hg-recs{display:flex;flex-direction:column;gap:var(--x3)}
+.hg-recs>details{border-top:1px solid var(--line);padding-top:var(--x3)}
+.hg-recs>details>summary{cursor:pointer;font-size:13px;color:var(--tx2);padding:var(--x2) 0}
+.hg-recs ul{list-style:none;display:flex;flex-direction:column;gap:var(--x4);margin:var(--x4) 0}
+.hg-recs li{font-size:12.5px;color:var(--tx3);line-height:1.55;overflow-wrap:anywhere}
+.hg-recs li b{color:var(--tx);font-weight:550}
+.hg-recs li p{color:var(--tx2);margin-top:var(--x2);white-space:pre-wrap}
+.hg-raw{font-family:var(--mono);font-size:11px;line-height:1.55;color:var(--tx2);background:var(--s1);
+  border:1px solid var(--line);border-radius:var(--r1);padding:var(--x5);white-space:pre-wrap;overflow-wrap:anywhere;
+  max-height:280px;overflow:auto;margin-top:var(--x3)}
+.hg-kind{display:flex;align-items:center;gap:var(--x5);flex-wrap:wrap}
+.hg-kind select{width:auto;min-width:200px}
+@media(max-width:900px){
+  .hg-grid{grid-template-columns:minmax(0,1fr);gap:var(--x7)}
+  .hg-side{flex-direction:row;flex-wrap:wrap;gap:var(--x6) var(--x9)}
+}
+@media(max-width:640px){
+  .hg-gate{flex-direction:column;align-items:flex-start;padding:var(--x6)}
+  .hg-gate .b{width:100%}
+  .hg-kv{grid-template-columns:minmax(0,1fr)}
+  .hg-kv dd{margin-bottom:var(--x3)}
+  .hg-ev-b{padding:var(--x5)}
+  .hg-fb-ft .b{width:100%}
+}
+
 /* ══ RESPONSIVE ═════════════════════════════════════════════════════════ */
 @media(max-width:1240px){
   :root{--rail:196px;--ctx:340px}
@@ -839,6 +984,8 @@ select{appearance:none;padding-right:var(--x8);cursor:pointer;
   .rail{flex-direction:row;align-items:center;gap:var(--x4);padding:var(--x4) var(--x5);
     border-right:none;border-bottom:1px solid var(--line);overflow-x:auto}
   .rail-grp,.rail-foot{display:none}
+  .op-wrap{flex-shrink:0;padding:0}
+  .op-chip{width:auto;max-width:136px;min-height:38px}
   .rail-nav{flex-direction:row;gap:var(--x2);flex-shrink:0}
   .rail-nav button{min-height:38px;padding:var(--x3) var(--x5)}
   .rail-nav button.on::before{left:var(--x3);right:var(--x3);top:auto;bottom:1px;width:auto;height:2px;border-radius:2px}
@@ -893,7 +1040,7 @@ select{appearance:none;padding-right:var(--x8);cursor:pointer;
 <div id="app"></div>
 <template id="public-alpha-read-only-contract">
   <button type="button" id="nav-settings" disabled title="Provider configuration is not implemented as a supported product control">Settings</button>
-  <span>Runs are CLI-only in Public Alpha — start with <code>aegis run --goal &quot;…&quot;</code></span>
+  <span>New run takes only a goal; advanced run options stay in <code>aegis run --goal &quot;…&quot;</code></span>
   <span>Plan approval is available from this dashboard through the shared governance primitive</span>
   <span>Read-only in Public Alpha</span>
   <span>Resume is not available in Public Alpha</span>
@@ -902,6 +1049,7 @@ select{appearance:none;padding-right:var(--x8);cursor:pointer;
   <div id="checkpoint-panel"></div><div id="timeline"></div><div id="node-output-stream"></div>
 </template>
 <div id="layer"></div>
+<div id="operator-dialog-root"></div>
 <div class="toast" id="toast" role="status"></div>
 <script>
 // ═══════════════════════════════════════════════════════════════════════════
@@ -962,12 +1110,23 @@ const app = {
   conn: 'connecting',
   showRaw: false,            // activity: developer disclosure
   runFilter: 'all',
-  create: null,              // create-run wizard state
+  newRun: null,              // New run form: { goal, submissionId, busy, message }
   providers: null,
   palette: { open:false, q:'', cur:0 },
   approvalPending: false,
   governance: null,
   governanceMessage: null,
+  // The server's safe operator-session projection (GET /api/operator-session).
+  // Presentation only: every governance write is re-verified server-side, and
+  // this object never holds a credential, credential id, digest or role.
+  operator: { state:'unknown', principal:null, ownerEligible:false, expiresAt:null },
+  operatorMenu: false,
+  operatorDetails: false,
+  // Spec refinement answer panel: the server-owned SpecRefinementView for the
+  // open run, never derived in the browser.
+  spec: null,
+  specBusy: false,
+  specMessage: null,
   // R2 P1-C: 'idle' | 'loading' | 'ready' | 'error' — a failed plan fetch must
   // be distinguishable from one still in flight, and neither may unlock Authorise.
   planState: 'idle',
@@ -1582,6 +1741,8 @@ const ICON = {
   plus:'<path d="M8 3.5v9M3.5 8h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
   back:'<path d="M10 3.5 5.5 8 10 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
   alert:'<path d="M8 5.5v3.2M8 11.2v.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.3" fill="none"/>',
+  person:'<circle cx="8" cy="5.6" r="2.6" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M3 13.6c.6-2.4 2.6-3.8 5-3.8s4.4 1.4 5 3.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/>',
+  caret:'<path d="M4.5 6.5 8 10l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
 };
 const svg = (k, cls) => `<svg class="${cls||''}" viewBox="0 0 16 16" fill="none" aria-hidden="true">${ICON[k]||''}</svg>`;
 const st = (g, w) => `<span class="st"><span class="gl ${g}" aria-hidden="true"></span><span class="w">${esc(w)}</span></span>`;
@@ -2158,12 +2319,13 @@ function viewFirstRun(){
       <div class="ico">${svg('shield')}</div>
       <h3>Inspect supervised agent work</h3>
       <p>Aegis shows the plan, execution status, audit evidence, verification state, and recorded
-         decisions. Public Alpha runs are started from the Claude Code CLI.</p>
-      <p class="t-meta" style="margin-top:20px">Start with <code>aegis run --goal &quot;…&quot;</code>, then
-         review and govern the resulting run here — approve or cancel it, and record
+         decisions. Public Alpha runs execute on the Claude Code CLI.</p>
+      <p style="margin-top:20px">${app.mode==='canvas'?'<button class="b b-agt b-sm" data-go="new">New run</button>':''}</p>
+      <p class="t-meta" style="margin-top:20px">Start a run from its goal here (or with <code>aegis run --goal &quot;…&quot;</code>), then
+         review and govern it here — answer and confirm its spec, approve or cancel its plan, and record
          evaluator/operator/owner decisions once it finishes.</p>
       <p style="margin-top:20px;font-size:12.5px">
-        This dashboard cannot create a run. Plan/DAG editing and provider configuration are not implemented
+        Plan/DAG editing and provider configuration are not implemented
         as supported product controls.
       </p>
     </div>
@@ -2182,7 +2344,7 @@ function viewRuns(){
 
   return `<div class="band tight"><div class="spread">
       <div class="row"><h1 class="t-sec">Runs</h1><span class="t-meta">${app.runs.length} total</span></div>
-      <span class="t-meta">CLI-only: <code>aegis run --goal &quot;…&quot;</code></span>
+      ${app.mode==='canvas'?'<button class="b b-agt b-sm" data-go="new">New run</button>':''}
     </div>
     <div class="filters" style="margin-top:14px">
       ${RUN_FILTERS.map(([k,l])=>`<button class="b ${f===k?'b-sec':'b-gho'}" data-filter="${k}" ${f===k?'aria-current="true"':''}>${l}</button>`).join('')}
@@ -2228,10 +2390,11 @@ function viewRun(){
   const acts = app.events.filter(e=>app.showRaw||!NOISY.has(e.event)).length;
 
   return `${runHeader(s, mode, r)}
+    ${specRefinementPanel()}
     ${governanceStatusBanner()}
     ${humanGovernancePanel()}
     <div class="subnav" role="tablist">
-      ${SUBS.map(([k,l])=>`<button role="tab" class="${app.sub===k?'on':''}" data-sub="${k}" aria-selected="${app.sub===k}">
+      ${SUBS.map(([k,l])=>`<button role="tab" id="run-sub-${k}" class="${app.sub===k?'on':''}" data-sub="${k}" aria-selected="${app.sub===k}">
         ${l}${k==='lead'?'':''}${k==='activity'?`<span class="n">${acts}</span>`:''}${k==='plan'&&r.nodes.length?`<span class="n">${r.nodes.length}</span>`:''}</button>`).join('')}
     </div>
     <div class="split ${companionFor(s, mode)?'':'solo'} ${mode==='authorise'&&app.sub==='lead'&&!app.selected?'decide':''}">
@@ -2246,87 +2409,772 @@ function viewRun(){
  * not only to the approval column.  A running page must never make a failed
  * mutation or a failed audit read disappear just because approval is closed.
  */
-// G7 credentials live only in this page's memory, never localStorage, URLs or audit.
-let operatorCredential = '';
-let operatorIdentity = null;
-let operatorIdentityScope = '';
-let humanComment = '';
-let humanStale = false;
-let humanBusy = false;
-function humanGovernancePanel(){
-  const g = app.governance;
-  if(!g) return '';
-  const scope = JSON.stringify([app.projectEpoch, app.runId]);
-  const identity = operatorIdentityScope === scope ? operatorIdentity : null;
-  const targets = g.reviewTargets || [];
-  const evidence = g.humanEvidence || {feedback:[],ownerAcknowledgements:[],integrity:'valid'};
-  const disabled = humanBusy || humanStale || g.auditIntegrity !== 'verified';
-  return `<section class="band tight" aria-label="Human governance">
-    <h2>Human governance</h2>
-    <p>Evaluator acceptance, operator feedback and owner acknowledgement are separate evidence. They do not approve execution, establish verification or authorise release.</p>
-    <p><strong>Evaluator acceptance:</strong> ${esc(g.acceptance?.semantic?.status || 'no_evaluation')}
-    ${g.acceptance?.conflicts?' · Conflicting evaluations; no winner':''}${g.acceptance?.untrusted?' · Includes untrusted evidence':''}</p>
-    ${g.acceptance?.staleWarning?`<p>${esc(g.acceptance.staleWarning)}</p>`:''}
-    <details><summary>Inspect evaluator records</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(g.acceptance?.records || [],null,2))}</pre></details>
-    <h3>Exact current evidence</h3>
-    ${!targets.length?'<p>No reviewable artifact evidence is available.</p>':''}
-    ${targets.map(t=>{
-      const review = JSON.stringify({target_artifact:{artifact_id:t.artifact.artifact_id,artifact_digest:t.artifact.artifact_digest},target_snapshot:{snapshot_digest:t.snapshot.snapshot_digest}});
-      return `<article style="margin:16px 0;overflow-wrap:anywhere">
-        <p><strong>${esc(t.artifact.artifact_path || t.artifact.artifact_id)}</strong><br>Artifact: ${esc(t.artifact.artifact_id)}<br>SHA-256: ${esc(t.artifact.artifact_digest)}<br>Review snapshot: ${esc(t.snapshot.snapshot_digest)}<br>Verification: ${esc(t.snapshot.verification_state)} · Execution: ${esc(t.snapshot.execution_state)}</p>
-        <button class="b b-sec b-sm" data-human="accept" data-review="${esc(review)}" ${disabled?'disabled':''}>Accept as evaluator</button>
-        <button class="b b-sec b-sm" data-human="reject" data-review="${esc(review)}" ${disabled?'disabled':''}>Reject as evaluator</button>
-        <button class="b b-sec b-sm" data-human="owner-signoff" data-review="${esc(review)}" ${disabled||!identity?.ownerEligible?'disabled':''}>Record owner acknowledgement</button>
-      </article>`;
-    }).join('')}
-    <h3>Stable operator identity</h3>
-    <label>Operator credential <input id="operator-credential" type="password" autocomplete="off" placeholder="Paste provisioned credential"></label>
-    <button class="b b-sec b-sm" data-human="principal" ${humanBusy?'disabled':''}>Authenticate</button>
-    <button class="b b-gho b-sm" data-human="forget">Forget credential</button>
-    <p>${identity?`${esc(identity.principal.display_name)} · ${esc(identity.principal.principal_id)} · ${identity.ownerEligible?'Eligible project owner':'Not eligible for owner acknowledgement'}`:'Authenticate for feedback or owner acknowledgement. Dashboard access alone is insufficient.'}</p>
-    <label>Feedback / acknowledgement comment <textarea id="human-comment" maxlength="4000">${esc(humanComment)}</textarea></label>
-    <button class="b b-sec b-sm" data-human="feedback" data-kind="operator" ${disabled||!identity?'disabled':''}>Submit operator feedback</button>
-    <button class="b b-sec b-sm" data-human="feedback" data-kind="pilot" ${disabled||!identity?'disabled':''}>Submit pilot feedback</button>
-    <button class="b b-sec b-sm" data-human="refresh" ${humanBusy?'disabled':''}>Refresh review evidence</button>
-    ${humanStale?'<p role="alert">The reviewed evidence changed. Refresh and inspect it before trying again.</p>':''}
-    <p>Evidence integrity: ${esc(evidence.integrity)}. Corrections are new records.</p>
-    <details><summary>Operator feedback (${evidence.feedback.length})</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(evidence.feedback,null,2))}</pre></details>
-    <details><summary>Owner acknowledgements (${evidence.ownerAcknowledgements.length})</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(evidence.ownerAcknowledgements,null,2))}</pre></details>
-  </section>`;
-}
-async function submitHumanGovernance(button){
-  const action=button.dataset.human;
-  if(action==='forget'){ operatorCredential=''; operatorIdentity=null; render(); return; }
-  if(humanBusy) return;
-  if(action==='refresh'){ await loadGovernance(app.runId); humanStale=false; render(); return; }
-  const execution=app.runId, epoch=app.projectEpoch, scope=JSON.stringify([epoch,execution]);
-  if(!execution) return;
-  if(action==='principal') operatorCredential=document.getElementById('operator-credential')?.value || '';
-  const comment=document.getElementById('human-comment')?.value || humanComment;
-  let body={}, operation=action;
-  if(action==='accept'||action==='reject'){ operation='acceptance'; body={action,review_target:JSON.parse(button.dataset.review)}; }
-  if(action==='feedback') body={kind:button.dataset.kind,comment};
-  if(action==='owner-signoff'){
-    const target=JSON.parse(button.dataset.review);
-    body={kind:'owner_acknowledgement',comment,review_target:{target_execution:execution,...target.target_artifact,...target.target_snapshot}};
-  }
-  humanBusy=true;
-  button.disabled=true;
-  const url=withProject(`/api/execution/${encodeURIComponent(execution)}/${operation}`);
-  const response=await postMutation(url, body, operation==='acceptance'?'':operatorCredential);
-  humanBusy=false;
-  if(epoch!==app.projectEpoch||execution!==app.runId) return;
-  const code=response.body?.error;
-  if(action==='principal'){
-    operatorIdentity=response.ok?response.body:null; operatorIdentityScope=scope;
-    if(!response.ok) operatorCredential='';
-  }
-  if(['OWNER_TARGET_STALE','ACCEPTANCE_TARGET_STALE'].includes(code)) humanStale=true;
-  app.governanceMessage={tone:response.ok?'neutral':'bad',code:code||null,text:response.ok?(action==='principal'?'Operator authenticated.':'Immutable evidence recorded.'):(code==='OWNER_INELIGIBLE'?'This principal is not an eligible owner of this project.':humanStale?'The reviewed evidence changed. Refresh and inspect it before trying again.':`Request refused: ${code||response.status}`)};
-  if(response.ok&&action!=='principal') humanComment='';
-  await loadGovernance(app.runId); render();
+// ═══ HUMAN GOVERNANCE ══════════════════════════════════════════════════════
+// Operator Identity R1 (docs: operator-identity charter). The browser holds no
+// operator credential: identity is an opaque HttpOnly binding owned by the
+// server, and the page renders only the safe session projection. Every write
+// sends intent only (never principal, role, ownership or attribution) and is
+// re-verified server-side: audit integrity first, then the live binding, then
+// the unchanged canonical writer. Nothing below derives authority — it only
+// decides what to present, and it fails closed toward presenting less.
+const HUMAN_COMMENT_MAX = 4000;
+const hg = {
+  comment: '',         // feedback draft for the open run
+  kind: 'operator',    // retained operator | pilot distinction; lives in the evidence details
+  busy: null,          // the governance action in flight, if any
+  message: null,       // { tone:'ok'|'bad', text, code? } — mapped copy, never server text
+  evidenceOpen: false,
+  ackTarget: null,     // review-target key the owner deliberately opened an acknowledgement for
+  ackNote: '',
+  integrity: null,     // 'audit' | 'evidence' — a write refused on integrity latches this run closed
+  open: new Set(),     // nested evidence disclosures kept open across re-renders
+};
+function resetHumanGovernance(){
+  hg.comment=''; hg.kind='operator'; hg.busy=null; hg.message=null; hg.evidenceOpen=false;
+  hg.ackTarget=null; hg.ackNote=''; hg.integrity=null; hg.open.clear();
 }
 
+/** Contract copy for every refusal the governance routes can return (charter §6.9). */
+const HUMAN_ERROR_TEXT = {
+  invalid_operator_credential: 'That operator credential could not be verified.',
+  invalid_operator_session_request: 'That operator credential could not be verified.',
+  operator_identity_required: 'Connect your operator identity to continue.',
+  operator_session_expired: 'Your operator connection expired. Connect again to continue.',
+  principal_registry_busy: 'Operator identity is temporarily busy. Try again.',
+  identity_authority_unavailable: 'Operator identity is unavailable. Check the local Aegis configuration.',
+  operator_session_capacity: 'No additional operator connections can be opened in this Dashboard process.',
+  OWNER_INELIGIBLE: 'This operator cannot acknowledge for the selected project.',
+  OWNER_TARGET_STALE: 'The reviewed evidence changed. Review the latest evidence before acknowledging.',
+  ACCEPTANCE_TARGET_STALE: 'The reviewed evidence changed. Review the latest evidence and try again.',
+  audit_integrity_failed: 'The audit chain could not be verified. Governance actions are disabled.',
+  AUDIT_CHAIN_INVALID: 'The audit chain could not be verified. Governance actions are disabled.',
+  HUMAN_EVIDENCE_INVALID: 'Governance evidence could not be verified. Governance actions are disabled.',
+  forbidden_cross_origin: 'The Dashboard session was refused by the security boundary.',
+  unauthorized: 'The Dashboard session was refused by the security boundary.',
+};
+/**
+ * A server code is shown only as a short identifier. Anything else — or
+ * anything shaped like an operator credential — is withheld, so a refusal can
+ * never echo a secret into the page.
+ */
+function safeErrorCode(code){
+  if(typeof code!=='string' || !/^[A-Za-z0-9_.:-]{1,64}$/.test(code)) return null;
+  return /op_[0-9a-f]{8}/i.test(code) ? null : code;
+}
+function humanErrorText(code){
+  return Object.prototype.hasOwnProperty.call(HUMAN_ERROR_TEXT, code) ? HUMAN_ERROR_TEXT[code] : null;
+}
+
+/** Which of the charter's panel states applies. Audit truth is consulted before identity. */
+function humanGovernanceState(g){
+  if(!g) return 'none';
+  if(g.auditIntegrity!=='verified' || g.state==='audit_integrity_failed' ||
+     g.auditIntegrityCode==='audit_integrity_failed' || hg.integrity==='audit') return 'audit_invalid';
+  if(!g.humanEvidence || g.humanEvidence.integrity!=='valid' || hg.integrity==='evidence') return 'evidence_invalid';
+  switch(app.operator.state){
+    case 'connected':   return 'connected';
+    case 'missing':     return 'identity_missing';
+    case 'expired':     return 'identity_expired';
+    case 'busy':        return 'identity_busy';
+    case 'unavailable': return 'identity_unavailable';
+    default:            return 'identity_checking';
+  }
+}
+const humanActionsAvailable = (g) => humanGovernanceState(g)==='connected';
+
+const reviewTargetKey = (t) => [t.artifact.artifact_id, t.artifact.artifact_digest, t.snapshot.snapshot_digest].join('|');
+function currentReviewTarget(key){
+  const targets = (app.governance && app.governance.reviewTargets) || [];
+  return targets.find(t=>reviewTargetKey(t)===key) || null;
+}
+function acknowledged(t){
+  const acks = (app.governance && app.governance.humanEvidence && app.governance.humanEvidence.ownerAcknowledgements) || [];
+  return acks.some(a=>a && a.review_target &&
+    a.review_target.artifact_id===t.artifact.artifact_id &&
+    a.review_target.artifact_digest===t.artifact.artifact_digest &&
+    a.review_target.snapshot_digest===t.snapshot.snapshot_digest);
+}
+/** Owner acknowledgement is a state first; the action only appears beside exact evidence. */
+function ownerAckStatus(g){
+  const targets = g.reviewTargets || [];
+  if(!targets.length) return { key:'none', label:'Not required', text:'This run has no artifact evidence to acknowledge.' };
+  if(targets.every(acknowledged)) return { key:'done', label:'Acknowledged', text:'The current evidence has an owner acknowledgement.' };
+  if(!app.operator.ownerEligible) return { key:'na', label:'Not available for this project', text:'This operator is not an owner of the selected project.' };
+  return { key:'ready', label:'Ready to acknowledge', text:'Review the exact evidence, then acknowledge it.' };
+}
+
+const EVALUATOR_STATUS_TEXT = {
+  no_evaluation: 'No evaluator review yet',
+  accepted_outcome_evaluation: 'Accepted by an evaluator',
+  non_outcome_positive_evaluation: 'Positive evaluator review (not an outcome acceptance)',
+  rejected_evaluation: 'Rejected by an evaluator',
+  mixed_evaluation: 'Mixed evaluator reviews — no winner is selected',
+  untrusted_evaluation: 'Evaluator evidence is untrusted',
+};
+function fmtWhen(iso){
+  if(typeof iso!=='string' || !iso) return '';
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+const plural = (n, one, many) => `${n} ${n===1?one:(many||one+'s')}`;
+
+function humanMessage(){
+  const m = hg.message;
+  if(!m) return '';
+  return `<div class="hg-msg ${m.tone==='ok'?'ok':'bad'}" role="status">
+    <span class="gl ${m.tone==='ok'?'g-ok':'g-bad'}" aria-hidden="true"></span>
+    <div class="tx">${esc(m.text)}${m.code?`<details><summary>Technical details</summary><code class="mono">${esc(m.code)}</code></details>`:''}</div>
+  </div>`;
+}
+function humanShell(state, body){
+  return `<section class="band hg" aria-labelledby="hg-title" data-hg-state="${esc(state)}">
+    <div class="hg-in">
+      <div class="hg-hd"><h2 class="hg-title" id="hg-title">Human governance</h2></div>
+      ${body}
+    </div>
+  </section>`;
+}
+function humanGate(tone, icon, title, text, action){
+  return `<div class="hg-gate ${tone}">
+    <span class="ico" aria-hidden="true">${svg(icon)}</span>
+    <div class="tx"><p class="h">${esc(title)}</p><p class="p">${text}</p></div>
+    ${action||''}
+  </div>`;
+}
+
+function humanGovernancePanel(){
+  const g = app.governance;
+  const state = humanGovernanceState(g);
+  if(state==='none') return '';
+  // Integrity failure replaces the whole action surface: no textarea, no
+  // disabled controls, no identity prompt — only the explanation and the
+  // diagnostic audit view (charter §6.8).
+  if(state==='audit_invalid' || state==='evidence_invalid'){
+    const first = state==='audit_invalid' ? 'The audit chain could not be verified.' : 'Governance evidence could not be verified.';
+    return humanShell(state, humanGate('bad', 'alert', 'Governance unavailable',
+      `${esc(first)}<br>Human-governance actions are disabled until integrity is restored.`,
+      `<button type="button" class="b b-sec b-sm" data-human="audit-details">View audit details</button>`));
+  }
+  if(state==='connected') return humanShell(state, `${humanConnectedBody(g)}${humanMessage()}${humanEvidence(g, true)}`);
+  const gate = {
+    identity_missing: humanGate('', 'person', 'Operator identity required',
+      'Governance actions require a verified operator identity.',
+      `<button type="button" class="b b-hum b-sm" id="hg-connect" data-human="connect">Connect identity</button>`),
+    identity_expired: humanGate('warn', 'person', 'Operator connection expired',
+      'Connect again to use governance actions.',
+      `<button type="button" class="b b-hum b-sm" id="hg-connect" data-human="connect">Reconnect identity</button>`),
+    identity_busy: humanGate('', 'person', 'Operator identity is temporarily busy',
+      'Governance actions are unavailable until identity can be checked. Try again.',
+      `<button type="button" class="b b-sec b-sm" data-human="retry-identity">Try again</button>`),
+    identity_unavailable: humanGate('', 'person', 'Operator identity is unavailable',
+      'Check the local Aegis configuration. Governance actions are unavailable until identity can be verified.',
+      `<button type="button" class="b b-sec b-sm" data-human="retry-identity">Try again</button>`),
+    identity_checking: humanGate('', 'person', 'Checking operator identity…',
+      'Governance actions appear once a verified operator identity is confirmed.', ''),
+  }[state];
+  return humanShell(state, `${gate}${humanMessage()}${humanEvidence(g, false)}`);
+}
+
+function humanConnectedBody(g){
+  const p = app.operator.principal || {};
+  const own = ownerAckStatus(g);
+  const busy = !!hg.busy;
+  const ownGlyph = own.key==='done' ? 'g-ok' : own.key==='ready' ? 'g-wait' : 'g-none';
+  return `<div class="hg-grid">
+    <div class="hg-side">
+      <div class="hg-field">
+        <span class="t-cap">Operator</span>
+        <span class="hg-op"><span class="gl g-ok" aria-hidden="true"></span><span class="n">${esc(p.display_name)}</span></span>
+        <span class="t-meta">Verified operator identity</span>
+      </div>
+      <div class="hg-field">
+        <span class="t-cap">Owner acknowledgement</span>
+        <span class="hg-own ${esc(own.key)}"><span class="gl ${ownGlyph}" aria-hidden="true"></span>${esc(own.label)}</span>
+        <span class="t-meta">${esc(own.text)}</span>
+        ${own.key==='ready'?`<button type="button" class="hg-link" data-human="open-evidence">Review evidence to acknowledge</button>`:''}
+      </div>
+    </div>
+    <div class="hg-fb">
+      <label class="t-cap" for="human-comment">Feedback</label>
+      <textarea id="human-comment" maxlength="${HUMAN_COMMENT_MAX}" rows="3" placeholder="Write feedback…" aria-describedby="hg-count" ${busy?'readonly':''}>${esc(hg.comment)}</textarea>
+      <div class="hg-fb-ft">
+        <span class="t-meta hg-count" id="hg-count">${hg.comment.length} / ${HUMAN_COMMENT_MAX}</span>
+        <button type="button" class="b b-hum b-sm" data-human="feedback" ${busy?'disabled':''}>${hg.busy==='feedback'?'Recording…':'Submit feedback'}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+/**
+ * Evidence inspection. Read-only for everyone; evaluator and owner actions
+ * appear only when `actionable` (verified audit + connected identity), each
+ * beside the exact artifact digest and snapshot it would bind to.
+ */
+function humanEvidence(g, actionable){
+  const targets = g.reviewTargets || [];
+  const ev = g.humanEvidence || { feedback:[], ownerAcknowledgements:[] };
+  const acc = g.acceptance || {};
+  const evalRecords = acc.records || [];
+  const records = evalRecords.length + ev.feedback.length + ev.ownerAcknowledgements.length;
+  const status = acc.semantic && acc.semantic.status || 'no_evaluation';
+  const busy = !!hg.busy;
+  const keep = (k) => hg.open.has(k) ? 'open' : '';
+  const target = (t) => {
+    const key = reviewTargetKey(t), done = acknowledged(t);
+    let owner = '';
+    if(done) owner = `<span class="chip ok">Owner acknowledged</span>`;
+    else if(actionable && app.operator.ownerEligible){
+      owner = hg.ackTarget===key
+        ? `<div class="hg-ack">
+            <label for="owner-note">Acknowledgement note</label>
+            <textarea id="owner-note" maxlength="${HUMAN_COMMENT_MAX}" rows="2" placeholder="What did you review?" ${busy?'readonly':''}>${esc(hg.ackNote)}</textarea>
+            <div class="hg-acts">
+              <button type="button" class="b b-hum b-sm" data-human="owner-signoff" data-target="${esc(key)}" ${busy?'disabled':''}>${hg.busy==='owner-signoff'?'Recording…':'Acknowledge this evidence'}</button>
+              <button type="button" class="b b-gho b-sm" data-human="cancel-ack" ${busy?'disabled':''}>Cancel</button>
+            </div>
+          </div>`
+        : `<button type="button" class="b b-sec b-sm" data-human="arm-ack" data-target="${esc(key)}" ${busy?'disabled':''}>Acknowledge as owner…</button>`;
+    }
+    return `<article class="hg-tgt">
+      <span class="nm">${esc(t.artifact.artifact_path || t.artifact.artifact_id)}</span>
+      <dl class="hg-kv">
+        <dt>Artifact</dt><dd class="mono">${esc(t.artifact.artifact_id)}</dd>
+        <dt>SHA-256</dt><dd class="mono">${esc(t.artifact.artifact_digest)}</dd>
+        <dt>Review snapshot</dt><dd class="mono">${esc(t.snapshot.snapshot_digest)}</dd>
+        <dt>Verification</dt><dd>${esc(t.snapshot.verification_state)}</dd>
+        <dt>Execution</dt><dd>${esc(t.snapshot.execution_state)}</dd>
+      </dl>
+      ${actionable||owner?`<div class="hg-acts">
+        ${actionable?`<button type="button" class="b b-sec b-sm" data-human="accept" data-target="${esc(key)}" ${busy?'disabled':''}>Accept as evaluator</button>
+        <button type="button" class="b b-sec b-sm" data-human="reject" data-target="${esc(key)}" ${busy?'disabled':''}>Reject as evaluator</button>`:''}
+        ${hg.ackTarget===key&&!done?'':owner}
+      </div>${hg.ackTarget===key&&!done?owner:''}`:''}
+    </article>`;
+  };
+  const who = (r) => esc(r && r.principal && r.principal.display_name || 'Unknown operator');
+  const raw = (k, v) => `<details data-keep="${k}-raw" ${keep(k+'-raw')}><summary class="t-meta">Raw records</summary><pre class="hg-raw">${esc(JSON.stringify(v,null,2))}</pre></details>`;
+  return `<details class="hg-ev" id="hg-evidence" data-keep="evidence" ${hg.evidenceOpen?'open':''}>
+    <summary id="hg-evidence-summary">Review evidence<span class="t-meta">${plural(targets.length,'artifact')} · ${plural(records,'record')}</span></summary>
+    <div class="hg-ev-b">
+      <p class="hg-note">Evaluator review, feedback, and owner acknowledgement are separate records; none approves execution or release. Records are immutable — a correction is a new record.</p>
+      <section class="hg-sec" aria-label="Evaluator review">
+        <h3 class="t-cap">Evaluator review</h3>
+        <div class="row wrap" style="gap:var(--x4)">
+          <span class="t-dense">${esc(EVALUATOR_STATUS_TEXT[status] || status)}</span>
+          <span class="chip mono">${esc(status)}</span>
+          ${acc.conflicts?'<span class="chip bad">Conflicting evaluations</span>':''}
+          ${acc.untrusted?'<span class="chip unk">Includes untrusted evidence</span>':''}
+        </div>
+        ${acc.staleWarning?`<p class="t-meta">${esc(acc.staleWarning)}</p>`:''}
+      </section>
+      <section class="hg-sec" aria-label="Current evidence">
+        <h3 class="t-cap">Current evidence</h3>
+        ${targets.length ? targets.map(target).join('') : '<p class="t-meta">No reviewable artifact evidence is available for this run yet.</p>'}
+      </section>
+      ${actionable?`<section class="hg-sec" aria-label="Feedback type">
+        <h3 class="t-cap">Feedback type</h3>
+        <div class="hg-kind"><label class="t-meta" for="hg-kind">Record submitted feedback as</label>
+          <select id="hg-kind" ${busy?'disabled':''}>
+            <option value="operator" ${hg.kind==='operator'?'selected':''}>Operator feedback</option>
+            <option value="pilot" ${hg.kind==='pilot'?'selected':''}>Pilot feedback</option>
+          </select></div>
+      </section>`:''}
+      <section class="hg-sec hg-recs" aria-label="Records">
+        <h3 class="t-cap">Records</h3>
+        <details data-keep="rec-eval" ${keep('rec-eval')}><summary>Evaluator records (${evalRecords.length})</summary>
+          ${evalRecords.length?`<ul>${evalRecords.map(r=>`<li><b>${esc(r.evaluationResult)}</b> · ${esc(r.evaluationKind)}${r.untrusted?' · untrusted':''}${r.imported?' · imported':''}${r.attribution&&typeof r.attribution.display==='string'?` · ${esc(r.attribution.display)}`:''}${r.feedback?`<p>${esc(r.feedback)}</p>`:''}</li>`).join('')}</ul>`:'<p class="t-meta">None recorded.</p>'}
+          ${raw('rec-eval', evalRecords)}</details>
+        <details data-keep="rec-fb" ${keep('rec-fb')}><summary>Feedback (${ev.feedback.length})</summary>
+          ${ev.feedback.length?`<ul>${ev.feedback.map(r=>`<li><b>${who(r)}</b> · ${r.kind==='pilot'?'Pilot':'Operator'} feedback · ${esc(fmtWhen(r.recorded_at))}<p>${esc(r.comment)}</p></li>`).join('')}</ul>`:'<p class="t-meta">None recorded.</p>'}
+          ${raw('rec-fb', ev.feedback)}</details>
+        <details data-keep="rec-own" ${keep('rec-own')}><summary>Owner acknowledgements (${ev.ownerAcknowledgements.length})</summary>
+          ${ev.ownerAcknowledgements.length?`<ul>${ev.ownerAcknowledgements.map(r=>`<li><b>${who(r)}</b> · ${esc(fmtWhen(r.recorded_at))} · artifact ${esc(r.review_target&&r.review_target.artifact_id)}<p>${esc(r.comment)}</p></li>`).join('')}</ul>`:'<p class="t-meta">None recorded.</p>'}
+          ${raw('rec-own', ev.ownerAcknowledgements)}</details>
+      </section>
+    </div>
+  </details>`;
+}
+
+function focusLater(id){
+  queueMicrotask(()=>{ const el = document.getElementById(id); if(el && el.focus) el.focus(); });
+}
+async function submitHumanGovernance(button){
+  const action = button.dataset.human;
+  // Presentation-only affordances.
+  if(action==='connect'){ openOperatorDialog(button.id || 'hg-connect'); return; }
+  if(action==='retry-identity'){ await loadOperatorSession(); render(); return; }
+  if(action==='audit-details'){ app.sub='activity'; app.selected=null; render(); focusLater('run-sub-activity'); return; }
+  if(action==='open-evidence'){ hg.evidenceOpen=true; render(); focusLater('hg-evidence-summary'); return; }
+  if(action==='arm-ack'){ hg.ackTarget=button.dataset.target||null; hg.ackNote=''; hg.evidenceOpen=true; render(); focusLater('owner-note'); return; }
+  if(action==='cancel-ack'){ hg.ackTarget=null; hg.ackNote=''; render(); return; }
+
+  if(hg.busy) return;
+  // A control from an earlier render cannot act once the current projection
+  // no longer permits it; the server re-checks everything regardless.
+  if(!humanActionsAvailable(app.governance)) { render(); return; }
+  const execution = app.runId, epoch = app.projectEpoch;
+  if(!execution) return;
+  let operation, body;
+  if(action==='feedback'){
+    const field = document.getElementById('human-comment');
+    if(field && typeof field.value==='string') hg.comment = field.value;
+    if(!hg.comment.trim()){ hg.message = { tone:'bad', text:'Write feedback before submitting.' }; render(); return; }
+    operation = 'feedback';
+    body = { kind: hg.kind==='pilot' ? 'pilot' : 'operator', comment: hg.comment };
+  }else if(action==='accept' || action==='reject' || action==='owner-signoff'){
+    const t = currentReviewTarget(button.dataset.target||'');
+    if(!t){
+      hg.ackTarget=null; hg.evidenceOpen=true;
+      hg.message = { tone:'bad', text:HUMAN_ERROR_TEXT.ACCEPTANCE_TARGET_STALE };
+      render(); return;
+    }
+    if(action==='owner-signoff'){
+      const field = document.getElementById('owner-note');
+      if(field && typeof field.value==='string') hg.ackNote = field.value;
+      if(!hg.ackNote.trim()){ hg.message = { tone:'bad', text:'Write an acknowledgement note before submitting.' }; render(); focusLater('owner-note'); return; }
+      operation = 'owner-signoff';
+      body = { kind:'owner_acknowledgement', comment:hg.ackNote, review_target:{
+        target_execution:execution, artifact_id:t.artifact.artifact_id,
+        artifact_digest:t.artifact.artifact_digest, snapshot_digest:t.snapshot.snapshot_digest } };
+    }else{
+      operation = 'acceptance';
+      body = { action, review_target:{
+        target_artifact:{ artifact_id:t.artifact.artifact_id, artifact_digest:t.artifact.artifact_digest },
+        target_snapshot:{ snapshot_digest:t.snapshot.snapshot_digest } } };
+    }
+  }else return;
+
+  hg.busy = action; hg.message = null;
+  render();
+  const url = withProject(`/api/execution/${encodeURIComponent(execution)}/${operation}`);
+  const response = await postMutation(url, body);
+  hg.busy = null;
+  if(epoch!==app.projectEpoch || execution!==app.runId) return;
+  const code = response.body && typeof response.body.error==='string' ? response.body.error : null;
+  if(response.ok){
+    hg.message = { tone:'ok', text:{
+      feedback:'Feedback recorded.', accept:'Evaluator acceptance recorded.',
+      reject:'Evaluator rejection recorded.', 'owner-signoff':'Owner acknowledgement recorded.' }[action] };
+    if(action==='feedback') hg.comment = '';
+    if(action==='owner-signoff'){ hg.ackTarget = null; hg.ackNote = ''; }
+  }else{
+    const text = humanErrorText(code);
+    // Unknown refusals keep a generic sentence; the code, when it is a plain
+    // identifier, sits behind a details disclosure. Request bodies, cookies and
+    // server messages are never shown.
+    hg.message = { tone:'bad', text: text || 'The governance action could not be recorded.',
+      code: text ? null : (safeErrorCode(code) || (response.status ? `HTTP ${response.status}` : 'network_unreachable')) };
+    // Expiry or a missing binding switches to the reconnect state; the draft is
+    // kept but is never replayed after reconnecting.
+    if(code==='operator_session_expired') app.operator = { state:'expired', principal:null, ownerEligible:false, expiresAt:null };
+    if(code==='operator_identity_required') app.operator = { state:'missing', principal:null, ownerEligible:false, expiresAt:null };
+    if(code==='audit_integrity_failed' || code==='AUDIT_CHAIN_INVALID') hg.integrity = 'audit';
+    if(code==='HUMAN_EVIDENCE_INVALID') hg.integrity = hg.integrity || 'evidence';
+    if(code==='OWNER_TARGET_STALE' || code==='ACCEPTANCE_TARGET_STALE'){ hg.ackTarget = null; hg.evidenceOpen = true; }
+  }
+  loadOperatorSession();
+  await loadGovernance(execution);
+  render();
+}
+
+// ═══ OPERATOR IDENTITY SESSION ═════════════════════════════════════════════
+// GET/POST/DELETE /api/operator-session (charter §4.1–4.3). The session is an
+// HttpOnly cookie the page cannot read; the page only ever sees the safe
+// projection { state, principal{principal_id, display_name}, ownerEligible,
+// expiresAt }. `ownerEligible` is advisory presentation — the server re-checks
+// the registry on every write.
+const OPERATOR_SESSION_PATH = '/api/operator-session';
+const OPERATOR_CREDENTIAL_SHAPE = /^op_[0-9a-f]{64}$/;
+let operatorSeq = 0;
+function operatorSessionUrl(){ return app.mode==='canvas' ? withProject(OPERATOR_SESSION_PATH) : OPERATOR_SESSION_PATH; }
+/** Keep exactly the charter's safe fields; anything else a response carries is dropped. */
+function operatorProjection(body){
+  const none = { principal:null, ownerEligible:false, expiresAt:null };
+  const state = body && body.state;
+  if(state==='connected'){
+    const p = body.principal;
+    if(!p || typeof p.principal_id!=='string' || typeof p.display_name!=='string') return { state:'unavailable', ...none };
+    return { state:'connected', principal:{ principal_id:p.principal_id, display_name:p.display_name },
+      ownerEligible: body.ownerEligible===true, expiresAt: typeof body.expiresAt==='string' ? body.expiresAt : null };
+  }
+  if(state==='missing' || state==='expired') return { state, ...none };
+  return { state:'unavailable', ...none };
+}
+async function loadOperatorSession(){
+  const epoch = app.projectEpoch, seq = ++operatorSeq;
+  const response = await jsonRequest(operatorSessionUrl());
+  // A newer read, a connect/disconnect, or a project switch supersedes this one.
+  if(seq!==operatorSeq || epoch!==app.projectEpoch) return app.operator;
+  const code = response.body && response.body.error;
+  app.operator = response.ok ? operatorProjection(response.body)
+    : { state: code==='principal_registry_busy' ? 'busy' : 'unavailable', principal:null, ownerEligible:false, expiresAt:null };
+  if(app.operator.state!=='connected'){ app.operatorMenu = false; app.operatorDetails = false; }
+  scheduleRender();
+  return app.operator;
+}
+
+/** The Dashboard-level indicator (charter §6.2). */
+function operatorIndicator(){
+  const o = app.operator;
+  if(o.state==='connected'){
+    const p = o.principal;
+    return `<div class="op-wrap">
+      <button type="button" class="op-chip" id="op-chip" data-op="menu" aria-expanded="${app.operatorMenu}" aria-controls="op-menu" aria-label="Operator ${esc(p.display_name)} — identity menu">
+        <span class="op-tick" aria-hidden="true">✓</span><span class="op-name">${esc(p.display_name)}</span>${svg('caret','op-caret')}</button>
+      ${app.operatorMenu?`<div class="op-menu" id="op-menu" role="group" aria-label="Operator identity"${operatorMenuPosition()}>
+        <div class="op-menu-hd"><span class="t-cap">Operator</span><b>${esc(p.display_name)}</b>
+          <span class="t-meta">${o.ownerEligible?'Owner of this project':'Not an owner of this project'}</span></div>
+        <button type="button" class="op-mi" id="op-details-toggle" data-op="details" aria-expanded="${app.operatorDetails}" aria-controls="op-details">Identity details${svg('caret','op-caret')}</button>
+        ${app.operatorDetails?`<dl class="op-dl" id="op-details">
+          <dt>Principal ID</dt><dd class="mono">${esc(p.principal_id)}</dd>
+          ${o.expiresAt?`<dt>Connection expires</dt><dd>${esc(fmtWhen(o.expiresAt))}</dd>`:''}
+          <dt>Scope</dt><dd>Shared by the tabs in this browser. Disconnecting does not revoke your credential.</dd>
+        </dl>`:''}
+        <button type="button" class="op-mi bad" data-op="disconnect">Disconnect</button>
+      </div>`:''}
+    </div>`;
+  }
+  if(o.state==='missing')
+    return `<div class="op-wrap"><button type="button" class="op-chip" id="op-chip" data-op="connect">${svg('person')}<span class="op-name">Connect identity</span></button></div>`;
+  if(o.state==='expired')
+    return `<div class="op-wrap"><button type="button" class="op-chip warn" id="op-chip" data-op="connect">${svg('person')}<span class="op-name">Reconnect identity</span></button></div>`;
+  if(o.state==='busy' || o.state==='unavailable')
+    return `<div class="op-wrap"><button type="button" class="op-chip dim" id="op-chip" data-op="retry" title="${o.state==='busy'?'Operator identity is temporarily busy.':'Operator identity is unavailable.'} Select to check again.">${svg('person')}<span class="op-name">Identity unavailable</span></button></div>`;
+  return `<div class="op-wrap"><span class="op-chip dim" role="status">${svg('person')}<span class="op-name">Checking identity…</span></span></div>`;
+}
+/** The menu is a fixed popover anchored under the chip, so the rail never clips it. */
+let operatorMenuAnchor = null;
+function operatorMenuPosition(){
+  const a = operatorMenuAnchor;
+  if(!a || typeof window.innerWidth!=='number') return '';
+  const width = Math.min(296, window.innerWidth - 24);
+  const left = Math.max(12, Math.min(a.left, window.innerWidth - width - 12));
+  return ` style="left:${Math.round(left)}px;top:${Math.round(a.bottom + 6)}px"`;
+}
+async function operatorAction(button){
+  const a = button.dataset.op;
+  if(a==='menu'){
+    const r = button.getBoundingClientRect && button.getBoundingClientRect();
+    operatorMenuAnchor = r ? { left:r.left, bottom:r.bottom } : null;
+    app.operatorMenu = !app.operatorMenu; if(!app.operatorMenu) app.operatorDetails=false; render(); return; }
+  if(a==='details'){ app.operatorDetails = !app.operatorDetails; render(); focusLater('op-details-toggle'); return; }
+  if(a==='connect'){ openOperatorDialog('op-chip'); return; }
+  if(a==='retry'){ await loadOperatorSession(); render(); return; }
+  if(a==='disconnect') await disconnectOperatorIdentity();
+}
+function closeOperatorMenu(){
+  if(!app.operatorMenu) return;
+  app.operatorMenu = false; app.operatorDetails = false; render(); focusLater('op-chip');
+}
+
+// ── connection dialog ──────────────────────────────────────────────────────
+// Built on open and destroyed on close, outside the re-rendered shell, so no
+// credential field exists on the page unless this dialog is open. The typed
+// value is read once and the field is cleared before the request is sent;
+// cancel, close, navigation and error all clear it too. The input has no
+// `name`, so even an unscripted submit could not place it in a URL.
+const operatorDialog = { open:false, busy:false, returnFocus:null };
+function operatorDialogMarkup(){
+  return `<dialog class="op-dlg" id="op-dialog" aria-labelledby="op-dlg-title" aria-describedby="op-dlg-desc">
+    <form class="mdl" id="op-form" novalidate autocomplete="off">
+      <div class="mdl-hd"><h2 class="t-panel" id="op-dlg-title">Connect operator identity</h2></div>
+      <div class="mdl-bd">
+        <p class="op-dlg-lead" id="op-dlg-desc">Use the operator credential provided by your Aegis administrator.</p>
+        <div class="fld">
+          <label for="op-credential">Operator credential</label>
+          <input id="op-credential" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="op-dlg-hint">
+          <span class="hint" id="op-dlg-hint">The connection is shared by the tabs in this browser until you disconnect or it expires.</span>
+        </div>
+        <p class="op-err" id="op-dlg-err" role="alert" hidden></p>
+      </div>
+      <div class="mdl-ft">
+        <button type="button" class="b b-gho" id="op-dlg-cancel">Cancel</button>
+        <button type="submit" class="b b-hum" id="op-dlg-submit">Connect</button>
+      </div>
+    </form>
+  </dialog>`;
+}
+function openOperatorDialog(returnFocus){
+  const root = document.getElementById('operator-dialog-root');
+  if(!root) return;
+  if(app.operatorMenu){ app.operatorMenu = false; app.operatorDetails = false; render(); }
+  operatorDialog.returnFocus = returnFocus || null;
+  if(!operatorDialog.open){
+    root.innerHTML = operatorDialogMarkup();
+    operatorDialog.open = true; operatorDialog.busy = false;
+    const dlg = document.getElementById('op-dialog');
+    const form = document.getElementById('op-form');
+    if(form && form.addEventListener) form.addEventListener('submit', (e)=>{
+      e.preventDefault(); connectOperatorIdentity(document.getElementById('op-credential')); });
+    const cancel = document.getElementById('op-dlg-cancel');
+    if(cancel && cancel.addEventListener) cancel.addEventListener('click', ()=>closeOperatorDialog());
+    if(dlg && dlg.addEventListener){
+      dlg.addEventListener('cancel', (e)=>{ e.preventDefault(); if(!operatorDialog.busy) closeOperatorDialog(); });
+      dlg.addEventListener('click', (e)=>{ if(e.target===dlg && !operatorDialog.busy) closeOperatorDialog(); });
+    }
+    try{ if(dlg && dlg.showModal) dlg.showModal(); else if(dlg) dlg.setAttribute('open',''); }
+    catch{ if(dlg) dlg.setAttribute('open',''); }
+  }
+  const input = document.getElementById('op-credential');
+  if(input && input.focus) input.focus();
+}
+function closeOperatorDialog(){
+  const input = document.getElementById('op-credential');
+  if(input) input.value = '';
+  if(!operatorDialog.open) return;
+  const dlg = document.getElementById('op-dialog');
+  try{ if(dlg && dlg.open && dlg.close) dlg.close(); }catch{}
+  const root = document.getElementById('operator-dialog-root');
+  if(root) root.innerHTML = '';
+  operatorDialog.open = false; operatorDialog.busy = false;
+  const back = (operatorDialog.returnFocus && document.getElementById(operatorDialog.returnFocus)) || document.getElementById('op-chip');
+  operatorDialog.returnFocus = null;
+  if(back && back.focus) back.focus();
+}
+function operatorDialogBusy(busy){
+  operatorDialog.busy = busy;
+  for(const id of ['op-credential','op-dlg-cancel','op-dlg-submit']){ const el = document.getElementById(id); if(el) el.disabled = busy; }
+  const submit = document.getElementById('op-dlg-submit');
+  if(submit) submit.textContent = busy ? 'Connecting…' : 'Connect';
+}
+function operatorDialogError(text){
+  const err = document.getElementById('op-dlg-err');
+  if(err){ err.textContent = text; err.hidden = false; }
+  const input = document.getElementById('op-credential');
+  if(input){ input.value = ''; if(input.setAttribute) input.setAttribute('aria-invalid','true'); if(input.focus) input.focus(); }
+}
+async function connectOperatorIdentity(field){
+  if(operatorDialog.busy) return;
+  // Read once; clear the field before anything else happens.
+  const credential = String((field && field.value) || '').trim();
+  if(field) field.value = '';
+  if(!credential){ operatorDialogError('Enter your operator credential.'); return; }
+  // Only something shaped like an operator credential is ever transmitted.
+  if(!OPERATOR_CREDENTIAL_SHAPE.test(credential)){ operatorDialogError(HUMAN_ERROR_TEXT.invalid_operator_credential); return; }
+  operatorDialogBusy(true);
+  const seq = ++operatorSeq, epoch = app.projectEpoch;
+  const response = await postMutation(operatorSessionUrl(), { credential });
+  operatorDialogBusy(false);
+  const code = response.body && typeof response.body.error==='string' ? response.body.error : null;
+  const next = response.ok ? operatorProjection(response.body) : null;
+  if(next && next.state==='connected'){
+    if(seq===operatorSeq && epoch===app.projectEpoch) app.operator = next;
+    else loadOperatorSession();
+    hg.message = null;
+    render();
+    // The control that opened the dialog was replaced by the connected view;
+    // continue where the operator is most likely to act next.
+    operatorDialog.returnFocus = document.getElementById('human-comment') ? 'human-comment' : 'op-chip';
+    closeOperatorDialog();
+    toast(`Connected as ${next.principal.display_name}.`);
+    if(app.runId) loadGovernance(app.runId);
+    return;
+  }
+  operatorDialogError(humanErrorText(code) || 'Operator identity could not be connected. Try again.');
+  if(code==='identity_authority_unavailable' || code==='principal_registry_busy') loadOperatorSession();
+}
+async function disconnectOperatorIdentity(){
+  ++operatorSeq;
+  const response = await deleteMutation(operatorSessionUrl());
+  app.operatorMenu = false; app.operatorDetails = false;
+  if(response.ok){
+    app.operator = { state:'missing', principal:null, ownerEligible:false, expiresAt:null };
+    hg.comment = ''; hg.ackNote = ''; hg.ackTarget = null;
+    // Said once: inline beside the governance panel on a run, otherwise as a toast.
+    if(app.route.name==='run' && app.governance) hg.message = { tone:'ok', text:'Disconnected from this Dashboard.' };
+    else toast('Disconnected from this Dashboard.');
+  }else{
+    toast('Operator identity could not be disconnected. Try again.');
+    loadOperatorSession();
+  }
+  render();
+  focusLater('op-chip');
+}
+
+// ═══ SPEC REFINEMENT ANSWER ════════════════════════════════════════════════
+// The browser sends only the operator's answer and the turn id it displayed.
+// The server re-derives the current turn (`submitSpecReply`, shared with
+// `aegis spec-reply`) and refuses a reply for any other turn, so an answer can
+// never land on a question the operator did not see.
+let specDraft = { text:'', turnId:null };
+function setSpecProjection(spec){
+  if(specDraft.turnId!==null && specDraft.turnId!==spec.turnId){
+    specDraft = { text:'', turnId:null };
+  }
+  app.spec = spec;
+}
+const SPEC_ANSWER_MAX = 4000;
+function specUrl(execId, leaf){
+  const path = `/api/execution/${encodeURIComponent(execId)}/${leaf}`;
+  return app.mode==='canvas' ? withProject(path) : path;
+}
+async function loadSpec(execId){
+  if(!execId) return null;
+  const epoch = app.projectEpoch;
+  const response = await jsonRequest(specUrl(execId, 'spec'));
+  if(epoch!==app.projectEpoch || app.runId!==execId) return app.spec;
+  const code = response.body && response.body.error || null;
+  if(response.ok && response.body && response.body.spec) setSpecProjection(response.body.spec);
+  else {
+    app.spec = null;
+    // An execution without a run (fixtures, legacy stepwise logs) has no spec gate.
+    if(code!=='EXECUTION_NOT_FOUND')
+      app.specMessage = { tone:'bad', code, text:'The spec refinement state could not be loaded; answering is disabled.' };
+  }
+  scheduleRender();
+  return app.spec;
+}
+function specFailureText(code){
+  return code==='SPEC_OUTPUT_REJECTED' ? 'The Spec Agent returned invalid structured output. Cancel this run and start a replacement.' : 'The Spec Agent could not complete its call. Inspect the local audit log for diagnostics.';
+}
+function specErrorText(code, status){
+  switch(code){
+    case 'SPEC_TURN_STALE': return 'The question changed before your answer was recorded. Nothing was recorded — review the current question and answer again.';
+    case 'SPEC_NO_QUESTION_PENDING': return 'No question is waiting for an answer any more. Nothing was recorded.';
+    case 'SPEC_NOT_REFINING': return 'This run is no longer refining its spec. Nothing was recorded.';
+    case 'SPEC_ANSWER_EMPTY':
+    case 'SPEC_ANSWER_REQUIRED': return 'Write an answer before submitting.';
+    case 'SPEC_ANSWER_TOO_LARGE': return `Answers are limited to ${SPEC_ANSWER_MAX} characters.`;
+    case 'SPEC_BUDGET_EXHAUSTED': return 'The Spec Agent call budget is exhausted. Cancel this run and create a replacement with a clearer goal.';
+    case 'SPEC_BUSY': return 'Another spec step for this run is in progress. Try again shortly.';
+    case 'SPEC_STATE_INVALID': return 'The persisted spec state is inconsistent; answering is disabled.';
+    case 'AUDIT_CHAIN_INVALID': return 'The audit chain could not be verified; answering is disabled.';
+    case 'forbidden_cross_origin':
+    case 'unauthorized': return 'The Dashboard session was refused by the security boundary.';
+    default: return status ? `The answer was not recorded (${code||status}).` : 'The Dashboard could not reach the spec service.';
+  }
+}
+function specRefinementPanel(){
+  const s = app.spec && app.spec.executionId===app.runId ? app.spec : null;
+  const m = app.specMessage || (s && s.failure ? { tone:'bad', code:s.failure.code, text:specFailureText(s.failure.code) } : null);
+  if((!s || s.state==='not_refining') && !m) return '';
+  const note = m ? `<p class="t-meta" role="${m.tone==='bad'?'alert':'status'}">${m.code?`<span class="chip mono">${esc(m.code)}</span> `:''}${esc(m.text)}</p>` : '';
+  if(!s || s.state==='not_refining')
+    return `<section class="band tight" aria-label="Spec refinement">${note}</section>`;
+  const busy = app.specBusy;
+  let body = '';
+  if(s.state==='awaiting_first_question'){
+    body = `<p>Spec refinement is engaged, but the Spec Agent has not asked its first question yet.</p>
+      <button class="b b-sec b-sm" data-spec="first" data-turn="${esc(s.turnId)}" ${busy?'disabled':''}>Ask the Spec Agent for its first question</button>`;
+  }else if(s.state==='question_pending'){
+    const changed = specDraft.text && specDraft.turnId!==s.turnId;
+    body = `<p class="t-meta">Question ${esc(s.questionNumber)}</p>
+      <ul>${s.questions.map(q=>`<li style="overflow-wrap:anywhere">${esc(q)}</li>`).join('')}</ul>
+      ${changed?'<p role="alert">The question changed after you started typing. Review it before submitting.</p>':''}
+      <label>Your answer <textarea id="spec-answer" data-turn="${esc(s.turnId)}" maxlength="${SPEC_ANSWER_MAX}" ${busy?'disabled':''}>${esc(specDraft.text)}</textarea></label>
+      <button class="b b-sec b-sm" data-spec="answer" data-turn="${esc(specDraft.turnId||s.turnId)}" ${busy||changed?'disabled':''}>Submit answer</button>`;
+  }else if(s.state==='budget_exhausted'){
+    body = `<p role="status">Spec Agent call budget exhausted (${esc(s.callsUsed)} / ${esc(s.maxCalls)} calls). Refinement has not converged. Cancel this run and create a replacement with a clearer goal.</p><pre>aegis run ${esc(s.runId)} --cancel</pre>`;
+  }else if(s.state==='confirmation_ready'){
+    const r = s.refinedSpec || {};
+    const list = (title, items)=> items && items.length ? `<h3>${esc(title)}</h3><ul>${items.map(i=>`<li style="overflow-wrap:anywhere">${esc(i)}</li>`).join('')}</ul>` : '';
+    // The control carries the server-derived identity of the spec shown here;
+    // without one (an older server) there is nothing to bind to, so it stays disabled.
+    const bound = typeof s.confirmTurnId==='string' && s.confirmTurnId.length>0;
+    body = `<p>${s.forced?'The round cap was reached; this is the best-effort spec.':'The Spec Agent converged on a spec.'} Review it, then confirm it to start planning.</p>
+      <p style="overflow-wrap:anywhere"><strong>${esc(r.refinedGoal||'')}</strong></p>
+      ${list('In scope', r.scope && r.scope.included)}${list('Acceptance criteria', r.acceptanceCriteria)}${list('Constraints', r.constraints)}${list('Edge cases', r.edgeCases)}${list('Assumptions', r.assumptions)}${list('Out of scope', r.scope && r.scope.excluded)}${list('Open questions', r.openQuestions)}
+      <button class="b b-agt b-sm" data-spec="confirm" data-turn="${esc(bound?s.confirmTurnId:'')}" ${busy||!bound?'disabled':''}>Confirm spec and start planning</button>
+      <p class="t-meta">Confirming records this spec as what Aegis will build, then Aegis plans how to build it. It does not approve the plan: the plan appears here for a separate approval, and nothing runs until you approve it.</p>
+      <details><summary class="t-meta">Terminal alternative</summary>
+      <pre class="mono" style="white-space:pre-wrap;overflow-wrap:anywhere">aegis spec-confirm ${esc(s.executionId)}\naegis run ${esc(s.runId)}</pre></details>`;
+  }
+  return `<section class="band tight" aria-label="Spec refinement">
+    <h2>Spec refinement</h2>
+    ${busy?`<p class="t-meta" role="status">${busy==='confirm'?'Confirming the spec…':'Waiting for the Spec Agent…'}</p>`:''}
+    ${body}
+    ${note}
+  </section>`;
+}
+async function submitSpecReply(button){
+  const s = app.spec;
+  if(!s || app.specBusy) return;
+  const execution = app.runId, epoch = app.projectEpoch;
+  const kind = button.dataset.spec;
+  const turn = button.dataset.turn || '';
+  if(kind==='answer'){
+    const field = document.getElementById('spec-answer');
+    if(field && typeof field.value==='string' && field.dataset && field.dataset.turn) specDraft = { text:field.value, turnId:field.dataset.turn };
+    if(!specDraft.text.trim()){ app.specMessage = { tone:'bad', code:null, text:specErrorText('SPEC_ANSWER_EMPTY') }; render(); return; }
+  }
+  if(kind==='answer' && (specDraft.turnId!==s.turnId || specDraft.turnId!==turn)){
+    app.specMessage = { tone:'bad', code:'SPEC_TURN_STALE', text:'The question changed. The old draft cannot be submitted for the new question.' }; render(); return;
+  }
+  const body = kind==='answer' ? { turn_id:specDraft.turnId, answer:specDraft.text } : { turn_id:turn };
+  app.specBusy = true;
+  app.specMessage = { tone:'neutral', code:null, text: kind==='answer' ? 'Answer submitted; the Spec Agent is working on it.' : 'Asking the Spec Agent for its first question.' };
+  render();
+  const response = await postMutation(specUrl(execution, 'spec-reply'), body);
+  app.specBusy = false;
+  if(epoch!==app.projectEpoch || execution!==app.runId) return;
+  if(response.ok && response.body && response.body.spec){
+    setSpecProjection(response.body.spec);
+    if(kind==='answer'){ specDraft = { text:'', turnId:null }; }
+    const next = app.spec.state;
+    app.specMessage = { tone:'neutral', code:null, text:
+      response.body.failure ? specFailureText(response.body.failure.code) :
+      next==='budget_exhausted' ? specErrorText('SPEC_BUDGET_EXHAUSTED') :
+      next==='question_pending' ? 'Answer recorded. The Spec Agent asked a follow-up question.' :
+      next==='confirmation_ready' ? 'Answer recorded. The spec is ready for confirmation.' :
+      'Reply recorded.' };
+  }else{
+    const code = response.body && response.body.error || null;
+    app.specMessage = { tone:'bad', code, text:specErrorText(code, response.status) };
+    await loadSpec(execution);
+  }
+  render();
+}
+
+// ═══ SPEC CONFIRMATION ═════════════════════════════════════════════════════
+// The browser sends only the `confirmTurnId` of the converged spec it
+// displayed. The server derives the run, readiness and continuation, and the
+// one confirmation writer (`confirmSpecForExecution`, shared with
+// `aegis spec-confirm`) refuses any other spec as stale under the run's lock.
+// What follows confirmation — planning, then the separate plan-approval gate —
+// is decided by the runtime and arrives here through the normal event stream.
+function specConfirmErrorText(code, status){
+  switch(code){
+    case 'SPEC_TURN_STALE': return 'The spec changed after you reviewed it. Nothing was confirmed — review the current spec before confirming.';
+    case 'SPEC_NOT_REFINING': return 'This spec is no longer waiting for confirmation: it may already have been confirmed elsewhere, or the run was stopped. Nothing was changed.';
+    case 'SPEC_CONFIRM_NOT_READY': return 'The spec is not ready for confirmation yet. Nothing was confirmed.';
+    case 'SPEC_BUSY': return 'Another spec or lifecycle step for this run is in progress. Nothing was confirmed; try again shortly.';
+    case 'SPEC_STATE_INVALID': return 'The persisted spec state is inconsistent; confirmation is disabled.';
+    case 'AUDIT_CHAIN_INVALID': return 'The audit chain could not be verified; confirmation is disabled.';
+    case 'EXECUTION_NOT_FOUND': return 'This run could not be found in the selected project. Nothing was confirmed.';
+    case 'forbidden_cross_origin':
+    case 'unauthorized': return 'The Dashboard session was refused by the security boundary.';
+    default: return status ? `The spec was not confirmed (${code||status}).` : 'The Dashboard could not reach the spec service. Nothing was confirmed.';
+  }
+}
+async function confirmSpec(button){
+  const s = app.spec;
+  if(!s || app.specBusy) return;
+  const execution = app.runId, epoch = app.projectEpoch;
+  const turn = (button && button.dataset && button.dataset.turn) || '';
+  // A control from an earlier render cannot confirm a spec other than the one on display.
+  if(s.executionId!==execution || s.state!=='confirmation_ready' || !s.confirmTurnId || turn!==s.confirmTurnId){
+    app.specMessage = { tone:'bad', code:'SPEC_TURN_STALE', text:specConfirmErrorText('SPEC_TURN_STALE') };
+    await loadSpec(execution); render(); return;
+  }
+  app.specBusy = 'confirm';
+  app.specMessage = null;
+  render();
+  const response = await postMutation(specUrl(execution, 'spec-confirm'), { turn_id:turn });
+  app.specBusy = false;
+  if(epoch!==app.projectEpoch || execution!==app.runId) return;
+  if(response.ok && response.body){
+    if(response.body.spec) setSpecProjection(response.body.spec);
+    app.specMessage = response.body.continuation==='started'
+      ? { tone:'neutral', code:null, text:'Spec confirmed. Aegis is planning the work; the plan will appear here for your separate approval. Nothing runs until you approve it.' }
+      : { tone:'bad', code:'continuation_not_started', text:`Spec confirmed, but planning could not be started from the Dashboard. Continue from the terminal: aegis run ${response.body.runId||s.runId}` };
+  }else{
+    const code = response.body && response.body.error || null;
+    app.specMessage = { tone:'bad', code, text:specConfirmErrorText(code, response.status) };
+    await loadSpec(execution);
+  }
+  loadGovernance(execution);
+  render();
+}
 
 function governanceStatusBanner(){
   const g = app.governance;
@@ -3476,36 +4324,119 @@ const MODEL_SOURCE = {
 };
 
 // ═══ CREATE — Brief → Plan → Authorise ═════════════════════════════════════
-const EXAMPLES = [
-  'Add rate limiting to the public API and document the limits',
-  'Find and fix flaky tests in the integration suite',
-  'Audit our dependency tree for unmaintained packages',
-];
-function newCreate(){ return { step:1, goal:'', project:'', autonomy:'guarded', strategy:'intelligent',
-  runId:null, status:null, spec:null, err:null, busy:false, summary:null }; }
+// ═══ NEW RUN ═══════════════════════════════════════════════════════════════
+// The browser supplies the goal and nothing else that carries authority. The
+// server records it with its own defaults (the same as `aegis run --goal`
+// without flags), assigns the run and execution ids, and starts the runtime,
+// which decides whether the spec gate engages. The one-time submission id is
+// recorded on the run itself, so re-sending it (after a double click, a lost
+// response or a dashboard restart) returns that run instead of a second one.
+const RUN_GOAL_MAX = 4000;
+function newSubmissionId(){
+  const bytes = new Uint8Array(16);
+  if(typeof crypto!=='undefined' && crypto.getRandomValues) crypto.getRandomValues(bytes);
+  else for(let i=0;i<bytes.length;i++) bytes[i] = Math.floor(Math.random()*256);
+  return Array.from(bytes, b=>b.toString(16).padStart(2,'0')).join('');
+}
+function newRunForm(){ return { goal:'', submissionId:newSubmissionId(), busy:false, message:null }; }
 
-function viewCreate(){
-  return `<div class="scroll"><div class="ov"><div class="empty" style="padding-top:14vh">
-    <div class="ico">${svg('shield')}</div>
-    <h3>Run creation is CLI-only</h3>
-    <p>Public Alpha does not create or start runs from this dashboard.</p>
-    <p class="t-meta" style="margin-top:20px">Use <code>aegis run --goal &quot;…&quot;</code> in the
-      Claude Code CLI, then return here to inspect status and evidence.</p>
-  </div></div></div>`;
+function viewNewRun(){
+  if(app.mode!=='canvas'){
+    return `<div class="scroll"><div class="ov"><div class="empty" style="padding-top:14vh">
+      <h3>New run</h3>
+      <p>This dashboard is bound to one execution. Open <code>aegis dashboard --canvas</code> to start a run here, or use <code>aegis run --goal &quot;…&quot;</code>.</p>
+    </div></div></div>`;
+  }
+  const n = app.newRun || (app.newRun = newRunForm());
+  const m = n.message;
+  return `<div class="scroll"><div class="ov"><section class="band" aria-label="New run">
+    <h1 class="t-sec">New run</h1>
+    <p>Describe what you want built. Aegis will clarify the objective with you, plan the work, and wait for your approval before anything runs.</p>
+    <label style="display:block;margin-top:14px">Goal
+      <textarea id="new-run-goal" rows="5" maxlength="${RUN_GOAL_MAX}" style="width:100%;box-sizing:border-box" ${n.busy?'disabled':''}>${esc(n.goal)}</textarea></label>
+    <p style="margin-top:12px"><button class="b b-agt b-sm" data-act="createrun" ${n.busy?'disabled':''}>Create run</button></p>
+    ${n.busy?'<p class="t-meta" role="status">Creating the run…</p>':''}
+    ${m?`<p class="t-meta" role="alert">${m.code?`<span class="chip mono">${esc(m.code)}</span> `:''}${esc(m.text)}</p>`:''}
+    <p class="t-meta" style="margin-top:16px">The run is created in project <strong>${esc(app.project||'')}</strong> with Aegis's standard settings. Creating a run approves nothing: the spec and the plan each need your separate confirmation.</p>
+    <details><summary class="t-meta">Advanced options (terminal)</summary>
+      <p class="t-meta">Autonomy, strategy, skipping spec refinement and the refinement round cap are terminal options:</p>
+      <pre class="mono" style="white-space:pre-wrap;overflow-wrap:anywhere">aegis run --goal "…" [--autonomy &lt;level&gt;] [--strategy &lt;s&gt;] [--skip-spec] [--spec-max-rounds N]</pre></details>
+  </section></div></div>`;
 }
 
-function createBrief(c){
-  return `<div class="note agt">Run creation is CLI-only in Public Alpha. Use
-    <code>aegis run --goal &quot;…&quot;</code>, then inspect the resulting run here.</div>`;
+// Only these stable codes are ever shown; any other server string is replaced
+// by a generic message, never echoed.
+const NEW_RUN_ERRORS = {
+  RUN_GOAL_EMPTY: 'Write the goal before creating the run.',
+  RUN_GOAL_TOO_LARGE: `The goal is longer than ${RUN_GOAL_MAX} characters.`,
+  RUN_GOAL_INVALID: 'The goal must be plain text.',
+  RUN_SUBMISSION_CONFLICT: 'This form was already used for a different goal. Nothing new was created; submit again to create a run for this goal.',
+  RUN_SUBMISSION_BUSY: 'This submission is already being processed. Submit again shortly — it will not create a second run.',
+  RUN_SUBMISSION_INVALID: 'The form lost its submission id. Reload the page and submit again.',
+  RUN_ADMISSION_INVALID: 'The project holds an inconsistent record for this submission; no run was created. Inspect the project from the terminal.',
+  project_not_found: 'The selected project is not available. Nothing was created.',
+  invalid_project: 'The selected project is not available. Nothing was created.',
+  AUDIT_CHAIN_INVALID: 'The project audit chain could not be verified; no run was created.',
+  forbidden_cross_origin: 'The Dashboard session was refused by the security boundary.',
+  unauthorized: 'The Dashboard session was refused by the security boundary.',
+  unsupported_media_type: 'The Dashboard sent a request the server refused. Reload the page and try again.',
+  missing_custom_header: 'The Dashboard sent a request the server refused. Reload the page and try again.',
+  invalid_json: 'The Dashboard sent a request the server refused. Reload the page and try again.',
+  invalid_run_create_request: 'The Dashboard sent a request the server refused. Reload the page and try again.',
+  payload_too_large: 'The goal is too large to send.',
+  run_create_failed: 'The run was not created because of a server error. Submit again — a repeated submission never creates a second run.',
+  run_creation_requires_canvas_mode: 'This dashboard is bound to one execution and cannot create runs.',
+};
+function newRunErrorCode(code){ return typeof code==='string' && Object.prototype.hasOwnProperty.call(NEW_RUN_ERRORS, code) ? code : null; }
+function newRunErrorText(code, status){
+  const known = newRunErrorCode(code);
+  if(known) return NEW_RUN_ERRORS[known];
+  return status ? 'The run was not created because of a server error. Submit again — a repeated submission never creates a second run.'
+    : 'The Dashboard could not reach the server. Submit again — a repeated submission never creates a second run.';
+}
+/** `aegis run <run_id> [--project <name>]` for exactly the run and project the server reported. */
+function runRecoveryCommand(b){
+  const runId = b && typeof b.runId==='string' && /^run_[A-Za-z0-9_-]{1,128}$/.test(b.runId) ? b.runId : null;
+  if(!runId) return null;
+  const p = b.projectParam;
+  if(p===null || p===undefined) return `aegis run ${runId}`;
+  return typeof p==='string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(p) ? `aegis run ${runId} --project ${p}` : null;
 }
 
-function createSpec(c){
-  return `<div class="note agt">Planning and clarification are CLI-only in Public Alpha.</div>`;
-}
-
-function createRunning(c){
-  return `<div class="note agt">Live run creation is not available from this dashboard. Use the
-    Claude Code CLI and return here for inspection.</div>`;
+async function createRunFromGoal(){
+  const n = app.newRun;
+  if(!n || n.busy || app.mode!=='canvas') return;
+  if(!n.goal.trim()){
+    n.message = { tone:'bad', code:'RUN_GOAL_EMPTY', text:newRunErrorText('RUN_GOAL_EMPTY') }; render(); return;
+  }
+  const epoch = app.projectEpoch;
+  n.busy = true; n.message = null;
+  render();
+  const response = await postMutation(withProject('/api/runs'), { goal:n.goal, submission_id:n.submissionId });
+  n.busy = false;
+  if(epoch!==app.projectEpoch || app.newRun!==n) return;
+  const b = response.body;
+  if(response.ok && b && typeof b.runId==='string'){
+    // The run exists from here on, whatever happens to its runtime.
+    const recovery = runRecoveryCommand(b);
+    const execution = typeof b.executionId==='string' && /^[A-Za-z0-9_-]{1,64}$/.test(b.executionId) ? b.executionId : null;
+    if(!execution){
+      n.message = { tone:'bad', code:null, text:`The run was created but could not be opened here.${recovery?` Continue from the terminal: ${recovery}`:''}` };
+      render(); return;
+    }
+    app.newRun = null;
+    toast(b.runner==='not_started'
+      ? `Run created, but it could not be started from the Dashboard.${recovery?` Continue from the terminal: ${recovery}`:''}`
+      : 'Run created. Aegis is clarifying the objective.');
+    loadCanvas();
+    nav({ name:'run', id:execution });
+    return;
+  }
+  const code = newRunErrorCode(b && b.error);
+  // A goal refused for this form's id is a different submission next time.
+  if(code==='RUN_SUBMISSION_CONFLICT') n.submissionId = newSubmissionId();
+  n.message = { tone:'bad', code, text:newRunErrorText(code, response.status) };
+  render();
 }
 
 // ═══ SETTINGS ══════════════════════════════════════════════════════════════
@@ -3603,7 +4534,12 @@ async function jsonRequest(url, options){
   }catch{ return { ok:false, status:0, body:null }; }
 }
 
-/** C1 browser mutation boundary: challenge, approval, and exact run cancel. */
+/**
+ * C1 browser mutation boundary: challenge, approval, exact run cancel, New
+ * run, the operator-session connect/disconnect, and the execution-scoped
+ * governance/spec routes. Governance writes carry intent only; operator
+ * identity travels as the server's HttpOnly binding, never as a header.
+ */
 function mutationPath(url){
   try{ return new URL(url, location.href).pathname; }catch{ return ''; }
 }
@@ -3611,15 +4547,23 @@ function mutationAllowed(path){
   return path === '/challenge' ||
     /^\/api\/execution\/[^/]+\/challenge$/.test(path) ||
     path === '/approve' ||
+    path === '/api/runs' ||
+    path === OPERATOR_SESSION_PATH ||
     /^\/api\/run\/[^/]+\/cancel$/.test(path) ||
-    /^\/api\/execution\/[^/]+\/(acceptance|principal|feedback|owner-signoff)$/.test(path);
+    /^\/api\/execution\/[^/]+\/(acceptance|feedback|owner-signoff|spec-reply|spec-confirm)$/.test(path);
 }
-async function postMutation(url, body, credential){
+async function postMutation(url, body){
   if(!mutationAllowed(mutationPath(url)))
     return { ok:false, status:403, body:{ error:'mutation_not_allowed' } };
   return jsonRequest(url, {
-    method:'POST', headers:{...MUT_HEADERS,...(credential && /^\/api\/execution\/[^/]+\/(principal|feedback|owner-signoff)$/.test(mutationPath(url))?{'X-Aegis-Operator-Credential':credential}:{})}, body:JSON.stringify(body),
+    method:'POST', headers:{...MUT_HEADERS}, body:JSON.stringify(body),
   });
+}
+/** The one non-POST mutation: disconnecting the operator session (charter §4.3). */
+async function deleteMutation(url){
+  if(mutationPath(url)!==OPERATOR_SESSION_PATH)
+    return { ok:false, status:403, body:{ error:'mutation_not_allowed' } };
+  return jsonRequest(url, { method:'DELETE', headers:{...MUT_HEADERS} });
 }
 
 /** Re-read the server-owned governance projection after every mutation/event. */
@@ -3647,11 +4591,16 @@ async function loadGovernance(execId){
 }
 
 async function loadProjects(){
-  const b = await jget('/api/projects'); if(!b) return;
-  app.projects = b.projects||[];
-  app.project = b.activeProject || app.project || 'default';
-  const active = app.projects.find(p=>p.active) || app.projects.find(p=>p.name===app.project);
-  app.legacy = !!(active && active.legacy);
+  const b = await jget('/api/projects');
+  if(b){
+    app.projects = b.projects||[];
+    app.project = b.activeProject || app.project || 'default';
+    const active = app.projects.find(p=>p.active) || app.projects.find(p=>p.name===app.project);
+    app.legacy = !!(active && active.legacy);
+  }
+  // Owner eligibility in the operator session is project-scoped, so the
+  // session is read once the active project is resolved (Dashboard start).
+  loadOperatorSession();
 }
 /** Value used in the project <select>; mirrors the baseline's option values. */
 const projOptValue = (p)=> p.legacy ? LEGACY : (p.projectParam || p.name);
@@ -3661,8 +4610,10 @@ function clearProjectScopedState(){
   app.runs = []; app.runDetail = {}; app.eventsFor = {};
   app.run = null; app.runId = null; app.events = []; app.selected = null;
   app.governance = null; app.governanceMessage = null;
+  app.spec = null; app.specMessage = null; app.specBusy = false; specDraft = { text:'', turnId:null };
+  resetHumanGovernance();
   app.checkpoints = []; app.checkpointSel = null; app.providers = null;
-  app.create = null;
+  app.newRun = null;
   detailFetch.active.clear(); detailFetch.again.clear();
 }
 /** Invalidate in-flight work for the previous project and rebind streams. */
@@ -3672,9 +4623,13 @@ function switchProject(projectName, legacy){
   disconnectCanvas();
   disconnectRun();
   clearProjectScopedState();
+  // Owner eligibility is project-specific: re-read the session for the new project.
+  app.operator = { state:'unknown', principal:null, ownerEligible:false, expiresAt:null };
+  app.operatorMenu = false; app.operatorDetails = false;
   render();
   loadCanvas();
   connectCanvas();
+  loadOperatorSession();
 }
 
 async function loadCanvas(){
@@ -3833,6 +4788,7 @@ function connectRun(execId){
   app.runId = execId; app.events = []; app.selected = null; app.output=''; app.outputFor=null;
   app.plan = null; app.planFor = null; app.planLoadingFor = null;
   app.planState = 'idle'; app.decisionError = null; app.governance = null; app.governanceMessage = null;
+  app.spec = null; app.specMessage = null; app.specBusy = false; specDraft = { text:'', turnId:null };
   app.conn = 'connecting';
   const url = app.mode==='canvas' && execId
     ? withProject(`/events?exec=${encodeURIComponent(execId)}`) : '/events';
@@ -3848,9 +4804,37 @@ function connectRun(execId){
   loadCheckpoints(execId);
   loadRunPlan().then(()=>render());
   loadGovernance(execId);
+  loadSpec(execId);
 }
 function disconnectRun(){ if(detailES){ try{detailES.close()}catch{}; detailES=null; }
   if(detailRetry){ clearTimeout(detailRetry); detailRetry=null; } disconnectOutput(); }
+
+// Lifecycle events that reshape the run projection — the spec confirmed, then
+// the plan created, classified and held for approval — are not reduced in the
+// browser. When one arrives live (for example from the continuation a spec
+// confirmation started), the page re-reads the server-owned projection rather
+// than deriving the new stage itself, so the plan-approval surface appears
+// without a reload.
+const PROJECTION_EVENTS = new Set(['SPEC_CONFIRMED','PLAN_CREATED','POLICY_DECISION','SCHEDULE_DECISION']);
+const projectionFetch = { active:null, again:false };
+async function refreshRunProjection(execId){
+  if(!execId) return;
+  if(projectionFetch.active===execId){ projectionFetch.again = true; return; }
+  projectionFetch.active = execId; projectionFetch.again = false;
+  const epoch = app.projectEpoch;
+  try{
+    const state = await jget(app.mode==='canvas' ? withProject(`/api/execution/${encodeURIComponent(execId)}`) : '/state');
+    if(epoch!==app.projectEpoch || app.runId!==execId || !state || state.executionId!==execId) return;
+    app.run = state; adoptCheckpoints(state);
+    if(state.governance) app.governance = state.governance;
+    app.planFor = null;
+    await loadRunPlan();
+  } finally {
+    projectionFetch.active = null;
+  }
+  scheduleRender();
+  if(projectionFetch.again && app.runId===execId) await refreshRunProjection(execId);
+}
 
 function handleRunMessage(msg){
   if(msg.type==='snapshot'){
@@ -3858,7 +4842,16 @@ function handleRunMessage(msg){
     if(msg.state && msg.state.governance) app.governance = msg.state.governance;
     scheduleRender(); return;
   }
-  if(msg.type==='event'){ app.events.push(msg.event); scheduleRender(); return; }
+  if(msg.type==='event'){
+    app.events.push(msg.event);
+    // A new spec turn, or a run closing, changes what may be answered.
+    if(msg.event && /^(SPEC_|ABORTED$|CANCELLATION_)/.test(msg.event.event||'')) loadSpec(app.runId);
+    // Replayed history is already in the snapshot; only a live one needs a re-read.
+    if(msg.event && PROJECTION_EVENTS.has(msg.event.event) && app.run
+        && typeof msg.event.seq==='number' && typeof app.run.lastSeq==='number' && msg.event.seq > app.run.lastSeq)
+      refreshRunProjection(app.runId);
+    scheduleRender(); return;
+  }
   // R2: the projection's phase is authoritative and arrives on its own message,
   // because the transition that matters (EXECUTION_STARTED closing the plan
   // gate) happens before any node exists to carry a patch.
@@ -4080,12 +5073,6 @@ async function loadProviders(){
 async function startRun(){
   return;
 }
-async function specReply(){
-  return;
-}
-async function specConfirm(){
-  return;
-}
 async function cancelRun(){
   const g = app.governance;
   const control = g&&g.controls&&g.controls.cancel;
@@ -4119,6 +5106,7 @@ function shell(){
   const nav = [['overview','Overview','overview'],['runs','Runs','runs']];
   return `<aside class="rail">
     <div class="brand">${svg('shield')}<b>AEGIS</b></div>
+    ${operatorIndicator()}
     ${app.projects.length>1?`<div class="rail-grp">
       <label class="t-cap" for="proj">Project</label>
       <select id="proj">${app.projects.map(p=>`<option value="${esc(projOptValue(p))}" ${p.name===app.project?'selected':''}>${esc(p.name)}</option>`).join('')}</select>
@@ -4130,7 +5118,7 @@ function shell(){
       <button type="button" id="nav-settings" disabled title="Provider configuration is not implemented as a supported product control">${svg('settings')}Settings</button>
     </nav>
     <div class="rail-foot">
-      <span class="t-meta">Runs start from the Claude Code CLI.</span>
+      <span class="t-meta">Start a run with New run, or <code>aegis run --goal</code>.</span>
       <span class="t-meta">Search & jump <span class="kbd">⌘K</span></span>
     </div>
   </aside>
@@ -4141,6 +5129,7 @@ function page(){
     case 'overview': return viewOverview();
     case 'runs':     return viewRuns();
     case 'run':      return viewRun();
+    case 'new':      return viewNewRun();
     default:         return viewOverview();
   }
 }
@@ -4269,7 +5258,7 @@ function render(){
   if(app.route.name==='run' && app.sub==='deps') queueMicrotask(drawDag);
   applyMotion();
 }
-const SCROLLERS = ['.lead', '.ctx', '.scroll', '.stand', '.act'];
+const SCROLLERS = ['.lead', '.ctx', '.scroll', '.stand', '.act', '.band.hg'];
 function toast(msg){
   const t = document.getElementById('toast'); t.textContent = msg; t.classList.add('on');
   clearTimeout(toast._t); toast._t = setTimeout(()=>t.classList.remove('on'), 4000);
@@ -4287,11 +5276,14 @@ function applyRoute(){
   let next;
   if(m) next = { name:'run', id: decodeURIComponent(m[1]) };
   else if(h==='#/runs') next = { name:'runs' };
+  else if(h==='#/new') next = { name:'new' };
   else next = { name:'overview' };
 
   const prev = app.route; app.route = next;
+  closeOperatorDialog();
+  app.operatorMenu = false; app.operatorDetails = false;
   if(next.name==='run'){
-    if(prev.name!=='run' || prev.id!==next.id){ app.run=null; app.sub='lead'; app.checkpointSel=null;
+    if(prev.name!=='run' || prev.id!==next.id){ app.run=null; app.sub='lead'; app.checkpointSel=null; resetHumanGovernance();
       disconnectCanvas(); connectRun(next.id); ensureRunSummary(next.id); }
   } else {
     if(prev.name==='run') disconnectRun();
@@ -4413,8 +5405,35 @@ function selectTask(id){
   render();
 }
 
-document.addEventListener('input',event=>{if(event.target.id==='human-comment') humanComment=event.target.value;});
+document.addEventListener('input',event=>{
+  if(event.target.id==='human-comment'){
+    hg.comment=event.target.value;
+    const count=document.getElementById('hg-count'); if(count) count.textContent=`${hg.comment.length} / ${HUMAN_COMMENT_MAX}`;
+  }
+  if(event.target.id==='owner-note') hg.ackNote=event.target.value;
+});
+document.addEventListener('change',event=>{if(event.target.id==='hg-kind') hg.kind=event.target.value==='pilot'?'pilot':'operator';});
+// <details> open state survives re-renders; `toggle` does not bubble, so capture it.
+document.addEventListener('toggle',event=>{
+  const d=event.target, k=d && d.dataset && d.dataset.keep; if(!k) return;
+  if(k==='evidence') hg.evidenceOpen=d.open; else if(d.open) hg.open.add(k); else hg.open.delete(k);
+}, true);
 document.addEventListener('click',event=>{const button=event.target.closest('[data-human]');if(button&&!button.disabled) submitHumanGovernance(button);});
+document.addEventListener('click',event=>{
+  const button=event.target.closest('[data-op]');
+  if(button){ if(!button.disabled) operatorAction(button); return; }
+  if(app.operatorMenu && !event.target.closest('.op-wrap')){ app.operatorMenu=false; app.operatorDetails=false; render(); }
+});
+// Another tab may have disconnected this browser's shared operator session.
+document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible') loadOperatorSession(); });
+window.addEventListener('pagehide',()=>closeOperatorDialog());
+window.addEventListener('resize',()=>{
+  if(!app.operatorMenu) return;
+  const chip=document.getElementById('op-chip'); const r=chip && chip.getBoundingClientRect();
+  if(r) operatorMenuAnchor={ left:r.left, bottom:r.bottom };
+  render();
+});
+document.addEventListener('click',event=>{const button=event.target.closest('[data-spec]');if(button&&!button.disabled) (button.dataset.spec==='confirm'?confirmSpec:submitSpecReply)(button);});
 document.addEventListener('click', (e)=>{
   const t = e.target;
   const hit = (sel)=> t.closest(sel);
@@ -4427,7 +5446,6 @@ document.addEventListener('click', (e)=>{
   const go = hit('[data-go]');
   if(go){ const k = go.dataset.go;
     if(k==='back') history.back();
-    else if(k==='create') nav({name:'overview'});
     else nav({name:k});
     return; }
 
@@ -4449,9 +5467,6 @@ document.addEventListener('click', (e)=>{
   const ev = hit('[data-ev]');
   if(ev){ ev.classList.toggle('open'); ev.setAttribute('aria-expanded', ev.classList.contains('open')); return; }
 
-  const ex = hit('[data-ex]');
-  if(ex){ app.create.goal = ex.dataset.ex; render(); const g=document.getElementById('c-goal'); if(g) g.focus(); return; }
-
   const act = hit('[data-act]');
   if(act){
     const a = act.dataset.act;
@@ -4469,19 +5484,18 @@ document.addEventListener('click', (e)=>{
     else if(a==='toggleraw'){ app.showRaw = !app.showRaw; render(); }
     else if(a==='closectx'){ app.ctxOpen=false; app.decisionOpen=false; app.selected=null; disconnectOutput(); render(); }
     else if(a==='opendecision'){ app.decisionOpen=true; render(); }
-    else if(a==='startrun' || a==='specreply' || a==='specconfirm' || a==='reloadproviders' || a==='saveprov' || a==='probeprov') return;
+    else if(a==='createrun'){ e.preventDefault(); createRunFromGoal(); }
+    else if(a==='reloadproviders' || a==='saveprov' || a==='probeprov') return;
     return; }
 });
 
-function syncCreate(){
-  const c = app.create; if(!c) return;
-  const g=document.getElementById('c-goal'); if(g) c.goal = g.value;
-  const a=document.getElementById('c-autonomy'); if(a) c.autonomy = a.value;
-  const s=document.getElementById('c-strategy'); if(s) c.strategy = s.value;
-  const p=document.getElementById('c-project'); if(p) c.project = p.value.trim();
-}
 document.addEventListener('input', (e)=>{
-  if(e.target.id==='c-goal' && app.create) app.create.goal = e.target.value;
+  if(e.target.id==='spec-answer'){
+    specDraft = { text:e.target.value, turnId:e.target.dataset.turn };
+  }
+  // Editing the goal makes it a new submission.
+  if(e.target.id==='new-run-goal' && app.newRun && app.newRun.goal!==e.target.value){
+    app.newRun.goal = e.target.value; app.newRun.submissionId = newSubmissionId(); }
   if(e.target.id==='pal-q'){ app.palette.q = e.target.value; app.palette.cur=0; render(); }
 });
 document.addEventListener('change', (e)=>{
@@ -4489,14 +5503,13 @@ document.addEventListener('change', (e)=>{
     const v = e.target.value;
     const p = app.projects.find(x=>projOptValue(x)===v);
     switchProject(p ? p.name : v, !!(p && p.legacy)); }
-  if(app.create){ if(e.target.id==='c-autonomy') app.create.autonomy=e.target.value;
-    if(e.target.id==='c-strategy') app.create.strategy=e.target.value;
-    if(e.target.id==='c-project') app.create.project=e.target.value.trim(); }
 });
 
 // ── keyboard ──────────────────────────────────────────────────────────────
 let chord = null;
 document.addEventListener('keydown', (e)=>{
+  if(operatorDialog.open){ if(e.key==='Escape' && !operatorDialog.busy){ e.preventDefault(); closeOperatorDialog(); } return; }
+  if(e.key==='Escape' && app.operatorMenu){ closeOperatorMenu(); return; }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target.tagName||''));
   if((e.metaKey||e.ctrlKey) && e.key.toLowerCase()==='k'){
     e.preventDefault(); app.palette.open = !app.palette.open; app.palette.q=''; app.palette.cur=0;
