@@ -14,7 +14,10 @@ import {
   type AegisGlobalConfig,
   type ProjectConfig,
   type ProjectContext,
+  type TargetDirectoryStatus,
+  canonicalTargetWorkingDirectory,
   contextForProject,
+  describeTargetDirectory,
   ensureProjectDirs,
   getAegisRoot,
   isLegacyLayout,
@@ -23,6 +26,7 @@ import {
   resolveProject,
   saveGlobalConfig,
   saveProjectConfig,
+  tryLoadProjectConfig,
 } from "./project-context.js";
 
 const NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
@@ -40,11 +44,17 @@ function assertValidName(name: string): void {
  * `project.json`, generate the per-project keyfile (design D1 — constructing
  * an `AuditLog` against `ctx.auditLogPath` lazily creates/loads it via the
  * existing `resolveHmacSecret` chain), and set it as the active project.
+ *
+ * `workingDir` names the target repository runs will edit in place. It must
+ * already exist and be a directory; it is stored in its canonical absolute
+ * form. An invalid value is refused before anything is written — Aegis state
+ * or the target — and is never replaced by the current directory. Init never
+ * writes into the target directory.
  */
 export function cmdProjectInit(
   name: string,
   opts: { description?: string; workingDir?: string } = {}
-): void {
+): ProjectConfig {
   assertValidName(name);
   const aegisRoot = getAegisRoot();
   const ctx = contextForProject(name, aegisRoot);
@@ -53,13 +63,17 @@ export function cmdProjectInit(
     throw new Error(`Aegis: project "${name}" already exists at ${ctx.root}`);
   }
 
+  const workingDirectory = opts.workingDir !== undefined
+    ? canonicalTargetWorkingDirectory(opts.workingDir, aegisRoot)
+    : undefined;
+
   ensureProjectDirs(ctx);
 
   const config: ProjectConfig = {
     name,
     createdAt: new Date().toISOString(),
     ...(opts.description !== undefined && { description: opts.description }),
-    ...(opts.workingDir !== undefined && { workingDirectory: opts.workingDir }),
+    ...(workingDirectory !== undefined && { workingDirectory }),
   };
   saveProjectConfig(ctx, config);
 
@@ -69,8 +83,47 @@ export function cmdProjectInit(
 
   const globalConfig = loadGlobalConfig(aegisRoot);
   const projects = { ...(globalConfig.projects ?? {}) };
-  projects[name] = { ...(opts.workingDir !== undefined && { workingDirectory: opts.workingDir }) };
+  projects[name] = { ...(workingDirectory !== undefined && { workingDirectory }) };
   saveGlobalConfig({ ...globalConfig, projects, activeProject: name }, aegisRoot);
+  return config;
+}
+
+// ─── summary (current / list) ─────────────────────────────────────────────────
+
+/**
+ * What `project current` / `project list` report for one project: where Aegis
+ * keeps its own state (`root`) and, separately, the target working directory
+ * runs edit in place. Read-only; the target comes from project.json, the same
+ * configuration `startRun` binds a run from. No environment or credential
+ * state is included.
+ */
+export interface ProjectSummary {
+  name: string;
+  /** Aegis project storage (audit log, approvals, decisions, outputs). Never the target. */
+  root: string;
+  storage: "project" | "legacy-flat";
+  /** Configured target working directory, as stored; `null` when none is configured. */
+  workingDirectory: string | null;
+  workingDirectoryStatus: TargetDirectoryStatus;
+  /** Always true: workers edit the target directly; no copy or isolated workspace is made. */
+  editsInPlace: true;
+  description?: string;
+  createdAt?: string;
+}
+
+export function summarizeProject(ctx: ProjectContext, aegisRoot: string = getAegisRoot()): ProjectSummary {
+  const config = tryLoadProjectConfig(ctx);
+  const target = describeTargetDirectory(config?.workingDirectory);
+  return {
+    name: ctx.name,
+    root: ctx.root,
+    storage: ctx.root === aegisRoot ? "legacy-flat" : "project",
+    workingDirectory: target.path,
+    workingDirectoryStatus: target.status,
+    editsInPlace: true,
+    ...(config?.description !== undefined && { description: config.description }),
+    ...(config?.createdAt !== undefined && { createdAt: config.createdAt }),
+  };
 }
 
 // ─── list ─────────────────────────────────────────────────────────────────────

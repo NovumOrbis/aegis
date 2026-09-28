@@ -79,3 +79,28 @@ describe("static audit — implement mentions_file corrective", () => {
   });
 });
 
+describe("response checks — error wording precision", () => {
+  it.each([
+    "Updated src/url-normalizer.ts so invalid URLs return undefined and missing optional input returns null; added tests/url-normalizer.test.ts coverage.",
+    "Changed src/config-loader.ts to distinguish a null setting from an undefined setting, and documented both cases in tests/config-loader.test.ts.",
+    "Implemented src/request-parser.ts to return null for malformed input and undefined when no value was provided; tests/request-parser.test.ts covers both outcomes.",
+  ])("passes an implementation report that describes undefined/null behavior", (report) => {
+    const result = runStaticAudit(report, "implement");
+
+    expect(result.passed).toBe(true);
+    expect(result.checks_passed).toContain("no_errors");
+    expect(result.checks_failed).not.toContain("no_errors");
+  });
+
+  it.each([
+    "Error: the worker could not read src/input.ts",
+    "Traceback (most recent call last):\n  File \"src/input.py\", line 1",
+    "ENOENT: no such file or directory, open 'src/input.ts'",
+    "EACCES: permission denied, open 'src/input.ts'",
+  ])("still rejects the genuine error signal %s", (report) => {
+    const result = runStaticAudit(report, "research");
+
+    expect(result.passed).toBe(false);
+    expect(result.checks_failed).toContain("no_errors");
+  });
+});

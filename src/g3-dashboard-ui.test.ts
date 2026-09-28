@@ -28,10 +28,13 @@ function dashboardHarness() {
     elements.set(id, created);
     return created;
   };
+  const clickListeners: Array<(event: unknown) => void> = [];
   const document = {
     activeElement: null,
     documentElement: element("document-element"),
-    addEventListener() {},
+    addEventListener(type: string, listener: (event: unknown) => void) {
+      if (type === "click") clickListeners.push(listener);
+    },
     getElementById(id: string) { return element(id); },
     querySelector() { return null; },
     querySelectorAll() { return []; },
@@ -77,7 +80,7 @@ function dashboardHarness() {
   };
 
   const application = source.replace(/\nboot\(\);\s*$/, "\n");
-  runInNewContext(`${application}\nthis.__dashboardTest = { app, planGateBlock, viewRun, decisionColumn, decisionBar, requestApproval, cancelRun, governanceStatusBanner, mutationAllowed, mutationPath };`, context);
+  runInNewContext(`${application}\nthis.__dashboardTest = { app, planGateBlock, viewRun, decisionColumn, decisionBar, leadAuthorise, requestApproval, cancelRun, governanceStatusBanner, mutationAllowed, mutationPath };`, context);
   // Drive the same browser functions while replacing only network/render side
   // effects that are outside this unit.
   runInNewContext("render = () => {}; scheduleRender = () => {}; loadGovernance = async () => globalThis.__dashboardTest.app.governance;", context);
@@ -87,6 +90,10 @@ function dashboardHarness() {
     api: context.__dashboardTest as Record<string, any>,
     calls,
     enqueue(response: FakeResponse) { responses.push(response); },
+    /** Deliver a click to the dashboard's real document click handlers. */
+    click(target: Record<string, unknown>) {
+      for (const listener of clickListeners) listener({ target, preventDefault() {} });
+    },
   };
 }
 
@@ -242,6 +249,187 @@ describe("ADR-007 G3 dashboard UI truthfulness", () => {
     }
     for (const route of ["/api/run", "/api/run/run-1/spec-reply", "/api/run/run-1/spec-confirm", "/api/plan", "/api/execution/exec-1/resume", "/api/settings/providers"]) {
       expect(harness.api.mutationAllowed(route), route).toBe(false);
+    }
+  });
+});
+
+// ─── PA-2 (HD-1 Option A): gated tasks confirmed with the plan approval ─────
+
+const GATED_EXPLANATION = "The task text mentions credentials or secrets (hard floor: credential_access).";
+
+function gatedGovernance(tasks: unknown[] = [{
+  nodeId: "task-1",
+  name: "Inspect service",
+  reasons: [{ kind: "hard_floor", op: "credential_access", explanation: GATED_EXPLANATION }],
+}], status: "derived" | "unavailable" = "derived") {
+  const governance = waitingGovernance();
+  Object.assign(governance.plan, {
+    gatedTasks: tasks,
+    gatedTaskSet: status === "derived"
+      ? { status, digest: "a".repeat(64), code: null, reason: null }
+      : { status, digest: null, code: "gated_tasks_unverifiable", reason: "the authoritative plan could not be loaded" },
+  });
+  return governance;
+}
+
+function configureGated(harness: ReturnType<typeof dashboardHarness>, governance = gatedGovernance()) {
+  configureApproval(harness, "ready");
+  harness.app.governance = governance;
+}
+
+function decisionMarkup(harness: ReturnType<typeof dashboardHarness>): string {
+  return harness.api.decisionColumn(runState()) + harness.api.decisionBar(runState());
+}
+
+function tagsFor(markup: string, act: "approve" | "reject"): string[] {
+  return [...markup.matchAll(new RegExp(`<button[^>]*data-act="${act}"[^>]*>`, "g"))].map(match => match[0]);
+}
+
+const isDisabled = (tag: string) => /\sdisabled(?:\s|>)/.test(tag);
+
+function confirmGated(harness: ReturnType<typeof dashboardHarness>, markup: string, checked = true): string {
+  const match = /data-act="confirmgated" data-confirm-key="([^"]*)"/.exec(markup);
+  if (!match) throw new Error("gated-task confirmation control was not rendered");
+  const input: Record<string, unknown> = { dataset: { act: "confirmgated", confirmKey: match[1] }, checked };
+  input["closest"] = (selector: string) => (selector === "[data-act]" ? input : null);
+  harness.click(input);
+  return match[1]!;
+}
+
+function postedBody(harness: ReturnType<typeof dashboardHarness>, url: string): Record<string, unknown> {
+  const call = harness.calls.find(entry => entry.url === url);
+  if (!call) throw new Error(`no request to ${url}`);
+  return JSON.parse(String(call.options?.body)) as Record<string, unknown>;
+}
+
+describe("PA-2 dashboard gated-task confirmation", () => {
+  it("lists the server-derived gated tasks with reasons and keeps Approve disabled until explicit confirmation", () => {
+    const harness = dashboardHarness();
+    configureGated(harness);
+
+    let markup = decisionMarkup(harness);
+    expect(markup).toContain("Inspect service");
+    expect(markup).toContain(GATED_EXPLANATION);
+    expect(markup).toContain("I understand that approving this plan also authorizes the gated task listed above.");
+    expect(markup).toContain("there is no later per-task approval");
+    expect(markup).toContain("1 gated task — confirm to approve");
+    expect(markup).toContain('data-act="opendecision"');
+    expect(tagsFor(markup, "approve").every(isDisabled)).toBe(true);
+    expect(tagsFor(markup, "reject").some(isDisabled)).toBe(false);
+
+    const lead = harness.api.leadAuthorise(runState());
+    expect(lead).toContain("Gated tasks — authorized only with this approval");
+    expect(lead).toContain(GATED_EXPLANATION);
+
+    const key = confirmGated(harness, markup);
+    expect(harness.app.gatedConfirm).toBe(key);
+    markup = decisionMarkup(harness);
+    expect(tagsFor(markup, "approve")).toHaveLength(2);
+    expect(tagsFor(markup, "approve").some(isDisabled)).toBe(false);
+    expect(markup).toMatch(/data-act="confirmgated"[^>]* checked/);
+    expect(markup).not.toContain('data-act="opendecision"');
+
+    confirmGated(harness, markup, false);
+    expect(harness.app.gatedConfirm).toBeNull();
+    expect(tagsFor(decisionMarkup(harness), "approve").every(isDisabled)).toBe(true);
+  });
+
+  it("sends exactly the projected gated ids with Go, never with Reject, and never without confirmation", async () => {
+    const unconfirmed = dashboardHarness();
+    configureGated(unconfirmed);
+    await unconfirmed.api.requestApproval("go", { planHash: "rendered-hash", decisionId: "rendered-decision" });
+    expect(unconfirmed.calls).toHaveLength(0);
+
+    const harness = dashboardHarness();
+    configureGated(harness);
+    confirmGated(harness, decisionMarkup(harness));
+    harness.enqueue({ ok: true, status: 200, body: { challengeId: "challenge-1" } });
+    harness.enqueue({ ok: true, status: 200, body: { decision: "go" } });
+    await harness.api.requestApproval("go", { planHash: "rendered-hash", decisionId: "rendered-decision" });
+    expect(harness.calls.map(call => call.url)).toEqual(["/challenge", "/approve"]);
+    expect(postedBody(harness, "/approve")).toMatchObject({
+      decision: "go",
+      challengeId: "challenge-1",
+      expectedBinding: { planHash: "rendered-hash", decisionId: "rendered-decision" },
+      confirmedGatedTaskIds: ["task-1"],
+    });
+
+    const reject = dashboardHarness();
+    configureGated(reject);
+    reject.enqueue({ ok: true, status: 200, body: { challengeId: "challenge-2" } });
+    reject.enqueue({ ok: true, status: 200, body: { decision: "abort" } });
+    await reject.api.requestApproval("abort", { planHash: "rendered-hash", decisionId: "rendered-decision" });
+    expect(postedBody(reject, "/approve")).not.toHaveProperty("confirmedGatedTaskIds");
+  });
+
+  it("voids the confirmation when the binding or gated set changes, and after any refusal", async () => {
+    const harness = dashboardHarness();
+    configureGated(harness);
+    confirmGated(harness, decisionMarkup(harness));
+    expect(tagsFor(decisionMarkup(harness), "approve").some(isDisabled)).toBe(false);
+
+    harness.app.governance.plan.planHash = "newer-hash";
+    expect(tagsFor(decisionMarkup(harness), "approve").every(isDisabled)).toBe(true);
+    harness.app.governance.plan.planHash = "rendered-hash";
+    harness.app.governance.plan.decisionId = "newer-decision";
+    expect(tagsFor(decisionMarkup(harness), "approve").every(isDisabled)).toBe(true);
+    harness.app.governance.plan.decisionId = "rendered-decision";
+    harness.app.governance.plan.gatedTaskSet.digest = "b".repeat(64);
+    expect(tagsFor(decisionMarkup(harness), "approve").every(isDisabled)).toBe(true);
+    harness.app.governance.plan.gatedTaskSet.digest = "a".repeat(64);
+    expect(tagsFor(decisionMarkup(harness), "approve").some(isDisabled)).toBe(false);
+
+    harness.enqueue({ ok: true, status: 200, body: { challengeId: "challenge-1" } });
+    harness.enqueue({ ok: false, status: 409, body: { error: "gated_tasks_unconfirmed" } });
+    await harness.api.requestApproval("go", { planHash: "rendered-hash", decisionId: "rendered-decision" });
+    expect(harness.app.gatedConfirm).toBeNull();
+    expect(harness.app.governanceMessage.text).toContain("confirm them again");
+    expect(tagsFor(decisionMarkup(harness), "approve").every(isDisabled)).toBe(true);
+
+    confirmGated(harness, decisionMarkup(harness));
+    harness.enqueue({ ok: false, status: 409, body: { error: "challenge_stale" } });
+    await harness.api.requestApproval("go", { planHash: "rendered-hash", decisionId: "rendered-decision" });
+    expect(harness.app.gatedConfirm).toBeNull();
+  });
+
+  it("shows no confirmation control for a plan without gated tasks and approves as before", async () => {
+    const harness = dashboardHarness();
+    configureGated(harness, gatedGovernance([]));
+    const markup = decisionMarkup(harness);
+    expect(markup).not.toContain("confirmgated");
+    expect(markup).not.toContain("gated task");
+    expect(tagsFor(markup, "approve").some(isDisabled)).toBe(false);
+    harness.enqueue({ ok: true, status: 200, body: { challengeId: "challenge-1" } });
+    harness.enqueue({ ok: true, status: 200, body: { decision: "go" } });
+    await harness.api.requestApproval("go", { planHash: "rendered-hash", decisionId: "rendered-decision" });
+    expect(postedBody(harness, "/approve")).not.toHaveProperty("confirmedGatedTaskIds");
+  });
+
+  it("keeps Approve unavailable but Reject available when the gated set could not be derived", () => {
+    const harness = dashboardHarness();
+    configureGated(harness, gatedGovernance([], "unavailable"));
+    const markup = decisionMarkup(harness);
+    expect(markup).toContain("gated tasks could not be derived");
+    expect(markup).toContain("Reject remains available");
+    expect(markup).not.toContain('data-act="confirmgated"');
+    expect(tagsFor(markup, "approve").every(isDisabled)).toBe(true);
+    expect(tagsFor(markup, "reject").some(isDisabled)).toBe(false);
+
+    // When the server also closes Reject (e.g. the binding itself went stale),
+    // the note must not claim Reject is still available.
+    harness.app.governance.controls.reject.enabled = false;
+    expect(decisionMarkup(harness)).not.toContain("Reject remains available");
+  });
+
+  it("no longer promises a later per-task stop anywhere in the dashboard", () => {
+    for (const phrase of [
+      "Where the run will stop for you again",
+      "Stops again at",
+      "No further stops planned",
+      "needs you first",
+      "Needs approval",
+    ]) {
+      expect(HTML, phrase).not.toContain(phrase);
     }
   });
 });

@@ -25,6 +25,7 @@ function deepFreeze<T>(value: T): T {
 export const PLAN_NODE_TYPES = GOVERNED_NODE_TYPES;
 
 export const PLAN_RISK_LEVELS = deepFreeze(["L1", "L2", "L3", "L4"] as const);
+export const PLAN_MODEL_TIERS = deepFreeze(["opus", "sonnet", "haiku"] as const);
 
 /** The plan wire contract changed materially when required_capabilities became mandatory. */
 export const PLAN_AGENT_CONTRACT_ID = "aegis.plan-dag-json@v2" as const;
@@ -33,6 +34,7 @@ export const PLAN_AGENT_SYSTEM_PROMPT_ID = "aegis.plan-agent-dag@v2" as const;
 export const PLAN_AGENT_SYSTEM = `You are a task decomposition engine. Given a goal, output the planner object defined by the supplied Aegis JSON Schema.
 
 Rules:
+- The top-level Plan goal is an identity field. Copy it EXACTLY from the canonical input goal, byte-for-byte/string-for-string as represented by the runtime. You may decompose the task and rewrite node names and descriptions, but you MUST NOT summarize, paraphrase, shorten, expand, normalize, or otherwise rewrite the top-level goal. The output must satisfy output.goal === input.goal.
 - Between 2 and 12 nodes
 - Each node: id (n1, n2...), name (short), description (what it does), type (research|implement|review|test|deliver), depends_on (array of node IDs), risk_level (L1-L4), estimated_tokens (integer), required_capabilities (array)
 - required_capabilities are requirements, never permissions. Use only: fileRead, fileWrite, shell, network, gitOps, provider, harness, delegatedAgent. Do not use prose keywords as a substitute.
@@ -44,6 +46,7 @@ Rules:
 - provider and harness are requirements only when the resolved decision exposes the corresponding provider/harness; the current Claude worker harness is resolved by PolicyGate, while an anthropic-native provider is not a separate provider grant.
 - delegatedAgent is never available to a worker node. Do not declare it as a way to obtain another role or tool.
 - Keep shell in the required_capabilities vocabulary for machine-readable rejection of infeasible plans, but never use it for a Public Alpha worker node. Never encode a command in harness_hint. harness_hint is an advisory harness identifier only and never grants a runner or any capability.
+- When present, model_hint MUST be exactly one of opus, sonnet, or haiku. Do not emit provider-specific or exact model identifiers.
 - A requirement that exceeds the node type or resolved PolicyGate envelope makes the plan invalid; never solve it by granting or escalating a capability.
 - When the goal contains explicit acceptance or rejection semantics, any node that implements or tests those semantics must preserve the expected outcomes in its own description. State what is accepted or rejected and the required result or error; do not merely enumerate input examples or rely on unstated parent-goal context.
 - Optional advisory fields may include model_hint, harness_hint, and model_rationale as non-empty strings; these are suggestions only and never grant execution authority
@@ -129,6 +132,7 @@ export const PLAN_AGENT_JSON_SCHEMA = deepFreeze({
           model_hint: {
             type: "string",
             minLength: 1,
+            enum: PLAN_MODEL_TIERS,
           },
           harness_hint: {
             type: "string",

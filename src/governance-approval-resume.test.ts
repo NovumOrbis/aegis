@@ -13,10 +13,10 @@
  * the assertion pass. The only inputs are HTTP requests a browser could make.
  */
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync, readdirSync } from "fs";
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync, readdirSync, realpathSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { ChildProcess, spawn } from "child_process";
+import { ChildProcess, spawn, spawnSync } from "child_process";
 import { contextForProject } from "./project-context.js";
 import { createRun, getRun } from "./run-store.js";
 import { startRun } from "./orchestration-runtime.js";
@@ -58,12 +58,53 @@ const stub = (plan: DAGPlan) => async () => ({
 async function gatedRun(root: string, project: string, goal: string, ids: string[]) {
   const ctx = contextForProject(project, root);
   const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true } as never, goal);
-  await startRun(ctx, run.id, { decompose: { apiKey: "k", fetcher: stub(planFor(goal, ids)) } } as never);
+  const executor = safeTestExecutor();
+  const previousExecutor = process.env.AEGIS_EXECUTOR;
+  // startRun creates and persists the PolicyDecision. Pin the deterministic
+  // native test executable for that entire capture boundary, then restore the
+  // caller's environment; a dashboard-side value cannot repair a late capture.
+  process.env.AEGIS_EXECUTOR = executor;
+  try {
+    await startRun(ctx, run.id, { decompose: { apiKey: "k", fetcher: stub(planFor(goal, ids)) } } as never);
+  } finally {
+    if (previousExecutor === undefined) delete process.env.AEGIS_EXECUTOR;
+    else process.env.AEGIS_EXECUTOR = previousExecutor;
+  }
   const after = getRun(ctx, run.id);
   if (!after || after.status !== "waiting_for_approval") {
     throw new Error(`run did not reach the plan gate (status: ${after?.status})`);
   }
+  const persisted = JSON.parse(
+    readFileSync(join(ctx.decisionsDir, `${after.executionId}.json`), "utf8")
+  ) as { approvedExecutor?: { resolvedPath?: string } };
+  expect(persisted.approvedExecutor?.resolvedPath).toBe(realpathSync(executor));
+  expect(persisted.approvedExecutor?.resolvedPath).not.toMatch(/(?:^|[\\/])(?:claude|claude\.exe|codex|codex\.exe)$/i);
   return after;
+}
+
+/** A native, deterministic CLI-shaped executor whose invocation is observable. */
+function safeTestExecutor(): string {
+  const testDir = dir;
+  if (!testDir) throw new Error("test temp directory has not been created");
+  const executable = join(testDir, "safe-test-executor");
+  if (existsSync(executable)) return executable;
+  const source = join(testDir, "safe-test-executor.c");
+  const marker = join(testDir, "safe-test-executor-invoked.txt");
+  writeFileSync(source, `#include <stdio.h>
+int main(void) {
+  FILE *marker = fopen(${JSON.stringify(marker)}, "a");
+  if (marker != NULL) { fputs("invoked\\n", marker); fclose(marker); }
+  puts("{\\"result\\":\\"stub node output\\",\\"usage\\":{\\"input_tokens\\":11,\\"output_tokens\\":7}}");
+  return 0;
+}
+`);
+  const compiled = spawnSync("cc", ["-O0", "-o", executable, source], { encoding: "utf8" });
+  if (compiled.status !== 0) {
+    throw new Error(`could not build safe native test executor: ${compiled.stderr ?? compiled.error}`);
+  }
+  rmSync(source, { force: true });
+  chmodSync(executable, 0o700);
+  return executable;
 }
 
 /** Canvas dashboard started ON `startupProject`, exactly as `aegis dashboard` does. */
@@ -75,6 +116,9 @@ function serve(tmpDir: string, root: string, startupProject: string): Promise<{ 
       env: {
         ...process.env,
         AEGIS_ROOT: root, AEGIS_HMAC_SECRET: HMAC, AEGIS_DASHBOARD_TOKEN: TOKEN,
+        // Deliberately hostile late override: the continuation must consume
+        // the identity already persisted in the PolicyDecision.
+        AEGIS_EXECUTOR: "claude",
         AEGIS_PROJECT_NAME: startupProject,
         AEGIS_AUDIT_LOG: join(p, "audit-log.jsonl"),
         AEGIS_APPROVALS_DIR: join(p, "approvals"),
@@ -191,6 +235,10 @@ describe("APPROVAL-RESUME-01 — browser Authorise resumes the runtime", () => {
     });
     const after = events(root, "default", execId);
     expect(ok, `outcomes=${JSON.stringify(gateOutcomes(after))}`).toBe(true);
+    const safeExecutorInvoked = await waitFor(() =>
+      existsSync(join(dir as string, "safe-test-executor-invoked.txt"))
+    );
+    expect(safeExecutorInvoked, "dashboard continuation must invoke the persisted safe executor before cleanup").toBe(true);
 
     // Ordering: pending strictly before approved, approved strictly before start.
     const seqOf = (pred: (e: Record<string, unknown>) => boolean) =>

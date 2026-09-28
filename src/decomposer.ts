@@ -16,6 +16,7 @@ import {
   PLAN_AGENT_API_OUTPUT_CONFIG,
   PLAN_AGENT_ROLE_CONTRACT,
   PLAN_AGENT_SYSTEM,
+  PLAN_MODEL_TIERS,
   PLAN_NODE_TYPES,
   PLAN_RISK_LEVELS,
   validatePlanAgentStructure,
@@ -130,9 +131,9 @@ export interface DecomposerOptions {
 
 // ─── Validation ─────────────────────────────────────────────────────────────
 
-const KNOWN_MODEL_HINTS: ReadonlySet<string> = new Set(["opus", "sonnet", "haiku"]);
+const KNOWN_MODEL_HINTS: ReadonlySet<string> = new Set(PLAN_MODEL_TIERS);
 
-/** A model_hint is "known" when it names a tier; unknown strings warn but don't fail (§D.1). */
+/** A model_hint is canonical only when it names one of Aegis's supported tiers. */
 export function isKnownModelHint(model: string): boolean {
   return KNOWN_MODEL_HINTS.has(model);
 }
@@ -274,9 +275,10 @@ export function validateDAG(plan: DAGPlan): ValidationResult {
       errors.push(...validateExecutionPlan(node.id, node.executionPlan));
     }
 
-    // v4.2: validate the optional selection hints — WARN only, never fail (§D.1).
+    // Planner model hints have a closed vocabulary so provider-specific IDs
+    // cannot drift into later assignment or selection as fallback values.
     if (node.model_hint !== undefined && !isKnownModelHint(node.model_hint)) {
-      warnHint(`Node ${node.id} model_hint "${node.model_hint}" is not a known tier (opus|sonnet|haiku)`);
+      errors.push(`Node ${node.id} model_hint "${node.model_hint}" must be one of ${PLAN_MODEL_TIERS.join("|")}`);
     }
     if (node.harness_hint !== undefined && !isKnownHarnessHint(node.harness_hint)) {
       warnHint(`Node ${node.id} harness_hint "${node.harness_hint}" is not a known harness`);
@@ -552,6 +554,11 @@ function finishNode(p: Partial<DAGNode>): DAGNode {
   if (!VALID_RISK_LEVELS.has(p.risk_level)) {
     throw new ParseError(
       `node "${id}" has unknown risk_level "${String(p.risk_level)}" (expected one of: ${Array.from(VALID_RISK_LEVELS).join(", ")})`
+    );
+  }
+  if (p.model_hint !== undefined && !isKnownModelHint(p.model_hint)) {
+    throw new ParseError(
+      `node "${id}" has unknown model_hint "${String(p.model_hint)}" (expected one of: ${PLAN_MODEL_TIERS.join(", ")})`
     );
   }
   return {

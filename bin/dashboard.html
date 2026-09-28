@@ -553,6 +553,11 @@ select{appearance:none;padding-right:var(--x8);cursor:pointer;
 .gate-row{display:flex;align-items:center;gap:var(--x5);padding:var(--x4) var(--x5);
   border:1px solid var(--hold-line);border-radius:var(--r1);background:var(--hold-bg)}
 .gate-row .nm{flex:1;min-width:0;font-size:13.5px;font-weight:550;overflow:hidden;text-overflow:ellipsis}
+.gate-why{margin:var(--x2) 0 0;padding-left:var(--x7);font-size:12.5px;color:var(--tx2);line-height:1.5}
+.gated-confirm{display:block;min-width:0;overflow-wrap:anywhere}
+.gated-confirm ul{margin:var(--x4) 0;padding-left:var(--x7)}
+.gated-confirm label{display:flex;gap:var(--x4);align-items:flex-start;margin-top:var(--x4);cursor:pointer;font-weight:550}
+.gated-confirm input{margin-top:3px;flex:none}
 
 /* ── decision column ──────────────────────────────────────────────────── */
 .dcol{display:flex;flex-direction:column}
@@ -1114,6 +1119,11 @@ const app = {
   providers: null,
   palette: { open:false, q:'', cur:0 },
   approvalPending: false,
+  // PA-2: the operator's explicit confirmation of the plan's gated tasks —
+  // a key over (execution, planHash, decisionId, gated-set digest, ids). It is
+  // input to the one plan approval, never an approval of its own, and it stops
+  // matching the moment the rendered binding or gated set changes.
+  gatedConfirm: null,
   governance: null,
   governanceMessage: null,
   // The server's safe operator-session projection (GET /api/operator-session).
@@ -1279,6 +1289,64 @@ function approvalEnabled(control, binding, planBlock){
 }
 
 /**
+ * PA-2: the plan's gated tasks, exactly as the server's governance projection
+ * derived them from the persisted plan and policy decision — the derivation
+ * execution enforces. The browser never decides which tasks are gated.
+ */
+function gatedSetView(){
+  const g = app.governance;
+  const plan = g && g.plan;
+  if(!plan || (g.executionId && app.runId && g.executionId!==app.runId)){
+    return { status:'not_applicable', digest:null, reason:null, tasks:[] };
+  }
+  const st = plan.gatedTaskSet || {};
+  return {
+    status: st.status || 'not_applicable',
+    digest: st.digest || null,
+    reason: st.reason || null,
+    tasks: Array.isArray(plan.gatedTasks) ? plan.gatedTasks : [],
+  };
+}
+/** Confirmation key: only valid for this execution, binding and exact gated set. */
+function gatedConfirmKey(binding){
+  const set = gatedSetView();
+  if(!binding || set.status!=='derived' || !set.tasks.length || !set.digest) return null;
+  const ids = set.tasks.map(t=>t.nodeId).sort().join(',');
+  return [app.runId||'', binding.planHash, binding.decisionId, set.digest, ids].join('|');
+}
+function gatedConfirmationSatisfied(binding){
+  const set = gatedSetView();
+  if(set.status==='unavailable') return false;
+  if(!set.tasks.length) return true;
+  const key = gatedConfirmKey(binding);
+  return !!key && app.gatedConfirm===key;
+}
+/** Approve additionally requires the explicit gated-task confirmation; Reject never does. */
+function approveEnabled(control, binding, planBlock){
+  return approvalEnabled(control, binding, planBlock) && gatedConfirmationSatisfied(binding);
+}
+/** The one explicit confirmation control. Presentation + input only. */
+function gatedConfirmBlock(binding, controls){
+  const set = gatedSetView();
+  if(!controls || !controls.approve || !controls.approve.visible) return '';
+  if(set.status==='unavailable'){
+    // Name Reject as available only when the server says it is.
+    const rejectOpen = !!(controls.reject && controls.reject.visible && controls.reject.enabled);
+    return `<div class="note bad gated-confirm" role="status">This plan's gated tasks could not be derived${set.reason?`: ${esc(set.reason)}`:''}. Approve stays unavailable until they can${rejectOpen?'; Reject remains available':''}.</div>`;
+  }
+  if(!set.tasks.length) return '';
+  const key = gatedConfirmKey(binding);
+  const checked = !!key && app.gatedConfirm===key;
+  const n = set.tasks.length;
+  return `<div class="note hum gated-confirm">
+    <b>${n} gated task${n===1?'':'s'} in this plan.</b> Approving the plan also explicitly authorizes ${n===1?'it':'each of them'}; there is no later per-task approval.
+    <ul>${set.tasks.map(t=>`<li><b>${esc(t.name||t.nodeId)}</b> <span class="mono sm">${esc(t.nodeId)}</span>${(t.reasons||[]).map(r=>`<div class="t-meta">${esc(r.explanation||r.kind)}</div>`).join('')}</li>`).join('')}</ul>
+    <label><input type="checkbox" data-act="confirmgated" data-confirm-key="${esc(key||'')}"${checked?' checked':''}${key&&!app.approvalPending?'':' disabled'}>
+      <span>I understand that approving this plan also authorizes the gated task${n===1?'':'s'} listed above.</span></label>
+  </div>`;
+}
+
+/**
  * Whether per-task policy fields are real data.
  * DashboardNodeState always carries `effectiveRisk`, `toolsAllowed` and
  * `requireHumanApproval`, but they are BLANK DEFAULTS unless the projection was
@@ -1290,7 +1358,7 @@ const hasPolicy = (st) => !!(st && st.policy);
 /** Per-task lifecycle → status glyph + word. Renders supplied status only. */
 function taskState(n, view){
   if(!n) return {g:'g-idle', w:'Unknown'};
-  if(n.status==='PENDING')   return n.requireHumanApproval ? {g:'g-wait',w:'Needs approval'} : {g:'g-idle',w:'Queued'};
+  if(n.status==='PENDING')   return {g:'g-idle',w:'Queued'};
   if(n.status==='RUNNING')   return n.paused ? {g:'g-pause',w:'Paused by you'}
                                   : (n.currentLayer ? {g:'g-check',w:'Being checked'} : {g:'g-run',w:'Working'});
   if(n.status==='BLOCKED')   return {g:'g-block', w:'Blocked'};
@@ -1302,16 +1370,16 @@ function taskState(n, view){
     if(e.unverifiedN)          return {g:'g-unk',   w:'Done · verification incomplete'};
     if(e.standing==='waived')  return {g:'g-waive', w:'Done · review not owed'};
     if(e.standing==='partial') return {g:'g-ok',    w:'Done · partly checked'};
-    return {g:'g-ok', w:'Done · verified'};
+    return {g:'g-ok', w:'Done · response verified'};
   }
   return {g:'g-idle', w:'Queued'};
 }
 
 /** The three audit layers, named for people rather than by field name. */
 const LAYERS = [
-  ['static',     'Deterministic checks', 'Automated structural checks on the output.'],
-  ['llm_judge',  'Independent review',   'A different model reviews the output it did not write.'],
-  ['consistency','Cross-task consistency','Whether this output agrees with the tasks it depends on.'],
+  ['static',     'Deterministic checks', 'Automated structural checks on the returned response.'],
+  ['llm_judge',  'Independent review',   'A different model reviews the returned response it did not write — not the repository files.'],
+  ['consistency','Cross-task consistency','Whether this response agrees with the responses of the tasks it depends on.'],
 ];
 
 /**
@@ -1374,8 +1442,8 @@ const STANDING_TEXT = {
 
 /** Every reason code the core can emit, said in the operator's language. */
 const REASON_TEXT = {
-  verified_pass:                 'Aegis’s independent reviewer checked the output and accepted it.',
-  verified_fail:                 'Aegis’s independent reviewer checked the output and rejected it.',
+  verified_pass:                 'Aegis’s independent reviewer checked the returned model response and accepted it. The repository files were not inspected.',
+  verified_fail:                 'Aegis’s independent reviewer checked the returned model response and rejected it. The repository files were not inspected.',
   reviewer_assignment_absent:    'No reviewer was assigned, so the independent review never ran.',
   reviewer_assignment_malformed: 'The reviewer assignment was unusable, so the independent review never ran.',
   reviewer_credential_absent:    'No credential was available for the reviewer model, so the independent review never ran.',
@@ -1414,7 +1482,7 @@ function standingOf(src){
   const blurb  = (reason && REASON_TEXT[reason]) || '';
   if(state === 'VERIFIED')
     return { key:'verified', state, reason, score, badge, capped:false, tone:'ok',
-             label:'Verified', blurb };
+             label:'Verified — response only', blurb };
   if(state === 'UNVERIFIED')
     return { key:'unverified', state, reason, score, badge,
              // The core caps operational unverified evidence below Platinum.
@@ -1431,7 +1499,7 @@ function standingOf(src){
 
 /** One sentence naming what the standing permits the operator to conclude. */
 const STANDING_MEANS = {
-  verified:   'Aegis’s independent reviewer examined this output without writing it and accepted it.',
+  verified:   'Aegis’s independent reviewer examined the model’s returned response, which it did not write, and accepted it. That is response-only verification: no reviewer inspected the files in the target directory, so review those yourself with git status and git diff.',
   unverified: 'The work completed, but the independent review never reached a verdict. This is not a pass and not a failure — it is an absence.',
   skipped:    'Policy did not require an independent review here, so none is missing. The deterministic checks still applied.',
   unchecked:  'Nothing recorded a verdict on this work. There is no basis in the log for trusting or distrusting it.',
@@ -1831,7 +1899,7 @@ function taskRow(st_, id, opts){
         ${tierChip(n.model)}
         ${o.showHarness!==false&&n.harness?`<span class="chip mn">${esc(n.harness)}</span>`:''}
         ${risk?riskMeter(risk,{word:false}):''}
-        ${hasPolicy(st_)&&n.requireHumanApproval?'<span class="chip hum">needs you first</span>':''}
+        ${isGatedTask(id)?'<span class="chip hum" title="Authorized only through the plan approval\'s explicit gated-task confirmation">gated</span>':''}
         <span class="chip dim">${esc(s.w)}</span>
       </span>
     </span>
@@ -2212,7 +2280,7 @@ function standingColumn(items){
     <div class="stand-b"><p class="t-meta">Nothing has settled in this project yet.</p></div></aside>`;
   const buckets = { verified:[], unverified:[], skipped:[], unchecked:[], unknown:[] };
   settled.forEach(i=>{ buckets[standingOf(i.s).key].push(i); });
-  const order = [['verified','Verified','ok'],['skipped','Review not owed','waive'],
+  const order = [['verified','Response verified','ok'],['skipped','Review not owed','waive'],
                  ['unverified','Not verified','unk'],['unchecked','No evidence','unk'],
                  ['unknown','Not known','unk']];
   const total = settled.length;
@@ -2227,6 +2295,7 @@ function standingColumn(items){
       <span class="t-meta">${total} settled run${total===1?'':'s'}</span>
     </div>
     <div class="stand-b">
+      <p class="t-meta">Response-only: these checks cover what the models returned, not the files in your repository.</p>
       <div class="stand-bar" role="img" aria-label="${esc(order.filter(([k])=>buckets[k].length).map(([k,l])=>`${buckets[k].length} ${l}`).join(', '))}">
         ${order.filter(([k])=>buckets[k].length).map(([k,l,t])=>
           `<i class="sb-${t} k-${k}" style="flex:${buckets[k].length}" title="${esc(`${buckets[k].length} ${l}`)}"></i>`).join('')}
@@ -2324,6 +2393,9 @@ function viewFirstRun(){
       <p class="t-meta" style="margin-top:20px">Start a run from its goal here (or with <code>aegis run --goal &quot;…&quot;</code>), then
          review and govern it here — answer and confirm its spec, approve or cancel its plan, and record
          evaluator/operator/owner decisions once it finishes.</p>
+      <p class="t-meta" style="margin-top:20px">Runs edit the project’s target directory in place — Aegis makes no copy.
+         Use a clean branch or worktree, and inspect the result with <code>git status</code> and <code>git diff</code>.
+         Verification is response-only: reviewers check what the models returned, not the files in your repository.</p>
       <p style="margin-top:20px;font-size:12.5px">
         Plan/DAG editing and provider configuration are not implemented
         as supported product controls.
@@ -3255,7 +3327,25 @@ function runHeader(s, mode, r){
       ${(s.cost&&s.cost.totalTokens)?'<span class="sep"></span>'+fact('spent', fmtUsd(s.cost.estimatedCostUsd))+fact('tokens', fmtInt(s.cost.totalTokens)):''}
       <span class="sep"></span>${freshnessPill(s, fr, live)}
     </div>
+    ${targetDirectoryLine(app.governance)}
   </div>`;
+}
+
+/**
+ * PA-4 — the directory this run's workers edit, exactly as the server
+ * resolved it in the governance projection (run binding or project
+ * configuration). Display only; the browser never supplies or edits it.
+ */
+function targetDirectoryLine(g){
+  const t = g && g.targetDirectory;
+  if(!t || t.source==='unavailable') return '';
+  const lead = t.source==='run_binding' ? 'Target directory'
+             : t.source==='project_config' ? 'Target directory (bound when the run starts)'
+             : 'Target directory';
+  const where = t.path
+    ? `<code>${esc(t.path)}</code>${t.status!=='ok'?` <span class="chip mono">${esc(t.status)}</span>`:''}`
+    : 'not recorded — workers run in the directory <code>aegis run</code> or the dashboard was started from';
+  return `<p class="t-meta target-dir" id="run-target-directory">${esc(lead)}: ${where}. Edited in place — inspect changes with <code>git status</code> / <code>git diff</code>.</p>`;
 }
 
 /**
@@ -3446,32 +3536,39 @@ function leadAuthorise(s){
     </section>
 
     ${gate.length?`<section class="asec">
-      <h2 class="t-cap">Where the run will stop for you again</h2>
-      <div class="stack" style="gap:var(--x4)">${gate.map(g=>`<div class="gate-row">
-        <span class="gl g-wait" aria-hidden="true"></span>
-        <span class="nm">${esc(g.name)}</span>${riskMeter(g.risk,{word:false})}</div>`).join('')}</div>
+      <h2 class="t-cap">Gated tasks — authorized only with this approval</h2>
+      <p class="t-meta" style="margin-bottom:var(--x4)">Approving this plan also explicitly authorizes these tasks. There is no later per-task approval; if the plan or its policy decision changes, this authorization does not carry over.</p>
+      <div class="stack" style="gap:var(--x4)">${gate.map(g=>`<div class="gate-row" style="display:block">
+        <div class="row" style="gap:var(--x5)"><span class="gl g-wait" aria-hidden="true"></span>
+        <span class="nm">${esc(g.name)}</span>${riskMeter(g.risk,{word:false})}</div>
+        ${g.reasons.map(r=>`<p class="gate-why">${esc(r.explanation||r.kind)}</p>`).join('')}</div>`).join('')}</div>
     </section>`:''}
 
     ${planSummaryBlock(s)}
   </div>`;
 }
 
-/** Tasks the policy engine will halt at, named rather than listed as ids. */
+/**
+ * Tasks this plan's approval must explicitly authorize (PA-2), named rather
+ * than listed as ids. Straight from the server projection — the same core
+ * derivation execution enforces; never reconstructed here.
+ */
 function gatedTasks(s){
-  const out = [];
   const byId = new Map(planTasks(app.planFor===app.runId?app.plan:null).map(t=>[t.id,t]));
-  for(const [id,n] of Object.entries((s&&s.nodes)||{})){
-    if(!n || !n.requireHumanApproval) continue;
-    out.push({ id, name: n.name || (byId.get(id)||{}).name || id,
-               risk: n.effectiveRisk || (byId.get(id)||{}).riskLevel || '' });
-  }
-  const f = runFacts(app.events);
-  for(const g of f.gates){
-    if(out.some(o=>o.id===g.node)) continue;
-    const t = byId.get(g.node);
-    out.push({ id:g.node, name:(t&&t.name)||g.node, risk:g.risk||(t&&t.riskLevel)||'' });
-  }
-  return out;
+  return gatedSetView().tasks.map(t => {
+    const planned = byId.get(t.nodeId) || {};
+    const node = s && s.nodes && s.nodes[t.nodeId];
+    return {
+      id: t.nodeId,
+      name: t.name || planned.name || (node && node.name) || t.nodeId,
+      risk: planned.riskLevel || (node && node.effectiveRisk) || '',
+      reasons: t.reasons || [],
+    };
+  });
+}
+/** Is this task in the plan's gated set? Server projection only. */
+function isGatedTask(id){
+  return !!id && gatedSetView().tasks.some(t => t.nodeId===id);
 }
 
 /**
@@ -3499,7 +3596,7 @@ function decisionColumn(s){
   const controlReason = (c) => c && c.reason ? `<span class="t-meta" style="display:block;margin-top:var(--x3)">${esc(c.reason)}</span>` : '';
   const decisionButtons = (controls.approve && controls.approve.visible) || (controls.reject && controls.reject.visible)
     ? `<div class="row wrap" style="gap:var(--x4);margin-top:var(--x5)">
-        ${controls.approve && controls.approve.visible ? `<button class="b b-agt" data-act="approve" data-decision="go"${bindingAttrs} ${approvalEnabled(controls.approve,binding,planBlock)?'':'disabled'} title="${esc(controls.approve.reason||'')}" >Approve</button>` : ''}
+        ${controls.approve && controls.approve.visible ? `<button class="b b-agt" data-act="approve" data-decision="go"${bindingAttrs} ${approveEnabled(controls.approve,binding,planBlock)?'':'disabled'} title="${esc(controls.approve.reason||'')}" >Approve</button>` : ''}
         ${controls.reject && controls.reject.visible ? `<button class="b b-sec" data-act="reject" data-decision="abort"${bindingAttrs} ${approvalEnabled(controls.reject,binding,planBlock)?'':'disabled'} title="${esc(controls.reject.reason||'')}" >Reject</button>` : ''}
       </div>` : '';
   return `<aside class="ctx dcol ${app.decisionOpen?'on':''}" aria-label="Terminal approval">
@@ -3515,7 +3612,7 @@ function decisionColumn(s){
         <dl class="pl">
           <div class="p"><dt>Tasks</dt><dd>${esc(String(b.taskCount))}</dd></div>
           <div class="p"><dt>Highest risk</dt><dd>${riskMeter(b.risk,{word:false})} <span class="t-meta">${esc(RISK_WORD[b.risk]||'')}</span></dd></div>
-          ${gate.length?`<div class="p"><dt>Stops again at</dt><dd>${gate.map(g=>esc(g.name)).join('<br>')}</dd></div>`:''}
+          ${gate.length?`<div class="p"><dt>Gated tasks</dt><dd>${gate.map(g=>esc(g.name)).join('<br>')}</dd></div>`:''}
           ${b.estTokens?`<div class="p"><dt>Estimated</dt><dd>${esc(fmtTok(b.estTokens))} tokens</dd></div>`:''}
         </dl>
       </section>
@@ -3550,6 +3647,7 @@ function decisionColumn(s){
 
       <div class="dcol-act">
         ${g&&g.state==='waiting_for_approval' ? `<div class="note agt approval-note">Review the exact plan context above. The shared governance core will re-check the plan hash and decision id before recording the Dashboard decision.</div>` : `<div class="note">${esc(g&&g.state ? `Governance state: ${g.state}.` : 'Governance state is loading; controls remain disabled.')}</div>`}
+        ${gatedConfirmBlock(binding, controls)}
         ${decisionButtons}
         ${controlReason(controls.approve)}
         ${app.governanceMessage?`<div class="note ${app.governanceMessage.tone==='bad'?'bad':'agt'}" style="margin-top:var(--x5)">${esc(app.governanceMessage.text)}</div>`:''}
@@ -3575,13 +3673,14 @@ function decisionBar(s){
   const bindingAttrs = approvalBindingAttrs(binding);
   const buttons = (c.approve&&c.approve.visible)||(c.reject&&c.reject.visible)
     ? `<div class="row wrap" style="gap:var(--x3)">
-        ${c.approve&&c.approve.visible?`<button class="b b-agt b-sm" data-act="approve" data-decision="go"${bindingAttrs} ${approvalEnabled(c.approve,binding,planBlock)?'':'disabled'}>Approve</button>`:''}
+        ${c.approve&&c.approve.visible?`<button class="b b-agt b-sm" data-act="approve" data-decision="go"${bindingAttrs} ${approveEnabled(c.approve,binding,planBlock)?'':'disabled'}>Approve</button>`:''}
+        ${gate.length&&c.approve&&c.approve.visible&&!gatedConfirmationSatisfied(binding)?`<button class="b b-sec b-sm" data-act="opendecision">Review gated tasks</button>`:''}
         ${c.reject&&c.reject.visible?`<button class="b b-sec b-sm" data-act="reject" data-decision="abort"${bindingAttrs} ${approvalEnabled(c.reject,binding,planBlock)?'':'disabled'}>Reject</button>`:''}
       </div>` : '';
   return `<div class="dbar" role="region" aria-label="Terminal approval">
     <div class="dbar-s">
       <span class="l1"><span class="txt">Plan awaiting terminal approval</span>${riskMeter(b.risk,{word:false})}</span>
-      <span class="l2">${gate.length?`Stops again at ${esc(gate[0].name)}`:'No further stops planned'} · terminal approval only</span>
+      <span class="l2">${gate.length?`${gate.length} gated task${gate.length===1?'':'s'} — confirm to approve · `:''}terminal approval only</span>
     </div>
     <div class="dbar-b t-meta approval-instruction">${buttons}${app.governanceMessage?`<span style="display:block;margin-top:var(--x3)">${esc(app.governanceMessage.text)}</span>`:''}</div>
   </div>`;
@@ -4011,6 +4110,11 @@ function trustPanel(s){
         : `<p class="t-body" style="color:var(--tx2)">This run has not reached the end, so there is no run-level verdict to report. What the checks recorded so far is below.</p>`}
     </section>
 
+    <section class="ctx-sec" id="verification-subject">
+      <span class="t-cap">What was checked</span>
+      ${ownWords('Response-only verification: every check here — the deterministic checks, the independent review, and cross-task consistency — reads the text each model returned. None of them inspects the files written to the target directory. Inspect those changes with git status and git diff before relying on them.')}
+    </section>
+
     ${settled && stand.score!=null?`<section class="ctx-sec">
       <span class="t-cap">Recorded score</span>
       <div class="score">
@@ -4290,7 +4394,7 @@ function ctxPanel(s){
       ${hasPolicy(s)?`<p class="t-meta" style="margin-bottom:12px">The exact worker tool envelope is not shown here; execution remains bounded by the recorded policy and worker authority.</p>`:`<p class="t-meta" style="margin-bottom:12px">Per-task policy was not recorded in this run's projection, so the approval requirement is not shown here.</p>`}
       <dl class="pl">
         ${hasPolicy(s)?`
-        <div class="p"><dt>Approval</dt><dd>${n.requireHumanApproval?'<span class="chip hum">required before running</span>':'<span class="q">not required</span>'}</dd></div>
+        <div class="p"><dt>Gated</dt><dd>${isGatedTask(n.nodeId)?'<span class="chip hum">authorized only by the plan approval\'s gated-task confirmation</span>':'<span class="q">no</span>'}</dd></div>
         `:''}
         <div class="p"><dt>Risk</dt><dd>${riskMeter((hasPolicy(s)&&n.effectiveRisk)||(planned&&planned.riskLevel),{word:false})||'<span class="q">not recorded</span>'}</dd></div>
         <div class="p"><dt>Started</dt><dd class="q">${n.startedAt?esc(hhmm(n.startedAt)):'—'}</dd></div>
@@ -4359,8 +4463,8 @@ function viewNewRun(){
     ${m?`<p class="t-meta" role="alert">${m.code?`<span class="chip mono">${esc(m.code)}</span> `:''}${esc(m.text)}</p>`:''}
     <p class="t-meta" style="margin-top:16px">The run is created in project <strong>${esc(app.project||'')}</strong> with Aegis's standard settings. Creating a run approves nothing: the spec and the plan each need your separate confirmation.</p>
     <details><summary class="t-meta">Advanced options (terminal)</summary>
-      <p class="t-meta">Autonomy, strategy, skipping spec refinement and the refinement round cap are terminal options:</p>
-      <pre class="mono" style="white-space:pre-wrap;overflow-wrap:anywhere">aegis run --goal "…" [--autonomy &lt;level&gt;] [--strategy &lt;s&gt;] [--skip-spec] [--spec-max-rounds N]</pre></details>
+      <p class="t-meta">Governed runs refuse <code>--autonomy</code> and <code>--strategy</code>; skipping spec refinement and the refinement round cap are terminal options:</p>
+      <pre class="mono" style="white-space:pre-wrap;overflow-wrap:anywhere">aegis run --goal "…" [--skip-spec] [--spec-max-rounds N]</pre></details>
   </section></div></div>`;
 }
 
@@ -4601,6 +4705,17 @@ async function loadProjects(){
   // Owner eligibility in the operator session is project-scoped, so the
   // session is read once the active project is resolved (Dashboard start).
   loadOperatorSession();
+}
+/** PA-4: the active project's target working directory, as the server reports it from project.json. */
+function projectTargetRail(){
+  const p = (app.projects||[]).find(x=>x.name===app.project);
+  if(!p) return '';
+  return `<div class="rail-grp" id="project-target">
+    <span class="t-cap">Target directory</span>
+    <span class="t-meta">${p.workingDirectory
+      ? `<code>${esc(p.workingDirectory)}</code>${p.workingDirectoryStatus && p.workingDirectoryStatus!=='ok'?` (${esc(p.workingDirectoryStatus)})`:''} — edited in place`
+      : 'None configured — runs edit the directory Aegis was started from. Use <code>aegis project init &lt;name&gt; --working-dir &lt;path&gt;</code>.'}</span>
+  </div>`;
 }
 /** Value used in the project <select>; mirrors the baseline's option values. */
 const projOptValue = (p)=> p.legacy ? LEGACY : (p.projectParam || p.name);
@@ -4985,6 +5100,10 @@ async function requestApproval(decision, renderedBinding){
   const binding = renderedBinding;
   if(!control || !control.enabled || planGateBlock()!==null || !binding ||
      !binding.planHash || !binding.decisionId || !app.runId || app.approvalPending) return;
+  // PA-2: Go carries the explicit confirmation of exactly the gated tasks on
+  // screen. The server recomputes the gated set and refuses any mismatch.
+  if(decision==='go' && !gatedConfirmationSatisfied(binding)) return;
+  const confirmedGatedTaskIds = decision==='go' ? gatedSetView().tasks.map(t=>t.nodeId) : [];
   const runId = app.runId;
   app.approvalPending = true;
   app.governanceMessage = { tone:'neutral', text:'Decision submitted; checking authoritative governance state…' };
@@ -4994,11 +5113,14 @@ async function requestApproval(decision, renderedBinding){
       ? withProject(`/api/execution/${encodeURIComponent(runId)}/challenge`) : '/challenge';
     const challengeResponse = await postMutation(challengeUrl, { action:decision, expectedBinding:binding });
     if(!challengeResponse.ok || !challengeResponse.body || !challengeResponse.body.challengeId){
+      // A refused challenge (e.g. a stale binding) voids the gated-task confirmation.
+      app.gatedConfirm = null;
       app.governanceMessage = { tone:'bad', code:challengeResponse.body&&challengeResponse.body.error || null, text:decisionErrorText(challengeResponse.body&&challengeResponse.body.error, challengeResponse.status) };
       await loadGovernance(runId);
       return;
     }
-    const approvalResponse = await postMutation(withProject('/approve'), { executionId:runId, decision, challengeId:challengeResponse.body.challengeId, expectedBinding:binding });
+    const approvalResponse = await postMutation(withProject('/approve'), { executionId:runId, decision, challengeId:challengeResponse.body.challengeId, expectedBinding:binding, ...(confirmedGatedTaskIds.length ? { confirmedGatedTaskIds } : {}) });
+    if(!approvalResponse.ok) app.gatedConfirm = null;
     app.governanceMessage = approvalResponse.ok
       ? { tone:'neutral', text:'Decision submitted; waiting for the authoritative run state to change.' }
       : { tone:'bad', code:approvalResponse.body&&approvalResponse.body.error || null, text:decisionErrorText(approvalResponse.body&&approvalResponse.body.error, approvalResponse.status) };
@@ -5052,6 +5174,9 @@ function decisionErrorText(code, status){
     case 'challenge_action_mismatch': return 'The authorisation action no longer matches this control. Reload and try again.';
     case 'challenge_not_found':
     case 'missing_challenge': return 'The authorisation challenge is unavailable. Reload and try again.';
+    case 'gated_tasks_unconfirmed': return 'The gated tasks you confirmed no longer match this plan. Review the current gated tasks and confirm them again.';
+    case 'gated_tasks_unverifiable': return 'This plan\'s gated tasks could not be verified, so it cannot be approved. Reject remains available.';
+    case 'invalid_gated_task_confirmation': return 'The Dashboard could not submit a valid gated-task confirmation.';
     case 'invalid_json':
     case 'invalid_expected_binding': return 'The Dashboard could not submit a valid governance binding.';
     case 'forbidden_cross_origin':
@@ -5111,6 +5236,7 @@ function shell(){
       <label class="t-cap" for="proj">Project</label>
       <select id="proj">${app.projects.map(p=>`<option value="${esc(projOptValue(p))}" ${p.name===app.project?'selected':''}>${esc(p.name)}</option>`).join('')}</select>
     </div>`:''}
+    ${projectTargetRail()}
     <nav class="rail-nav" aria-label="Primary">
       ${nav.map(([k,l,i])=>`<button data-go="${k}" class="${r===k||(k==='runs'&&r==='run')?'on':''}"
         ${r===k?'aria-current="page"':''}>${svg(i)}${l}
@@ -5470,6 +5596,13 @@ document.addEventListener('click', (e)=>{
   const act = hit('[data-act]');
   if(act){
     const a = act.dataset.act;
+    if(a==='confirmgated'){
+      // An explicit, per-binding confirmation; it never approves anything itself.
+      const key = act.dataset.confirmKey || '';
+      app.gatedConfirm = act.checked && key ? key : null;
+      render();
+      return;
+    }
     if(a==='approve' || a==='reject'){
       e.preventDefault();
       requestApproval(act.dataset.decision || (a==='approve'?'go':'abort'), {

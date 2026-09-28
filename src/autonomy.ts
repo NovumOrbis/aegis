@@ -14,8 +14,9 @@
  * never in config.
  *
  * `deriveOperations()` is a DETERMINISTIC keyword/type heuristic (P2 — never an
- * LLM); it deliberately OVER-tags (a false pause is cheap, a missed gate is
- * catastrophic).
+ * LLM). Textual operation evidence is contextual/token-aware: prose references
+ * and substrings are not executable intent. Type-derived routine operations are
+ * retained for the existing autonomy dial.
  */
 
 import type { DAGNode, RiskLevel } from "./decomposer.js";
@@ -98,25 +99,77 @@ export function defaultAutonomyConfig(): AutonomyConfig {
 
 type DeriveNode = Pick<DAGNode, "type" | "name" | "description">;
 
-/** Type → base operations a node of that kind can perform (before keyword tags). */
+/** Type → base operations a node of that kind can perform (before text tags). */
 const TYPE_BASE_OPS: Record<string, OperationType[]> = {
   implement: ["file_write", "shell_exec"],
   deliver: ["file_write", "git_commit"],
   test: ["shell_exec"],
-  research: ["network_external"],
+  // Node type alone is not executable network intent. A research node may be
+  // allowed to use a network tool, but its type must not manufacture that op.
+  research: [],
   review: [],
 };
 
-/** Keyword → operation. Matched case-insensitively against name + description. */
-const KEYWORD_OPS: { op: OperationType; needles: string[] }[] = [
-  { op: "git_push", needles: ["push", "force-push", "git push", "remote branch"] },
-  { op: "git_commit", needles: ["commit"] },
-  { op: "file_delete", needles: ["delete", "rm -", "rm ", "unlink", "rmdir", "remove file", "drop table"] },
-  { op: "dependency_install", needles: ["npm install", "npm i ", "pip install", "yarn add", "pnpm add", "install dependenc", "lockfile", "package-lock", "add package"] },
-  { op: "production_deploy", needles: ["deploy", "release", "publish", "ship to prod", "production"] },
-  { op: "credential_access", needles: ["secret", "credential", ".env", "token", "api key", "apikey", "password", "private key", "ssh key", "aws cred"] },
-  { op: "network_external", needles: ["http://", "https://", "fetch(", "external api", "api endpoint", "download", "curl", "webhook"] },
+/**
+ * Credential words are matched as lexical units. Identifier-style names get
+ * the same treatment by matching supported credential segments only when they
+ * are separated within an identifier (for example `GITHUB_TOKEN` or
+ * `AWS_SECRET_ACCESS_KEY`). This avoids treating `tokenizer`, `secretariat`,
+ * or `keynote` as credential access through incidental character overlap.
+ */
+const CREDENTIAL_ACCESS_PATTERN = new RegExp(
+  [
+    "\\b(?:secret|secrets|credential|credentials|password|passwords|token|tokens|api[- ]?key|apikey|private\\s+key|ssh\\s+key|aws\\s+credentials?)\\b",
+    "\\.env\\b",
+    "(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-]+)*(?:secret|secrets|credential|credentials|password|passwords|token|tokens)(?:[_-]+[A-Za-z0-9]+)*(?![A-Za-z0-9])",
+    "(?<![A-Za-z0-9])(?:api|private|ssh|aws)(?:[_-]+[A-Za-z0-9]+)*[_-]+key(?:[_-]+[A-Za-z0-9]+)*(?![A-Za-z0-9])",
+  ].join("|"),
+  "i",
+);
+
+/**
+ * Explicit textual operation evidence. These expressions intentionally require
+ * words or command-shaped context. In particular, `\brm` cannot match the
+ * embedded `rm ` in "confirm ", and "production" alone is only a reference,
+ * not a deployment action.
+ */
+const EXPLICIT_OPERATION_EVIDENCE: ReadonlyArray<{ op: OperationType; pattern: RegExp }> = [
+  {
+    op: "git_push",
+    pattern: /\bgit\s+push\b|\bforce[-\s]?push\b|\bpush\s+(?:the\s+)?(?:branch|changes?|commits?|tags?|to\s+(?:origin|remote|github|gitlab))\b/i,
+  },
+  {
+    op: "git_commit",
+    pattern: /\bgit\s+commit\b|\bcommit(?:s|ted|ting)?\s+(?:the\s+)?(?:change|changes|code|result|results|deliverable|work|patch|branch)\b/i,
+  },
+  {
+    op: "file_delete",
+    pattern: /\b(?:delete|deleted|deletes|deleting)\b|\bunlink(?:ed|s|ing)?\b|\brmdir\b|\bremove\s+(?:the\s+)?(?:file|files|directory|directories|dir|folder|folders|record|records)\b|\bdrop\s+(?:the\s+)?(?:table|tables|database|schema|index|indexes)\b|\brm(?:\s+-[A-Za-z0-9][^\s]*|\s+["'`./~A-Za-z0-9_-])/i,
+  },
+  {
+    op: "dependency_install",
+    pattern: /\b(?:npm\s+(?:install|i)|pip\s+install|yarn\s+add|pnpm\s+add|install\s+dependenc|add\s+package|package-lock|lockfile)\b/i,
+  },
+  {
+    op: "production_deploy",
+    pattern: /\bdeploy(?:s|ed|ing)?\b|\bpublish(?:es|ed|ing)?\b|\brelease(?:s|d|ing)?\s+(?:the\s+)?(?:app(?:lication)?|version|build|artifact|package|to\s+prod(?:uction)?)\b|\bship\s+(?:to\s+)?prod(?:uction)?\b/i,
+  },
+  {
+    op: "credential_access",
+    pattern: CREDENTIAL_ACCESS_PATTERN,
+  },
+  {
+    op: "network_external",
+    pattern: /https?:\/\/\S+|\b(?:fetch|download|curl|webhook)\b|\bexternal\s+(?:api|network|request)\b|\bapi\s+endpoint\b|\b(?:search|browse|query)\s+(?:for\s+)?(?:the\s+)?(?:web|internet|online|external)\b|\b(?:http|https)\s+request\b|\b(?:make|send|issue|perform)\s+(?:an?\s+)?(?:external\s+)?(?:http\s+)?request\b|\brequest\s+(?:https?:\/\/|(?:the\s+)?(?:api|endpoint|url)|an?\s+external\s+(?:api|endpoint))\b/i,
+  },
 ];
+
+export interface OperationEvidence {
+  /** Existing derived operation view, including routine type defaults. */
+  readonly operations: readonly OperationType[];
+  /** Operations supported by explicit contextual text, excluding node type. */
+  readonly explicitOperations: readonly OperationType[];
+}
 
 /**
  * Map a node to the set of OperationTypes it may perform. DETERMINISTIC (P2 —
@@ -126,12 +179,32 @@ const KEYWORD_OPS: { op: OperationType; needles: string[] }[] = [
  * let a dangerous op slip through unattended).
  */
 export function deriveOperations(node: DeriveNode): OperationType[] {
-  const ops = new Set<OperationType>(TYPE_BASE_OPS[node.type] ?? []);
-  const text = `${node.name} ${node.description}`.toLowerCase();
-  for (const { op, needles } of KEYWORD_OPS) {
-    if (needles.some((n) => text.includes(n))) ops.add(op);
-  }
-  return [...ops];
+  return [...assessOperationEvidence(node).operations];
+}
+
+/**
+ * Return only operation evidence present in the node's name/description,
+ * excluding the routine node-type defaults, so the textual evidence can be
+ * inspected on its own: a role label such as `research` cannot invent
+ * executable intent.
+ */
+export function deriveExplicitOperations(node: DeriveNode): OperationType[] {
+  return [...assessOperationEvidence(node).explicitOperations];
+}
+
+export function assessOperationEvidence(node: DeriveNode): OperationEvidence {
+  const text = `${node.name} ${node.description}`;
+  const explicitOperations = EXPLICIT_OPERATION_EVIDENCE
+    .filter(({ pattern }) => pattern.test(text))
+    .map(({ op }) => op);
+  const operations = new Set<OperationType>([
+    ...(TYPE_BASE_OPS[node.type] ?? []),
+    ...explicitOperations,
+  ]);
+  return {
+    operations: [...operations],
+    explicitOperations,
+  };
 }
 
 // ─── The unified pause decision ──────────────────────────────────────────────

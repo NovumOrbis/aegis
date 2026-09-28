@@ -20,6 +20,8 @@ describe("Alpha-C2 CLI truthfulness closure", () => {
     expect(help).toContain("doctor                          read-only first-run readiness for Public Alpha (local Claude CLI)");
     expect(help).toContain("run --goal <text>");
     expect(help).not.toMatch(/\bexecute-node\b/);
+    expect(help).not.toMatch(/^  audit-append\b/m);
+    expect(help).not.toMatch(/^  finalize-cost\b/m);
     expect(help).not.toMatch(/^  serve\b/m);
     expect(help).not.toMatch(/falls back to direct Claude API/i);
     expect(help).not.toMatch(/Claude API \(HTTP POST/i);
@@ -32,6 +34,11 @@ describe("Alpha-C2 CLI truthfulness closure", () => {
     const approvalLine = help.split("\n").find((line) => line.includes("await-approval <exec_id>"));
     expect(approvalLine).toMatch(/terminal/i);
     expect(approvalLine).not.toMatch(/dashboard/i);
+
+    for (const command of ["schedule <plan.yml>", "policy-eval <plan.yml>", "decompose", "spec <goal>", "spec-advance <exec_id>"]) {
+      const line = help.split("\n").find((candidate) => candidate.includes(command));
+      expect(line, `${command} is marked planning-only`).toMatch(/\(planning only\)/);
+    }
   });
 
   it("does not export the legacy independently role-selected orchestrate skill", () => {

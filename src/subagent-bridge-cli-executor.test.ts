@@ -12,8 +12,9 @@
  * reading stdin-to-EOF (as this test's fake `claude` binary does) returns
  * immediately instead of hanging.
  *
- * These tests stand up a fake `claude` executable on `PATH` (no real Claude
- * CLI or network access needed) so they can run in any environment.
+ * These tests pass a fake `claude` executable through the explicit `bin` seam
+ * (no PATH lookup, real Claude CLI, or network access needed) so they can run
+ * in any environment.
  */
 
 import { describe, it, expect, afterEach, beforeEach } from "vitest";
@@ -29,7 +30,6 @@ import { PLAN_AGENT_JSON_SCHEMA, PLAN_AGENT_SYSTEM } from "./planner-contract.js
 import { parsePlanAgentOutput } from "./decomposer.js";
 
 let fakeBinDir: string;
-let originalPath: string | undefined;
 
 function writeFakeClaude(script: string): void {
   const path = join(fakeBinDir, "claude");
@@ -39,14 +39,17 @@ function writeFakeClaude(script: string): void {
 
 beforeEach(() => {
   fakeBinDir = mkdtempSync(join(tmpdir(), "aegis-fake-claude-"));
-  originalPath = process.env.PATH;
-  process.env.PATH = `${fakeBinDir}:${originalPath ?? ""}`;
 });
 
 afterEach(() => {
-  process.env.PATH = originalPath;
   rmSync(fakeBinDir, { recursive: true, force: true });
 });
+
+function fakeClaudeExecutor() {
+  // An explicit executable path cannot fall through to a host `claude` if
+  // PATH changes or the temporary fixture is cleaned up unexpectedly.
+  return makeClaudeCliExecutor({ bin: join(fakeBinDir, "claude") });
+}
 
 describe("makeClaudeCliExecutor (BUG 1: spawn, not execFile)", () => {
   it("1. does not hang waiting on stdin — a fake claude that reads stdin to EOF resolves quickly", async () => {
@@ -60,7 +63,7 @@ describe("makeClaudeCliExecutor (BUG 1: spawn, not execFile)", () => {
       });
       process.stdin.resume();
     `);
-    const executor = makeClaudeCliExecutor();
+    const executor = fakeClaudeExecutor();
 
     const start = Date.now();
     const result = await executor("do the thing", ["Read"], "claude-sonnet-4-6");
@@ -78,7 +81,7 @@ describe("makeClaudeCliExecutor (BUG 1: spawn, not execFile)", () => {
       process.stdout.write(JSON.stringify({ result: 'echo:' + prompt }));
       process.exit(0);
     `);
-    const executor = makeClaudeCliExecutor();
+    const executor = fakeClaudeExecutor();
 
     const result = await executor("fix the bug in foo.ts", ["Read", "Edit"], "claude-sonnet-4-6");
     expect((result as { output: string }).output).toBe("echo:fix the bug in foo.ts");
@@ -90,7 +93,7 @@ describe("makeClaudeCliExecutor (BUG 1: spawn, not execFile)", () => {
       process.stdout.write(JSON.stringify({ result: JSON.stringify(args) }));
       process.exit(0);
     `);
-    const executor = makeClaudeCliExecutor();
+    const executor = fakeClaudeExecutor();
 
     const result = await executor("goal", ["Read", "Write"], "claude-sonnet-4-6");
     const args: string[] = JSON.parse((result as { output: string }).output);
@@ -106,7 +109,7 @@ describe("makeClaudeCliExecutor (BUG 1: spawn, not execFile)", () => {
       process.stderr.write("synthetic failure\\n");
       process.exit(1);
     `);
-    const executor = makeClaudeCliExecutor();
+    const executor = fakeClaudeExecutor();
 
     await expect(executor("goal", [], "claude-sonnet-4-6")).rejects.toThrow(/synthetic failure|exited with code 1/);
   });
@@ -116,7 +119,7 @@ describe("makeClaudeCliExecutor (BUG 1: spawn, not execFile)", () => {
       process.stdout.write("not json at all");
       process.exit(0);
     `);
-    const executor = makeClaudeCliExecutor();
+    const executor = fakeClaudeExecutor();
 
     const result = await executor("goal", [], "claude-sonnet-4-6");
     expect((result as { output: string }).output).toBe("not json at all");

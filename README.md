@@ -2,23 +2,43 @@
 
 > Spec-driven multi-agent orchestration for AI coding agents
 
-Aegis turns a vague goal into audited, cost-tracked, production-quality code.
-It clarifies intent through Socratic spec refinement, decomposes the
-confirmed spec into a DAG of right-sized sub-agent tasks, and executes them
-under a transparent, tamper-evident audit pipeline — instead of one long,
-unauditable chat turn.
+Aegis takes a goal, clarifies it through Socratic spec refinement,
+decomposes the confirmed spec into a DAG of right-sized sub-agent tasks, and —
+only after a human approves the plan — has the Claude Code CLI carry those
+tasks out **in your target repository**, recording every step in a
+tamper-evident, HMAC-chained audit log instead of one long, unauditable chat
+turn.
+
+Two facts to hold onto from the start:
+
+- **Aegis edits your repository in place.** Workers run with the project's
+  configured target working directory as their current directory and change
+  files there directly. Aegis makes no copy and no isolated workspace; you
+  inspect and keep or discard the result with ordinary git.
+- **Verification is response-only.** Aegis's checks — deterministic checks,
+  an independent reviewer model, and cross-task consistency — read the text
+  each model *returned*. They do not inspect the files in your repository.
+  `VERIFIED` never means "the repository changes were verified".
+
+Invited Private Alpha users: start with
+[`docs/private-alpha.md`](docs/private-alpha.md) — the supported flow, safety
+boundaries, known limitations, and what not to do, in one place.
 
 ## Public Alpha scope
 
-Aegis is in **Public Alpha**. The Alpha is **CLI-first, local-first, and
-single-operator**:
+Aegis is in **Public Alpha**. The Alpha is **local-first and
+single-operator**, with the Dashboard as the primary operator surface and the
+CLI as a supported, parallel path:
 
 - a run starts from its goal alone — the dashboard's **New run**
   (`aegis dashboard --canvas`) or `aegis run --goal` — and Aegis supplies the
-  run's configuration; advanced run options (autonomy, strategy, skipping spec
-  refinement, the round cap) are CLI flags;
+  run's configuration; `aegis run --goal` accepts `--skip-spec` and
+  `--spec-max-rounds`, while `--autonomy` and `--strategy` are refused because
+  they have no effect on governed execution;
 - node execution runs through the **Claude Code CLI** on this machine — that is
   the only executable runtime in this Alpha;
+- a run edits the project's **target working directory** — the repository you
+  name with `aegis project init <name> --working-dir <path>` — in place;
 - the dashboard (per [ADR-007](docs/adr/ADR-007-human-governance-ux-v1.md),
   ratified) is the normal **human governance control plane**: plan approval,
   cancellation, evaluator accept/reject, operator feedback, and owner
@@ -53,16 +73,23 @@ evidence, real-host and deterministic modes both covered — see
 
 ### Requirements
 
-- Node.js 18+
+- Node.js 18+ to run Aegis (the development test suite needs Node 20+).
+- git — you review and undo what Aegis changed with ordinary git.
 - **Claude Code CLI** (`npm install -g @anthropic-ai/claude-code`) — **required**.
   Node execution runs through the approved local `claude` binary; there is no
   supported HTTP-API or alternative-provider execution path in this Alpha.
-- **Authentication depends on the call path.** Governed Spec Agent and
-  decomposition calls use the approved Claude Code CLI and its configured local
-  or delegated authentication. Direct Anthropic API paths (including standalone
-  helpers, fallback paths, and the cross-model LLM Judge) require explicit
-  `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` credentials. Aegis does not
-  attest how the CLI obtained its authentication.
+- **Authentication is the Claude Code CLI's own login.** Every model call on
+  the supported path — Spec Agent, Plan Agent, workers, and the independent
+  Audit Judge — runs through the approved `claude` binary. Aegis starts it with
+  your environment **minus** provider/credential variables
+  (`ANTHROPIC_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`), proxy variables
+  (`*_PROXY`, `NO_PROXY`), and loader/runtime-injection variables (for example
+  `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `DYLD_*`/`LD_*`); no extra variables
+  are approved. Exporting `ANTHROPIC_API_KEY` therefore does **not**
+  authenticate a governed run — log in to the Claude Code CLI itself. Aegis
+  does not attest how the CLI obtained its authentication. (Legacy standalone
+  helpers outside this flow may still read `ANTHROPIC_API_KEY` /
+  `ANTHROPIC_AUTH_TOKEN` directly; they are not part of the supported path.)
 - Your Claude Code CLI runtime must already be authenticated. Configure runtime
   and auth **before** starting a real run; Aegis fails closed with an actionable
   error when they are absent, and never falls back to a fixture, mock, or
@@ -76,17 +103,75 @@ npm run build   # required — the CLI loads compiled output from dist/
 npm link        # or use: node bin/aegis.js
 ```
 
-### 2. Configure authentication
+Aegis keeps its own state (projects, audit logs, approvals, decisions) in
+`./.aegis` **of the directory you run `aegis` from**, or in `AEGIS_ROOT` when
+that is set. Pick one place and keep using it — either always run `aegis` from
+this checkout, or `export AEGIS_ROOT=/absolute/path/for/aegis-state`. Running
+it from inside your target repository would put `.aegis/` there.
 
-Configure Claude Code CLI authentication for governed execution. For direct API
-paths and the LLM Judge, also set either credential below:
+### 2. Choose the target repository and give Aegis a clean branch
+
+Aegis works on a **real repository you name** and **edits it in place**. Start
+from a committed state on a branch (or git worktree) you are prepared to throw
+away:
 
 ```bash
-export ANTHROPIC_API_KEY=sk-ant-...
-# or: export ANTHROPIC_AUTH_TOKEN=...
+cd /absolute/path/to/your-repo
+git status                      # must be clean: commit or stash your work first
+git switch -c aegis/first-run   # or: git worktree add ../your-repo-aegis -b aegis/first-run
 ```
 
-### 3. Start a run
+Never point Aegis at a directory holding valuable uncommitted work.
+
+### 3. Initialize a project against it
+
+From your Aegis state location (step 1):
+
+```bash
+aegis project init myapp --working-dir /absolute/path/to/your-repo
+```
+
+The directory must already exist. Aegis stores its canonical absolute path in
+the project's configuration (`.aegis/projects/myapp/project.json`, field
+`workingDirectory`) and makes `myapp` the active project. A missing path, a
+file, or a path inside Aegis's own state directory is refused and nothing is
+written. Initializing never creates, copies, or modifies anything in the
+target directory.
+
+Without `--working-dir` no target is recorded, and workers run in whatever
+directory the process that runs the run was started from — name the target
+explicitly instead.
+
+### 4. Check what Aegis will operate on
+
+```bash
+aegis project current   # name, Aegis storage root, target workingDirectory
+aegis project list      # every project with its target workingDirectory
+aegis doctor            # read-only readiness, including the target directory
+```
+
+In `project current` / `project list`, `root` is where Aegis keeps its own
+records and `workingDirectory` is your repository (`workingDirectoryStatus`
+says whether it currently exists; `editsInPlace` is always `true`). `doctor`
+is read-only: `PASS`/`WARN` rows are informational, `BLOCKED` exits non-zero,
+and `credential-auth: NOT_PROVABLE` is expected. Its `target-directory` row
+checks the configured repository, and its `child-environment` row reports —
+as counts only, never names or values — which of your environment variables
+would not reach the Claude Code CLI.
+
+### 5. Open the Dashboard
+
+```bash
+aegis dashboard --canvas
+```
+
+The Dashboard is the primary operator surface: start runs, answer and confirm
+the spec, approve or reject the plan (confirming any gated tasks), cancel, and
+inspect progress, evidence, and cost. The side rail shows the active project's
+target directory, and each run page shows the directory that run edits. The
+CLI remains a supported, parallel path for every step below.
+
+### 6. Start a run
 
 From the dashboard: `aegis dashboard --canvas` → **New run** → enter the goal →
 **Create run**. The dashboard records only the goal (in the project it has
@@ -100,24 +185,27 @@ instead of creating a second one; the same id with a different goal is
 refused.
 
 Or from the terminal — the parallel, scriptable path, and the only one with
-advanced run options:
+advanced run options (`--skip-spec` and `--spec-max-rounds`; `--autonomy` and
+`--strategy` are not accepted):
 
 ```bash
 aegis run --goal "Build a TypeScript URL parser with Zod validation"
 ```
 
 Both paths apply the same goal rule: non-empty after trimming, at most 4000
-characters, no NUL characters.
+characters, no NUL characters. The run belongs to the selected project (the
+active one, or `--project <name>` on the CLI) and will edit that project's
+target directory.
 
 `aegis run` advances the run to its **next gate**, not to completion. The JSON
 it prints carries the run's `id`, its `executionId`, and its `status`:
 
-- `"spec_refining"` — the goal needs clarifying first. Continue with step 4.
+- `"spec_refining"` — the goal needs clarifying first. Continue with step 7.
 - `"waiting_for_approval"` — the goal was specific enough (or you passed
   `--skip-spec`, an explicit shortcut that skips refinement); decomposition and
-  policy evaluation are done. Go to step 5.
+  policy evaluation are done. Go to step 8.
 
-### 4. Answer spec-refinement questions (when asked)
+### 7. Answer spec-refinement questions (when asked)
 
 ```bash
 aegis spec-reply <execution_id>
@@ -138,7 +226,7 @@ the spec and never approves the plan.
 dashboard's Spec refinement panel shows the full refined spec and a **Confirm
 spec and start planning** control. Confirming records the spec (WHAT is built)
 and Aegis continues the run by itself: it decomposes the spec into a plan and
-stops at plan approval (step 5) — confirming never approves the plan. The
+stops at plan approval (step 8) — confirming never approves the plan. The
 confirmation is bound to the exact spec the panel displayed; if the spec
 changed or was already confirmed elsewhere, it is refused
 (`SPEC_TURN_STALE` / `SPEC_NOT_REFINING`), nothing is recorded, and the panel
@@ -173,7 +261,7 @@ in the existing local audit log. An interrupted partial round may require
 cancel + replacement; it never grants confirmation or plan approval.
 
 
-### 5. Approve the plan (required)
+### 8. Approve the plan (required)
 
 Execution does not begin until a human approves the plan. Approval is a
 separate gate from spec confirmation: spec confirmation decides **what** is
@@ -189,22 +277,51 @@ governance primitive — pick whichever surface you have open; a decision on
 either one is final and the other will refuse a second decision on the same
 gate.
 
-### 6. Continue the run
+Some plans contain **gated tasks**: tasks whose text evidences a hard-floor
+operation (credentials/secrets, or deploying/publishing), L4 tasks that delete
+files or data, and tasks the run's policy decision marks as requiring explicit
+approval. Both surfaces list them, with the reason each one is gated, before
+you decide. Approving such a plan also explicitly authorizes exactly those
+tasks: in the terminal, `go` means *approve this plan and confirm the gated
+tasks listed*; in the dashboard, tick the confirmation box before **Approve**
+becomes available (**Reject** never needs it). There is no second, per-task
+approval pause later in the run. The confirmation is bound to this exact plan
+and policy decision, so it does not carry over if either changes, and an
+approval recorded without it (including every approval recorded before this
+change) confirms no gated task. `aegis batch-approve` remains a legacy
+node-approval ledger and is not how gated tasks are confirmed.
+
+### 9. Let the run execute
+
+Approving from the Dashboard starts the continuation automatically. After a
+terminal `aegis await-approval`, continue explicitly:
 
 ```bash
 aegis run <run_id>
 ```
 
-### 7. View results
+Workers now run in the target directory and change files there.
 
-Check `.aegis/projects/<name>/` for:
+### 10. Inspect the changes in your repository
 
-- Deliverable code in `workspaces/`
-- Audit log in `audit-log.jsonl`
-- Cost breakdown in the final `COST_SUMMARY` event
+The actual result of a run is the state of your target repository:
 
-Optionally open the dashboard — inspection, plus the spec-answer and
-governance controls from steps 4–5 if you'd rather use those than the CLI:
+```bash
+cd /absolute/path/to/your-repo
+git status
+git diff
+```
+
+Keep what you want with normal git (`git add`, `git commit`); discard a run by
+resetting or deleting the branch or worktree you created in step 2. Aegis's own
+records are under `.aegis/projects/<name>/`: the text each worker returned
+(`outputs/<execution_id>/<node_id>/`), the audit log (`audit-log.jsonl`), and
+the cost breakdown (the final `COST_SUMMARY` event, or
+`aegis cost-summary <execution_id>`). Those records describe what the models
+*said*; `git diff` shows what actually changed.
+
+Optionally open one run in the dashboard — inspection, plus the spec-answer and
+governance controls from steps 7–8:
 
 ```bash
 aegis dashboard --exec <execution_id>
@@ -212,8 +329,22 @@ aegis dashboard --exec <execution_id>
 
 Or stay in the terminal: `aegis governance-status <execution_id>` prints the
 same plan-approval, cancellation, evaluator-acceptance, operator-feedback,
-and owner-acknowledgement state the dashboard shows — read-only, no need to
-open a browser just to check where a run stands.
+and owner-acknowledgement state the dashboard shows, plus the server-resolved
+`targetDirectory` — read-only, no need to open a browser just to check where
+a run stands.
+
+### 11. Read "verified" correctly
+
+A `VERIFIED` node means Aegis's independent reviewer reviewed **the response
+the worker model returned** — not your files, and not the diff. See
+[Verification state](#verification-state). Review the diff yourself before you
+rely on it.
+
+### 12. Know the limits
+
+See [Not available in Public Alpha](#not-available-in-public-alpha) below and
+the Private Alpha guide's
+[known limitations](docs/private-alpha.md#c-known-limitations).
 
 ## Execution runtime
 
@@ -237,11 +368,18 @@ model constraints do not leave an eligible reviewer.*
 
 ## Verification state
 
+**Subject: the model's returned response.** Every check Aegis runs — Layer 1
+deterministic checks, Layer 2 independent review, and cross-task consistency —
+reads the text a worker returned. The Audit Judge runs in an empty directory
+with no tools, so it cannot see your repository. Aegis has no artifact-bound
+verification yet: no state below means the files in the target directory, or
+the git diff, were verified. Inspect those yourself (`git status`, `git diff`).
+
 Every node carries one of three persisted verification states:
 
 | State | Meaning |
 |---|---|
-| `VERIFIED` | Layer-2 review actually ran and concluded with a well-formed report. This covers **both** `verified_pass` and `verified_fail` — `VERIFIED` means *reviewed*, **not** *approved*. |
+| `VERIFIED` | Layer-2 review of the returned response actually ran and concluded with a well-formed report. This covers **both** `verified_pass` and `verified_fail` — `VERIFIED` means *reviewed*, **not** *approved*, and the subject reviewed is the response, not the repository. |
 | `UNVERIFIED` | Layer-2 was owed but did not conclude (no eligible reviewer, missing credential, provider error, malformed report, …). |
 | `SKIPPED` | Layer-2 was not owed for this node, or a precondition failed before it could be owed. |
 
@@ -249,6 +387,8 @@ Every node carries one of three persisted verification states:
 this contract; it is never persisted.
 
 Verification state is never inferred from a numeric score or a quality badge.
+The Dashboard labels a verified run "Verified — response only" for the same
+reason.
 
 ## Advanced: Plan Preparation and Inspection
 
@@ -262,26 +402,33 @@ aegis decompose --project myapp
 aegis policy-eval --project myapp
 ```
 
-`aegis decompose` is planning-only: it prepares a DAG plan but does not create
-an approved executable run, human approval, or full-run provenance. Internal
-compatibility commands such as `execute-node` remain in the source tree but are
-not part of the supported Alpha workflow or CLI help. Use `aegis run` followed
-by `aegis await-approval` for execution (see Quick Start above).
+Planning helpers never persist executable PolicyDecisions or policy/approval
+audit evidence, start workers, or create execution authority. `aegis schedule`
+may save the autonomy snapshot read by `autonomy-status`. Legacy stepwise
+commands `execute-node`, `audit-append` and `finalize-cost` fail closed. Use
+`aegis run` followed by `aegis await-approval` for execution (see Quick Start
+above).
 
 ## Configuration
 
-`.aegis/policy.json` in your project:
+The only configuration an Alpha user needs is the project's target working
+directory, set by `aegis project init <name> --working-dir <path>` and stored
+in `.aegis/projects/<name>/project.json`. There is no command to change it
+later; create a new project for a different repository.
 
-```json
-{
-  "autonomy": { "level": "guarded" },
-  "modelStrategy": "intelligent"
-}
-```
+An optional project policy file (`.aegis/projects/<name>/policy.json`) can
+constrain model, tier, harness, and allow-list selection for PolicyGate;
+`aegis doctor` reports whether it is trusted. Policy authoring is not a
+documented product surface in this Alpha — run with the built-in defaults
+unless you have been asked otherwise. Autonomy levels do not affect governed
+execution (`aegis run --goal` refuses `--autonomy`), and there is no supported
+way to add environment variables, proxies, or credentials to executor
+children.
 
 ## Project Structure
 
-- `.aegis/projects/` — per-project execution state, memory, audit logs
+- `.aegis/projects/` — per-project execution state, memory, audit logs (Aegis
+  state; your target repository is elsewhere and is edited in place)
 - `src/` — source code (TypeScript)
 - `bin/` — CLI (`aegis`) + Dashboard server (`aegis-dashboard`)
 - `bin/dashboard.html` — single-file dashboard UI (inspection, spec-refinement
@@ -301,7 +448,8 @@ by `aegis await-approval` for execution (see Quick Start above).
   boilerplate, sonnet for business logic, opus for security-sensitive work),
   all token usage measured, never estimated.
 - **Three-Layer Audit** — static checks, cross-model LLM judge, consistency
-  checker, short-circuiting on the first failure.
+  checker, short-circuiting on the first failure. All three examine each
+  task's returned response (response-only), not the repository files.
 - **Runtime-Neutral Architecture** — orchestration is written against one
   `AgentExecutor` interface, and the model catalog carries metadata for
   providers beyond Anthropic. Knowing about a provider is not the same as
@@ -334,7 +482,10 @@ substrate. None of them is available to you in this Alpha:
 | Automatic retry | Not implemented as a product behavior. |
 | MoA (Mixture-of-Agents) | Disabled by the same capability profile; it cannot be opted into. |
 | Recursive orchestration | Not part of the Alpha surface. |
-| Dashboard run options | New run takes only a goal; autonomy, strategy, `--skip-spec` and `--spec-max-rounds` are CLI-only. |
+| Isolated workspaces / repository copies | `aegis run` edits the configured target directory in place. The standalone `aegis workspace` commands are not used by `aegis run`. |
+| Artifact-bound verification | Verification is response-only: reviewers check the returned model response, never the files or the diff in the target repository. |
+| Forwarding credentials, proxies, or custom environment to executors | Executor children receive your environment minus provider/credential, proxy, and loader/runtime-injection variables; no extra variables can be approved. |
+| Dashboard run options | New run takes only a goal; `--skip-spec` and `--spec-max-rounds` are CLI-only, while `--autonomy` and `--strategy` are refused by governed `aegis run --goal`. |
 | Plan/DAG editing | Not implemented as a supported product control. |
 | Provider configuration | Not implemented as a supported product control. |
 

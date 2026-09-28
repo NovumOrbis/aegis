@@ -14,11 +14,13 @@ import { AuditIntegrityError, newReadOnlyAuditLog, type AuditEvent } from "./aud
 import { analyzeCancellation } from "./cancellation.js";
 import {
   checkPlanApprovalAdmission,
+  derivePlanApprovalGatedTasks,
   readPlanApprovalRecord,
   type PlanApprovalBinding,
   type PlanApprovalRecord,
   type PlanApprovalStores,
 } from "./plan-approval.js";
+import { describeGatedTaskReason, type GatedTaskReason } from "./execution-gates.js";
 import {
   isAttributionV1,
   safeAttributionProjection,
@@ -27,7 +29,12 @@ import {
 } from "./operator-attribution.js";
 import { getRunState } from "./orchestration-runtime.js";
 import { getGraph, listRuns, type RunRecord, type RunStatus } from "./run-store.js";
-import type { ProjectContext } from "./project-context.js";
+import {
+  describeTargetDirectory,
+  tryLoadProjectConfig,
+  type ProjectContext,
+  type TargetDirectoryStatus,
+} from "./project-context.js";
 import type { PlanGraph } from "./plan-graph.js";
 import { isValidExecutionId } from "./execution-id.js";
 import {
@@ -78,6 +85,35 @@ export interface GovernanceNode {
   requiredCapabilities: string[];
 }
 
+/** One structural gating reason plus its plain-language explanation (display only). */
+export type GovernanceGatedTaskReason = GatedTaskReason & { explanation: string };
+
+/**
+ * PA-2: a task plan approval must explicitly confirm. Derived by the core
+ * (`src/execution-gates.ts`) from the authoritative plan and decision — the
+ * same derivation execution enforces. Presentation only; never authority.
+ */
+export interface GovernanceGatedTask {
+  nodeId: string;
+  name: string | null;
+  reasons: GovernanceGatedTaskReason[];
+}
+
+/**
+ * Whether the gated set above is authoritative:
+ *   - `derived`: recomputed from the run's persisted plan and decision;
+ *   - `not_applicable`: no run plan binding (e.g. before planning, or a legacy
+ *     audit-only execution); approval there confirms no gated task;
+ *   - `unavailable`: a run plan exists but its gated tasks could not be
+ *     derived, so the core refuses Go until they can.
+ */
+export interface GovernanceGatedTaskSetStatus {
+  status: "derived" | "not_applicable" | "unavailable";
+  digest: string | null;
+  code: string | null;
+  reason: string | null;
+}
+
 export interface GovernancePlanContext {
   executionId: string;
   runId: string | null;
@@ -89,6 +125,8 @@ export interface GovernancePlanContext {
   nodes: GovernanceNode[];
   requiredCapabilities: string[];
   requiredCapabilitiesLabel: "requirements_ceiling_not_authority_grant";
+  gatedTasks: GovernanceGatedTask[];
+  gatedTaskSet: GovernanceGatedTaskSetStatus;
 }
 
 export interface GovernanceApprovalAdmissibility {
@@ -108,6 +146,8 @@ export interface GovernanceApprovalRecord {
     requestedBy: SafeAttributionProjection;
     decidedBy: SafeAttributionProjection;
   };
+  /** Gated task ids this decision explicitly confirmed (PA-2); empty when none. */
+  confirmedGatedTaskIds: string[];
 }
 
 export interface GovernanceAcceptanceRecord {
@@ -139,10 +179,34 @@ export interface GovernanceAcceptanceProjection {
   staleWarning: string | null;
 }
 
+/**
+ * PA-4 — which directory this run's workers edit, resolved on the server from
+ * the run record and project configuration only (never from client input).
+ * Display evidence; it grants and changes nothing.
+ *
+ *   - `run_binding`: the run's own `boundWorkspace`, written once when the run
+ *     started. Authoritative for this run.
+ *   - `project_config`: the run is not bound yet and has not finished; the
+ *     project's configured directory is bound when the run next starts.
+ *   - `unbound`: no directory applies (none configured, a finished run that
+ *     was never bound, or no run record). Workers run in the current directory
+ *     of the process that executes the run (`aegis run`, or the dashboard that
+ *     started it); `path` is null because Aegis did not record one.
+ *   - `unavailable`: the execution could not be projected.
+ */
+export interface GovernanceTargetDirectory {
+  source: "run_binding" | "project_config" | "unbound" | "unavailable";
+  path: string | null;
+  status: TargetDirectoryStatus;
+  /** Workers edit the directory directly; Aegis makes no copy or isolated workspace. */
+  editsInPlace: true;
+}
+
 export interface GovernanceView {
   executionId: string;
   runId: string | null;
   project: string;
+  targetDirectory: GovernanceTargetDirectory;
   state: GovernanceState;
   status: RunStatus | null;
   auditIntegrity: "verified" | "failed";
@@ -190,6 +254,7 @@ function storesFor(ctx: ProjectContext): PlanApprovalStores {
     decisionsDir: ctx.decisionsDir,
     auditLogPath: ctx.auditLogPath,
     canonicalRoot: ctx.projectIdentity.canonicalRoot,
+    projectContext: ctx,
   };
 }
 
@@ -308,7 +373,53 @@ function safeApproval(
     planHash: record.planHash,
     decisionId: record.decisionId,
     attribution,
+    confirmedGatedTaskIds: record.confirmedGatedTasks?.tasks.map(task => task.nodeId) ?? [],
   };
+}
+
+function gatedProjection(
+  ctx: ProjectContext,
+  executionId: string,
+  binding: PlanApprovalBinding | null,
+  graph: PlanGraph | null,
+): { tasks: GovernanceGatedTask[]; status: GovernanceGatedTaskSetStatus } {
+  if (binding === null) {
+    return {
+      tasks: [],
+      status: { status: "not_applicable", digest: null, code: null, reason: "No plan approval binding exists yet." },
+    };
+  }
+  try {
+    const derived = derivePlanApprovalGatedTasks(storesFor(ctx), executionId, binding);
+    if (!derived.ok) {
+      return { tasks: [], status: { status: "unavailable", digest: null, code: derived.code, reason: derived.reason } };
+    }
+    if (derived.derivation.kind === "unavailable") {
+      return {
+        tasks: [],
+        status: { status: "not_applicable", digest: null, code: null, reason: derived.derivation.reason },
+      };
+    }
+    const names = new Map((graph?.nodes ?? []).map(node => [node.id, node.name] as const));
+    return {
+      tasks: derived.derivation.set.tasks.map(task => ({
+        nodeId: task.nodeId,
+        name: names.get(task.nodeId) ?? null,
+        reasons: task.reasons.map(reason => ({ ...reason, explanation: describeGatedTaskReason(reason) })),
+      })),
+      status: { status: "derived", digest: derived.derivation.set.digest, code: null, reason: null },
+    };
+  } catch (error) {
+    return {
+      tasks: [],
+      status: {
+        status: "unavailable",
+        digest: null,
+        code: "gated_tasks_unverifiable",
+        reason: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
 }
 
 function safeGraphContext(
@@ -317,6 +428,10 @@ function safeGraphContext(
   runId: string | null,
   project: string,
   binding: PlanApprovalBinding | null,
+  gated: { tasks: GovernanceGatedTask[]; status: GovernanceGatedTaskSetStatus } = {
+    tasks: [],
+    status: { status: "not_applicable", digest: null, code: null, reason: "No plan approval binding exists yet." },
+  },
 ): GovernancePlanContext {
   const nodes: GovernanceNode[] = [];
   const required = new Set<string>();
@@ -354,6 +469,8 @@ function safeGraphContext(
     nodes,
     requiredCapabilities: [...required].sort(),
     requiredCapabilitiesLabel: "requirements_ceiling_not_authority_grant",
+    gatedTasks: gated.tasks,
+    gatedTaskSet: gated.status,
   };
 }
 
@@ -391,6 +508,7 @@ function controlsFor(
   admission: GovernanceApprovalAdmissibility,
   cancellationRequested: boolean,
   auditIntegrity: GovernanceView["auditIntegrity"],
+  gatedStatus?: GovernanceGatedTaskSetStatus,
 ): GovernanceControls {
   if (auditIntegrity === "failed") {
     const reason = "Governance controls are disabled because the audit chain could not be verified.";
@@ -408,6 +526,17 @@ function controlsFor(
     enabled: approvalEnabled,
     reason: approvalEnabled ? `Dashboard ${action} is admissible.` : approvalReason,
   });
+  // PA-2: Go must confirm the plan's gated tasks; when a run plan exists but
+  // its gated tasks cannot be derived, the core refuses Go, so the control
+  // says so. Reject needs no confirmation and stays available.
+  const gatedBlocksApprove = approvalEnabled && gatedStatus?.status === "unavailable";
+  const approveControl: GovernanceControl = gatedBlocksApprove
+    ? {
+        visible: approvalVisible,
+        enabled: false,
+        reason: `Approval is unavailable because this plan's gated tasks could not be derived: ${gatedStatus?.reason ?? "unknown reason"}`,
+      }
+    : approvalControl("approval");
   if (state === "running" && !cancellationRequested) {
     return {
       approve: disabled("Approval is closed because execution is running."),
@@ -423,10 +552,30 @@ function controlsFor(
         ? "The execution is terminal."
         : "Dashboard cancellation is shown only for a genuinely running execution.";
   return {
-    approve: approvalControl("approval"),
+    approve: approveControl,
     reject: approvalControl("rejection"),
     cancel: disabled(cancelReason, state === "running"),
   };
+}
+
+const TERMINAL_RUN_STATUSES: ReadonlySet<RunStatus> = new Set(["completed", "failed", "cancelled"]);
+
+/** Server-side target-directory projection; see `GovernanceTargetDirectory`. */
+function projectTargetDirectory(ctx: ProjectContext, run: RunRecord | null): GovernanceTargetDirectory {
+  if (run !== null && typeof run.boundWorkspace === "string") {
+    return { source: "run_binding", ...describeTargetDirectory(run.boundWorkspace), editsInPlace: true };
+  }
+  if (run !== null && !TERMINAL_RUN_STATUSES.has(run.status)) {
+    let configured: unknown;
+    try {
+      configured = tryLoadProjectConfig(ctx)?.workingDirectory;
+    } catch {
+      configured = undefined;
+    }
+    const described = describeTargetDirectory(configured);
+    if (described.path !== null) return { source: "project_config", ...described, editsInPlace: true };
+  }
+  return { source: "unbound", path: null, status: "not_configured", editsInPlace: true };
 }
 
 function unknownView(ctx: ProjectContext, executionId: string, code: string, reason: string): GovernanceView {
@@ -436,6 +585,7 @@ function unknownView(ctx: ProjectContext, executionId: string, code: string, rea
     executionId,
     runId: null,
     project: ctx.name,
+    targetDirectory: { source: "unavailable", path: null, status: "not_configured", editsInPlace: true },
     state: code === "audit_integrity_failed" ? "audit_integrity_failed" : "unknown",
     status: null,
     auditIntegrity: code === "audit_integrity_failed" ? "failed" : "verified",
@@ -532,17 +682,20 @@ export function projectGovernanceView(
   const acceptance = safeAcceptanceProjection(events, executionId);
   const graph = authoritativeRun?.graphId ? getGraph(ctx, authoritativeRun.graphId) : null;
   const binding = existing ? recordBinding : admission.binding;
-  const plan = safeGraphContext(graph, executionId, authoritativeRun?.id ?? null, ctx.name, binding);
+  const gated = gatedProjection(ctx, executionId, binding, graph);
+  const plan = safeGraphContext(graph, executionId, authoritativeRun?.id ?? null, ctx.name, binding, gated);
   const controls = controlsFor(
     state,
     admission,
     cancellation.request !== undefined,
     "verified",
+    gated.status,
   );
   return {
     executionId,
     runId: authoritativeRun?.id ?? null,
     project: ctx.name,
+    targetDirectory: projectTargetDirectory(ctx, authoritativeRun),
     state,
     status,
     auditIntegrity: "verified",

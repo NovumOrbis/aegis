@@ -127,13 +127,13 @@ describe("dashboard approval sink is guarded (U064)", () => {
 describe("CLI execution-id boundaries (U065, U072)", () => {
   const cliSource = readFileSync(join(repoRoot, "bin", "aegis.js"), "utf8");
 
-  it("audit-append rejects an invalid execution_id", () => {
-    const fn = cliSource.slice(
-      cliSource.indexOf("async function cmdAuditAppend("),
-      cliSource.indexOf("/** pattern-lookup")
-    );
-    expect(fn).toMatch(/isValidExecutionId\(execution_id\)/);
-    expect(fn.indexOf("isValidExecutionId")).toBeLessThan(fn.indexOf("log.append"));
+  it("audit-append is unavailable before engine or project initialization", () => {
+    const main = cliSource.slice(cliSource.indexOf("async function main()"));
+    const refusal = main.indexOf('if (command === "audit-append")');
+    expect(main).toContain("audit events are written only by Aegis governance writers");
+    expect(refusal).toBeGreaterThan(-1);
+    expect(refusal).toBeLessThan(main.indexOf("const engine = await loadEngine()"));
+    expect(refusal).toBeLessThan(main.indexOf("engine.resolveProject({ project })"));
   });
 
   it("await-approval validates before any approval-store access", () => {

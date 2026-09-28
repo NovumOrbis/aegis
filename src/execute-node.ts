@@ -46,7 +46,8 @@ import { omnigentConfigFromEnv } from "./omnigent-executor.js";
 import { computeCostSummary } from "./cost-summary.js";
 import { type PolicyConfig, type PolicyDecision, type NodePolicy } from "./policy-gate.js";
 import { APPROVED_RUNTIME_CLASS, DEFAULT_INVOCATION_PROFILE_ID } from "./assignment/index.js";
-import { deriveOperations, HARD_FLOOR_OPS } from "./autonomy.js";
+import { gatedTaskFor, gatedTasks } from "./execution-gates.js";
+import { planApprovalConfirmsGatedTask } from "./plan-approval.js";
 import {
   computePlanHash,
   decisionPath,
@@ -54,7 +55,7 @@ import {
   MAX_ENFORCEMENT_DECISION_AGE_MS,
   stampDecision,
 } from "./decision-store.js";
-import { effectiveNodePolicy, resolveNodePolicy, validateDecision } from "./policy-decision-guard.js";
+import { resolveNodePolicy, validateDecision } from "./policy-decision-guard.js";
 import { executionScopedOutputsDir } from "./output-paths.js";
 import { createHash, randomUUID } from "crypto";
 import { realpathSync } from "fs";
@@ -690,21 +691,32 @@ async function resolveExecutor(
  * pattern so the audit chain never carries a started event that can't complete.
  */
 function enforceExecutionGates(
+  plan: DAGPlan,
   node: DAGNode,
   decision: PolicyDecision,
   executionId: string,
   approvalsDir: string | undefined,
   auditLog: AuditLog
 ): void {
-  const approved = nodeHasApproval(approvalsDir, executionId, node);
+  // PA-2: one canonical gated-task derivation (src/execution-gates.ts) decides
+  // WHETHER this node needs explicit authorization. The approval primitive,
+  // governance projection and CLI show and confirm exactly this set.
+  const gated = gatedTaskFor(node, decision);
+  if (gated === null) return;
+
+  // Explicit authorization is either (A) the verified run-level plan approval,
+  // bound to this exact plan and decision, confirming this node (HD-1 Option
+  // A), or (B) the unchanged legacy approval-ledger grant.
+  const approved =
+    nodeConfirmedByPlanApproval(plan, decision, executionId, approvalsDir, node.id) ||
+    nodeHasApproval(approvalsDir, executionId, node);
 
   // C3: hard-floor ops (production_deploy / credential_access) and L4-destructive
   // deletes ALWAYS require an explicit approval record — independent of whether
   // an autonomy block is configured. The floor lives on the execution path, not
   // only in the (opt-in) autonomy layer.
-  const ops = deriveOperations(node);
-  const hardFloor = ops.filter((op) => HARD_FLOOR_OPS.includes(op));
-  const l4Destructive = node.risk_level === "L4" && ops.includes("file_delete");
+  const hardFloor = gated.reasons.flatMap((reason) => reason.kind === "hard_floor" ? [reason.op] : []);
+  const l4Destructive = gated.reasons.some((reason) => reason.kind === "l4_destructive");
   if ((hardFloor.length > 0 || l4Destructive) && !approved) {
     const detail = [...hardFloor, ...(l4Destructive ? ["L4_destructive"] : [])].join(", ");
     const error = `Node ${node.id} requires explicit approval: hard-floor operations detected: ${detail}`;
@@ -724,10 +736,9 @@ function enforceExecutionGates(
   // false — for a node the decision did not cover, so omission skipped the
   // approval gate entirely. A node absent from, or malformed in, an otherwise
   // valid decision now resolves to the DENY_ALL floor, whose
-  // requireHumanApproval is true.
-  const resolution = resolveNodePolicy(decision, node.id, node.type);
-  const np = effectiveNodePolicy(resolution);
-  if (np?.requireHumanApproval && !approved) {
+  // requireHumanApproval is true (and which plan approval can never confirm).
+  if (gated.reasons.some((reason) => reason.kind === "policy_requires_approval") && !approved) {
+    const resolution = resolveNodePolicy(decision, node.id, node.type);
     const error =
       resolution.status === "denied"
         ? `Node ${node.id} is not covered by the approved decision ` +
@@ -742,6 +753,32 @@ function enforceExecutionGates(
     });
     throw new Error(`execute-node: node ${node.id} failed: ${error}`);
   }
+}
+
+/**
+ * PA-2: is this gated node confirmed by the verified plan approval bound to
+ * the CURRENT plan and decision? The gated set is recomputed from the same
+ * authoritative plan/decision this execution uses, so a changed plan, decision
+ * or derivation can never inherit an older confirmation.
+ */
+function nodeConfirmedByPlanApproval(
+  plan: DAGPlan,
+  decision: PolicyDecision,
+  executionId: string,
+  approvalsDir: string | undefined,
+  nodeId: string,
+): boolean {
+  if (!approvalsDir) return false;
+  const planHash = computePlanHash(plan);
+  const decisionId = (decision as PolicyDecision & { decisionId?: unknown }).decisionId;
+  if (planHash === undefined || typeof decisionId !== "string" || decisionId.length === 0) return false;
+  let set;
+  try {
+    set = gatedTasks(plan, decision);
+  } catch {
+    return false;
+  }
+  return planApprovalConfirmsGatedTask(approvalsDir, executionId, { planHash, decisionId, set }, nodeId);
 }
 
 /**
@@ -949,7 +986,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
   if (params.enforcePolicy) {
     enforcementDecision = resolveEnforcementDecision(params, plan);
     enforceExecutionCapabilityFeasibility(plan, node, enforcementDecision, executionId, auditLog);
-    enforceExecutionGates(node, enforcementDecision, executionId, params.approvalsDir, auditLog);
+    enforceExecutionGates(plan, node, enforcementDecision, executionId, params.approvalsDir, auditLog);
   } else if (!enforcementDecision && params.decisionsDir) {
     // A non-enforcing library caller may use a valid bound decision as a model
     // hint, but malformed or foreign state is never interpreted.

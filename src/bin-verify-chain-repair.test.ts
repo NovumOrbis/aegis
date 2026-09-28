@@ -1,10 +1,11 @@
 /** C1: every CLI repair request is unavailable and byte-preserving. */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "fs";
+import { mkdtempSync, rmSync, readFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { createHash } from "crypto";
+import { AuditLog } from "./audit-log.js";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis.js");
@@ -34,8 +35,9 @@ describe("aegis CLI: verify-chain repair hard-disable (C1)", () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "aegis-repair-disabled-"));
     logPath = join(dir, "audit-log.jsonl");
-    runCli(["audit-append", JSON.stringify({ event: "PLAN_CREATED", execution_id: "c1", goal: "g", nodes: ["n1"] })], logPath);
-    runCli(["audit-append", JSON.stringify({ event: "NODE_COMPLETED", execution_id: "c1", node_id: "n1", tokens_used: 100 })], logPath);
+    const audit = new AuditLog(logPath, SECRET);
+    audit.append("PLAN_CREATED", "c1", { goal: "g", nodes: ["n1"] });
+    audit.append("NODE_COMPLETED", "c1", { node_id: "n1", tokens_used: 100 });
   });
 
   afterEach(() => rmSync(dir, { recursive: true, force: true }));

@@ -9,12 +9,14 @@
  * dashboard session attribution, and per-run identities (execution, decision,
  * graph ids).
  *
- * The dashboard is started with a nonexistent executor so a runner it spawns
- * after Go fails closed without invoking any model. The comparison window ends
- * at EXECUTION_STARTED / ABORTED, before any runner activity.
+ * A runner the dashboard spawns after Go executes with the executor identity
+ * captured in the run's PolicyDecision, never with the dashboard's
+ * AEGIS_EXECUTOR. `gatedProject` therefore pins that captured identity to this
+ * Node binary, so no continuation can invoke a model. The comparison window
+ * ends at EXECUTION_STARTED / ABORTED, before any runner activity.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { execFileSync, spawn, type ChildProcess } from "child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -56,7 +58,17 @@ function plan(): DAGPlan {
   } as unknown as DAGPlan;
 }
 
-async function gatedProject(label: string): Promise<{ dir: string; root: string; executionId: string }> {
+/** PA-2: the same plan, except p1 is a hard-floor (credential_access) task. */
+function gatedPlan(): DAGPlan {
+  const value = plan();
+  const [first, ...rest] = value.nodes;
+  return {
+    ...value,
+    nodes: [{ ...first!, name: "Implement JWT token validation", description: "Validate bearer tokens in src/auth.ts" }, ...rest],
+  };
+}
+
+async function gatedProject(label: string, value: DAGPlan = plan()): Promise<{ dir: string; root: string; executionId: string }> {
   const dir = mkdtempSync(join(tmpdir(), `aegis-parity-${label}-`));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const root = join(dir, ".aegis");
@@ -65,9 +77,20 @@ async function gatedProject(label: string): Promise<{ dir: string; root: string;
   const ctx = contextForProject(PROJECT, root);
   const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true } as never, GOAL);
   const fetcher = async () => ({
-    ok: true, status: 200, json: async () => ({ content: [{ type: "text", text: JSON.stringify(plan()) }] }),
+    ok: true, status: 200, json: async () => ({ content: [{ type: "text", text: JSON.stringify(value) }] }),
   });
-  await startRun(ctx, run.id, { decompose: { apiKey: "k", fetcher } } as never);
+  // The decision captured here is the executor authority a dashboard-spawned
+  // `aegis run` continuation later uses; AEGIS_EXECUTOR is read ONLY at this
+  // capture. Pin it to this Node binary so no continuation can ever launch a
+  // real model harness (a dashboard-side AEGIS_EXECUTOR has no effect).
+  const previousExecutor = process.env.AEGIS_EXECUTOR;
+  process.env.AEGIS_EXECUTOR = process.execPath;
+  try {
+    await startRun(ctx, run.id, { decompose: { apiKey: "k", fetcher } } as never);
+  } finally {
+    if (previousExecutor === undefined) delete process.env.AEGIS_EXECUTOR;
+    else process.env.AEGIS_EXECUTOR = previousExecutor;
+  }
   const gated = getRun(ctx, run.id);
   if (gated?.status !== "waiting_for_approval" || !gated.executionId) {
     throw new Error(`run did not reach the plan gate (status: ${gated?.status})`);
@@ -117,15 +140,20 @@ function decideViaTerminal(p: { dir: string; root: string; executionId: string }
   return JSON.parse(stdout) as Event;
 }
 
-function serve(p: { dir: string; root: string }): Promise<{ child: ChildProcess; url: string }> {
+function serve(
+  p: { dir: string; root: string; executionId?: string },
+  mode: "canvas" | "detail" = "canvas",
+): Promise<{ child: ChildProcess; url: string }> {
   const dir = projectDir(p.root);
+  const args = mode === "canvas" ? ["--canvas", "--no-open"] : ["--exec", p.executionId as string, "--no-open"];
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
+    const child = spawn(process.execPath, [SERVER_BIN, ...args], {
       cwd: p.dir,
       env: {
         ...process.env,
         AEGIS_ROOT: p.root, AEGIS_HMAC_SECRET: HMAC, AEGIS_DASHBOARD_TOKEN: TOKEN,
         AEGIS_PROJECT_NAME: PROJECT,
+        ...(mode === "detail" ? { AEGIS_PROJECT: PROJECT } : {}),
         AEGIS_AUDIT_LOG: join(dir, "audit-log.jsonl"),
         AEGIS_APPROVALS_DIR: join(dir, "approvals"),
         AEGIS_DECISIONS_DIR: join(dir, "decisions"),
@@ -154,10 +182,12 @@ async function decideViaDashboard(p: { dir: string; root: string; executionId: s
   const q = `?project=${PROJECT}`;
   const viewResponse = await fetch(`${url}/api/execution/${p.executionId}/governance${q}`, { headers: MUT });
   const view = await viewResponse.json() as {
-    governance?: { plan?: { planHash?: string | null; decisionId?: string | null } };
+    governance?: { plan?: { planHash?: string | null; decisionId?: string | null; gatedTasks?: Array<{ nodeId: string }> } };
   };
   const binding = view.governance?.plan;
   const expectedBinding = { planHash: binding?.planHash, decisionId: binding?.decisionId };
+  // PA-2: the operator confirms exactly the gated tasks the server projected.
+  const gatedIds = (binding?.gatedTasks ?? []).map((task) => task.nodeId);
   expect(viewResponse.status).toBe(200);
   expect(expectedBinding.planHash).toEqual(expect.any(String));
   expect(expectedBinding.decisionId).toEqual(expect.any(String));
@@ -168,7 +198,10 @@ async function decideViaDashboard(p: { dir: string; root: string; executionId: s
   const { challengeId } = await challenge.json() as { challengeId: string };
   const approve = await fetch(`${url}/approve${q}`, {
     method: "POST", headers: MUT,
-    body: JSON.stringify({ executionId: p.executionId, decision, challengeId, expectedBinding }),
+    body: JSON.stringify({
+      executionId: p.executionId, decision, challengeId, expectedBinding,
+      ...(decision === "go" && gatedIds.length > 0 ? { confirmedGatedTaskIds: gatedIds } : {}),
+    }),
   });
   expect(approve.status).toBe(200);
   return await approve.json() as Event;
@@ -237,5 +270,133 @@ describe("R7 — CLI and Dashboard plan approval parity (ADR-007 G1)", () => {
     const again = decideViaTerminal(p, "go");
     expect(again["decision"]).toBe("abort");
     expect(again["runtime"]).toMatchObject({ resumed: false, reason: "gate_not_live" });
+  }, 90000);
+});
+
+// ─── PA-2 (HD-1 Option A): gated tasks confirmed through the same primitive ──
+
+const GATED_SET = {
+  contract: "aegis.gated-task-set.v1",
+  tasks: [{ nodeId: "p1", reasons: [{ kind: "hard_floor", op: "credential_access" }] }],
+};
+
+function approvalRecordPath(p: { root: string; executionId: string }): string {
+  return join(projectDir(p.root), "approvals", `${p.executionId}.json`);
+}
+
+function approvedTransitions(p: { root: string; executionId: string }): Event[] {
+  return eventsFor(p.root, p.executionId)
+    .filter((e) => e["event"] === "SCHEDULE_DECISION" && e["outcome"] !== "pending");
+}
+
+describe("PA-2 — gated CLI/Dashboard plan approval parity", () => {
+  it("go: both surfaces confirm the same core-derived gated set; record and audit path are equal", async () => {
+    const terminal = await gatedProject("cli-gated", gatedPlan());
+    const browser = await gatedProject("dash-gated", gatedPlan());
+
+    const cliOut = decideViaTerminal(terminal, "go");
+    const dashOut = await decideViaDashboard(browser, "go");
+    expect(cliOut["runtime"]).toMatchObject({ resumed: true, status: "running" });
+    expect(dashOut["runtime"]).toMatchObject({ resumed: true, status: "running" });
+
+    const cliRecord = readJson(approvalRecordPath(terminal));
+    const dashRecord = readJson(approvalRecordPath(browser));
+    expect(normalizeRecord(cliRecord)).toEqual(normalizeRecord(dashRecord));
+    for (const record of [cliRecord, dashRecord]) {
+      expect(Object.keys(record).sort())
+        .toEqual(["attribution", "confirmedGatedTasks", "decidedAt", "decision", "decisionId", "planHash", "source"]);
+      expect(record["confirmedGatedTasks"]).toMatchObject(GATED_SET);
+    }
+    const digest = (cliRecord["confirmedGatedTasks"] as { digest: string }).digest;
+    expect((dashRecord["confirmedGatedTasks"] as { digest: string }).digest).toBe(digest);
+    const { runtime: _runtime, ...cliPrinted } = cliOut;
+    expect(cliPrinted).toEqual(cliRecord);
+
+    const cliPath = approvalPath(eventsFor(terminal.root, terminal.executionId));
+    const dashPath = approvalPath(eventsFor(browser.root, browser.executionId));
+    expect(cliPath.map((e) => e["event"])).toEqual(["SCHEDULE_DECISION", "EXECUTION_STARTED"]);
+    expect(cliPath.map(normalizeEvent)).toEqual(dashPath.map(normalizeEvent));
+    for (const path of [cliPath, dashPath]) {
+      expect(path[0]).toMatchObject({ outcome: "approved", gated_tasks_confirmed: ["p1"], gated_tasks_digest: digest });
+    }
+  }, 90000);
+
+  for (const mode of ["canvas", "detail"] as const) {
+    it(`${mode}: an absent, partial, extra, repeated or malformed confirmation is refused, writes nothing, and keeps the challenge`, async () => {
+      const p = await gatedProject(`dash-refuse-${mode}`, gatedPlan());
+      const { url } = await serve(p, mode);
+      const q = mode === "canvas" ? `?project=${PROJECT}` : "";
+      const view = await (await fetch(`${url}/api/execution/${p.executionId}/governance${q}`, { headers: MUT })).json() as {
+        governance: { plan: { planHash: string; decisionId: string; gatedTasks: Array<{ nodeId: string; reasons: Array<Record<string, unknown>> }> } };
+      };
+      const { planHash, decisionId, gatedTasks } = view.governance.plan;
+      expect(gatedTasks.map((task) => task.nodeId)).toEqual(["p1"]);
+      expect(gatedTasks[0]?.reasons[0]).toMatchObject({ kind: "hard_floor", op: "credential_access" });
+      const expectedBinding = { planHash, decisionId };
+      const challengeUrl = mode === "canvas" ? `${url}/api/execution/${p.executionId}/challenge${q}` : `${url}/challenge`;
+      const challenge = await fetch(challengeUrl, {
+        method: "POST", headers: MUT, body: JSON.stringify({ action: "go", expectedBinding }),
+      });
+      expect(challenge.status).toBe(200);
+      const { challengeId } = await challenge.json() as { challengeId: string };
+      const approve = (extra: Record<string, unknown>) => fetch(`${url}/approve${q}`, {
+        method: "POST", headers: MUT,
+        body: JSON.stringify({ executionId: p.executionId, decision: "go", challengeId, expectedBinding, ...extra }),
+      });
+
+      for (const [extra, status, error] of [
+        [{}, 409, "gated_tasks_unconfirmed"],
+        [{ confirmedGatedTaskIds: [] }, 409, "gated_tasks_unconfirmed"],
+        [{ confirmedGatedTaskIds: ["p2"] }, 409, "gated_tasks_unconfirmed"],
+        [{ confirmedGatedTaskIds: ["p1", "p2"] }, 409, "gated_tasks_unconfirmed"],
+        [{ confirmedGatedTaskIds: ["p1", "p1"] }, 409, "gated_tasks_unconfirmed"],
+        [{ confirmedGatedTaskIds: "p1" }, 400, "invalid_gated_task_confirmation"],
+        [{ confirmedGatedTaskIds: [1] }, 400, "invalid_gated_task_confirmation"],
+      ] as const) {
+        const refused = await approve(extra);
+        expect(refused.status, JSON.stringify(extra)).toBe(status);
+        expect((await refused.json() as Event)["error"]).toBe(error);
+        expect(existsSync(approvalRecordPath(p))).toBe(false);
+        expect(approvedTransitions(p)).toEqual([]);
+      }
+
+      // The refusals consumed nothing: the SAME challenge now records the exact set.
+      const accepted = await approve({ confirmedGatedTaskIds: ["p1"] });
+      expect(accepted.status).toBe(200);
+      const record = readJson(approvalRecordPath(p));
+      expect(record).toMatchObject({ decision: "go", source: "dashboard", confirmedGatedTasks: GATED_SET });
+      expect(approvedTransitions(p)).toHaveLength(1);
+    }, 90000);
+  }
+
+  it("the terminal prompt lists the gated tasks and their reasons, and says go confirms them", async () => {
+    const p = await gatedProject("cli-prompt", gatedPlan());
+    const status = JSON.parse(execFileSync(process.execPath, [CLI_BIN, "governance-status", p.executionId], {
+      cwd: p.dir,
+      env: { ...process.env, AEGIS_ROOT: p.root, AEGIS_PROJECT: PROJECT, AEGIS_HMAC_SECRET: HMAC },
+      encoding: "utf8",
+      timeout: 30000,
+    })) as { plan: { gatedTasks: Array<{ nodeId: string; reasons: Array<{ explanation: string }> }>; gatedTaskSet: Event } };
+    expect(status.plan.gatedTaskSet).toMatchObject({ status: "derived" });
+    expect(status.plan.gatedTasks.map((task) => task.nodeId)).toEqual(["p1"]);
+    expect(status.plan.gatedTasks[0]?.reasons[0]?.explanation).toMatch(/credentials or secrets/);
+
+    const result = spawnSync(process.execPath, [CLI_BIN, "await-approval", p.executionId], {
+      cwd: p.dir,
+      env: { ...process.env, AEGIS_ROOT: p.root, AEGIS_PROJECT: PROJECT, AEGIS_HMAC_SECRET: HMAC, AEGIS_AWAIT_STDIN: "1" },
+      input: "abort\n",
+      encoding: "utf8",
+      timeout: 30000,
+    });
+    expect(result.status).toBe(0);
+    const prompt = result.stderr;
+    expect(prompt).toContain("p1  implement  L2  Implement JWT token validation");
+    expect(prompt).toContain("Gated tasks — approving this plan also explicitly authorizes each of these (no later per-task approval):");
+    expect(prompt).toContain("credentials or secrets (hard floor: credential_access)");
+    expect(prompt).toContain('Type "go" to approve this plan AND explicitly confirm the 1 gated task listed above,');
+    // Abort never records a gated-task confirmation.
+    const record = readJson(approvalRecordPath(p));
+    expect(record["decision"]).toBe("abort");
+    expect(record).not.toHaveProperty("confirmedGatedTasks");
   }, 90000);
 });

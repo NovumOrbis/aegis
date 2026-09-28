@@ -9,6 +9,7 @@ import { execFileSync } from "child_process";
 import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync, readdirSync, readlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join, relative } from "path";
+import { AuditLog, type EventType } from "./audit-log.js";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis.js");
@@ -81,8 +82,7 @@ describe("aegis CLI: workspace create/list/clean", () => {
   }
 
   function appendAudit(event: string, executionId: string, fields: Record<string, unknown>): void {
-    const result = runCli(["audit-append", JSON.stringify({ event, execution_id: executionId, fields })], env);
-    expect(result.code).toBe(0);
+    new AuditLog(logPath, SECRET).append(event as EventType, executionId, fields);
   }
 
   function appendCancellationRequest(executionId: string): void {
@@ -181,7 +181,7 @@ describe("aegis CLI: workspace create/list/clean", () => {
         status: "ready",
       },
     };
-    expect(runCli(["audit-append", JSON.stringify(legacy)], env).code).toBe(0);
+    new AuditLog(logPath, SECRET).append(legacy.event as EventType, executionId, legacy.fields);
 
     const r = runCli(["workspace", "clean", executionId, "--force", "--target", target], env);
     expect(r.code).toBe(0);

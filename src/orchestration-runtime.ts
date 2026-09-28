@@ -1242,6 +1242,14 @@ function resolvePlanApproval(ctx: ProjectContext, run: RunRecord, log: AuditLog)
     source: approval.record.source ?? "unknown",
     risk_level: binding.riskLevel,
     ...(approval.record.attribution !== undefined ? { attribution: approval.record.attribution } : {}),
+    // PA-2: evidence of the gated tasks this approval explicitly confirmed.
+    // The approval record stays the authority; execution re-reads it per node.
+    ...(approval.record.confirmedGatedTasks !== undefined
+      ? {
+          gated_tasks_confirmed: approval.record.confirmedGatedTasks.tasks.map(task => task.nodeId),
+          gated_tasks_digest: approval.record.confirmedGatedTasks.digest,
+        }
+      : {}),
   };
   if (approval.record.planHash !== binding.planHash) {
     return abortForPlanApprovalFailure(ctx, run, log, "approval record planHash does not match the current plan", {

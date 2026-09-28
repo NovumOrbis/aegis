@@ -341,6 +341,20 @@ function sameApprovalBinding(a, b) {
   return a?.planHash === b?.planHash && a?.decisionId === b?.decisionId;
 }
 
+/**
+ * PA-2: the gated task ids the operator confirmed are transport data only —
+ * the core recomputes the gated set and requires exact equality. Here we only
+ * refuse a shape that cannot be an id list. `undefined` = nothing confirmed.
+ */
+function parseConfirmedGatedTaskIds(value) {
+  if (value === undefined) return { ok: true, ids: undefined };
+  if (!Array.isArray(value) || value.length > 1000 ||
+      value.some((id) => typeof id !== "string" || id.length === 0 || id.length > 256)) {
+    return { ok: false };
+  }
+  return { ok: true, ids: value };
+}
+
 // ─── One-time approval challenge (CS-07) ──────────────────────────────────────
 const CHALLENGES_DIR = process.env["AEGIS_CHALLENGES_DIR"] ?? ".aegis/challenges";
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
@@ -884,6 +898,8 @@ function createRunApi(engine) {
     loadGlobalConfig,
     getAegisRoot,
     isLegacyLayout,
+    tryLoadProjectConfig,
+    describeTargetDirectory,
     validateProjectName,
     cancelRun,
     reconcileCancellation,
@@ -1003,6 +1019,11 @@ function createRunApi(engine) {
       const ctx = legacy ? resolveProject({}) : resolveProject({ project: name });
       let runCount = 0;
       try { runCount = listRuns(ctx).length; } catch { runCount = 0; }
+      // PA-4: the target working directory comes from project.json — the same
+      // configuration a run binds from at start — never from the request.
+      let configured;
+      try { configured = tryLoadProjectConfig(ctx)?.workingDirectory; } catch { configured = undefined; }
+      const target = describeTargetDirectory(configured);
       return {
         name,
         active: name === active.name,
@@ -1010,7 +1031,9 @@ function createRunApi(engine) {
         projectParam: legacy ? null : name,
         storage: legacy ? "legacy-flat" : "project",
         root: ctx.root,
-        workingDirectory: (config.projects ?? {})[name]?.workingDirectory ?? null,
+        workingDirectory: target.path,
+        workingDirectoryStatus: target.status,
+        editsInPlace: true,
         runCount,
       };
     });
@@ -3096,6 +3119,7 @@ async function runDetailMode(engine) {
     validatePlanCapabilityFeasibility,
     assessPlanApprovalGate,
     checkPlanApprovalAdmission,
+    checkPlanApprovalGatedConfirmation,
     resolvePlanApprovalBinding,
     recordPlanApproval,
     projectGovernanceView,
@@ -3110,6 +3134,8 @@ async function runDetailMode(engine) {
     decisionsDir: DECISIONS_DIR,
     auditLogPath: AUDIT_LOG_PATH,
     canonicalRoot: detailProject.projectIdentity.canonicalRoot,
+    // PA-2: the core derives the gated tasks from this project's run plan.
+    projectContext: detailProject,
   };
   const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
   const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
@@ -3908,6 +3934,12 @@ async function runDetailMode(engine) {
           res.end(JSON.stringify({ error: "invalid_expected_binding" }));
           return;
         }
+        const confirmedGated = parseConfirmedGatedTaskIds(parsed.confirmedGatedTaskIds);
+        if (!confirmedGated.ok) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_gated_task_confirmation" }));
+          return;
+        }
 
         // Validate executionId: must match the execution this dashboard instance owns.
         if (reqExecId !== executionId) {
@@ -3986,6 +4018,17 @@ async function runDetailMode(engine) {
           sendPlanApprovalDenial(res, binding, {}, safeAttributionProjection);
           return;
         }
+        // PA-2: check the gated-task confirmation BEFORE the one-time challenge
+        // is consumed, so a refused confirmation changes nothing.
+        if (decision === "go") {
+          const gatedCheck = checkPlanApprovalGatedConfirmation(
+            PLAN_APPROVAL_STORES, executionId, challengeBinding, confirmedGated.ids,
+          );
+          if (!gatedCheck.ok) {
+            sendPlanApprovalDenial(res, gatedCheck, {}, safeAttributionProjection);
+            return;
+          }
+        }
 
         markChallengeUsed(challengeId);
 
@@ -3994,6 +4037,7 @@ async function runDetailMode(engine) {
           result = recordPlanApproval(PLAN_APPROVAL_STORES, {
             executionId, decision, source: "dashboard", expectedBinding: challengeBinding,
             decidedBy: dashboardAttribution(dashboardAuthenticationMethod(req)),
+            ...(confirmedGated.ids !== undefined ? { confirmedGatedTaskIds: confirmedGated.ids } : {}),
           });
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
@@ -4147,6 +4191,7 @@ async function runCanvasMode(engine) {
     getAegisRoot,
     assessPlanApprovalGate,
     checkPlanApprovalAdmission,
+    checkPlanApprovalGatedConfirmation,
     resolvePlanApprovalBinding,
     recordPlanApproval,
     projectGovernanceView,
@@ -4987,6 +5032,7 @@ async function runCanvasMode(engine) {
         decisionsDir: chSel.decisionsDir,
         auditLogPath: chSel.auditLogPath,
         canonicalRoot: chSel.canonicalRoot,
+        projectContext: chSel.ctx,
       };
       const chGate = assessPlanApprovalGate(chStores, execId);
       if (!chGate.ok) {
@@ -5053,6 +5099,12 @@ async function runCanvasMode(engine) {
           res.end(JSON.stringify({ error: "invalid_expected_binding" }));
           return;
         }
+        const confirmedGated = parseConfirmedGatedTaskIds(parsed.confirmedGatedTaskIds);
+        if (!confirmedGated.ok) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_gated_task_confirmation" }));
+          return;
+        }
 
         if (typeof reqExecId !== "string" || reqExecId.length === 0) {
           res.writeHead(400, { "Content-Type": "application/json" });
@@ -5084,6 +5136,7 @@ async function runCanvasMode(engine) {
           decisionsDir: apSel.decisionsDir,
           auditLogPath: apSel.auditLogPath,
           canonicalRoot: apSel.canonicalRoot,
+          projectContext: apSel.ctx,
         };
         const apGate = assessPlanApprovalGate(apStores, reqExecId);
         if (!apGate.ok) {
@@ -5162,6 +5215,17 @@ async function runCanvasMode(engine) {
           sendPlanApprovalDenial(res, apBinding, { executionId: reqExecId, project: apSel.name }, safeAttributionProjection);
           return;
         }
+        // PA-2: check the gated-task confirmation BEFORE the one-time challenge
+        // is consumed, so a refused confirmation changes nothing.
+        if (decision === "go") {
+          const gatedCheck = checkPlanApprovalGatedConfirmation(
+            apStores, reqExecId, challengeBinding, confirmedGated.ids,
+          );
+          if (!gatedCheck.ok) {
+            sendPlanApprovalDenial(res, gatedCheck, { executionId: reqExecId, project: apSel.name }, safeAttributionProjection);
+            return;
+          }
+        }
 
         markChallengeUsed(challengeId);
 
@@ -5170,6 +5234,7 @@ async function runCanvasMode(engine) {
           result = recordPlanApproval(apStores, {
             executionId: reqExecId, decision, source: "dashboard", expectedBinding: challengeBinding,
             decidedBy: dashboardAttribution(dashboardAuthenticationMethod(req)),
+            ...(confirmedGated.ids !== undefined ? { confirmedGatedTaskIds: confirmedGated.ids } : {}),
           });
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });

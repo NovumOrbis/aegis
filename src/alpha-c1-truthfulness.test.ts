@@ -154,7 +154,7 @@ describe("C1-01 dashboard New run is goal-only; advanced run options stay in the
   it("keeps the CLI as the parallel path for advanced run options", () => {
     expect(DASHBOARD_MARKUP).toContain("New run takes only a goal; advanced run options stay in");
     expect(DASHBOARD_MARKUP).toContain("aegis run --goal");
-    expect(DASHBOARD).toContain("aegis run --goal \"…\" [--autonomy &lt;level&gt;] [--strategy &lt;s&gt;] [--skip-spec] [--spec-max-rounds N]");
+    expect(DASHBOARD).toContain("aegis run --goal \"…\" [--skip-spec] [--spec-max-rounds N]");
   });
 });
 
@@ -230,7 +230,8 @@ describe("C1-03 dashboard still exposes the supported inspection surfaces", () =
       .replace("async function deleteMutation(url){", "");
     const EXPECTED_POST_SITES = [
       "postMutation(challengeUrl, { action:decision, expectedBinding:binding })",
-      "postMutation(withProject('/approve'), { executionId:runId, decision, challengeId:challengeResponse.body.challengeId, expectedBinding:binding })",
+      // PA-2: Go also echoes the explicitly confirmed gated task ids (never authority).
+      "postMutation(withProject('/approve'), { executionId:runId, decision, challengeId:challengeResponse.body.challengeId, expectedBinding:binding, ...(confirmedGatedTaskIds.length ? { confirmedGatedTaskIds } : {}) })",
       "postMutation(withProject(`/api/run/${encodeURIComponent(g.runId)}/cancel`), { executionId:runId })",
       // G7 feedback / owner acknowledgement / evaluator acceptance: intent-only body.
       "postMutation(url, body)",
@@ -383,9 +384,10 @@ describe("C1-06 README Quick Start includes plan approval", () => {
   });
 
   it("states the actual unsupported-control boundary", () => {
-    // A run starts from its goal alone on either surface; run options are CLI flags.
+    // A run starts from its goal alone on either surface; only the retained
+    // spec-refinement options are accepted by the CLI.
     expect(README).toContain(
-      "- a run starts from its goal alone — the dashboard's **New run**\n  (`aegis dashboard --canvas`) or `aegis run --goal` — and Aegis supplies the\n  run's configuration; advanced run options (autonomy, strategy, skipping spec\n  refinement, the round cap) are CLI flags;",
+      "- a run starts from its goal alone — the dashboard's **New run**\n  (`aegis dashboard --canvas`) or `aegis run --goal` — and Aegis supplies the\n  run's configuration; `aegis run --goal` accepts `--skip-spec` and\n  `--spec-max-rounds`, while `--autonomy` and `--strategy` are refused because\n  they have no effect on governed execution;",
     );
     expect(README).toContain(
       "semantics. Plan/DAG editing and provider\n  configuration are not implemented as supported product controls.",

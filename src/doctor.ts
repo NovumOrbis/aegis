@@ -7,8 +7,15 @@
  * any Aegis state.
  */
 
-import { resolveLocalExecutorIdentity, type LocalExecutorIdentity } from "./executor-identity.js";
+import { accessSync, constants as fsConstants, existsSync } from "fs";
+import { dirname, join, sep } from "path";
+import {
+  isForbiddenExecutionAuthorityEnvName,
+  resolveLocalExecutorIdentity,
+  type LocalExecutorIdentity,
+} from "./executor-identity.js";
 import { defaultExecutorCommand } from "./decision-store.js";
+import { buildApprovedChildEnv } from "./subagent-bridge.js";
 import {
   evaluateRoleInvocation,
   evaluatePolicyWithConfig,
@@ -17,7 +24,7 @@ import {
   type PolicyDecision,
   type PolicySource,
 } from "./policy-gate.js";
-import type { ProjectContext } from "./project-context.js";
+import { describeTargetDirectory, tryLoadProjectConfig, type ProjectContext } from "./project-context.js";
 import { CANONICAL_DEFAULT_MODEL_IDS } from "./model-intelligence/index.js";
 import {
   APPROVED_RUNTIME_CLASS,
@@ -64,6 +71,8 @@ export interface DoctorDependencies {
   /** In-memory policy input for pure tests; the CLI always reads the real policy path. */
   readonly policyConfig?: PolicyConfig;
   readonly policySource?: PolicySource;
+  /** Environment observed for the child-environment row; defaults to `process.env`. Names only are reported. */
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 const READINESS_NODE_ID = "a2-readiness-writer";
@@ -105,7 +114,7 @@ function defaultCredentialProbe(): CredentialEvidence {
   if (hasSafeEnvSignal) {
     return {
       status: "PRESENT",
-      detail: "PRESENT as an environment signal; Claude Code CLI authentication is still NOT_PROVABLE locally.",
+      detail: "PRESENT as an environment signal. Aegis does not forward it to Claude Code CLI children (see child-environment), so governed runs rely on the CLI's own local login; Claude Code CLI authentication is still NOT_PROVABLE locally.",
     };
   }
   return {
@@ -188,6 +197,135 @@ function credentialCheck(checks: DoctorCheck[], probe: () => CredentialEvidence)
     id: "credential-auth",
     status: "WARN",
     summary: `Credential/auth state: ${evidence.status}. ${evidence.detail}`,
+  });
+}
+
+/** Nearest ancestor (inclusive) holding a `.git` entry — a read-only existence probe; git is not run. */
+function insideGitRepository(dir: string): boolean {
+  let current = dir;
+  for (;;) {
+    if (existsSync(join(current, ".git"))) return true;
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+/**
+ * PA-4: the project's target working directory — the repository runs edit in
+ * place. Read-only: it stats the configured path and never creates, copies,
+ * or modifies anything.
+ */
+function targetDirectoryCheck(checks: DoctorCheck[], ctx: ProjectContext): void {
+  let configured: unknown;
+  try {
+    configured = tryLoadProjectConfig(ctx)?.workingDirectory;
+  } catch {
+    checks.push({
+      id: "target-directory",
+      status: "BLOCKED",
+      summary: `Project "${ctx.name}" configuration (project.json) cannot be read, so its target working directory is unknown.`,
+      action: "Repair or re-create the project configuration, then run `aegis doctor` again.",
+    });
+    return;
+  }
+  const target = describeTargetDirectory(configured);
+  const initHint = `aegis project init <name> --working-dir <path to your repository>`;
+  switch (target.status) {
+    case "not_configured":
+      checks.push({
+        id: "target-directory",
+        status: "WARN",
+        summary: `Project "${ctx.name}" names no target working directory. Workers would run in the current directory of the process that runs the run (\`aegis run\`, or the dashboard that started it) and edit it in place.`,
+        action: `Name your target repository explicitly: \`${initHint}\`.`,
+      });
+      return;
+    case "not_absolute":
+      checks.push({
+        id: "target-directory",
+        status: "WARN",
+        summary: `Target working directory "${target.path}" is stored as a relative path (older project init); a run resolves it against the current directory of the process that starts it.`,
+        action: `Re-initialize the project with an absolute target: \`${initHint}\`.`,
+      });
+      return;
+    case "missing":
+    case "not_a_directory":
+      checks.push({
+        id: "target-directory",
+        status: "BLOCKED",
+        summary: `Target working directory "${target.path}" is ${target.status === "missing" ? "missing" : "not a directory"}; a run bound to it fails closed (workspace_missing) before any worker starts.`,
+        action: "Restore the directory, or create a new project that names an existing repository directory.",
+      });
+      return;
+    case "ok":
+      break;
+  }
+
+  const path = target.path as string;
+  const notes: string[] = [];
+  let writable = true;
+  try {
+    accessSync(path, fsConstants.R_OK | fsConstants.W_OK);
+  } catch {
+    writable = false;
+    notes.push("it is not readable and writable by this user");
+  }
+  const git = insideGitRepository(path);
+  if (!git) notes.push("it is not inside a git repository, so changes cannot be inspected or undone with git");
+  const state = ctx.projectIdentity.canonicalRoot;
+  if (state === path || state.startsWith(path + sep)) {
+    notes.push("Aegis state for this project is stored inside it (run aegis from another directory, or set AEGIS_ROOT)");
+  }
+  checks.push({
+    id: "target-directory",
+    status: notes.length === 0 ? "PASS" : writable ? "WARN" : "BLOCKED",
+    summary: `Target working directory: ${path} (exists${git ? ", git repository" : ""}). Runs edit it in place — Aegis makes no copy or isolated workspace.${notes.length > 0 ? ` Note: ${notes.join("; ")}.` : ""}`,
+    ...(notes.length > 0
+      ? { action: "Use a clean branch or worktree of a git repository you can write to, and keep Aegis state outside it." }
+      : {}),
+  });
+}
+
+/**
+ * PA-4: what a Claude Code CLI child (worker, Spec, Plan, Audit Judge) would
+ * receive from this environment. It asks the production child-environment
+ * builder itself, with the empty approved binding every production decision
+ * carries, and reports variable COUNTS by category — never a name list or a
+ * value.
+ */
+function childEnvironmentCheck(checks: DoctorCheck[], env: NodeJS.ProcessEnv): void {
+  let forwarded: Record<string, string>;
+  try {
+    forwarded = buildApprovedChildEnv({ values: {}, secretNames: [] }, env);
+  } catch {
+    checks.push({
+      id: "child-environment",
+      status: "WARN",
+      summary: "The executor child-environment rules could not be evaluated for this environment.",
+    });
+    return;
+  }
+  const stripped = Object.keys(env).filter((name) => env[name] !== undefined && !(name in forwarded));
+  const anthropic = stripped.filter((name) => /^ANTHROPIC_/i.test(name));
+  const proxy = stripped.filter((name) => /_PROXY$/i.test(name) || /^NO_PROXY$/i.test(name));
+  const loader = stripped.filter((name) => isForbiddenExecutionAuthorityEnvName(name));
+  const credential = stripped.filter((name) =>
+    !anthropic.includes(name) && !proxy.includes(name) && !loader.includes(name) &&
+    /(_API_KEY|_TOKEN|_SECRET)$/i.test(name));
+  const other = stripped.length - anthropic.length - proxy.length - loader.length - credential.length;
+  const warn = proxy.length > 0 || loader.length > 0;
+  checks.push({
+    id: "child-environment",
+    status: warn ? "WARN" : "PASS",
+    summary:
+      "Claude Code CLI children inherit this environment EXCEPT provider/endpoint, credential, proxy, and " +
+      "loader/runtime-injection variables, which are removed; no additional variables are approved. " +
+      `Removed here: ${anthropic.length} ANTHROPIC_*, ${proxy.length} proxy, ${credential.length} other credential-like ` +
+      `(*_API_KEY/*_TOKEN/*_SECRET), ${loader.length} loader/runtime-injection, ${other} other Aegis/provider-selection variable(s). ` +
+      "Only counts are reported: no variable names or values are printed.",
+    ...(warn
+      ? { action: "Proxy or loader/runtime settings (e.g. HTTPS_PROXY, NODE_EXTRA_CA_CERTS) in this environment do not reach Claude Code CLI children, and this Alpha has no supported way to forward them." }
+      : {}),
   });
 }
 
@@ -483,6 +621,8 @@ export function runDoctor(ctx: ProjectContext, dependencies: DoctorDependencies 
     resolveLocalExecutorIdentity({ command: selectedCommand })), selectedCommand);
   catalogCheck(checks);
   credentialCheck(checks, dependencies.credentialProbe ?? defaultCredentialProbe);
+  childEnvironmentCheck(checks, dependencies.env ?? process.env);
+  targetDirectoryCheck(checks, ctx);
   adapterRegistryCheck(checks);
 
   const policy = policyCheck(checks, ctx, dependencies);

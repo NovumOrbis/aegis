@@ -9,9 +9,10 @@
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
+import { AuditLog, type EventType } from "./audit-log.js";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis.js");
@@ -20,7 +21,7 @@ const SECRET = "cli-test-secret";
 interface CliResult { code: number; stdout: string; stderr: string }
 
 function runCli(args: string[], logPath: string): CliResult {
-  const env = { ...process.env, AEGIS_AUDIT_LOG: logPath, AEGIS_HMAC_SECRET: SECRET };
+  const env = { ...process.env, AEGIS_ROOT: dirname(logPath), AEGIS_AUDIT_LOG: logPath, AEGIS_HMAC_SECRET: SECRET };
   try {
     const stdout = execFileSync("node", [BIN, ...args], { env, encoding: "utf8" });
     return { code: 0, stdout, stderr: "" };
@@ -48,10 +49,14 @@ describe("aegis CLI: verify-chain + replay", () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
+  function appendFixture(event: EventType, executionId: string, fields: Record<string, unknown>): void {
+    new AuditLog(logPath, SECRET).append(event, executionId, fields);
+  }
+
   function seedChain(): void {
-    runCli(["audit-append", JSON.stringify({ event: "PLAN_CREATED", execution_id: "c1", goal: "g", nodes: ["n1", "n2"] })], logPath);
-    runCli(["audit-append", JSON.stringify({ event: "NODE_STARTED", execution_id: "c1", node_id: "n1" })], logPath);
-    runCli(["audit-append", JSON.stringify({ event: "NODE_COMPLETED", execution_id: "c1", node_id: "n1", tokens_used: 100 })], logPath);
+    appendFixture("PLAN_CREATED", "c1", { goal: "g", nodes: ["n1", "n2"] });
+    appendFixture("NODE_STARTED", "c1", { node_id: "n1" });
+    appendFixture("NODE_COMPLETED", "c1", { node_id: "n1", tokens_used: 100 });
   }
 
   it("verify-chain reports valid on an intact log (exit 0)", () => {
@@ -76,7 +81,7 @@ describe("aegis CLI: verify-chain + replay", () => {
 
   it("replay reconstructs a snapshot with parallel groups", () => {
     seedChain();
-    runCli(["audit-append", JSON.stringify({ event: "NODE_COMPLETED", execution_id: "c1", node_id: "n2", tokens_used: 50 })], logPath);
+    appendFixture("NODE_COMPLETED", "c1", { node_id: "n2", tokens_used: 50 });
 
     const r = runCli(["replay", "c1"], logPath);
     expect(r.code).toBe(0);
@@ -109,7 +114,7 @@ describe("aegis CLI: policy-eval", () => {
     writeFileSync(planPath, JSON.stringify(plan), "utf8");
   }
 
-  it("prints a permissive decision for an L1/L2 plan and logs POLICY_DECISION", () => {
+  it("prints a permissive evaluation for an L1/L2 plan without persisting execution authority", () => {
     writePlan({
       goal: "fix a typo",
       risk_level: "L2",
@@ -126,8 +131,8 @@ describe("aegis CLI: policy-eval", () => {
     expect(decision.require_execution_approval).toBe(false);
     expect(decision.nodes).toHaveLength(2);
 
-    const logged = readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
-    expect(logged.some((e) => e.event === "POLICY_DECISION")).toBe(true);
+    expect(existsSync(logPath)).toBe(false);
+    expect(existsSync(join(dir, "decisions"))).toBe(false);
   });
 
   it("locks down an L4 node: autoExecute false, requireHumanApproval true, model opus", () => {
@@ -174,8 +179,9 @@ describe("aegis CLI: quality-score verification truthfulness", () => {
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   function append(executionId: string, fields: Record<string, unknown>): void {
-    const result = runCli(["audit-append", JSON.stringify({ execution_id: executionId, ...fields })], logPath);
-    expect(result.code).toBe(0);
+    const { event, ...auditFields } = fields;
+    if (typeof event !== "string") throw new Error("fixture event is required");
+    new AuditLog(logPath, SECRET).append(event as EventType, executionId, auditFields);
   }
 
   it.each([

@@ -11,8 +11,8 @@
  * the returned context.
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
-import { join, resolve, sep } from "path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "fs";
+import { isAbsolute, join, resolve, sep } from "path";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -351,6 +351,95 @@ export function tryLoadProjectConfig(ctx: ProjectContext): ProjectConfig | undef
   const path = join(ctx.root, "project.json");
   if (!existsSync(path)) return undefined;
   return JSON.parse(readFileSync(path, "utf8")) as ProjectConfig;
+}
+
+// ─── Target working directory (PA-4) ─────────────────────────────────────────
+//
+// A project's `workingDirectory` names the user's real target repository.
+// Workers run with that directory as their cwd and edit it IN PLACE: the
+// supported `aegis run` path never copies it into an Aegis-owned workspace.
+// These helpers only validate and describe the value stored in project.json —
+// the single configuration authority `startRun` binds from. They never create,
+// copy, or modify the target directory.
+
+/** Why a target working directory was refused at `project init`. */
+export type TargetDirectoryRefusal = "missing_value" | "not_found" | "not_a_directory" | "inside_aegis_state";
+
+export class TargetDirectoryError extends Error {
+  readonly code: TargetDirectoryRefusal;
+  constructor(code: TargetDirectoryRefusal, message: string) {
+    super(message);
+    this.name = "TargetDirectoryError";
+    this.code = code;
+  }
+}
+
+/**
+ * Validate a user-supplied target working directory and return its canonical,
+ * absolute, realpath'd form. Fails closed — it never substitutes
+ * `process.cwd()` or any other directory for an invalid value. A target inside
+ * the Aegis state root is refused, because workers would then edit Aegis's own
+ * audit, approval, and decision records.
+ */
+export function canonicalTargetWorkingDirectory(input: unknown, aegisRoot: string = getAegisRoot()): string {
+  if (typeof input !== "string" || input.trim().length === 0 || input.includes("\0")) {
+    throw new TargetDirectoryError(
+      "missing_value",
+      "Aegis: --working-dir requires the path of an existing directory (your target repository).",
+    );
+  }
+  const absolute = resolve(input);
+  let isDirectory: boolean;
+  try {
+    isDirectory = statSync(absolute).isDirectory();
+  } catch {
+    throw new TargetDirectoryError(
+      "not_found",
+      `Aegis: working directory "${absolute}" does not exist — point --working-dir at an existing repository directory.`,
+    );
+  }
+  if (!isDirectory) {
+    throw new TargetDirectoryError(
+      "not_a_directory",
+      `Aegis: working directory "${absolute}" is not a directory — point --working-dir at your repository's root directory.`,
+    );
+  }
+  const canonical = realpathSync(absolute);
+  const stateRoot = resolveCanonicalRoot(aegisRoot);
+  if (canonical === stateRoot || canonical.startsWith(stateRoot + sep)) {
+    throw new TargetDirectoryError(
+      "inside_aegis_state",
+      `Aegis: working directory "${canonical}" is inside the Aegis state directory "${stateRoot}" — choose your target repository instead.`,
+    );
+  }
+  return canonical;
+}
+
+/**
+ * `ok` — an existing directory; `not_configured` — the project names no target
+ * (workers then run in the current directory of the process executing the
+ * run); `not_absolute` — a relative value stored by an older `project init`,
+ * resolved against that process's current directory when a run starts;
+ * `missing` / `not_a_directory` — a run bound to it fails closed
+ * (`workspace_missing`) before any worker starts.
+ */
+export type TargetDirectoryStatus = "ok" | "not_configured" | "not_absolute" | "missing" | "not_a_directory";
+
+export interface TargetDirectoryDescription {
+  /** The configured value exactly as stored; `null` when none is configured. */
+  path: string | null;
+  status: TargetDirectoryStatus;
+}
+
+/** Read-only description of a stored target working directory. Never creates anything. */
+export function describeTargetDirectory(configured: unknown): TargetDirectoryDescription {
+  if (typeof configured !== "string" || configured.length === 0) return { path: null, status: "not_configured" };
+  if (!isAbsolute(configured)) return { path: configured, status: "not_absolute" };
+  try {
+    return { path: configured, status: statSync(configured).isDirectory() ? "ok" : "not_a_directory" };
+  } catch {
+    return { path: configured, status: "missing" };
+  }
 }
 
 export function saveProjectConfig(ctx: ProjectContext, config: ProjectConfig): void {

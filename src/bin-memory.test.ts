@@ -7,6 +7,7 @@ import { execFileSync } from "child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir, homedir } from "os";
 import { join } from "path";
+import { AuditLog } from "./audit-log.js";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis.js");
@@ -113,7 +114,7 @@ describe("aegis CLI: memory show/edit/clear/stats/update", () => {
       ].join("\n"),
       "utf8"
     );
-    runCli(["audit-append", JSON.stringify({ event: "AUDIT_PASS", execution_id: "exec_mem1", fields: { audit_layer: "static" } })], env);
+    new AuditLog(env.AEGIS_AUDIT_LOG!, SECRET).append("AUDIT_PASS", "exec_mem1", { audit_layer: "static" });
     const r = runCli(["memory", "update", "exec_mem1", "--plan", planPath], env);
     expect(r.code).toBe(0);
     const parsed = JSON.parse(r.stdout);

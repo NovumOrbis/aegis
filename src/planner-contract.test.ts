@@ -5,6 +5,7 @@ import {
   PLAN_AGENT_ROLE_CONTRACT,
   PLAN_AGENT_SYSTEM,
   PLAN_NODE_TYPES,
+  PLAN_MODEL_TIERS,
   PLANNER_CAPABILITIES,
   PLAN_RISK_LEVELS,
   validatePlanAgentStructure,
@@ -46,7 +47,7 @@ describe("canonical Plan Agent structured-output contract", () => {
     });
     expect(nodeSchema.properties.required_capabilities.items.enum).toEqual(PLANNER_CAPABILITIES);
     expect(nodeSchema.additionalProperties).toBe(false);
-    expect(nodeSchema.properties.model_hint).toMatchObject({ type: "string", minLength: 1 });
+    expect(nodeSchema.properties.model_hint).toMatchObject({ type: "string", minLength: 1, enum: PLAN_MODEL_TIERS });
     expect(nodeSchema.properties.harness_hint).toMatchObject({ type: "string", minLength: 1 });
     expect(nodeSchema.properties.model_rationale).toMatchObject({ type: "string", minLength: 1 });
     expect(nodeSchema.properties.executionPlan).toBeUndefined();
@@ -64,6 +65,13 @@ describe("canonical Plan Agent structured-output contract", () => {
     expect(PLAN_AGENT_SYSTEM).toMatch(/expected outcomes/i);
     expect(PLAN_AGENT_SYSTEM).toMatch(/do not merely enumerate input examples/i);
     expect(PLAN_AGENT_SYSTEM).toMatch(/accepted or rejected/i);
+  });
+
+  it("requires exact top-level goal copying and canonical model hints", () => {
+    expect(PLAN_AGENT_SYSTEM).toMatch(/copy it EXACTLY from the canonical input goal/i);
+    expect(PLAN_AGENT_SYSTEM).toMatch(/output\.goal === input\.goal/);
+    expect(PLAN_AGENT_SYSTEM).toMatch(/must not summarize, paraphrase, shorten, expand, normalize/i);
+    expect(PLAN_AGENT_SYSTEM).toMatch(/model_hint MUST be exactly one of opus, sonnet, or haiku/i);
   });
 
   it("validates the planner wire structure without accepting runtime fields", () => {

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 import {
   cmdProjectCurrent,
@@ -47,12 +48,15 @@ describe("cmdProjectInit", () => {
   });
 
   it("writes project.json with the given metadata", () => {
-    cmdProjectInit("widget", { description: "a widget service", workingDir: "/code/widget" });
+    // PA-4: the target working directory must exist; it is stored canonically.
+    const target = mkdtempSync(join(tmpdir(), "aegis-widget-target-"));
+    cmdProjectInit("widget", { description: "a widget service", workingDir: target });
     const ctx = contextForProject("widget", ROOT);
     const config = JSON.parse(readFileSync(join(ctx.root, "project.json"), "utf8"));
     expect(config.name).toBe("widget");
     expect(config.description).toBe("a widget service");
-    expect(config.workingDirectory).toBe("/code/widget");
+    expect(config.workingDirectory).toBe(realpathSync(target));
+    rmSync(target, { recursive: true, force: true });
     expect(typeof config.createdAt).toBe("string");
   });
 
@@ -62,8 +66,10 @@ describe("cmdProjectInit", () => {
   });
 
   it("registers the project's workingDirectory in aegis.json for cwd matching", () => {
-    cmdProjectInit("widget", { workingDir: "/code/widget" });
-    expect(loadGlobalConfig(ROOT).projects?.widget?.workingDirectory).toBe("/code/widget");
+    const target = mkdtempSync(join(tmpdir(), "aegis-widget-target-"));
+    cmdProjectInit("widget", { workingDir: target });
+    expect(loadGlobalConfig(ROOT).projects?.widget?.workingDirectory).toBe(realpathSync(target));
+    rmSync(target, { recursive: true, force: true });
   });
 
   it("rejects invalid project names", () => {

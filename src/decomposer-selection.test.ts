@@ -1,7 +1,7 @@
 /**
  * Tests for v4.2 intelligent-selection fields on the decomposer (design §D.1):
  * model_hint / harness_hint / model_rationale + sub_tasks / max_concurrency
- * YAML round-trip, and the warn-don't-fail hint validation.
+ * YAML round-trip, strict model-tier hints, and advisory harness hints.
  */
 
 import { describe, it, expect, vi, afterEach } from "vitest";
@@ -126,9 +126,9 @@ describe("YAML round-trip — sub_tasks and max_concurrency", () => {
   });
 });
 
-// ─── Hint validation: warn, don't fail ────────────────────────────────────────
+// ─── Hint validation ──────────────────────────────────────────────────────────
 
-describe("validateDAG — selection hint validation (warn, don't fail)", () => {
+describe("validateDAG — selection hint validation", () => {
   function planWithHint(model?: string, harness?: string): DAGPlan {
     return {
       goal: "g", risk_level: "L1",
@@ -141,12 +141,12 @@ describe("validateDAG — selection hint validation (warn, don't fail)", () => {
     };
   }
 
-  it("warns on an unknown model_hint but stays valid", () => {
+  it.each(["gpt-5", "claude-sonnet-4-6", "claude-opus-4-8", "arbitrary-nonempty-string"])("rejects noncanonical model_hint %s", (model) => {
     const warn = vi.spyOn(process.stderr, "write").mockReturnValue(true);
-    const r = validateDAG(planWithHint("gpt-5"));
-    expect(r.valid).toBe(true);
-    expect(warn).toHaveBeenCalled();
-    expect(String(warn.mock.calls.map(c => c[0]).join(""))).toMatch(/model_hint "gpt-5"/);
+    const r = validateDAG(planWithHint(model));
+    expect(r.valid).toBe(false);
+    expect(r.errors.join(" ")).toContain(`model_hint "${model}"`);
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it("warns on an unknown harness_hint but stays valid", () => {
@@ -156,9 +156,9 @@ describe("validateDAG — selection hint validation (warn, don't fail)", () => {
     expect(String(warn.mock.calls.map(c => c[0]).join(""))).toMatch(/harness_hint "nonsense"/);
   });
 
-  it("does not warn on known hints", () => {
+  it.each([undefined, "opus", "sonnet", "haiku"])("accepts omitted or canonical model_hint %s", (model) => {
     const warn = vi.spyOn(process.stderr, "write").mockReturnValue(true);
-    const r = validateDAG(planWithHint("haiku", "claude"));
+    const r = validateDAG(planWithHint(model, "claude"));
     expect(r.valid).toBe(true);
     expect(warn).not.toHaveBeenCalled();
   });

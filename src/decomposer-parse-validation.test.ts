@@ -10,6 +10,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { writeFileSync, rmSync, existsSync } from "fs";
 import { loadPlanFromYaml, ParseError, parsePlanAgentOutput } from "./decomposer.js";
+import { PLAN_MODEL_TIERS } from "./planner-contract.js";
 
 const TMP = ".aegis/test-parse-validation.yml";
 afterEach(() => { if (existsSync(TMP)) rmSync(TMP); });
@@ -31,6 +32,27 @@ describe("Plan Agent raw output contract", () => {
   it("accepts valid raw JSON and leaves semantic DAG validation in place", () => {
     expect(parsePlanAgentOutput(JSON.stringify(VALID_AGENT_PLAN))).toEqual(VALID_AGENT_PLAN);
   });
+
+  it.each(PLAN_MODEL_TIERS)("parses the supported model_hint tier %s", (modelHint) => {
+    const plan = {
+      ...VALID_AGENT_PLAN,
+      nodes: [{ ...VALID_AGENT_PLAN.nodes[0], model_hint: modelHint }, VALID_AGENT_PLAN.nodes[1]],
+    };
+
+    expect(parsePlanAgentOutput(JSON.stringify(plan)).nodes[0]!.model_hint).toBe(modelHint);
+  });
+
+  it.each(["gpt-5", "claude-sonnet-4-6", "claude-opus-4-8", "arbitrary-nonempty-string"])(
+    "rejects unknown or provider-specific model_hint %s without defaulting",
+    (modelHint) => {
+      const plan = {
+        ...VALID_AGENT_PLAN,
+        nodes: [{ ...VALID_AGENT_PLAN.nodes[0], model_hint: modelHint }, VALID_AGENT_PLAN.nodes[1]],
+      };
+
+      expect(() => parsePlanAgentOutput(JSON.stringify(plan))).toThrow(/Invalid planner structure/);
+    },
+  );
 
   it.each([
     ["Markdown", "Here is the full implementation plan:\n- do the thing"],
@@ -127,6 +149,24 @@ describe("M3 — strict parse-time validation", () => {
     ]);
     expect(() => loadPlanFromYaml(TMP)).toThrow(ParseError);
     expect(() => loadPlanFromYaml(TMP)).toThrow(/unknown risk_level "L9"/);
+  });
+
+  it("throws ParseError for a non-tier model_hint (YAML path)", () => {
+    writeYaml([
+      "goal: test",
+      "risk_level: L2",
+      "nodes:",
+      "  - id: n1",
+      "    name: A",
+      "    description: do a",
+      "    type: implement",
+      "    depends_on: []",
+      "    risk_level: L1",
+      "    estimated_tokens: 1000",
+      "    model_hint: claude-sonnet-4-6",
+    ]);
+    expect(() => loadPlanFromYaml(TMP)).toThrow(ParseError);
+    expect(() => loadPlanFromYaml(TMP)).toThrow(/unknown model_hint "claude-sonnet-4-6"/);
   });
 
   it("throws ParseError when a required field (name) is missing", () => {

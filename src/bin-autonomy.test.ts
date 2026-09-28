@@ -1,8 +1,7 @@
 /**
- * v4.4 CLI: `aegis schedule --autonomy`, `aegis batch-approve`, and
- * `aegis autonomy-status`. Spawned against the compiled dist/, mirroring
- * bin-workspace.test.ts. AEGIS_ROOT isolates per-project storage; AEGIS_AUDIT_LOG
- * pins the audit log so we can read the events the commands write.
+ * CLI: `aegis schedule --autonomy` (planning-only snapshot), `aegis batch-approve`,
+ * and `aegis autonomy-status`. Spawned against the compiled dist/, mirroring
+ * bin-workspace.test.ts. AEGIS_ROOT isolates per-project storage.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
@@ -65,15 +64,19 @@ describe("aegis CLI: autonomy", () => {
     return readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   }
 
-  it("schedule --autonomy resolves the level and persists it to the project", () => {
+  it("schedule computes waves and saves only the explicitly requested autonomy snapshot", () => {
     const r = runCli(["schedule", planPath, "--autonomy", "full"], env);
     expect(r.code).toBe(0);
     const parsed = JSON.parse(r.stdout);
     expect(parsed.autonomy.level).toBe("full");
+    expect(parsed.planning_only).toBe(true);
+    expect(parsed).not.toHaveProperty("decision_persisted");
     // It still computes waves (existing schedule behavior is preserved).
     expect(Array.isArray(parsed.execution_waves)).toBe(true);
     // Persisted snapshot is readable by autonomy-status.
     expect(existsSync(join(dir, "autonomy.json"))).toBe(true);
+    expect(existsSync(join(dir, "audit-log.jsonl"))).toBe(false);
+    expect(existsSync(join(dir, "decisions"))).toBe(false);
   });
 
   it("autonomy-status reflects the persisted level", () => {

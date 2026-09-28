@@ -5,9 +5,10 @@
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdtempSync, rmSync, readFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { AuditLog, type EventType } from "./audit-log.js";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis.js");
@@ -45,35 +46,29 @@ describe("aegis CLI: cost-summary + finalize-cost", () => {
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   function seed(): void {
-    runCli(["audit-append", JSON.stringify({
-      event: "NODE_STARTED", execution_id: "c1", node_id: "n1", node_name: "research", harness: "claude",
-    })], logPath);
-    runCli(["audit-append", JSON.stringify({
-      event: "NODE_COMPLETED", execution_id: "c1", node_id: "n1", node_name: "research", status: "completed",
+    const log = new AuditLog(logPath, SECRET);
+    const append = (event: EventType, fields: Record<string, unknown>) => log.append(event, "c1", fields);
+    append("NODE_STARTED", { node_id: "n1", node_name: "research", harness: "claude" });
+    append("NODE_COMPLETED", {
+      node_id: "n1", node_name: "research", status: "completed",
       tokens_used: 25542, input_tokens: 5000, output_tokens: 20542, tokens_estimated: false,
       model: "claude-opus-4-8", cost_usd: 0.13,
-    })], logPath);
-    runCli(["audit-append", JSON.stringify({
-      event: "NODE_STARTED", execution_id: "c1", node_id: "n2", node_name: "implement", harness: "claude",
-    })], logPath);
-    runCli(["audit-append", JSON.stringify({
-      event: "NODE_COMPLETED", execution_id: "c1", node_id: "n2", node_name: "implement", status: "completed",
+    });
+    append("NODE_STARTED", { node_id: "n2", node_name: "implement", harness: "claude" });
+    append("NODE_COMPLETED", {
+      node_id: "n2", node_name: "implement", status: "completed",
       tokens_used: 42000, input_tokens: 10000, output_tokens: 32000, tokens_estimated: false,
       model: "claude-sonnet-4-6", cost_usd: 0.08,
-    })], logPath);
+    });
   }
 
-  it("finalize-cost writes a COST_SUMMARY event and prints the rollup", () => {
+  it("finalize-cost refuses without changing existing cost evidence", () => {
     seed();
+    const before = readFileSync(logPath);
     const r = runCli(["finalize-cost", "c1"], logPath);
-    expect(r.code).toBe(0);
-    const parsed = JSON.parse(r.stdout);
-    expect(parsed.total_input_tokens).toBe(15000);
-    expect(parsed.total_output_tokens).toBe(52542);
-    expect(parsed.total_cost_usd).toBeCloseTo(0.21, 6);
-
-    const verify = runCli(["verify-chain"], logPath);
-    expect(verify.code).toBe(0);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain("aegis cost-summary <execution_id>");
+    expect(readFileSync(logPath)).toEqual(before);
   });
 
   it("cost-summary prints a human-readable breakdown with model and harness sections", () => {

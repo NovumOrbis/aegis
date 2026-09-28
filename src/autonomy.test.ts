@@ -7,6 +7,7 @@
 import { describe, it, expect } from "vitest";
 import {
   deriveOperations,
+  deriveExplicitOperations,
   shouldPause,
   defaultAutonomyConfig,
   sanitizeAutonomyConfig,
@@ -71,6 +72,27 @@ describe("deriveOperations", () => {
     expect(ops).toContain("credential_access");
   });
 
+  it.each([
+    "Read the GITHUB_TOKEN value from config.json",
+    "Read the GITHUB__TOKEN value from config.json",
+    "Read the _GITHUB_TOKEN value from config.json",
+    "Read the GITHUB_TOKEN_ value from config.json",
+    "Read the *GITHUB_TOKEN value from config.json",
+    "Read the GITHUB_TOKEN* value from config.json",
+    "Read the Auth__Token value from config.json",
+    "Read AWS_SECRET_ACCESS_KEY from config.json",
+    "read github_token from synthetic-config.json",
+  ])("recognizes credential identifiers with separator-aware matching: %s", (description) => {
+    expect(deriveExplicitOperations(node({ type: "review", description }))).toContain("credential_access");
+  });
+
+  it.each([
+    "The tokenizer handles secretariat notes and keynote metadata.",
+    "This prose mentions tokenization, secretarial work, and keynotes only.",
+  ])("does not treat incidental credential-like substrings as access: %s", (description) => {
+    expect(deriveExplicitOperations(node({ type: "review", description }))).not.toContain("credential_access");
+  });
+
   it("over-tags production_deploy from deploy/release/publish keywords", () => {
     expect(deriveOperations(node({ description: "deploy to prod" }))).toContain("production_deploy");
     expect(deriveOperations(node({ description: "publish the npm release" }))).toContain("production_deploy");
@@ -86,6 +108,38 @@ describe("deriveOperations", () => {
 
   it("returns no operations for a plain review node with a benign description", () => {
     expect(deriveOperations(node({ type: "review", description: "look over the code" }))).toEqual([]);
+  });
+
+  it("does not treat a production reference as deployment intent", () => {
+    const ops = deriveOperations(node({
+      type: "research",
+      name: "Read",
+      description: "Read the production app_paths module",
+    }));
+    expect(ops).not.toContain("production_deploy");
+  });
+
+  it.each(["confirm ", "CONFIRM! ", "please confirm, "])(
+    "does not derive file_delete from the embedded rm substring in %s",
+    (description) => {
+      expect(deriveExplicitOperations(node({ type: "review", description }))).not.toContain("file_delete");
+    },
+  );
+
+  it("does not derive network_external from the research node type alone", () => {
+    expect(deriveOperations(node({ type: "research", description: "read the local notes" })))
+      .not.toContain("network_external");
+  });
+
+  it("preserves explicit dangerous operation evidence", () => {
+    expect(deriveExplicitOperations(node({ description: "deploy the application to production" })))
+      .toContain("production_deploy");
+    expect(deriveExplicitOperations(node({ description: "delete foo.txt" })))
+      .toContain("file_delete");
+    expect(deriveExplicitOperations(node({ description: "run rm foo.txt" })))
+      .toContain("file_delete");
+    expect(deriveExplicitOperations(node({ description: "search the web and request an external API" })))
+      .toContain("network_external");
   });
 });
 

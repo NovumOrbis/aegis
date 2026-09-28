@@ -7,11 +7,9 @@
  * of re-implementing the logic in prose.
  *
  * Commands:
- *   aegis schedule <plan.yml>            print deterministic execution waves
- *   aegis audit-append <event.json>      append one event to the audit log (HMAC)
+ *   aegis schedule <plan.yml>            print deterministic execution waves (planning only)
  *   aegis pattern-lookup <keywords>      query the pattern store for similar runs
  *   aegis cost-summary <execution_id>    human-readable per-model/harness cost breakdown
- *   aegis finalize-cost <execution_id>   roll up NODE_COMPLETED into a COST_SUMMARY event
  *
  * Output is JSON on stdout for easy parsing by the skill. Errors go to stderr
  * with a non-zero exit code.
@@ -25,7 +23,7 @@ import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile, doctor, plannerFeasibility, planApproval, cancellation, operatorAttribution, governanceView, specReply] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile, doctor, plannerFeasibility, planApproval, cancellation, operatorAttribution, governanceView, specReply, executionGates] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -68,6 +66,7 @@ async function loadEngine() {
       import("../dist/operator-attribution.js"),
       import("../dist/governance-view.js"),
       import("../dist/spec-reply.js"),
+      import("../dist/execution-gates.js"),
     ]);
     return {
       ...executionIdMod,
@@ -81,7 +80,7 @@ async function loadEngine() {
       ...memoryStore, ...memoryAgent, ...memoryContext,
       ...orchestrationRuntime, ...runStore, ...planGraph, ...platformCapabilities, ...capabilityProfile,
       ...doctor, ...plannerFeasibility, ...planApproval, ...cancellation, ...operatorAttribution,
-      ...governanceView, ...specReply,
+      ...governanceView, ...specReply, ...executionGates,
     };
   } catch (err) {
     fail(`engine not built — run \`npm run build\` first.\n${err?.message ?? err}`, 2);
@@ -97,6 +96,16 @@ function out(obj) {
   process.stdout.write(JSON.stringify(obj, null, 2) + "\n");
 }
 
+function readJsonArg(arg) {
+  if (!arg) fail("missing JSON argument (path or inline JSON)");
+  const raw = existsSync(arg) ? readFileSync(arg, "utf8") : arg;
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    fail(`could not parse JSON: ${err?.message ?? err}`);
+  }
+}
+
 /** Render rows as a box-drawing ASCII table (header + separator + rows). */
 function renderTable(headers, rows) {
   const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((r) => String(r[i]).length)));
@@ -108,16 +117,6 @@ function renderTable(headers, rows) {
   return lines.join("\n");
 }
 
-function readJsonArg(arg) {
-  if (!arg) fail("missing JSON argument (path or inline JSON)");
-  const raw = existsSync(arg) ? readFileSync(arg, "utf8") : arg;
-  try {
-    return JSON.parse(raw);
-  } catch (err) {
-    fail(`could not parse JSON: ${err?.message ?? err}`);
-  }
-}
-
 // ─── Commands ────────────────────────────────────────────────────────────────
 
 /** Path of the per-project current-autonomy snapshot (written by schedule --autonomy). */
@@ -125,15 +124,14 @@ function autonomyStatePath(ctx) {
   return `${ctx.root}/autonomy.json`;
 }
 
-/** schedule <plan.yml> [--autonomy <level>] [--exec <id>] — compute waves (P2) + persist the PolicyDecision (C1). */
+/** schedule <plan.yml> [--autonomy <level>] — compute waves and optionally save the autonomy snapshot. */
 async function cmdSchedule(engine, args, ctx) {
+  if (args.includes("--exec")) {
+    fail("schedule is planning-only; --exec is not supported", 2);
+  }
   const autonomyIdx = args.indexOf("--autonomy");
   const cliLevel = autonomyIdx >= 0 ? args[autonomyIdx + 1] : undefined;
-  let planArgs = autonomyIdx >= 0 ? [...args.slice(0, autonomyIdx), ...args.slice(autonomyIdx + 2)] : args;
-
-  const schedExecIdx = planArgs.indexOf("--exec");
-  const schedExecId = schedExecIdx >= 0 ? planArgs[schedExecIdx + 1] : undefined;
-  if (schedExecIdx >= 0) planArgs = [...planArgs.slice(0, schedExecIdx), ...planArgs.slice(schedExecIdx + 2)];
+  const planArgs = autonomyIdx >= 0 ? [...args.slice(0, autonomyIdx), ...args.slice(autonomyIdx + 2)] : args;
 
   const planPath = planArgs[0];
   if (!planPath || !existsSync(planPath)) fail(`plan file not found: ${planPath ?? "(none)"}`);
@@ -173,48 +171,6 @@ async function cmdSchedule(engine, args, ctx) {
     writeFileSync(autonomyStatePath(ctx), JSON.stringify(autonomy, null, 2), "utf8");
   }
 
-  // SECURITY (C1 + CS-03): persist the PolicyDecision alongside the waves so the
-  // execution path (`execute-node`) can load and ENFORCE the exact per-node
-  // capability grants and approval requirements. Keyed by the supplied --exec id
-  // (the id execute-node will run under) when given, else the decision's own id.
-  let decisionPersisted = false;
-  if (ctx) {
-    try {
-      const patternStore = new engine.PatternStore(
-        process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath,
-        ctx.sharedPatternsPath
-      );
-      // CS-03 §3: AEGIS_POLICY_CONFIG is constrained to be inside canonicalRoot
-      const rawPolicyPath = process.env.AEGIS_POLICY_CONFIG ?? ctx.policyPath;
-      const policyResult = engine.loadPolicyForDecision(rawPolicyPath, ctx.projectIdentity.canonicalRoot);
-      if (policyResult.error) fail(`policy load failed (${policyResult.code}): ${policyResult.error}`);
-      const decision = engine.evaluatePolicyWithConfig(plan, policyResult.config, patternStore, {
-        projectIdentity: ctx.projectIdentity,
-        policySource: policyResult.policySource,
-      });
-      const feasibility = engine.validatePlanCapabilityFeasibility(plan, decision);
-      if (!feasibility.feasible) {
-        fail(`capability feasibility failed:\n  - ${feasibility.errors.join("\n  - ")}`);
-      }
-      if (schedExecId) decision.executionId = schedExecId;
-      const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
-      const planHash = engine.computePlanHash(plan);
-      if (!planHash) throw new Error("cannot establish plan identity");
-      // P0-B2 / C3: bind the approved executor identity before the decision
-      // becomes executable authority. Resolution and inspection happen here, on
-      // the approving machine, never at execution time.
-      const executableDecision = engine.attachApprovedExecutor(decision);
-      engine.saveDecision(
-        engine.decisionPath(decisionsDir, decision.executionId),
-        executableDecision,
-        { planHash }
-      );
-      decisionPersisted = true;
-    } catch (err) {
-      fail(`failed to persist bound policy decision: ${err?.message ?? String(err)}`);
-    }
-  }
-
   out({
     goal: plan.goal,
     risk_level: plan.risk_level,
@@ -223,25 +179,19 @@ async function cmdSchedule(engine, args, ctx) {
     execution_waves: waves,
     max_parallelism: waves.reduce((m, w) => Math.max(m, w.length), 0),
     autonomy,
-    decision_persisted: decisionPersisted,
+    planning_only: true,
   });
 }
 
-/** audit-append <event.json> — append one HMAC-chained event (P4). */
+/** Legacy audit-writing CLI entrypoint; rejected before shared initialization in main(). */
 async function cmdAuditAppend(engine, args, ctx) {
-  const payload = readJsonArg(args[0]);
-  const { event, execution_id, fields, ...rest } = payload;
-  if (!event || !execution_id) fail('event JSON must include "event" and "execution_id"');
-  // U065: reject at the CLI boundary with an actionable message. AuditLog.append
-  // validates again at the sink (U005), so this is fail-fast, not the only gate.
-  if (!engine.isValidExecutionId(execution_id)) {
-    fail(`invalid execution_id ${JSON.stringify(String(execution_id))}`);
-  }
-
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
-  const log = new engine.AuditLog(logPath);
-  const entry = log.append(event, execution_id, fields ?? rest ?? {});
-  out({ appended: true, seq: entry.seq, hmac: entry.hmac, entry });
+  void engine;
+  void args;
+  void ctx;
+  fail(
+    "aegis audit-append is not available in Public Alpha: audit events are written only by Aegis governance writers (run, spec-reply, spec-confirm, await-approval, dashboard)",
+    2,
+  );
 }
 
 /** capability-record [root] [--json] — real §7 probe bound to this root. */
@@ -401,15 +351,12 @@ function shortModelLabel(model) {
   return model;
 }
 
-/** finalize-cost <execution_id> — roll up NODE_COMPLETED into COST_SUMMARY (v4.2 §C). */
+/** Legacy cost-writing CLI entrypoint; the governed runtime records COST_SUMMARY. */
 async function cmdFinalizeCost(engine, args, ctx) {
-  const executionId = args[0];
-  if (!executionId || executionId.startsWith("--")) fail("missing execution_id");
-
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
-  const auditLog = new engine.AuditLog(logPath);
-  const summary = engine.finalizeCost(executionId, auditLog);
-  out(summary);
+  void engine;
+  void args;
+  void ctx;
+  fail("aegis finalize-cost is not available in Public Alpha; use `aegis cost-summary <execution_id>` (the runtime records COST_SUMMARY itself)", 2);
 }
 
 /** cost-summary <execution_id> [--project P] [--json] — human-readable cost breakdown (v4.2 §C). */
@@ -482,101 +429,14 @@ async function cmdCostSummary(engine, args, ctx) {
 }
 
 /**
- * execute-node <node_id> --plan <plan.yml> [--model M] [--exec ID] — forced-spawn
- * one node (v4.2 §B). Resolves the node's model
- * (resolveNodeModel precedence) and harness (registry), reads dependency outputs
- * for cold-start context, spawns a sub-agent via:
- * The supported CLI path uses the approved local Claude Code CLI identity.
- * Captures measured tokens, computes cost, writes NODE_STARTED / NODE_COMPLETED.
- * Prints a JSON result the conductor skill reads. Tests inject a stub executor.
+ * Legacy stepwise execution CLI entrypoint. The library remains available to
+ * the governed runtime, but this command is rejected before shared setup.
  */
 async function cmdExecuteNode(engine, args, ctx) {
-  const nodeId = args[0];
-  if (!nodeId || nodeId.startsWith("--")) {
-    fail("missing node_id — usage: aegis execute-node <node_id> --plan <plan.yml> [--project P] [--model M] [--exec ID]");
-  }
-
-  const planIdx = args.indexOf("--plan");
-  const planPath = planIdx >= 0 ? args[planIdx + 1] : ".aegis/current-plan.yml";
-  if (!planPath || !existsSync(planPath)) fail(`plan file not found: ${planPath ?? "(none)"}`);
-
-  const modelIdx = args.indexOf("--model");
-  const modelOverride = modelIdx >= 0 ? args[modelIdx + 1] : undefined;
-
-  const execIdx = args.indexOf("--exec");
-  const executionId = (execIdx >= 0 ? args[execIdx + 1] : undefined) ?? engine.newExecutionId();
-
-  // Workspace isolation (v4.3): --workspace pins file-writing nodes to an
-  // isolated directory; --in-place opts out and runs in Aegis's own cwd.
-  const wsIdx = args.indexOf("--workspace");
-  const workspace = wsIdx >= 0 ? args[wsIdx + 1] : undefined;
-
-  const plan = engine.loadPlanFromYaml(planPath);
-
-  // Make sure outputs/ (and the project root) exist before reading deps / saving.
-  engine.ensureProjectDirs(ctx);
-
-  // The legacy stepwise CLI predates RunRecord/PlanGraph persistence. Materialize
-  // that identity here so execute-node can use the same persisted source as the
-  // integrated run/resume path. The plan remains only the expected input: the
-  // governed engine reloads the graph and bound decision before dispatch and
-  // rejects any hash or identity mismatch.
-  const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
-  const authorityCtx = decisionsDir === ctx.decisionsDir
-    ? ctx
-    : { ...ctx, decisionsDir };
-  engine.ensureProjectDirs(authorityCtx);
-  let authorityRun = engine.listRuns(authorityCtx)
-    .find((candidate) => candidate.executionId === executionId && candidate.graphId !== undefined);
-  if (!authorityRun) {
-    const graph = engine.planGraphFromDAG(plan, { project: authorityCtx.name });
-    authorityRun = engine.createRun(
-      authorityCtx,
-      graph,
-      { autonomy: "full", strategy: "fixed" },
-      graph.goal,
-    );
-    engine.patchRun(authorityCtx, authorityRun.id, {
-      executionId,
-      status: "running",
-      graphId: graph.id,
-    });
-    authorityRun = engine.getRun(authorityCtx, authorityRun.id) ?? authorityRun;
-  }
-
-  const auditLog = new engine.AuditLog(process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath);
-  // CS-03 §6: no execution-time policy reload; decisionsDir carries the authority.
-  const ledger = new engine.CostLedger(ctx.costLedgerPath);
-  const patternStore = new engine.PatternStore(
-    process.env.AEGIS_PATTERN_STORE ?? ctx.patternsPath,
-    ctx.sharedPatternsPath
-  );
-
-  const result = await engine.executeNode({
-    plan,
-    nodeId,
-    executionId,
-    auditLog,
-    outputsDir: ctx.outputsDir,
-    // CS-03 §6: policyConfig REMOVED from enforcement path — only decisionsDir is the authority.
-    ledger,
-    // SECURITY (C1/C3): the CLI ALWAYS enforces the PolicyDecision and the hard
-    // floor at execution time. The decision is loaded from decisionsDir (written
-    // by `schedule`/`policy-eval`); per-node capability grants
-    // are applied and unapproved approval-required / hard-floor nodes hard-fail.
-    enforcePolicy: true,
-    decisionsDir,
-    approvalsDir: process.env.AEGIS_APPROVALS_DIR ?? ctx.approvalsDir,
-    projectIdentity: ctx.projectIdentity,  // F-3, F-4
-    projectCtx: authorityCtx,
-    authoritativeRunId: authorityRun.id,
-    patternStore,
-    ...(modelOverride ? { modelOverride } : {}),
-    ...(workspace ? { workspace } : {}),
-    // executor omitted → the bridge uses the real claudeCliExecutor (claude -p).
-  });
-
-  out({ ...result, ...(workspace ? { workspace } : {}) });
+  void engine;
+  void args;
+  void ctx;
+  fail("aegis execute-node is not available in Public Alpha; use `aegis run --goal \"...\"` and `aegis await-approval <exec_id>`", 2);
 }
 
 /** verify-chain [--repair] — verify the audit chain; repair is unavailable. */
@@ -638,8 +498,11 @@ async function cmdReplay(engine, args, ctx) {
   });
 }
 
-/** policy-eval <plan.yml> [--exec <id>] — run PolicyGate, print decision + per-node table (v3.0.0). */
+/** policy-eval <plan.yml> — evaluate policy and print a non-executable decision. */
 async function cmdPolicyEval(engine, args, ctx) {
+  if (args.includes("--exec")) {
+    fail("policy-eval is evaluation-only; --exec is not supported", 2);
+  }
   const planPath = args[0];
   if (!planPath || !existsSync(planPath)) fail(`plan file not found: ${planPath ?? "(none)"}`);
 
@@ -656,21 +519,8 @@ async function cmdPolicyEval(engine, args, ctx) {
   // CS-03 §6: single decision-time entry point for policy loading.
   // F-1: policy_signature_invalid is now a hard failure — tampered content is never
   // silently discarded and replaced with defaults. All integrity failures fail closed.
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
-  const log = new engine.AuditLog(logPath);
   const policyResult = engine.loadPolicyForDecision(rawPolicyPath, ctx.projectIdentity.canonicalRoot);
-  if (policyResult.error) {
-    const execIdx0 = args.indexOf("--exec");
-    if (execIdx0 >= 0 && args[execIdx0 + 1]) {
-      log.append("AUDIT_FAIL", args[execIdx0 + 1], {
-        audit_layer: "policy_decision",
-        policy_deny_code: policyResult.code,
-        policy_path: rawPolicyPath,
-        remediation_action: "human_required",
-      });
-    }
-    fail(`policy load failed (${policyResult.code}): ${policyResult.error}`);
-  }
+  if (policyResult.error) fail(`policy load failed (${policyResult.code}): ${policyResult.error}`);
   const decision = engine.evaluatePolicyWithConfig(plan, policyResult.config, patternStore, {
     projectIdentity: ctx.projectIdentity,
     policySource: policyResult.policySource,
@@ -680,38 +530,6 @@ async function cmdPolicyEval(engine, args, ctx) {
   if (!feasibility.feasible) {
     fail(`capability feasibility failed:\n  - ${feasibility.errors.join("\n  - ")}`);
   }
-
-  const execIdx = args.indexOf("--exec");
-  if (execIdx >= 0 && args[execIdx + 1]) decision.executionId = args[execIdx + 1];
-
-  // SECURITY (C1): persist the decision so `execute-node` can ENFORCE the exact
-  // approved per-node capability grants + approval requirements, keyed by the
-  // execution id execute-node will run under.
-  const decisionsDir = process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir;
-  const planHash = engine.computePlanHash(plan);
-  if (!planHash) fail("cannot establish plan identity");
-  // P0-B2 / C3: bind the approved executor identity at approval time.
-  let executableDecision;
-  try {
-    executableDecision = engine.attachApprovedExecutor(decision);
-  } catch (err) {
-    fail(`cannot establish approved executor identity: ${err?.message ?? String(err)}`);
-  }
-  engine.saveDecision(
-    engine.decisionPath(decisionsDir, decision.executionId),
-    executableDecision,
-    { planHash }
-  );
-
-  // log and logPath were constructed before the policy load (F-1).
-  log.append("POLICY_DECISION", decision.executionId, {
-    risk_level: decision.riskLevel,
-    auto_execute: decision.autoExecute,
-    max_concurrency: decision.maxConcurrency,
-    require_execution_approval: decision.requireExecutionApproval,
-    rationale: decision.rationale,
-    nodes: decision.nodes,
-  });
 
   const table = plan.nodes.map((n) => {
     const np = decision.nodes[n.id];
@@ -832,7 +650,9 @@ async function cmdServe(_engine, args, ctx) {
  *
  * Resolves via whichever fires first:
  *   (A) stdin: user types "go" or "abort" and presses Enter → recorded with
- *       source "terminal", bound to the decision shown in the prompt
+ *       source "terminal", bound to the decision shown in the prompt. For a
+ *       plan with gated tasks (PA-2) the prompt lists them and "go" also
+ *       explicitly confirms exactly that core-derived set.
  *   (B) a decision recorded by another surface appears
  *
  * A decision already on disk is final and is reported, never re-decided.
@@ -854,6 +674,9 @@ async function cmdAwaitApproval(engine, args, ctx) {
     decisionsDir: process.env.AEGIS_DECISIONS_DIR ?? ctx.decisionsDir,
     auditLogPath: process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath,
     canonicalRoot: ctx.projectIdentity.canonicalRoot,
+    // PA-2: lets the core locate the run's authoritative plan and decision and
+    // derive its gated tasks. This CLI never computes them itself.
+    projectContext: ctx,
   };
 
   let resolved = false;
@@ -896,6 +719,15 @@ async function cmdAwaitApproval(engine, args, ctx) {
   }
   const reviewedBinding = admission.binding;
 
+  // PA-2 (HD-1 Option A): the gated tasks shown and confirmed here are the
+  // core's recomputation from the persisted plan and PolicyDecision — the
+  // same derivation execution enforces. Typing "go" confirms exactly these.
+  const gatedDerivation = engine.derivePlanApprovalGatedTasks(stores, executionId, reviewedBinding);
+  const gatedSet = gatedDerivation.ok && gatedDerivation.derivation.kind === "derived"
+    ? gatedDerivation.derivation.set
+    : null;
+  const gatedIds = gatedSet ? gatedSet.tasks.map((task) => task.nodeId) : [];
+
   // (B) Watch for a decision recorded by another surface.
   function checkFile() {
     if (resolved) return;
@@ -927,7 +759,7 @@ async function cmdAwaitApproval(engine, args, ctx) {
   if (process.stdin.isTTY || process.env.AEGIS_AWAIT_STDIN !== "0") {
     process.stderr.write(`⏳ Waiting for approval (exec: ${executionId})\n`);
     process.stderr.write(`   Plan ${reviewedBinding.planHash} · policy decision ${reviewedBinding.decisionId}\n`);
-    process.stderr.write(`   Type "go" to proceed or "abort" to cancel, then press Enter.\n`);
+    for (const line of approvalPromptLines(engine, gatedDerivation)) process.stderr.write(`${line}\n`);
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", (chunk) => {
       if (resolved) return;
@@ -937,6 +769,7 @@ async function cmdAwaitApproval(engine, args, ctx) {
       const result = engine.recordPlanApproval(stores, {
         executionId, decision: line, source: "terminal", expectedBinding: reviewedBinding,
         decidedBy: engine.terminalAttribution(),
+        ...(line === "go" ? { confirmedGatedTaskIds: gatedIds } : {}),
       });
       if (result.kind === "recorded") return finish(result.record);
       const { denial } = result;
@@ -947,6 +780,47 @@ async function cmdAwaitApproval(engine, args, ctx) {
 
   // Keep process alive until resolved
   await new Promise(() => {});
+}
+
+/**
+ * Prompt lines for `await-approval`: the plan under review and, when present,
+ * its gated tasks with the reasons the core derived. For a gated plan "go"
+ * means: approve this plan AND explicitly confirm every gated task listed —
+ * there is no later per-task approval step.
+ */
+function approvalPromptLines(engine, gatedDerivation) {
+  const lines = [];
+  if (!gatedDerivation.ok) {
+    lines.push(`   Gated tasks could not be derived (${gatedDerivation.code}): ${gatedDerivation.reason}`);
+    lines.push(`   "go" will be refused until they can; "abort" remains available.`);
+    lines.push(`   Type "go" to proceed or "abort" to cancel, then press Enter.`);
+    return lines;
+  }
+  if (gatedDerivation.derivation.kind !== "derived") {
+    lines.push(`   Type "go" to proceed or "abort" to cancel, then press Enter.`);
+    return lines;
+  }
+  const { plan, set } = gatedDerivation.derivation;
+  lines.push(`   Plan tasks (${plan.nodes.length}):`);
+  for (const node of plan.nodes) {
+    lines.push(`     ${node.id}  ${node.type}  ${node.risk_level}  ${node.name}`);
+  }
+  if (set.tasks.length === 0) {
+    lines.push(`   Type "go" to proceed or "abort" to cancel, then press Enter.`);
+    return lines;
+  }
+  const names = new Map(plan.nodes.map((node) => [node.id, node.name]));
+  lines.push(`   Gated tasks — approving this plan also explicitly authorizes each of these (no later per-task approval):`);
+  for (const task of set.tasks) {
+    lines.push(`     ${task.nodeId}  ${names.get(task.nodeId) ?? ""}`);
+    for (const reason of task.reasons) lines.push(`       - ${engine.describeGatedTaskReason(reason)}`);
+  }
+  const count = set.tasks.length;
+  lines.push(
+    `   Type "go" to approve this plan AND explicitly confirm the ${count} gated task${count === 1 ? "" : "s"} listed above,`,
+  );
+  lines.push(`   or "abort" to cancel, then press Enter.`);
+  return lines;
 }
 
 /**
@@ -1489,7 +1363,7 @@ async function cmdSpecConfirm(engine, args, ctx) {
  * Decompose a goal (given directly, or a confirmed spec's refinedGoal) into a
  * DAG plan via the governed Plan adapter, save it to <plan> (default
  * .aegis/current-plan.yml — matching the existing flat-layout convention used
- * by schedule/execute-node), and print a human-readable planning summary.
+ * by schedule), and print a human-readable planning summary.
  * This command prepares a plan only; it does not approve or execute a run.
  */
 async function cmdDecompose(engine, args, ctx) {
@@ -1542,7 +1416,7 @@ async function cmdDecompose(engine, args, ctx) {
 // ─── Orchestration runtime (v0.4.1) ────────────────────────────────────────
 
 /**
- * run --goal <text> [--autonomy <level>] [--strategy <s>] [--skip-spec] [--spec-max-rounds N]
+ * run --goal <text> [--skip-spec] [--spec-max-rounds N]
  * run <run_id>             advance an existing run to its next gate or terminal state
  * run <run_id> --cancel    request cooperative cancellation
  * run <run_id> --reconcile-cancellation  reconcile cancellation evidence
@@ -1584,6 +1458,9 @@ async function cmdRun(engine, args, ctx) {
   let runId = runIdArg;
 
   if (rawGoal !== undefined) {
+    if (args.includes("--autonomy") || args.includes("--strategy")) {
+      fail("--autonomy/--strategy have no effect on governed execution in Public Alpha and are not accepted", 2);
+    }
     // Same admission rule and defaults as the dashboard's New run.
     try {
       goal = engine.normalizeRunGoal(rawGoal);
@@ -1591,10 +1468,7 @@ async function cmdRun(engine, args, ctx) {
       fail(`${err?.code ?? "RUN_GOAL_INVALID"}: ${err?.message ?? err}`);
     }
     const defaults = engine.defaultRunConfig();
-    const config = {
-      autonomy: flagValue(args, "--autonomy") ?? defaults.autonomy,
-      strategy: flagValue(args, "--strategy") ?? defaults.strategy,
-    };
+    const config = { autonomy: defaults.autonomy, strategy: defaults.strategy };
     if (args.includes("--skip-spec")) config.skipSpec = true;
     const maxRoundsArg = flagValue(args, "--spec-max-rounds");
     if (maxRoundsArg !== undefined) config.specMaxRounds = Number(maxRoundsArg);
@@ -1603,7 +1477,7 @@ async function cmdRun(engine, args, ctx) {
     runId = run.id;
   } else if (!runId) {
     fail(
-      "missing goal or run_id — usage: aegis run --goal <text> [--autonomy <level>] [--strategy <s>] [--skip-spec] | aegis run <run_id> [--cancel|--reconcile-cancellation|--status]"
+      "missing goal or run_id — usage: aegis run --goal <text> [--skip-spec] [--spec-max-rounds N] | aegis run <run_id> [--cancel|--reconcile-cancellation|--status]"
     );
   }
 
@@ -1650,14 +1524,38 @@ async function cmdProject(engine, args) {
       const descIdx = rest.indexOf("--description");
       if (descIdx >= 0) opts.description = rest[descIdx + 1];
       const wdIdx = rest.indexOf("--working-dir");
-      if (wdIdx >= 0) opts.workingDir = rest[wdIdx + 1];
-      engine.cmdProjectInit(name, opts);
+      if (wdIdx >= 0) {
+        // PA-4: an explicit --working-dir must name a path. A missing value is
+        // refused rather than silently initializing a project with no target.
+        const value = rest[wdIdx + 1];
+        if (value === undefined || value.startsWith("--")) {
+          fail("--working-dir requires the path of an existing directory (your target repository)");
+        }
+        opts.workingDir = value;
+      }
+      try {
+        engine.cmdProjectInit(name, opts);
+      } catch (err) {
+        fail(String(err?.message ?? err).replace(/^Aegis: /, ""));
+      }
       const ctx = engine.contextForProject(name, engine.getAegisRoot());
-      out({ created: true, name, root: ctx.root });
+      const summary = engine.summarizeProject(ctx);
+      out({
+        created: true,
+        name,
+        root: ctx.root,
+        workingDirectory: summary.workingDirectory,
+        workingDirectoryStatus: summary.workingDirectoryStatus,
+        editsInPlace: true,
+      });
       return;
     }
     case "list": {
-      const projects = engine.cmdProjectList();
+      const aegisRoot = engine.getAegisRoot();
+      const projects = engine.cmdProjectList(aegisRoot).map((config) => ({
+        ...config,
+        ...engine.summarizeProject(engine.contextForProject(config.name, aegisRoot), aegisRoot),
+      }));
       out({ projects });
       return;
     }
@@ -1670,7 +1568,13 @@ async function cmdProject(engine, args) {
     }
     case "current": {
       const current = engine.cmdProjectCurrent();
-      out({ name: current.name, root: current.root });
+      const summary = engine.summarizeProject(current);
+      out({
+        ...summary,
+        note: summary.workingDirectory === null
+          ? "No target working directory is configured: workers run in the current directory of the process that runs the run (`aegis run`, or the dashboard that started it). Use `aegis project init <name> --working-dir <path>` to name your target repository."
+          : "Runs edit this directory in place. Inspect changes there with `git status` and `git diff`.",
+      });
       return;
     }
     case "delete": {
@@ -2002,41 +1906,39 @@ async function cmdMemory(engine, args, ctx) {
 const USAGE = `aegis <command> [args] [--project <name>]
 
 Commands:
-  schedule <plan.yml>             print waves + persist PolicyDecision (--autonomy <level>) (--exec <id>)
-  batch-approve <exec_id>         batch-approve paused nodes (--plan, --decision, --scope-type/--scope)
+  schedule <plan.yml>             (planning only) print waves (--autonomy <level> saves a snapshot)
+  batch-approve <exec_id>         legacy node-approval ledger (--plan, --decision, --scope-type/--scope); plan approval confirms gated tasks
   autonomy-status <exec_id>       show the autonomy level + nodes pending approval
   governance-status <exec_id>     show plan approval, cancellation, acceptance, feedback, owner ack (read-only)
-  audit-append <event.json>       append one HMAC-chained event to the audit log
   capability-record [root]       probe and render the eight-row §7 filesystem record (--json)
   doctor                          read-only first-run readiness for Public Alpha (local Claude CLI)
   pattern-lookup <keywords>       query the pattern store (--risk L2)
   pattern share <pattern-id>      promote a project pattern into the shared store
   cost-summary <execution_id>     human-readable per-model/harness cost breakdown (--json)
-  finalize-cost <execution_id>    roll up NODE_COMPLETED into a COST_SUMMARY event (v4.2 §C)
-  workspace create <exec_id>      create an isolated worktree/dir (--target, --in-place)
-  workspace list <exec_id>        show the workspace path for an execution
-  workspace clean <exec_id>       remove the workspace (--force) [--accept-unproven-termination]
+  workspace create <exec_id>      standalone: create a worktree/dir; \`aegis run\` does not use it (--target, --in-place)
+  workspace list <exec_id>        standalone: show a workspace created by \`workspace create\`
+  workspace clean <exec_id>       standalone: remove that workspace (--force) [--accept-unproven-termination]
   quality-score <execution_id>    print badge and quality score (0-100)
   strategy-status <goal>          show the adapted strategy for a goal (P4)
   replay <execution_id>           reconstruct snapshot + parallel waves
   verify-chain [--repair]                 verify the audit log HMAC chain; repair is unavailable (C1)
-  policy-eval <plan.yml>          run PolicyGate, print decision + per-node table (v3.0.0)
+  policy-eval <plan.yml>          (planning only) evaluate policy, print decision + per-node table
   policy-sign [policy.json]       write policy.json.sig so PolicyGate trusts the file
   dashboard [--exec <id>]         launch dashboard: canvas of all executions, or one (v4.1.0)
   await-approval <exec_id>        block until Go/Abort decision in terminal
   resume <exec_id>                list checkpoint evidence; continuation disabled in Public Alpha
-  spec <goal>                     start spec refinement (--exec, --max-rounds N, --spec/--no-spec)
-  spec-advance <exec_id>          recompute convergence verdict + next phase (v4.3)
+  spec <goal>                     (planning only) start spec refinement (--exec, --max-rounds N, --spec/--no-spec)
+  spec-advance <exec_id>          (planning only) recompute convergence verdict + next phase
   spec-status <exec_id>           print the current spec, phase, open questions + transcript
   spec-reply <exec_id>            answer the run's pending spec question (stdin/terminal; --turn, --show)
   spec-confirm <exec_id>          lock the spec, write SPEC_CONFIRMED, gate decomposition
-  decompose                       decompose a goal into a DAG plan (--goal <text> | --from-spec <exec_id>) (--plan <path>)
-  run --goal <text>               create + drive a run to its next gate or terminal state (v0.4.1)
+  decompose                       (planning only) decompose a goal into a DAG plan (--goal <text> | --from-spec <exec_id>) (--plan <path>)
+  run --goal <text>               create + drive a run to its next gate or terminal state (--skip-spec, --spec-max-rounds N)
   run <run_id>                    advance an existing run to its next gate or terminal state (--cancel, --reconcile-cancellation, --status)
-  project init <name>             create a new project (--description, --working-dir)
-  project list                    list all initialized projects
+  project init <name>             create a new project (--working-dir <existing target repo>, --description)
+  project list                    list all initialized projects with their target working directories
   project switch <name>           set the active project
-  project current                 show the resolved project context
+  project current                 show the resolved project: Aegis storage root + target working directory
   project delete <name> --force   delete a project (irreversible)
   project migrate                 move a flat .aegis/ layout into projects/default/
   memory show [--personal]        print Project (default) or Personal Memory as JSON
@@ -2046,7 +1948,11 @@ Commands:
   memory update <exec_id>         extract + merge learnings from a completed execution (--plan)
 
 Every command accepts --project <name> to operate on a project other than the
-resolved default (env AEGIS_PROJECT > cwd match > aegis.json activeProject).`;
+resolved default (env AEGIS_PROJECT > cwd match > aegis.json activeProject).
+
+Runs edit the project's target working directory in place (no copy is made);
+inspect the result there with \`git status\` / \`git diff\`. Aegis state lives in
+./.aegis of the directory you run aegis from, or in AEGIS_ROOT when set.`;
 
 /** Pull `--project <name>` out of argv before per-command parsing sees it. */
 function extractProjectFlag(args) {
@@ -2061,6 +1967,21 @@ async function main() {
   if (!command || command === "--help" || command === "-h") {
     console.log(USAGE);
     process.exit(command ? 0 : 1);
+  }
+
+  // Refuse these legacy authority-writing routes before engine imports or
+  // project resolution can initialize shared storage, locks, keys, or workers.
+  if (command === "audit-append") {
+    fail(
+      "aegis audit-append is not available in Public Alpha: audit events are written only by Aegis governance writers (run, spec-reply, spec-confirm, await-approval, dashboard)",
+      2,
+    );
+  }
+  if (command === "execute-node") {
+    fail("aegis execute-node is not available in Public Alpha; use `aegis run --goal \"...\"` and `aegis await-approval <exec_id>`", 2);
+  }
+  if (command === "finalize-cost") {
+    fail("aegis finalize-cost is not available in Public Alpha; use `aegis cost-summary <execution_id>` (the runtime records COST_SUMMARY itself)", 2);
   }
 
   const { project, rest: args } = extractProjectFlag(rawArgs);

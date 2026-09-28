@@ -257,8 +257,10 @@ function approvedStubExecutor(): string {
   const src = join(dir, "claude-stub.c");
   writeFileSync(
     src,
-    '#include <stdio.h>\n' +
+    '#include <stdio.h>\n#include <stdlib.h>\n' +
       "int main(void) {\n" +
+      '  const char *home = getenv("HOME");\n' +
+      '  if (home != NULL) { char marker[4096]; snprintf(marker, sizeof(marker), "%s/executor-spawns.txt", home); FILE *f = fopen(marker, "a"); if (f != NULL) { fputs("spawned\\n", f); fclose(f); } }\n' +
       '  printf("{\\"result\\":\\"stub node output\\",\\"usage\\":{\\"input_tokens\\":11,\\"output_tokens\\":7}}");\n' +
       "  return 0;\n" +
       "}\n"
@@ -666,7 +668,7 @@ describe("aegis run CLI — cross-process consistency", () => {
   }
 
   it("a run created in one process is visible and cancellable from a second, separate CLI invocation", () => {
-    const created = runCli(["run", "--goal", "build a thing", "--autonomy", "guarded"]);
+    const created = runCli(["run", "--goal", "build a thing"]);
     expect(created.code).toBe(0);
     const runId = (JSON.parse(created.stdout).run as Record<string, unknown>).id as string;
 
@@ -684,20 +686,25 @@ describe("aegis run CLI — cross-process consistency", () => {
   });
 
   it("'aegis run --goal ... --skip-spec' drives a real spawned process to 'completed' end-to-end", () => {
+    const executorHome = join(dir, "fake-home");
+    mkdirSync(executorHome, { recursive: true });
+    const executorMarker = join(executorHome, "executor-spawns.txt");
     const runnerEnv = {
       ANTHROPIC_API_KEY: "test-key",
       NODE_OPTIONS: `--require ${FETCH_STUB}`,
       AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify(chainPlan("ship the widget")),
       PATH: pathWithoutClaude(),
       AEGIS_EXECUTOR: approvedStubExecutor(),
+      HOME: executorHome,
     };
     const pending = runCli(
-      ["run", "--goal", "ship the widget", "--skip-spec", "--autonomy", "guarded"],
+      ["run", "--goal", "ship the widget", "--skip-spec"],
       runnerEnv
     );
     expect(pending.code).toBe(0);
     const pendingParsed = JSON.parse(pending.stdout);
     expect(pendingParsed.run.status).toBe("waiting_for_approval");
+    expect(existsSync(executorMarker)).toBe(false);
     const runId = pendingParsed.run.id as string;
     const executionId = pendingParsed.run.executionId as string;
     const stateRoot = join(dir, ".aegis");
@@ -729,6 +736,7 @@ describe("aegis run CLI — cross-process consistency", () => {
     expect(parsed.run.status).toBe("completed");
     expect(parsed.nodes.n1.status).toBe("completed");
     expect(parsed.nodes.n3.status).toBe("completed");
+    expect(readFileSync(executorMarker, "utf8").trim().split("\n")).toHaveLength(3);
 
     const cachePath = join(dir, ".aegis", "runs", `${parsed.run.id}.json`);
     const onDisk = JSON.parse(readFileSync(cachePath, "utf8"));

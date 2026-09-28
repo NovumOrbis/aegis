@@ -14,26 +14,46 @@
  *   - no decision is recorded yet (finality: first writer wins, forever);
  *   - a persisted PolicyDecision exists and carries a planHash/decisionId
  *     binding, and that binding equals what the human reviewed when the caller
- *     supplies it.
+ *     supplies it;
+ *   - (PA-2) a `go` explicitly confirms exactly the plan's gated tasks, as
+ *     recomputed from the authoritative plan and decision
+ *     (`src/execution-gates.ts`); the confirmation is recorded with the
+ *     binding, and execution reads it back through
+ *     `planApprovalConfirmsGatedTask`.
  *
- * What it deliberately does not decide: whether the bound decision still
- * matches the run's current PlanGraph. The orchestration runtime re-validates
- * that when it consumes the record (`resolvePlanApproval`) and emits the
- * authoritative SCHEDULE_DECISION / EXECUTION_STARTED / ABORTED audit events.
- * Both surfaces hand the recorded decision to that same path through
- * `resolvePlanApprovalForExecution`.
+ * What it deliberately does not decide: whether the bound decision is still
+ * executable against the run's current PlanGraph. The orchestration runtime
+ * re-validates that when it consumes the record (`resolvePlanApproval`) and
+ * emits the authoritative SCHEDULE_DECISION / EXECUTION_STARTED / ABORTED
+ * audit events. Both surfaces hand the recorded decision to that same path
+ * through `resolvePlanApprovalForExecution`. (Since PA-2, a `go` on a
+ * run-backed execution does load the run's authoritative plan and decision —
+ * exactly as execution loads them — to derive its gated tasks, so it is
+ * refused, writing nothing, when they cannot be loaded or no longer carry the
+ * reviewed binding.)
  */
 
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { AuditIntegrityError, AuditLog, newReadOnlyAuditLog, type AuditEvent } from "./audit-log.js";
 import { decisionPath, loadBoundDecision, loadDecision } from "./decision-store.js";
+import type { DAGPlan } from "./decomposer.js";
 import { assertValidExecutionId, isValidExecutionId } from "./execution-id.js";
+import {
+  compareGatedTaskIds,
+  gatedTasks,
+  parseGatedTaskSet,
+  unconfirmableGatedTasks,
+  type GatedTaskSet,
+} from "./execution-gates.js";
 import {
   parseAttribution,
   unknownAttribution,
   type AttributionV1,
 } from "./operator-attribution.js";
+import type { ProjectContext } from "./project-context.js";
+import { listRuns } from "./run-store.js";
+import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 
 export const PLAN_APPROVAL_DECISIONS = ["go", "abort"] as const;
 export type PlanApprovalDecision = (typeof PLAN_APPROVAL_DECISIONS)[number];
@@ -48,6 +68,13 @@ export interface PlanApprovalStores {
   auditLogPath: string;
   /** Project identity supplied by a canonical run surface; absent only for legacy unit fixtures. */
   canonicalRoot?: string;
+  /**
+   * Canonical run surfaces also supply their project context so the core can
+   * locate the run's authoritative PlanGraph and bound PolicyDecision — the
+   * same source execution uses — and derive its gated tasks (PA-2). Absent
+   * only for legacy audit-only fixtures, whose approvals confirm no gated task.
+   */
+  projectContext?: ProjectContext;
 }
 
 /** The persisted PolicyDecision identity a human approval is bound to. */
@@ -70,6 +97,13 @@ export interface PlanApprovalRecord extends PlanApprovalBinding {
   /** Dashboard session attribution. Not a principal identity (ADR-007 F-5). */
   operator_fingerprint?: string;
   attribution?: PlanApprovalAttribution;
+  /**
+   * PA-2: the gated tasks this `go` explicitly confirmed, with their reasons
+   * and digest, under this record's planHash/decisionId. Present only when the
+   * authoritative set was non-empty. A record without it confirms no gated
+   * task — including every record written before PA-2.
+   */
+  confirmedGatedTasks?: GatedTaskSet;
 }
 
 export type PlanApprovalRead =
@@ -91,7 +125,9 @@ export type PlanApprovalDenyCode =
   | "binding_stale"
   | "pending_gate_missing"
   | "pending_gate_invalid"
-  | "invalid_attribution";
+  | "invalid_attribution"
+  | "gated_tasks_unconfirmed"
+  | "gated_tasks_unverifiable";
 
 export interface PlanApprovalDenial {
   ok: false;
@@ -121,6 +157,12 @@ export interface PlanApprovalRequest {
   requestedBy?: AttributionV1;
   /** Legacy credential-context evidence. It is never interpreted as identity. */
   operatorFingerprint?: string;
+  /**
+   * PA-2: the gated task ids the human confirmed with this `go`. Never
+   * authority: the core recomputes the gated set from the persisted plan and
+   * PolicyDecision and requires exact set equality. Ignored for `abort`.
+   */
+  confirmedGatedTaskIds?: unknown;
   now?: () => Date;
 }
 
@@ -256,6 +298,26 @@ export function readPlanApprovalRecord(approvalsDir: string, executionId: string
         };
       }
     }
+    // PA-2: a gated-task confirmation is authority for execution, so any
+    // deviation makes the whole record invalid rather than silently confirming
+    // less (or more) than the human did.
+    let confirmedGatedTasks: GatedTaskSet | undefined;
+    if (record.confirmedGatedTasks !== undefined) {
+      if (record.decision !== "go") {
+        return { kind: "invalid", reason: "approval record confirms gated tasks on a non-go decision" };
+      }
+      try {
+        confirmedGatedTasks = parseGatedTaskSet(record.confirmedGatedTasks);
+      } catch (error) {
+        return {
+          kind: "invalid",
+          reason: `approval record has an invalid gated-task confirmation: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      if (confirmedGatedTasks.tasks.length === 0) {
+        return { kind: "invalid", reason: "approval record carries an empty gated-task confirmation" };
+      }
+    }
     return {
       kind: "valid",
       record: {
@@ -268,6 +330,7 @@ export function readPlanApprovalRecord(approvalsDir: string, executionId: string
           ? { operator_fingerprint: record.operator_fingerprint }
           : {}),
         ...(attribution !== undefined ? { attribution } : {}),
+        ...(confirmedGatedTasks !== undefined ? { confirmedGatedTasks } : {}),
       },
     };
   } catch (err) {
@@ -460,6 +523,169 @@ export function checkPlanApprovalAdmission(
   return loose;
 }
 
+// ─── PA-2: gated tasks confirmed through this primitive (HD-1 Option A) ──────
+
+/**
+ * Where the gated-task set of a plan approval came from.
+ *   - `derived`: recomputed from the run's authoritative PlanGraph and bound
+ *     PolicyDecision (the source execution uses), under the admission binding;
+ *   - `unavailable`: a legacy audit-only caller (no project context, or no
+ *     RunRecord owns the execution). Such an approval can confirm no gated
+ *     task, and the execution gate keeps refusing any gated node.
+ */
+export type PlanApprovalGatedDerivation =
+  | { kind: "derived"; set: GatedTaskSet; plan: DAGPlan; runId: string }
+  | { kind: "unavailable"; reason: string };
+
+export type PlanApprovalGatedDerivationResult =
+  | { ok: true; derivation: PlanApprovalGatedDerivation }
+  | PlanApprovalDenial;
+
+/**
+ * Recompute the gated-task set a `go` under `binding` must confirm. Read-only.
+ * The authoritative plan and decision are loaded exactly as execution loads
+ * them; if they do not carry `binding`, the review is stale.
+ */
+export function derivePlanApprovalGatedTasks(
+  stores: PlanApprovalStores,
+  executionId: unknown,
+  binding: PlanApprovalBinding,
+): PlanApprovalGatedDerivationResult {
+  if (!isValidExecutionId(executionId)) {
+    return deny("invalid_execution_id", `invalid execution_id ${JSON.stringify(String(executionId))}`);
+  }
+  const ctx = stores.projectContext;
+  if (ctx === undefined) {
+    return {
+      ok: true,
+      derivation: { kind: "unavailable", reason: "no project context was supplied, so no run plan can be located" },
+    };
+  }
+  let runId: string | undefined;
+  try {
+    runId = listRuns(ctx).find(run => run.executionId === executionId)?.id;
+  } catch (error) {
+    return deny(
+      "gated_tasks_unverifiable",
+      `the run owning execution ${executionId} could not be read: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (runId === undefined) {
+    return {
+      ok: true,
+      derivation: { kind: "unavailable", reason: `no RunRecord owns execution ${executionId}` },
+    };
+  }
+  const loaded = loadAuthoritativeWorkerSource({ projectContext: ctx, runId }, executionId);
+  if (!loaded.ok) {
+    return deny(
+      "gated_tasks_unverifiable",
+      `the authoritative plan and policy decision could not be loaded (${loaded.code}): ${loaded.reason}`,
+    );
+  }
+  if (loaded.source.planHash !== binding.planHash || loaded.source.decisionId !== binding.decisionId) {
+    return deny("binding_stale", "the authoritative plan or policy decision changed since it was reviewed");
+  }
+  let set: GatedTaskSet;
+  try {
+    set = gatedTasks(loaded.source.plan, loaded.source.decision);
+  } catch (error) {
+    return deny(
+      "gated_tasks_unverifiable",
+      `the gated tasks of the authoritative plan could not be derived: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return { ok: true, derivation: { kind: "derived", set, plan: loaded.source.plan, runId } };
+}
+
+export type PlanApprovalGatedConfirmation =
+  | { ok: true; confirmation: GatedTaskSet | undefined }
+  | PlanApprovalDenial;
+
+function normalizeConfirmedIds(value: unknown): string[] | undefined {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.some(id => typeof id !== "string" || id.length === 0)) return undefined;
+  return value as string[];
+}
+
+/**
+ * Check a `go`'s gated-task confirmation against the authoritative set,
+ * without writing anything. The confirmed ids are an echo only; they must
+ * equal the recomputed set exactly (order-insensitive, no duplicates). Returns
+ * the set to record, or `undefined` when there is nothing to confirm.
+ */
+export function checkPlanApprovalGatedConfirmation(
+  stores: PlanApprovalStores,
+  executionId: unknown,
+  binding: PlanApprovalBinding,
+  confirmedGatedTaskIds: unknown,
+): PlanApprovalGatedConfirmation {
+  const ids = normalizeConfirmedIds(confirmedGatedTaskIds);
+  if (ids === undefined) {
+    return deny("gated_tasks_unconfirmed", "the gated-task confirmation must be an array of task ids");
+  }
+  const derived = derivePlanApprovalGatedTasks(stores, executionId, binding);
+  if (!derived.ok) return derived;
+  if (derived.derivation.kind === "unavailable") {
+    if (ids.length > 0) {
+      return deny(
+        "gated_tasks_unverifiable",
+        `gated tasks cannot be confirmed here: ${derived.derivation.reason}`,
+      );
+    }
+    return { ok: true, confirmation: undefined };
+  }
+  const set = derived.derivation.set;
+  const unconfirmable = unconfirmableGatedTasks(set);
+  if (unconfirmable.length > 0) {
+    return deny(
+      "gated_tasks_unverifiable",
+      `the policy decision does not validly cover gated task(s) ${unconfirmable.join(", ")}`,
+    );
+  }
+  const comparison = compareGatedTaskIds(set, ids);
+  if (!comparison.equal) {
+    const parts = [
+      comparison.missing.length > 0 ? `unconfirmed: ${comparison.missing.join(", ")}` : "",
+      comparison.extra.length > 0 ? `not gated in this plan: ${comparison.extra.join(", ")}` : "",
+      comparison.duplicate.length > 0 ? `repeated: ${comparison.duplicate.join(", ")}` : "",
+    ].filter(Boolean);
+    return deny(
+      "gated_tasks_unconfirmed",
+      `approving this plan requires explicitly confirming exactly its gated tasks (${parts.join("; ")})`,
+    );
+  }
+  return { ok: true, confirmation: set.tasks.length > 0 ? set : undefined };
+}
+
+/**
+ * Execution-side reader (the only one): does the verified run-level approval
+ * record authorize this gated node? True only for a `go` bound to the current
+ * planHash and decisionId whose confirmed set is exactly the current
+ * authoritative gated set and names the node. A record without a
+ * confirmation — e.g. any pre-PA-2 record — authorizes no gated node.
+ */
+export function planApprovalConfirmsGatedTask(
+  approvalsDir: string,
+  executionId: string,
+  current: { planHash: string; decisionId: string; set: GatedTaskSet },
+  nodeId: string,
+): boolean {
+  let read: PlanApprovalRead;
+  try {
+    read = readPlanApprovalRecord(approvalsDir, executionId);
+  } catch {
+    return false;
+  }
+  if (read.kind !== "valid") return false;
+  const { record } = read;
+  if (record.decision !== "go") return false;
+  if (record.planHash !== current.planHash || record.decisionId !== current.decisionId) return false;
+  const confirmed = record.confirmedGatedTasks;
+  if (confirmed === undefined || confirmed.digest !== current.set.digest) return false;
+  return confirmed.tasks.some(task => task.nodeId === nodeId);
+}
+
 /**
  * Record a human Go/Abort decision. Re-validates every precondition, then
  * writes the record O_EXCL: exactly one decision per execution, ever.
@@ -486,6 +712,21 @@ export function recordPlanApproval(stores: PlanApprovalStores, request: PlanAppr
     };
   }
 
+  // PA-2 (HD-1 Option A): a `go` must explicitly confirm exactly the gated
+  // tasks of the bound plan. The set is recomputed here; the request's ids are
+  // only compared. A mismatch writes nothing.
+  let confirmedGatedTasks: GatedTaskSet | undefined;
+  if (decision === "go") {
+    const gated = checkPlanApprovalGatedConfirmation(
+      stores,
+      executionId,
+      admission.binding,
+      request.confirmedGatedTaskIds,
+    );
+    if (!gated.ok) return { kind: "denied", denial: gated };
+    confirmedGatedTasks = gated.confirmation;
+  }
+
   const record: PlanApprovalRecord = {
     decision,
     source,
@@ -494,6 +735,7 @@ export function recordPlanApproval(stores: PlanApprovalStores, request: PlanAppr
     decisionId: admission.binding.decisionId,
     ...(request.operatorFingerprint !== undefined ? { operator_fingerprint: request.operatorFingerprint } : {}),
     ...(requestedAttribution.attribution !== undefined ? { attribution: requestedAttribution.attribution } : {}),
+    ...(confirmedGatedTasks !== undefined ? { confirmedGatedTasks } : {}),
   };
   const path = planApprovalPath(stores.approvalsDir, executionId);
   mkdirSync(stores.approvalsDir, { recursive: true });

@@ -1,13 +1,13 @@
 /**
- * Aegis Static Audit — P0
+ * Aegis response checks — P0
  *
  * Zero-LLM-token structural checks on sub-agent outputs.
  * Fast (<2s), free, runs after every node completes.
  *
- * Three-layer plan (per wshobson pattern):
- *   P0 — Static (this file)        deterministic, free
- *   P1 — LLM Judge                 semantic, ~30s
- *   P2 — Monte Carlo               statistical, ~2min
+ * Response-review plan (per wshobson pattern):
+ *   P0 — Response checks (this file) deterministic, free
+ *   P1 — Independent model review    semantic, ~30s
+ *   P2 — Monte Carlo                 statistical, ~2min
  */
 
 export type NodeType = "research" | "implement" | "review" | "test" | "deliver";
@@ -43,14 +43,12 @@ const UNIVERSAL_CHECKS: Check[] = [
   },
   {
     id: "no_errors",
-    description: 'No raw error strings ("Error:", "Traceback", "undefined", "null")',
+    description: 'No clearly structured error signals ("Error:", "Traceback", "ENOENT", "EACCES")',
     failureDescription: "Output contains a raw error string",
     fn: (out) => {
       const errorPatterns = [
         /^Error:/m,
         /^Traceback \(most recent call last\)/m,
-        /\bundefined\b/,
-        /^null$/m,
         /ENOENT/,
         /EACCES/,
       ];
@@ -183,7 +181,7 @@ if (process.argv[1]?.endsWith("static-audit.ts")) {
     },
   ];
 
-  console.log("Static Audit Smoke Tests\n" + "─".repeat(40));
+  console.log("Response Checks Smoke Tests\n" + "─".repeat(40));
   let allPass = true;
   for (const t of tests) {
     const result = runStaticAudit(t.output, t.type);

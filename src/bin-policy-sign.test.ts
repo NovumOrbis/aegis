@@ -116,6 +116,8 @@ describe("aegis CLI: policy-sign", () => {
     expect(result.code).toBe(0);
     const printed = JSON.parse(result.stdout);
     expect(printed.max_concurrency).toBe(1);
+    expect(existsSync(join(dir, "audit-log.jsonl"))).toBe(false);
+    expect(existsSync(join(dir, "decisions"))).toBe(false);
   });
 
   it("a policy-eval run rejects a signed file that was tampered with after signing", () => {
@@ -162,6 +164,7 @@ describe("aegis CLI: policy-sign", () => {
     expect(result.code).not.toBe(0);
     expect(result.stderr).toContain("policy_signature_invalid");
     expect(result.stdout).toBe("");
-    // Decisions dir should contain no file for this run
+    expect(existsSync(join(dir, "audit-log.jsonl"))).toBe(false);
+    expect(existsSync(join(dir, "decisions"))).toBe(false);
   });
 });
