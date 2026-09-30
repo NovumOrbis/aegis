@@ -38,6 +38,7 @@ function config(overrides: Partial<RunConfig> = {}): RunConfig {
 
 function plan(goal: string): DAGPlan {
   return {
+    planVersion: 3,
     goal,
     risk_level: "L2",
     nodes: [
@@ -60,6 +61,7 @@ function plan(goal: string): DAGPlan {
         risk_level: "L2",
         estimated_tokens: 100,
         required_capabilities: ["fileRead", "fileWrite"],
+        artifacts: ["package.json"],
       },
     ],
   };

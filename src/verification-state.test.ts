@@ -22,11 +22,19 @@ const layer2 = (fields: Record<string, unknown>): VerificationEvidence => ({
 const required = { requiredLayers: ["static", "llm_judge"] as const, postP4: true };
 
 describe("P4-B verification-state authority", () => {
-  it("freezes persisted/read-side states and all 16 reason codes", () => {
+  it("freezes persisted/read-side states and all 22 reason codes (16 + 6 PA-8 artifact codes)", () => {
     expect(PERSISTED_VERIFICATION_STATES).toEqual(["VERIFIED", "UNVERIFIED", "SKIPPED"]);
     expect(READ_SIDE_VERIFICATION_STATES).toEqual(["UNKNOWN_LEGACY"]);
-    expect(VERIFICATION_REASON_CODES).toHaveLength(16);
-    expect(new Set(VERIFICATION_REASON_CODES).size).toBe(16);
+    expect(VERIFICATION_REASON_CODES).toHaveLength(22);
+    expect(new Set(VERIFICATION_REASON_CODES).size).toBe(22);
+    expect(VERIFICATION_REASON_CODES.slice(16)).toEqual([
+      "artifact_subject_absent",
+      "artifact_subject_unreadable",
+      "artifact_subject_changed",
+      "artifact_subject_too_large",
+      "artifact_subject_invalid",
+      "artifact_subject_unsupported_encoding",
+    ]);
   });
 
   it("derives VERIFIED for pass and UNVERIFIED for a substantive fail", () => {

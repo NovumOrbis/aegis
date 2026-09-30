@@ -23,6 +23,7 @@ afterEach(() => {
 
 function plan(goal = "inspect the service"): DAGPlan {
   return {
+    planVersion: 3,
     goal,
     risk_level: "L2",
     nodes: [{

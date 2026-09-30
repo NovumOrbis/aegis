@@ -1370,6 +1370,11 @@ function taskState(n, view){
     if(e.unverifiedN)          return {g:'g-unk',   w:'Done · verification incomplete'};
     if(e.standing==='waived')  return {g:'g-waive', w:'Done · review not owed'};
     if(e.standing==='partial') return {g:'g-ok',    w:'Done · partly checked'};
+    // PA-8: an implementation task of a planVersion 3 plan was reviewed over its
+    // declared files as captured when it completed — never the current tree.
+    const vs = typeof app!=='undefined' && app.governance && app.governance.verificationSubject;
+    if(vs && vs.mode==='declared_artifacts_snapshot' && (vs.nodes||[]).some(x=>x.nodeId===n.nodeId && x.verificationState==='VERIFIED'))
+      return {g:'g-ok', w:'Done · declared files verified as captured'};
     return {g:'g-ok', w:'Done · response verified'};
   }
   return {g:'g-idle', w:'Queued'};
@@ -1458,7 +1463,37 @@ const REASON_TEXT = {
   policy_layer2_not_required:    'Policy does not require independent review for this work, so none was owed.',
   precondition_failed_static:    'The deterministic checks failed first, so independent review was never attempted.',
   legacy_no_evidence:            'This run recorded no verification evidence at all.',
+  artifact_subject_absent:       'A declared file, or the evidence of its capture, was missing, so the independent review was not run over it.',
+  artifact_subject_unreadable:   'A declared file could not be read when the task completed, so the independent review was not run over it.',
+  artifact_subject_changed:      'The captured files or their recorded evidence did not match, so no review verdict over them was accepted.',
+  artifact_subject_too_large:    'The declared files are too large to review in one pass, so the independent review was not run (nothing was truncated).',
+  artifact_subject_invalid:      'A declared file was unsafe to capture (unsafe path, symlink, or not a regular file) or its capture record was malformed.',
+  artifact_subject_unsupported_encoding: 'A declared file is not supported text (invalid UTF-8 or control bytes), so the independent review was not run over it.',
 };
+
+/**
+ * PA-8 — verdict wording when the reviewer was bound to the declared files'
+ * captured bytes (planVersion 3). The subject is HISTORICAL: it is what the
+ * files held when the task completed, not what they hold now.
+ */
+const ARTIFACT_REASON_TEXT = {
+  verified_pass: 'Aegis’s independent reviewer examined the declared files exactly as captured when the task completed, and accepted them. The worker’s own report was treated as a claim, not evidence.',
+  verified_fail: 'Aegis’s independent reviewer examined the declared files exactly as captured when the task completed, and rejected them.',
+};
+const HISTORICAL_SUBJECT_LIMITATION = 'This verifies a historical captured subject. It does not establish current working-tree equality. Inspect the complete repository change set for changes outside the declared scope.';
+const CHANGE_SET_GUIDANCE_HTML = 'Inspect the complete change set: tracked changes (<code>git diff</code>), staged changes (<code>git diff --cached</code>) and untracked files (<code>git status --untracked-files=all</code>) — plain <code>git diff</code> alone omits staged and untracked changes.';
+
+/** True only when the OPEN run's projection shows no response-only task at all. */
+function allTasksArtifactBound(subjectMode){
+  const vs = typeof app!=='undefined' && app.governance && app.governance.verificationSubject;
+  return !!(subjectMode && vs && vs.mode==='declared_artifacts_snapshot' && Array.isArray(vs.responseOnlyNodeIds) && vs.responseOnlyNodeIds.length===0);
+}
+
+/** The verification subject mode of the OPEN run, from the governance projection. */
+function openSubjectMode(){
+  const vs = app.governance && app.governance.verificationSubject;
+  return vs && vs.mode ? vs.mode : null;
+}
 
 /**
  * Run-level trust standing, from the CANONICAL fields the projection carries.
@@ -1471,18 +1506,25 @@ const REASON_TEXT = {
  * @param src  an ExecutionSummary (/api/canvas) or anything carrying
  *             {verificationState, reasonCode, qualityScore, badge}
  */
-function standingOf(src){
+function standingOf(src, subjectMode){
   if(!src) return { key:'unknown', state:null, reason:null, label:'Not known', tone:'unk',
                     blurb:'', score:null, badge:null, capped:false };
+  const artifactBound = (subjectMode || src.verificationSubject) === 'declared_artifacts_snapshot';
   const state  = src.verificationState || (src.badge && src.badge.verificationState) || null;
   const reason = src.reasonCode || (src.badge && src.badge.reasonCode) || null;
   const score  = typeof src.qualityScore === 'number' ? src.qualityScore
                : (src.badge && typeof src.badge.score === 'number' ? src.badge.score : null);
   const badge  = src.badge && typeof src.badge === 'object' ? src.badge.badge : (src.badge || null);
-  const blurb  = (reason && REASON_TEXT[reason]) || '';
+  const blurb  = (reason && ((artifactBound && ARTIFACT_REASON_TEXT[reason]) || REASON_TEXT[reason])) || '';
   if(state === 'VERIFIED')
-    return { key:'verified', state, reason, score, badge, capped:false, tone:'ok',
-             label:'Verified — response only', blurb };
+    return artifactBound
+      ? { key:'verifiedArtifacts', state, reason, score, badge, capped:false, tone:'ok',
+          // Only the open run's projection knows every task is artifact-bound;
+          // otherwise say that non-implementation tasks stayed response-only.
+          label: allTasksArtifactBound(subjectMode) ? 'Verified — declared files as captured'
+               : 'Verified — declared files as captured; other tasks response only', blurb }
+      : { key:'verified', state, reason, score, badge, capped:false, tone:'ok',
+          label:'Verified — response only', blurb };
   if(state === 'UNVERIFIED')
     return { key:'unverified', state, reason, score, badge,
              // The core caps operational unverified evidence below Platinum.
@@ -1499,6 +1541,7 @@ function standingOf(src){
 
 /** One sentence naming what the standing permits the operator to conclude. */
 const STANDING_MEANS = {
+  verifiedArtifacts: 'Aegis’s independent reviewer examined the exact bytes of every file the approved plan declared for each implementation task, captured when that task completed, and accepted them. Other tasks were reviewed on their returned response only. ' + HISTORICAL_SUBJECT_LIMITATION,
   verified:   'Aegis’s independent reviewer examined the model’s returned response, which it did not write, and accepted it. That is response-only verification: no reviewer inspected the files in the target directory, so review those yourself with git status and git diff.',
   unverified: 'The work completed, but the independent review never reached a verdict. This is not a pass and not a failure — it is an absence.',
   skipped:    'Policy did not require an independent review here, so none is missing. The deterministic checks still applied.',
@@ -2394,8 +2437,11 @@ function viewFirstRun(){
          review and govern it here — answer and confirm its spec, approve or cancel its plan, and record
          evaluator/operator/owner decisions once it finishes.</p>
       <p class="t-meta" style="margin-top:20px">Runs edit the project’s target directory in place — Aegis makes no copy.
-         Use a clean branch or worktree, and inspect the result with <code>git status</code> and <code>git diff</code>.
-         Verification is response-only: reviewers check what the models returned, not the files in your repository.</p>
+         Use a clean branch or worktree, and inspect the complete change set — tracked (<code>git diff</code>), staged
+         (<code>git diff --cached</code>) and untracked (<code>git status --untracked-files=all</code>).
+         When a plan declares files for an implementation task, its review covers exactly those files as captured
+         when the task completed — a historical subject, not the current working tree. Otherwise verification is
+         response-only: reviewers check what the models returned, not the files in your repository.</p>
       <p style="margin-top:20px;font-size:12.5px">
         Plan/DAG editing and provider configuration are not implemented
         as supported product controls.
@@ -3307,7 +3353,7 @@ function runHeader(s, mode, r){
   if(mode==='supervise' && live==='held') badge[0]='g-pause', badge[1]='Held for you';
   const ev = runEvidence(s);
   const total = s.plan.nodeCount || r.nodes.length;
-  const stand = standingOf(runStanding(s));
+  const stand = standingOf(runStanding(s), openSubjectMode());
   const fr = freshness();
   const settled = mode==='outcome' || mode==='incident' || mode==='stopped';
   return `<div class="rhead">
@@ -3345,7 +3391,7 @@ function targetDirectoryLine(g){
   const where = t.path
     ? `<code>${esc(t.path)}</code>${t.status!=='ok'?` <span class="chip mono">${esc(t.status)}</span>`:''}`
     : 'not recorded — workers run in the directory <code>aegis run</code> or the dashboard was started from';
-  return `<p class="t-meta target-dir" id="run-target-directory">${esc(lead)}: ${where}. Edited in place — inspect changes with <code>git status</code> / <code>git diff</code>.</p>`;
+  return `<p class="t-meta target-dir" id="run-target-directory">${esc(lead)}: ${where}. Edited in place. ${CHANGE_SET_GUIDANCE_HTML}</p>`;
 }
 
 /**
@@ -3642,7 +3688,7 @@ function decisionColumn(s){
           <div class="p"><dt>Nodes</dt><dd>${esc(String(plan&&plan.nodeCount!=null?plan.nodeCount:b.taskCount))}</dd></div>
         </dl>
         ${plan&&plan.requiredCapabilities&&plan.requiredCapabilities.length ? `<p class="t-meta" style="margin-top:var(--x4)"><b>Required capabilities</b> — requirements ceiling; not an authority grant<br>${plan.requiredCapabilities.map(esc).join(', ')}</p>` : '<p class="t-meta" style="margin-top:var(--x4)"><b>Required capabilities</b> — requirements ceiling; not an authority grant</p>'}
-        ${plan&&plan.nodes&&plan.nodes.length ? `<div class="stack" style="gap:var(--x3);margin-top:var(--x4)">${plan.nodes.map(n=>`<div class="t-meta"><b>${esc(n.name||n.id)}</b> · ${esc(n.risk||'risk not recorded')}${n.requiredCapabilities&&n.requiredCapabilities.length?` · ${esc(n.requiredCapabilities.join(', '))}`:''}</div>`).join('')}</div>` : ''}
+        ${plan&&plan.nodes&&plan.nodes.length ? `<div class="stack" style="gap:var(--x3);margin-top:var(--x4)">${plan.nodes.map(n=>`<div class="t-meta"><b>${esc(n.name||n.id)}</b> · ${esc(n.risk||'risk not recorded')}${n.requiredCapabilities&&n.requiredCapabilities.length?` · ${esc(n.requiredCapabilities.join(', '))}`:''}${n.declaredArtifacts&&n.declaredArtifacts.length?`<br><span class="declared-artifacts" data-node="${esc(n.id)}">Declared files (review is bound to these, as captured when the task completes): ${n.declaredArtifacts.map(p=>`<code>${esc(p)}</code>`).join(', ')}</span>`:''}</div>`).join('')}</div>` : ''}
       </section>
 
       <div class="dcol-act">
@@ -4025,7 +4071,7 @@ function impactPanel(s){
 // ── OUTCOME — what came out, and can it be trusted ────────────────────────
 function leadOutcome(s, r){
   const ev = runEvidence(s);
-  const stand = standingOf(runStanding(s));
+  const stand = standingOf(runStanding(s), openSubjectMode());
   return `<div class="pad lead-col">
     <section class="asec">
       <div class="call ${stand.tone==='ok'?'ok':stand.tone==='waive'?'dim':stand.tone==='bad'?'bad':'unk'}">
@@ -4069,6 +4115,36 @@ function runStanding(s){
 }
 
 /**
+ * PA-8 — "What was checked", from the server's governance projection only.
+ * A v3 run names each implementation task's declared files, their short
+ * digests, the manifest digest and the per-task verification state, always
+ * next to the historical-subject limitation. Never says the repository, all
+ * changes, or the current files were verified.
+ */
+function verificationSubjectBlock(){
+  const vs = app.governance && app.governance.verificationSubject;
+  if(!vs || vs.mode !== 'declared_artifacts_snapshot'){
+    return ownWords('Response-only verification: every check here — the deterministic checks, the independent review, and cross-task consistency — reads the text each model returned. None of them inspects the files written to the target directory. Inspect those changes with git status and git diff (including staged and untracked files) before relying on them.');
+  }
+  const nodes = (vs.nodes||[]).map(n=>{
+    const files = (n.files&&n.files.length ? n.files : (n.declaredPaths||[]).map(p=>({path:p,status:'not recorded',shortSha256:null,bytes:null})));
+    return `<div class="subject-node" data-node="${esc(n.nodeId)}" style="margin-top:var(--x4)">
+      <div class="t-meta"><b>${esc(n.nodeId)}</b> · <span class="chip mn">${esc(n.verificationState)}</span> <span class="chip mono">${esc(n.reasonCode)}</span></div>
+      ${n.summary?`<p class="t-body subject-summary">${esc(n.summary)}</p>`:''}
+      <ul class="t-meta subject-files">${files.map(f=>`<li><code>${esc(f.path)}</code>${f.shortSha256?` · sha256 <span class="mono">${esc(f.shortSha256)}</span>`:''}${f.bytes!=null?` · ${esc(String(f.bytes))} bytes`:''}${f.status&&f.status!=='captured'?` · <span class="chip unk">${esc(f.status)}</span>`:''}</li>`).join('')}</ul>
+      ${n.manifestSha256?`<div class="t-meta">Manifest <span class="mono">${esc(n.manifestSha256)}</span></div>`:''}
+      <p class="t-meta subject-limit">${esc(n.limitation||HISTORICAL_SUBJECT_LIMITATION)}</p>
+    </div>`;
+  }).join('');
+  const responseOnly = (vs.responseOnlyNodeIds||[]);
+  return `${ownWords('Subject: declared files captured at node completion (declared_artifacts_snapshot). The worker’s own report was given to the reviewer as a claim, not as evidence.')}
+    ${nodes}
+    ${responseOnly.length?`<p class="t-meta subject-response-only">${esc(responseOnly.join(', '))}: response only — reviewed on the returned response, no files were captured for ${responseOnly.length===1?'this task':'these tasks'}.</p>`:''}
+    <p class="t-meta subject-limit">${esc(vs.limitation||HISTORICAL_SUBJECT_LIMITATION)}</p>
+    <p class="t-meta">${CHANGE_SET_GUIDANCE_HTML}</p>`;
+}
+
+/**
  * TRUST — the outcome companion, and the product's answer to
  * "why should I believe this result?".
  *
@@ -4077,7 +4153,7 @@ function runStanding(s){
  */
 function trustPanel(s){
   const src = runStanding(s);
-  const stand = standingOf(src);
+  const stand = standingOf(src, openSubjectMode());
   const r = reality(s);
   // A run-level verification standing describes a run that REACHED THE END.
   // Presenting one for a run that failed, stalled or is still moving reports a
@@ -4112,7 +4188,7 @@ function trustPanel(s){
 
     <section class="ctx-sec" id="verification-subject">
       <span class="t-cap">What was checked</span>
-      ${ownWords('Response-only verification: every check here — the deterministic checks, the independent review, and cross-task consistency — reads the text each model returned. None of them inspects the files written to the target directory. Inspect those changes with git status and git diff before relying on them.')}
+      ${verificationSubjectBlock()}
     </section>
 
     ${settled && stand.score!=null?`<section class="ctx-sec">

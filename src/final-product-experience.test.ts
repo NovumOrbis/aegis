@@ -73,6 +73,10 @@ function verificationHarness(): VerificationHarness {
   const src = [
     "const app = { run:null, runId:null, plan:null, planFor:null, selected:null };",
     constObjSource("REASON_TEXT"),
+    // PA-8 subject-aware standing: artifact-bound wording and the limitation.
+    constObjSource("ARTIFACT_REASON_TEXT"),
+    constLineSource("HISTORICAL_SUBJECT_LIMITATION"),
+    fnSource("openSubjectMode"),
     constObjSource("STANDING_MEANS"),
     fnSource("standingOf"),
     constLineSource("LAYERS"),
@@ -591,6 +595,12 @@ describe("FPX-TRUST-01 — a run-level verdict is only claimed for a settled run
       fnSource("taskPlanned"),
       fnSource("nameOf"),
       constObjSource("REASON_TEXT"),
+      // PA-8 subject-aware standing and the "What was checked" block.
+      constObjSource("ARTIFACT_REASON_TEXT"),
+      constLineSource("HISTORICAL_SUBJECT_LIMITATION"),
+      constLineSource("CHANGE_SET_GUIDANCE_HTML"),
+      fnSource("openSubjectMode"),
+      fnSource("verificationSubjectBlock"),
       constObjSource("STANDING_MEANS"),
       fnSource("standingOf"),
       constLineSource("LAYERS"),

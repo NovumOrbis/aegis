@@ -310,6 +310,49 @@ export interface WorkerInvocationInput {
   readonly subtask_index?: number;
 }
 
+/**
+ * PA-8 artifact-bound review subject: the exact captured bytes of every
+ * declared file, decoded under the strict text policy, bound to the canonical
+ * manifest digest. The worker response travels separately as a CLAIM.
+ */
+export interface AuditJudgeVerificationSubject {
+  readonly kind: "declared_artifacts_snapshot";
+  readonly version: 1;
+  readonly manifest_sha256: string;
+  readonly manifest_entries: readonly {
+    readonly path: string;
+    readonly status: "captured";
+    readonly sha256: string;
+    readonly bytes: number;
+  }[];
+  readonly artifacts: readonly { readonly path: string; readonly content: string }[];
+}
+
+export interface AuditJudgeWorkerReportClaim {
+  readonly evidence_status: "CLAIM_NOT_EVIDENCE";
+  readonly text: string;
+}
+
+/** Audit Judge input for a known v3 implement node (artifact-bound review). */
+export interface ArtifactAuditJudgeInvocationInput {
+  readonly kind: "audit_judge";
+  readonly review_mode: "declared_artifacts_snapshot";
+  readonly node_id: string;
+  readonly node_type: string;
+  /** Canonical approved plan goal; immutable task authority for this cold call. */
+  readonly authoritative_goal: string;
+  readonly task_description: string;
+  readonly verification_subject: AuditJudgeVerificationSubject;
+  readonly worker_report_claim: AuditJudgeWorkerReportClaim;
+  readonly static_audit: {
+    readonly passed: boolean;
+    readonly checks_passed: readonly string[];
+    readonly checks_failed: readonly string[];
+    readonly reason?: string;
+  };
+  readonly role_contract: AuditJudgeRoleContract;
+}
+
 export interface AuditJudgeInvocationInput {
   readonly kind: "audit_judge";
   readonly node_id: string;
@@ -331,7 +374,8 @@ export type AgentInvocationInput =
   | SpecAgentInvocationInput
   | PlanAgentInvocationInput
   | WorkerInvocationInput
-  | AuditJudgeInvocationInput;
+  | AuditJudgeInvocationInput
+  | ArtifactAuditJudgeInvocationInput;
 
 export type InvocationOutputContractId =
   | "aegis.spec-agent-json@v1"
@@ -609,6 +653,26 @@ function callIdFor(
   // node/round/subtask calls cannot collide while a replay of the same call
   // still produces the same ID and is rejected by the used-call registry.
   return `inv_${sha256Json({ source_binding: sourceBinding, call_index: callIndex, input_digest: inputDigest }).slice(0, 32)}`;
+}
+
+/**
+ * Recompute the invocation call id an Audit Judge authority carries from its
+ * reviewer source binding and the bound input digest. Read-side receipt
+ * validation uses this to prove a recorded `reviewer_input_digest` is the
+ * digest the recorded invocation was actually sealed over.
+ */
+export function reviewerInvocationCallId(
+  binding: { policy_decision_id: string; node_id: string; reviewer_call_id: string },
+  inputDigest: string,
+): string {
+  return callIdFor({
+    kind: "reviewer_assignment",
+    policy_decision_id: binding.policy_decision_id,
+    node_id: binding.node_id,
+    reviewer_call_id: binding.reviewer_call_id,
+    call_index: 1,
+    max_calls: 1,
+  }, 1, inputDigest);
 }
 
 function authorityMaterial(authority: Omit<InvocationAuthority, "invocation_authority_id" | "authority_digest">): Record<string, unknown> {

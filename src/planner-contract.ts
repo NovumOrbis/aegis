@@ -11,6 +11,11 @@ import {
   GOVERNED_NODE_TYPES,
   PLANNER_CAPABILITIES,
 } from "./node-capability-authority.js";
+import {
+  ARTIFACT_PLAN_VERSION,
+  MAX_ARTIFACT_PATH_BYTES,
+  MAX_DECLARED_ARTIFACTS,
+} from "./artifact-scope.js";
 
 export { PLANNER_CAPABILITIES };
 
@@ -27,16 +32,25 @@ export const PLAN_NODE_TYPES = GOVERNED_NODE_TYPES;
 export const PLAN_RISK_LEVELS = deepFreeze(["L1", "L2", "L3", "L4"] as const);
 export const PLAN_MODEL_TIERS = deepFreeze(["opus", "sonnet", "haiku"] as const);
 
-/** The plan wire contract changed materially when required_capabilities became mandatory. */
-export const PLAN_AGENT_CONTRACT_ID = "aegis.plan-dag-json@v2" as const;
-export const PLAN_AGENT_SYSTEM_PROMPT_ID = "aegis.plan-agent-dag@v2" as const;
+/**
+ * The plan wire contract changed materially when required_capabilities became
+ * mandatory (v2) and again when implement nodes began declaring the exact
+ * artifact scope their review is bound to (v3, PA-8). `planVersion` is the
+ * explicit planner-format discriminator; it is not GraphMetadata.version.
+ */
+export const PLAN_AGENT_CONTRACT_ID = "aegis.plan-dag-json@v3" as const;
+export const PLAN_AGENT_SYSTEM_PROMPT_ID = "aegis.plan-agent-dag@v3" as const;
+/** Planner format emitted by the governed Plan Agent. */
+export const PLAN_AGENT_PLAN_VERSION = ARTIFACT_PLAN_VERSION;
 
 export const PLAN_AGENT_SYSTEM = `You are a task decomposition engine. Given a goal, output the planner object defined by the supplied Aegis JSON Schema.
 
 Rules:
 - The top-level Plan goal is an identity field. Copy it EXACTLY from the canonical input goal, byte-for-byte/string-for-string as represented by the runtime. You may decompose the task and rewrite node names and descriptions, but you MUST NOT summarize, paraphrase, shorten, expand, normalize, or otherwise rewrite the top-level goal. The output must satisfy output.goal === input.goal.
+- The top-level planVersion MUST be exactly 3.
 - Between 2 and 12 nodes
 - Each node: id (n1, n2...), name (short), description (what it does), type (research|implement|review|test|deliver), depends_on (array of node IDs), risk_level (L1-L4), estimated_tokens (integer), required_capabilities (array)
+- Every implement node MUST declare artifacts: the exact repository-relative files (1 to ${MAX_DECLARED_ARTIFACTS}) it creates or modifies. Independent review of that node reviews exactly the bytes of these files as captured when the node completes, and nothing else. Use POSIX paths relative to the repository root (for example src/app.ts): no leading "/", no drive letter, no backslash, no "." or ".." component, no empty component, no trailing "/", no duplicates, sorted in ascending code-unit order. Declare text files only, and name every declared path in that node's description so the worker knows which files its review covers. Non-implement nodes must not declare artifacts.
 - required_capabilities are requirements, never permissions. Use only: fileRead, fileWrite, shell, network, gitOps, provider, harness, delegatedAgent. Do not use prose keywords as a substitute.
 - Public Alpha has no generic shell capability for any Claude worker role. Do not declare shell for a worker node; a shell requirement is infeasible under the authoritative envelope.
 - research is read-only with network access; review is read-only with network access; neither may require fileWrite, shell, gitOps, provider, or delegatedAgent
@@ -65,8 +79,12 @@ Return only the JSON object accepted by the supplied schema. Do not return Markd
 export const PLAN_AGENT_JSON_SCHEMA = deepFreeze({
   type: "object",
   additionalProperties: false,
-  required: ["goal", "risk_level", "nodes"],
+  required: ["planVersion", "goal", "risk_level", "nodes"],
   properties: {
+    planVersion: {
+      type: "integer",
+      enum: [ARTIFACT_PLAN_VERSION],
+    },
     goal: {
       type: "string",
       minLength: 1,
@@ -142,6 +160,17 @@ export const PLAN_AGENT_JSON_SCHEMA = deepFreeze({
             type: "string",
             minLength: 1,
           },
+          artifacts: {
+            type: "array",
+            minItems: 1,
+            maxItems: MAX_DECLARED_ARTIFACTS,
+            uniqueItems: true,
+            items: {
+              type: "string",
+              minLength: 1,
+              maxLength: MAX_ARTIFACT_PATH_BYTES,
+            },
+          },
         },
       },
     },
@@ -163,8 +192,9 @@ export const PLAN_AGENT_ROLE_CONTRACT = deepFreeze({
   immutability: "call_immutable" as const,
   binding: "invocation_input_digest" as const,
   role: "plan_agent" as const,
-  // v2 is explicit because required_capabilities is mandatory on the wire.
-  // The surrounding structured-role wrapper remains @v1; only plan semantics changed.
+  // v3 is explicit because planVersion and implement-node artifacts are
+  // mandatory on the wire. The surrounding structured-role wrapper remains
+  // @v1; only plan semantics changed.
   contract_id: PLAN_AGENT_CONTRACT_ID,
   instructions: PLAN_AGENT_SYSTEM,
   json_schema: PLAN_AGENT_JSON_SCHEMA,

@@ -19,7 +19,8 @@ describe("canonical Plan Agent structured-output contract", () => {
 
     expect(schema.type).toBe("object");
     expect(schema.additionalProperties).toBe(false);
-    expect(schema.required).toEqual(["goal", "risk_level", "nodes"]);
+    expect(schema.required).toEqual(["planVersion", "goal", "risk_level", "nodes"]);
+    expect(properties.planVersion).toEqual({ type: "integer", enum: [3] });
     expect(properties.goal).toMatchObject({ type: "string", minLength: 1 });
     expect(properties.risk_level.enum).toEqual(PLAN_RISK_LEVELS);
     expect(properties.nodes).toMatchObject({ type: "array", minItems: 2, maxItems: 12 });
@@ -51,10 +52,18 @@ describe("canonical Plan Agent structured-output contract", () => {
     expect(nodeSchema.properties.harness_hint).toMatchObject({ type: "string", minLength: 1 });
     expect(nodeSchema.properties.model_rationale).toMatchObject({ type: "string", minLength: 1 });
     expect(nodeSchema.properties.executionPlan).toBeUndefined();
+    // PA-8: implement nodes declare their artifact scope on the wire.
+    expect(nodeSchema.properties.artifacts).toMatchObject({
+      type: "array",
+      minItems: 1,
+      uniqueItems: true,
+      items: { type: "string", minLength: 1 },
+    });
+    expect(nodeSchema.required).not.toContain("artifacts");
   });
 
   it("binds the same schema and instruction used by the governed plan call", () => {
-    expect(PLAN_AGENT_ROLE_CONTRACT.contract_id).toBe("aegis.plan-dag-json@v2");
+    expect(PLAN_AGENT_ROLE_CONTRACT.contract_id).toBe("aegis.plan-dag-json@v3");
     expect(PLAN_AGENT_ROLE_CONTRACT.instructions).toBe(PLAN_AGENT_SYSTEM);
     expect(PLAN_AGENT_ROLE_CONTRACT.json_schema).toBe(PLAN_AGENT_JSON_SCHEMA);
     expect(PLAN_AGENT_API_OUTPUT_CONFIG.format.schema).toBe(PLAN_AGENT_JSON_SCHEMA);
@@ -76,6 +85,7 @@ describe("canonical Plan Agent structured-output contract", () => {
 
   it("validates the planner wire structure without accepting runtime fields", () => {
     const valid = {
+      planVersion: 3,
       goal: "plan",
       risk_level: "L1",
       nodes: [
@@ -127,6 +137,7 @@ describe("canonical Plan Agent structured-output contract", () => {
     expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
 
     const subsequentValidPlan = {
+      planVersion: 3,
       goal: "plan",
       risk_level: "L1",
       nodes: [

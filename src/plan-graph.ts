@@ -69,6 +69,11 @@ export interface NodeConfig {
   executionPlan?: NodeExecutionAnnotation;
   /** → DAGNode.required_capabilities; requirements are preserved through graph edits. */
   requiredCapabilities?: readonly PlannerCapability[];
+  /**
+   * → DAGNode.artifacts (PA-8). The declared artifact scope of a v3 implement
+   * node, carried verbatim so it stays inside the plan hash the human approves.
+   */
+  artifacts?: readonly string[];
 
   // ── Reserved: carried & persisted in v0.4.1, NOT yet enforced ──
   providerFallbackChain?: string[];
@@ -159,6 +164,11 @@ export interface GraphMetadata {
 export interface PlanGraph {
   /** "graph_<uuid>". Stable across edits; an edit bumps `metadata.version`. */
   id: string;
+  /**
+   * → DAGPlan.planVersion (PA-8 planner-format discriminator). Never confused
+   * with `metadata.version`, which is the editor's edit counter.
+   */
+  planVersion?: number;
   /** Original user goal (verbatim), mirrored from the run / spec. */
   goal: string;
   /** Clarified one-paragraph statement, when a spec was confirmed. */
@@ -190,6 +200,7 @@ export function planGraphFromDAG(dag: DAGPlan, meta: LiftMeta): PlanGraph {
     if (dn.model_rationale !== undefined) config.modelRationale = dn.model_rationale;
     if (dn.executionPlan !== undefined) config.executionPlan = dn.executionPlan;
     if (dn.required_capabilities !== undefined) config.requiredCapabilities = [...dn.required_capabilities];
+    if (dn.artifacts !== undefined) config.artifacts = [...dn.artifacts];
     return {
       id: dn.id,
       name: dn.name,
@@ -220,6 +231,7 @@ export function planGraphFromDAG(dag: DAGPlan, meta: LiftMeta): PlanGraph {
       source: meta.source ?? "decomposer",
     },
   };
+  if (dag.planVersion !== undefined) graph.planVersion = dag.planVersion;
   if (meta.refinedGoal !== undefined) graph.refinedGoal = meta.refinedGoal;
   if (meta.specId !== undefined) graph.specId = meta.specId;
   return graph;
@@ -240,7 +252,9 @@ export function planGraphFromDAG(dag: DAGPlan, meta: LiftMeta): PlanGraph {
  * maxConcurrency, node ordering in the graph IS execution order under
  * capped concurrency.
  *
- * The live requiredCapabilities field is preserved for the admission check.
+ * The live requiredCapabilities field is preserved for the admission check,
+ * and the PA-8 planVersion / per-node artifacts are preserved verbatim so the
+ * lowered plan (and therefore computePlanHash) binds the declared scope.
  * The reserved NodeConfig fields (providerFallbackChain, capabilityGrants,
  * humanGates) have no DAGNode counterpart and are dropped here.
  */
@@ -270,10 +284,16 @@ export function dagFromPlanGraph(graph: PlanGraph): DAGPlan {
     if (gn.config.modelRationale !== undefined) node.model_rationale = gn.config.modelRationale;
     if (gn.config.executionPlan !== undefined) node.executionPlan = gn.config.executionPlan;
     if (gn.config.requiredCapabilities !== undefined) node.required_capabilities = [...gn.config.requiredCapabilities];
+    if (gn.config.artifacts !== undefined) node.artifacts = [...gn.config.artifacts];
     return node;
   });
 
-  return { goal: graph.goal, risk_level: graph.riskLevel, nodes };
+  return {
+    ...(graph.planVersion !== undefined ? { planVersion: graph.planVersion } : {}),
+    goal: graph.goal,
+    risk_level: graph.riskLevel,
+    nodes,
+  };
 }
 
 // ─── validatePlanGraph ──────────────────────────────────────────────────────

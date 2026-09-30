@@ -49,11 +49,13 @@ afterEach(() => {
 
 function plan(): DAGPlan {
   return {
+    planVersion: 3,
     goal: GOAL, risk_level: "L2",
     nodes: NODE_IDS.map((id, i) => ({
       id, name: `${GOAL} ${id}`, description: `desc ${id}`, type: "implement",
       depends_on: i === 0 ? [] : [NODE_IDS[i - 1] as string], risk_level: "L2",
       estimated_tokens: 1000 + i, required_capabilities: ["fileRead", "fileWrite"],
+      artifacts: ["package.json"],
     })),
   } as unknown as DAGPlan;
 }

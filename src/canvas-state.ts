@@ -17,6 +17,7 @@ import {
   type VerificationReasonCode,
   type VerificationState,
 } from "./verification-state.js";
+import { verificationSubjectMode } from "./artifact-subject.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -34,6 +35,13 @@ export interface ExecutionSummary {
   badge: string;
   verificationState: VerificationState;
   reasonCode: VerificationReasonCode;
+  /**
+   * PA-8: what a verification verdict for this run was about. A v3 plan with
+   * at least one implement node reviews those nodes over their declared files
+   * as captured at node completion (a historical subject); a v3 plan with no
+   * implement node, and every historical plan, is response-only.
+   */
+  verificationSubject: "declared_artifacts_snapshot" | "response_only";
   startedAt: string;
   completedAt?: string;
   status: ExecutionStatus;
@@ -337,6 +345,7 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
     badge,
     verificationState,
     reasonCode,
+    verificationSubject: verificationSubjectMode(events),
     startedAt,
     ...(completedAt !== undefined ? { completedAt } : {}),
     status,

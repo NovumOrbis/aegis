@@ -249,6 +249,7 @@ describe("decomposeTask", () => {
 
   it("uses injected fetcher to avoid real API call", async () => {
     const mockPlan: DAGPlan = {
+      planVersion: 3,
       goal: "test goal",
       risk_level: "L1",
       nodes: [
@@ -318,6 +319,7 @@ describe("decomposeTask", () => {
 
   it("saves to YAML when savePath provided", async () => {
     const mockPlan: DAGPlan = {
+      planVersion: 3,
       goal: "save test",
       risk_level: "L1",
       nodes: [

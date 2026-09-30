@@ -59,6 +59,7 @@ function node(
   return {
     id, name, description, type, depends_on: deps, risk_level: risk, estimated_tokens: 1000,
     required_capabilities: caps as NonNullable<DAGNode["required_capabilities"]>,
+    ...(type === "implement" ? { artifacts: ["package.json"] } : {}),
   };
 }
 
@@ -68,7 +69,7 @@ const PARSER = node("n1", "Build URL parser", "Write src/url.ts exporting parseU
 const SUMMARY = node("n2", "Summarize", "Report what was built", "deliver", "L1", ["fileRead"], ["n1"]);
 
 function plan(goal: string, nodes: DAGNode[]): DAGPlan {
-  return { goal, risk_level: nodes.some(n => n.risk_level === "L4") ? "L4" : "L2", nodes };
+  return { planVersion: 3, goal, risk_level: nodes.some(n => n.risk_level === "L4") ? "L4" : "L2", nodes };
 }
 
 const PLAIN = () => plan("Build a URL parser", [PARSER, SUMMARY]);

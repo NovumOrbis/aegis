@@ -15,10 +15,13 @@ Two facts to hold onto from the start:
   configured target working directory as their current directory and change
   files there directly. Aegis makes no copy and no isolated workspace; you
   inspect and keep or discard the result with ordinary git.
-- **Verification is response-only.** Aegis's checks — deterministic checks,
-  an independent reviewer model, and cross-task consistency — read the text
-  each model *returned*. They do not inspect the files in your repository.
-  `VERIFIED` never means "the repository changes were verified".
+- **Verification covers a declared, historical subject — otherwise it is
+  response-only.** For an implementation task in a current (planVersion 3)
+  plan, the independent reviewer reads the exact bytes of the files the
+  approved plan declared for that task, as captured when the task completed.
+  Every other check — and every historical plan — reads only the text each
+  model *returned*. Nothing reviews undeclared files or the current working
+  tree. `VERIFIED` never means "the repository changes were verified".
 
 Invited Private Alpha users: start with
 [`docs/private-alpha.md`](docs/private-alpha.md) — the supported flow, safety
@@ -368,12 +371,22 @@ model constraints do not leave an eligible reviewer.*
 
 ## Verification state
 
-**Subject: the model's returned response.** Every check Aegis runs — Layer 1
-deterministic checks, Layer 2 independent review, and cross-task consistency —
-reads the text a worker returned. The Audit Judge runs in an empty directory
-with no tools, so it cannot see your repository. Aegis has no artifact-bound
-verification yet: no state below means the files in the target directory, or
-the git diff, were verified. Inspect those yourself (`git status`, `git diff`).
+**Subject: a declared, historical artifact snapshot for implementation
+tasks; otherwise the model's returned response.** In a planVersion 3 plan every
+implementation task declares its files; after the worker finishes and before
+`NODE_COMPLETED` is recorded, Aegis captures those files' exact bytes, and the
+Layer 2 review of that task reads the captured bytes (the worker's report is
+passed as a claim, not evidence). The dashboard and `aegis governance-status`
+say "Reviewed N declared files captured at node completion." together with:
+"This verifies a historical captured subject. It does not establish current
+working-tree equality. Inspect the complete repository change set for changes
+outside the declared scope." Everything else — Layer 1 deterministic checks,
+cross-task consistency, non-implementation tasks, and historical
+(planVersion 2 or version-less) plans — is response-only. The Audit Judge runs
+in an empty directory with no tools, so it cannot see your repository. No state
+below means the current files in the target directory, undeclared files, or
+the git diff were verified. Inspect the complete change set yourself
+(`git status --untracked-files=all`, `git diff`, `git diff --cached`).
 
 Every node carries one of three persisted verification states:
 
@@ -449,7 +462,9 @@ children.
   all token usage measured, never estimated.
 - **Three-Layer Audit** — static checks, cross-model LLM judge, consistency
   checker, short-circuiting on the first failure. All three examine each
-  task's returned response (response-only), not the repository files.
+  task's returned response, except that the judge reviews an implementation
+  task's declared files as captured at task completion (planVersion 3). None
+  reviews undeclared files or the current repository.
 - **Runtime-Neutral Architecture** — orchestration is written against one
   `AgentExecutor` interface, and the model catalog carries metadata for
   providers beyond Anthropic. Knowing about a provider is not the same as
@@ -483,7 +498,7 @@ substrate. None of them is available to you in this Alpha:
 | MoA (Mixture-of-Agents) | Disabled by the same capability profile; it cannot be opted into. |
 | Recursive orchestration | Not part of the Alpha surface. |
 | Isolated workspaces / repository copies | `aegis run` edits the configured target directory in place. The standalone `aegis workspace` commands are not used by `aegis run`. |
-| Artifact-bound verification | Verification is response-only: reviewers check the returned model response, never the files or the diff in the target repository. |
+| Whole-repository verification | Artifact-bound review covers only each implementation task's declared files, as captured when it completed (a historical subject; UTF-8 text only). Undeclared writes, the current working tree, and the complete diff are never reviewed; other checks are response-only. |
 | Forwarding credentials, proxies, or custom environment to executors | Executor children receive your environment minus provider/credential, proxy, and loader/runtime-injection variables; no extra variables can be approved. |
 | Dashboard run options | New run takes only a goal; `--skip-spec` and `--spec-max-rounds` are CLI-only, while `--autonomy` and `--strategy` are refused by governed `aegis run --goal`. |
 | Plan/DAG editing | Not implemented as a supported product control. |

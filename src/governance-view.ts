@@ -38,6 +38,20 @@ import {
 import type { PlanGraph } from "./plan-graph.js";
 import { isValidExecutionId } from "./execution-id.js";
 import {
+  ARTIFACT_SUBJECT_KIND,
+  CHANGE_SET_GUIDANCE,
+  HISTORICAL_SUBJECT_LIMITATION,
+  historicalSubjectSummary,
+  isRecord as isPlainRecord,
+} from "./artifact-scope.js";
+import { planArtifactEvidence, responseOnlyNodeIds, verificationSubjectMode } from "./artifact-subject.js";
+import {
+  deriveNodeVerification,
+  type VerificationEvidence,
+  type VerificationReasonCode,
+  type VerificationState,
+} from "./verification-state.js";
+import {
   acceptanceStaleness,
   readAcceptanceRecords,
   summarizeAcceptance,
@@ -83,6 +97,59 @@ export interface GovernanceNode {
   estimatedTokens: number | null;
   /** Requirements / ceiling only. Never a grant or authority decision. */
   requiredCapabilities: string[];
+  /**
+   * PA-8: files a v3 implement node declares — shown before approval because
+   * the node's independent review is bound to exactly these files' bytes as
+   * captured at node completion (and is inside the approved plan hash).
+   */
+  declaredArtifacts: string[];
+}
+
+/** One declared file of a captured subject (digests only; never contents). */
+export interface GovernanceSubjectFile {
+  path: string;
+  status: string;
+  sha256: string | null;
+  /** First 12 hex digits, for display. */
+  shortSha256: string | null;
+  bytes: number | null;
+}
+
+/** PA-8 per-node historical captured subject, as a projection of audit evidence. */
+export interface GovernanceNodeSubject {
+  nodeId: string;
+  kind: typeof ARTIFACT_SUBJECT_KIND;
+  declaredPaths: string[];
+  captureStatus: "captured" | "failed" | "not_recorded";
+  manifestSha256: string | null;
+  files: GovernanceSubjectFile[];
+  verificationState: VerificationState;
+  reasonCode: VerificationReasonCode;
+  /** "Reviewed N declared files captured at node completion." — only once a verdict was reached over the subject. */
+  summary: string | null;
+  limitation: string;
+}
+
+export interface GovernanceVerificationSubject {
+  /**
+   * `declared_artifacts_snapshot`: v3 plan with at least one implement node —
+   * those nodes are reviewed over their declared, captured files (all other
+   * nodes stay response-only; see `responseOnlyNodeIds`). `response_only`: a
+   * v3 plan with no implement node, or a historical plan — the reviewer saw
+   * only the worker's returned text. `unknown`: no plan evidence.
+   */
+  mode: typeof ARTIFACT_SUBJECT_KIND | "response_only" | "unknown";
+  nodes: GovernanceNodeSubject[];
+  /**
+   * Plan nodes whose review is response-only (no declared-artifact subject):
+   * every node of a response-only plan, and the non-implement nodes of a v3
+   * plan. Lets surfaces avoid implying those nodes had files reviewed.
+   */
+  responseOnlyNodeIds: string[];
+  /** Adjacent limitation that always accompanies artifact-bound verification. */
+  limitation: string | null;
+  /** How to inspect the complete change set (tracked, staged, untracked). */
+  changeSetGuidance: string;
 }
 
 /** One structural gating reason plus its plain-language explanation (display only). */
@@ -122,6 +189,8 @@ export interface GovernancePlanContext {
   decisionId: string | null;
   risk: string | null;
   nodeCount: number;
+  /** Planner-format discriminator (3 = artifact-bound); null for historical plans. */
+  planVersion: number | null;
   nodes: GovernanceNode[];
   requiredCapabilities: string[];
   requiredCapabilitiesLabel: "requirements_ceiling_not_authority_grant";
@@ -224,6 +293,8 @@ export interface GovernanceView {
     attribution: SafeAttributionProjection | null;
   };
   plan: GovernancePlanContext;
+  /** PA-8 verification subject truth (read-only; grants nothing). */
+  verificationSubject: GovernanceVerificationSubject;
   controls: GovernanceControls;
 }
 
@@ -456,6 +527,9 @@ function safeGraphContext(
       dependsOn: [...(depends.get(node.id) ?? [])],
       estimatedTokens: typeof node.config.estimatedTokens === "number" ? node.config.estimatedTokens : null,
       requiredCapabilities: caps,
+      declaredArtifacts: Array.isArray(node.config.artifacts)
+        ? node.config.artifacts.filter((value): value is string => typeof value === "string")
+        : [],
     });
   }
   return {
@@ -466,6 +540,7 @@ function safeGraphContext(
     decisionId: binding?.decisionId ?? null,
     risk: graph?.riskLevel ?? null,
     nodeCount: nodes.length,
+    planVersion: typeof graph?.planVersion === "number" ? graph.planVersion : null,
     nodes,
     requiredCapabilities: [...required].sort(),
     requiredCapabilitiesLabel: "requirements_ceiling_not_authority_grant",
@@ -597,7 +672,71 @@ function unknownView(ctx: ProjectContext, executionId: string, code: string, rea
     reviewTargets: [],
     cancellation: { requested: false, outcome: null, cancelRequestId: null, attribution: null },
     plan,
+    verificationSubject: projectVerificationSubject([]),
     controls: controlsFor(code === "audit_integrity_failed" ? "audit_integrity_failed" : "unknown", admission, false, code === "audit_integrity_failed" ? "failed" : "verified"),
+  };
+}
+
+/**
+ * PA-8 — project each v3 implement node's historical captured subject from
+ * the verified audit chain alone (PLAN_CREATED scope, NODE_COMPLETED capture,
+ * and the shared verification-state authority). Display only.
+ */
+export function projectVerificationSubject(events: readonly AuditEvent[]): GovernanceVerificationSubject {
+  const evidence = events as readonly VerificationEvidence[];
+  const plan = planArtifactEvidence(evidence);
+  const hasPlan = events.some(event => event.event === "PLAN_CREATED");
+  // Never inferred from planVersion alone: a v3 plan with zero implement
+  // nodes has no declared-artifact subject and is response-only.
+  if (verificationSubjectMode(evidence) !== ARTIFACT_SUBJECT_KIND) {
+    return {
+      mode: hasPlan && plan.versionClass !== "unknown" ? "response_only" : "unknown",
+      nodes: [],
+      responseOnlyNodeIds: hasPlan ? responseOnlyNodeIds(evidence) : [],
+      limitation: null,
+      changeSetGuidance: CHANGE_SET_GUIDANCE,
+    };
+  }
+  const nodes: GovernanceNodeSubject[] = [];
+  for (const [nodeId, scope] of plan.scopes) {
+    const completed = events.filter(event => event.event === "NODE_COMPLETED" && event["node_id"] === nodeId).at(-1);
+    const capture = completed?.["artifact_capture"];
+    const captureRecord = isPlainRecord(capture) ? capture : undefined;
+    const rawFiles = Array.isArray(captureRecord?.["files"]) ? captureRecord["files"] as unknown[] : [];
+    const files: GovernanceSubjectFile[] = rawFiles.filter(isPlainRecord).map(file => {
+      const sha = typeof file["sha256"] === "string" ? file["sha256"] : null;
+      return {
+        path: typeof file["path"] === "string" ? file["path"] : "",
+        status: typeof file["status"] === "string" ? file["status"] : "unknown",
+        sha256: sha,
+        shortSha256: sha !== null ? sha.slice(0, 12) : null,
+        bytes: typeof file["bytes"] === "number" ? file["bytes"] : null,
+      };
+    });
+    const verification = deriveNodeVerification({ nodeId, events: evidence });
+    const verdictReached = verification.reasonCode === "verified_pass" || verification.reasonCode === "verified_fail";
+    const declaredPaths = scope ?? [];
+    nodes.push({
+      nodeId,
+      kind: ARTIFACT_SUBJECT_KIND,
+      declaredPaths: [...declaredPaths],
+      captureStatus: captureRecord?.["status"] === "captured"
+        ? "captured"
+        : captureRecord?.["status"] === "failed" ? "failed" : "not_recorded",
+      manifestSha256: typeof captureRecord?.["manifest_sha256"] === "string" ? captureRecord["manifest_sha256"] : null,
+      files,
+      verificationState: verification.state,
+      reasonCode: verification.reasonCode,
+      summary: verdictReached ? historicalSubjectSummary(declaredPaths.length) : null,
+      limitation: HISTORICAL_SUBJECT_LIMITATION,
+    });
+  }
+  return {
+    mode: ARTIFACT_SUBJECT_KIND,
+    nodes,
+    responseOnlyNodeIds: responseOnlyNodeIds(evidence),
+    limitation: HISTORICAL_SUBJECT_LIMITATION,
+    changeSetGuidance: CHANGE_SET_GUIDANCE,
   };
 }
 
@@ -720,6 +859,7 @@ export function projectGovernanceView(
         : safeAttributionProjection(cancellation.request["attribution"] ?? unknownAttribution()),
     },
     plan,
+    verificationSubject: projectVerificationSubject(events),
     controls,
   };
 }

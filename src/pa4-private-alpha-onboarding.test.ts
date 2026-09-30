@@ -464,12 +464,22 @@ describe("PA-4 onboarding documents are truthful and consistent", () => {
     expect(DEMO).toMatch(/edits the project's\s+target directory in place/);
   });
 
-  it("labels verification as response-only everywhere onboarding describes it", () => {
+  it("labels every verification subject truthfully everywhere onboarding describes it", () => {
+    // PA-8 landed: implementation tasks of planVersion 3 plans are reviewed
+    // over a declared, historical artifact snapshot; everything else remains
+    // response-only. No surface may claim current/whole-repository verification.
     for (const [name, text] of [["README.md", README], ["docs/private-alpha.md", GUIDE], ["docs/demo.md", DEMO]] as const) {
       expect(text, name).toMatch(/response-only/i);
+      expect(text, name).toMatch(/declared files/i);
+      expect(text, name).toMatch(/captured\s+when\s+the\s+task\s+completed/i);
+      for (const forbidden of [/repository verified/i, /all changes verified/i, /current files verified/i]) {
+        expect(text, name).not.toMatch(forbidden);
+      }
     }
-    expect(README).toMatch(/Aegis has no artifact-bound\s+verification yet/);
-    expect(GUIDE).toMatch(/Verification is response-only until artifact-bound verification \(PA-8\)/);
+    expect(README).toContain("This verifies a historical captured subject. It does not establish current\nworking-tree equality.");
+    expect(GUIDE).toMatch(/Verification is bound to a declared, historical subject \(PA-8\)/);
+    expect(GUIDE).toContain("git diff --cached");
+    expect(GUIDE).toContain("git status --untracked-files=all");
   });
 
   it("states the environment and credential truth without inviting an API-key workaround", () => {

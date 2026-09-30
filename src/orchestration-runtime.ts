@@ -87,7 +87,21 @@ import { Scheduler } from "./scheduler.js";
 import { resolveAnthropicBaseUrl } from "./env-config.js";
 import { runStaticAudit, type StaticAuditResult } from "./static-audit.js";
 import { parseJudgeAgentOutput, JudgeApiError, type JudgeReport } from "./llm-judge.js";
-import { AUDIT_JUDGE_ROLE_CONTRACT } from "./audit-judge-contract.js";
+import { AUDIT_JUDGE_CONTEXT_MAX_BYTES, AUDIT_JUDGE_ROLE_CONTRACT } from "./audit-judge-contract.js";
+import {
+  admitArtifactSubject,
+  artifactReceiptProblem,
+  judgeReviewPayloadBytes,
+  judgeSubjectFor,
+  receiptSubjectFor,
+  type ArtifactAdmission,
+} from "./artifact-subject.js";
+import {
+  ARTIFACT_SUBJECT_KIND,
+  classifyPlanVersion,
+  type ArtifactFailurePhase,
+  type ArtifactReasonCode,
+} from "./artifact-scope.js";
 import { checkConsistency, type NodeOutput } from "./consistency-checker.js";
 import { remediate } from "./remediation.js";
 import {
@@ -142,6 +156,7 @@ import {
   validateRoleInvocationDecision,
   type AgentInvocation,
   type AgentInvocationResult,
+  type ArtifactAuditJudgeInvocationInput,
   type AuditJudgeInvocationInput,
   type InvocationAuthority,
   type PlanAgentInvocationInput,
@@ -1013,12 +1028,36 @@ function hasEvent(events: readonly AuditEvent[], eventName: AuditEvent["event"])
   return events.some(event => event.event === eventName);
 }
 
+/**
+ * PA-8 authenticated plan evidence carried on PLAN_CREATED, tied to the same
+ * planHash the decision and approval bind. Event-only consumers recover the
+ * planner format, each node's type, and every v3 implement node's declared
+ * artifact scope from here, so a known v3 implement node without a captured
+ * subject is distinguishable from a historical response-only node. Historical
+ * (v2/absent) plans record no plan_version and stay response-only.
+ */
+function planArtifactEvidenceFields(dag: DAGPlan, planHash: string): Record<string, unknown> {
+  const fields: Record<string, unknown> = {
+    plan_hash: planHash,
+    node_types: Object.fromEntries(dag.nodes.map(node => [node.id, node.type])),
+  };
+  if (dag.planVersion !== undefined) fields["plan_version"] = dag.planVersion;
+  const scopes = dag.nodes.filter(node => node.artifacts !== undefined);
+  if (scopes.length > 0) {
+    fields["artifact_scope"] = Object.fromEntries(scopes.map(node => [node.id, [...(node.artifacts ?? [])]]));
+  }
+  return fields;
+}
+
 function appendPlanCreatedRecovery(log: AuditLog, executionId: string, run: RunRecord, graph: PlanGraph): void {
+  const dag = dagFromPlanGraph(graph);
+  const planHash = computePlanHash(dag);
   log.append("PLAN_CREATED", executionId, {
     goal: run.goal,
     risk_level: graph.riskLevel,
     node_count: graph.nodes.length,
     nodes: graph.nodes.map(node => node.id),
+    ...(planHash !== undefined ? planArtifactEvidenceFields(dag, planHash) : {}),
     approved_by: "auto",
     recovered: true,
   });
@@ -1567,12 +1606,15 @@ async function decomposeAndPolicy(
   // between these writes, the next lifecycle owner can recover this exact graph
   // instead of invoking the planner a second time.
   patchRun(ctx, run.id, { graphId: graph.id });
+  const planHash = computePlanHash(dag);
+  if (planHash === undefined) throw new Error("orchestration runtime could not establish plan identity");
   if (!hasEvent(log.read(executionId), "PLAN_CREATED")) {
     log.append("PLAN_CREATED", executionId, {
       goal: run.goal,
       risk_level: graph.riskLevel,
       node_count: graph.nodes.length,
       nodes: graph.nodes.map(n => n.id),
+      ...planArtifactEvidenceFields(dag, planHash),
       approved_by: "auto",
       role_invocation_decision_id: roleDecision.role_invocation_decision_id,
       invocation_provenance: roleResultProvenance(planInvocation, "completed"),
@@ -1580,8 +1622,6 @@ async function decomposeAndPolicy(
   }
 
   if (options.decompose?.savePath !== undefined) savePlanToYaml(dag, options.decompose.savePath);
-  const planHash = computePlanHash(dag);
-  if (planHash === undefined) throw new Error("orchestration runtime could not establish plan identity");
   // P0-B2 / C3: capture the approved executor identity at APPROVAL time. A run
   // whose executor cannot be resolved and inspected here never becomes an
   // executable decision — the failure surfaces at approval, not mid-execution.
@@ -1684,6 +1724,64 @@ function warnJudgeUnavailableOnce(status: number): void {
   );
 }
 
+function staticAuditSummary(staticAudit: StaticAuditResult): AuditJudgeInvocationInput["static_audit"] {
+  return {
+    passed: staticAudit.passed,
+    checks_passed: staticAudit.checks_passed,
+    checks_failed: staticAudit.checks_failed,
+    ...(staticAudit.reason !== undefined ? { reason: staticAudit.reason } : {}),
+  };
+}
+
+/** Historical (v2/absent-version, or non-implement) response-only review input. */
+function responseAuditJudgeInput(
+  authoritativeGoal: string,
+  nodeId: string,
+  nodeType: string,
+  taskDescription: string,
+  output: string,
+  staticAudit: StaticAuditResult,
+): AuditJudgeInvocationInput {
+  return {
+    kind: "audit_judge",
+    node_id: nodeId,
+    node_type: nodeType,
+    authoritative_goal: authoritativeGoal,
+    task_description: taskDescription,
+    output_for_review: output,
+    static_audit: staticAuditSummary(staticAudit),
+    role_contract: AUDIT_JUDGE_ROLE_CONTRACT,
+  };
+}
+
+/**
+ * PA-8 artifact-bound review input: the authenticated captured subject (every
+ * declared file's decoded bytes, keyed by path, bound to the manifest digest)
+ * plus the worker response explicitly labelled a CLAIM, not evidence.
+ */
+function artifactAuditJudgeInput(
+  authoritativeGoal: string,
+  nodeId: string,
+  nodeType: string,
+  taskDescription: string,
+  admitted: Extract<ArtifactAdmission, { ok: true }>,
+  staticAudit: StaticAuditResult,
+): ArtifactAuditJudgeInvocationInput {
+  const subject = judgeSubjectFor(admitted);
+  return {
+    kind: "audit_judge",
+    review_mode: ARTIFACT_SUBJECT_KIND,
+    node_id: nodeId,
+    node_type: nodeType,
+    authoritative_goal: authoritativeGoal,
+    task_description: taskDescription,
+    verification_subject: subject.verification_subject,
+    worker_report_claim: subject.worker_report_claim,
+    static_audit: staticAuditSummary(staticAudit),
+    role_contract: AUDIT_JUDGE_ROLE_CONTRACT,
+  };
+}
+
 function buildAuditJudgeInvocation(
   runId: string,
   executionId: string,
@@ -1691,28 +1789,10 @@ function buildAuditJudgeInvocation(
   policyDecisionId: string,
   authoritativeGoal: string,
   nodeId: string,
-  nodeType: string,
-  taskDescription: string,
   assignment: ReviewerAssignment,
-  output: string,
-  staticAudit: StaticAuditResult,
+  input: AuditJudgeInvocationInput | ArtifactAuditJudgeInvocationInput,
   reviewerCallId: string,
 ): { authority: InvocationAuthority; request: AgentInvocation } {
-  const input: AuditJudgeInvocationInput = {
-    kind: "audit_judge",
-    node_id: nodeId,
-    node_type: nodeType,
-    authoritative_goal: authoritativeGoal,
-    task_description: taskDescription,
-    output_for_review: output,
-    static_audit: {
-      passed: staticAudit.passed,
-      checks_passed: staticAudit.checks_passed,
-      checks_failed: staticAudit.checks_failed,
-      ...(staticAudit.reason !== undefined ? { reason: staticAudit.reason } : {}),
-    },
-    role_contract: AUDIT_JUDGE_ROLE_CONTRACT,
-  };
   const context = createBoundedContext({
     role: "audit_judge",
     run_id: runId,
@@ -1723,7 +1803,7 @@ function buildAuditJudgeInvocation(
     reviewer_call_id: reviewerCallId,
     model_id_bound: assignment.modelId,
     invocation_profile_id: assignment.invocationProfileId,
-  }, 128 * 1024);
+  }, AUDIT_JUDGE_CONTEXT_MAX_BYTES);
   const cwd = createEmptyRoleContext("aegis-audit-context-");
   const workingDirectory = createWorkingDirectoryAuthority({
     kind: "empty_role_context",
@@ -1803,8 +1883,10 @@ async function runPostWaveAudit(
   nodeResults: Map<string, { outputPath: string; modelId: string }>,
   decision: ExecutableDecision,
   policyDecisionId: string,
-  options: OrchestrationRuntimeOptions
+  options: OrchestrationRuntimeOptions,
+  outputsDir: string,
 ): Promise<void> {
+  const artifactPlan = classifyPlanVersion(dag.planVersion) === "v3";
   const nodeMap = new Map(dag.nodes.map(n => [n.id, n]));
   const outputs: NodeOutput[] = [];
   const requiredLayers = ["static", "llm_judge", "consistency"] as const;
@@ -1813,11 +1895,51 @@ async function runPostWaveAudit(
     const node = nodeMap.get(nodeId);
     if (!node) continue;
 
+    // PA-8: a known v3 implement node is reviewed ONLY over its authenticated
+    // captured artifact subject; it never falls back to response-only review.
+    const artifactBound = artifactPlan && node.type === "implement";
+
     let output: string;
-    try {
-      output = readFileSync(outputPath, "utf8");
-    } catch {
-      continue; // output file missing — nothing to audit for this node
+    // Authenticate the complete captured subject BEFORE any layer consumes it:
+    // response digest, NODE_COMPLETED capture association, manifest digest,
+    // every snapshot digest/length, declared-scope equality, text policy.
+    // Admission only reads; it never recaptures from the workspace.
+    let admitted: Extract<ArtifactAdmission, { ok: true }> | undefined;
+    if (artifactBound) {
+      const completed = log.read(executionId)
+        .filter(event => event.event === "NODE_COMPLETED" && event["node_id"] === nodeId)
+        .at(-1);
+      const admission = admitArtifactSubject({
+        outputsDir,
+        executionId,
+        nodeId,
+        declared: node.artifacts,
+        completed,
+      });
+      if (!admission.ok) {
+        log.append("AUDIT_UNVERIFIED", executionId, {
+          node_id: nodeId,
+          audit_layer: "llm_judge",
+          verification_state: "UNVERIFIED",
+          reason_code: admission.reasonCode,
+          reason: `artifact subject not admitted for review: ${admission.detail}`,
+          required_layers: [...requiredLayers],
+          layers_run: [],
+          verification_subject_kind: ARTIFACT_SUBJECT_KIND,
+          artifact_failure_phase: admission.phase,
+          ...(admission.path !== undefined ? { artifact_failure_path: admission.path } : {}),
+        });
+        continue;
+      }
+      admitted = admission;
+      // Every later layer reads the authenticated response bytes.
+      output = admission.responseText;
+    } else {
+      try {
+        output = readFileSync(outputPath, "utf8");
+      } catch {
+        continue; // output file missing — nothing to audit for this node
+      }
     }
     outputs.push({ nodeId, output });
 
@@ -1861,6 +1983,7 @@ async function runPostWaveAudit(
 
     const appendUnverified = (
       reasonCode:
+        | ArtifactReasonCode
         | "reviewer_assignment_absent"
         | "reviewer_assignment_malformed"
         | "reviewer_credential_absent"
@@ -1879,6 +2002,7 @@ async function runPostWaveAudit(
         providerReportedModelId?: string;
         reviewerCallId?: string;
         invocationProvenance?: Record<string, unknown>;
+        artifactFailure?: { phase: ArtifactFailurePhase; path?: string };
       } = {},
     ): void => {
       const invoked = optionsForEvent.invoked === true;
@@ -1913,8 +2037,18 @@ async function runPostWaveAudit(
           ? { invocation_provenance: optionsForEvent.invocationProvenance }
           : {}),
         ...(invoked && reviewerAssignment !== undefined ? { reviewer_model: reviewerAssignment.modelId } : {}),
+        ...(artifactBound ? { verification_subject_kind: ARTIFACT_SUBJECT_KIND } : {}),
+        ...(optionsForEvent.artifactFailure !== undefined
+          ? {
+              artifact_failure_phase: optionsForEvent.artifactFailure.phase,
+              ...(optionsForEvent.artifactFailure.path !== undefined
+                ? { artifact_failure_path: optionsForEvent.artifactFailure.path }
+                : {}),
+            }
+          : {}),
       });
     };
+
 
     if (reviewerAssignment === undefined) {
       appendUnverified(
@@ -1948,11 +2082,10 @@ async function runPostWaveAudit(
         policyDecisionId,
         dag.goal,
         nodeId,
-        node.type,
-        node.description,
         reviewerAssignment,
-        output,
-        staticResult,
+        admitted !== undefined
+          ? artifactAuditJudgeInput(dag.goal, nodeId, node.type, node.description, admitted, staticResult)
+          : responseAuditJudgeInput(dag.goal, nodeId, node.type, node.description, output, staticResult),
         reviewerCallId,
       );
     } catch (err) {
@@ -1960,6 +2093,18 @@ async function runPostWaveAudit(
       appendUnverified("reviewer_identity_divergence", "Audit Judge authority binding failed", {
         ...(status === undefined ? {} : { http_status: status }),
         reviewerCallId,
+      });
+      continue;
+    }
+
+    // The complete serialized review payload (subject, escaping, paths,
+    // manifest metadata, claim, goal, task, role contract, bounded context)
+    // must fit the Audit Judge ceiling. Refused, never truncated.
+    if (admitted !== undefined &&
+        judgeReviewPayloadBytes(prepared.request.input, prepared.request.bounded_context.value) > AUDIT_JUDGE_CONTEXT_MAX_BYTES) {
+      appendUnverified("artifact_subject_too_large", "artifact review payload exceeds the Audit Judge context bound", {
+        reviewerCallId,
+        artifactFailure: { phase: "payload" },
       });
       continue;
     }
@@ -2093,7 +2238,17 @@ async function runPostWaveAudit(
       ...roleProvenanceBase(prepared.authority),
       policy_decision_id: policyDecisionId,
       node_id: nodeId,
+      ...(admitted !== undefined ? { input_digest: prepared.authority.input_digest } : {}),
     };
+    // PA-8 receipt: the captured subject (digests/lengths only), the exact
+    // NODE_COMPLETED it came from, and the existing invocation input digest.
+    const artifactReceipt = admitted !== undefined
+      ? {
+          verification_subject: receiptSubjectFor(admitted),
+          node_completed_seq: admitted.nodeCompletedSeq,
+          reviewer_input_digest: prepared.authority.input_digest,
+        }
+      : {};
       if (!judge.passed) {
         const remediation = remediate(nodeId, node.type, output, judge.issues, [], []);
         log.append("AUDIT_FAIL", executionId, {
@@ -2110,8 +2265,27 @@ async function runPostWaveAudit(
           layers_run: ["static", "llm_judge"],
           reviewer_provenance: reviewerProvenance,
           invocation_provenance: invocationProvenance,
+          ...artifactReceipt,
         });
         continue;
+      }
+      if (admitted !== undefined) {
+        // Never project VERIFIED from an internally inconsistent receipt.
+        const receiptProblem = artifactReceiptProblem(
+          nodeId,
+          { reviewer_provenance: reviewerProvenance, invocation_provenance: invocationProvenance, ...artifactReceipt },
+          log.read(executionId),
+          node.artifacts ?? null,
+        );
+        if (receiptProblem !== null) {
+          appendUnverified(receiptProblem, "artifact receipt is inconsistent with its capture or invocation", {
+            invoked: true,
+            reviewerCallId,
+            invocationProvenance,
+            artifactFailure: { phase: "receipt" },
+          });
+          continue;
+        }
       }
       log.append("AUDIT_PASS", executionId, {
         node_id: nodeId,
@@ -2124,6 +2298,7 @@ async function runPostWaveAudit(
         layers_run: ["static", "llm_judge"],
         reviewer_provenance: reviewerProvenance,
         invocation_provenance: invocationProvenance,
+        ...artifactReceipt,
       });
   }
 
@@ -2743,6 +2918,7 @@ async function runWaves(
       decision,
       loadedDecision.decisionId,
       options,
+      ctx.outputsDir,
     );
   } catch (error) {
     if (error instanceof CancellationAdmissionBlockedError ||

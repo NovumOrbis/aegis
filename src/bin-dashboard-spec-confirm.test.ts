@@ -32,11 +32,12 @@ const CONVERGED = JSON.stringify({
 });
 // The decomposer's plan.goal must equal the run's own goal.
 const PLAN = JSON.stringify({
+  planVersion: 3,
   goal: GOAL,
   risk_level: "L2",
   nodes: [
     { id: "n1", name: "alpha", description: "first node alpha", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
-    { id: "n2", name: "beta", description: "second node beta", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"] },
+    { id: "n2", name: "beta", description: "second node beta", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"], artifacts: ["package.json"] },
   ],
 });
 const STUBS = { AEGIS_TEST_SPEC_STUB: CONVERGED, AEGIS_TEST_DECOMPOSE_STUB: PLAN };

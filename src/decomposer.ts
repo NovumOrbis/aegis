@@ -12,6 +12,7 @@ import { getHarnessProfile } from "./harness-registry.js";
 import { resolveAnthropicKey, resolveAnthropicBaseUrl } from "./env-config.js";
 import { isCapabilityEnabled } from "./capability-profile.js";
 import { isPlannerCapability, type PlannerCapability } from "./node-capability-authority.js";
+import { ARTIFACT_PLAN_VERSION, artifactScopeErrors, classifyPlanVersion } from "./artifact-scope.js";
 import {
   PLAN_AGENT_API_OUTPUT_CONFIG,
   PLAN_AGENT_ROLE_CONTRACT,
@@ -78,6 +79,14 @@ export interface DAGNode {
   harness_hint?: string;
   model_rationale?: string;
   /**
+   * PA-8 (planVersion 3): the exact repository-relative files this implement
+   * node declares. Required and canonical for every v3 implement node; absent
+   * on every other node and on every historical (v2/absent-version) plan.
+   * Independent review of the node is bound to these files' bytes as captured
+   * at node completion — and to nothing else.
+   */
+  artifacts?: readonly string[];
+  /**
    * Optional user/editor/runtime execution annotation (v3.2 multi-agent).
    * It is not accepted from the structured Plan Agent wire contract.
    */
@@ -85,6 +94,12 @@ export interface DAGNode {
 }
 
 export interface DAGPlan {
+  /**
+   * Explicit planner-format discriminator (PA-8). 3 = artifact-bound implement
+   * nodes; 2 or absent = historical response-only semantics; any other value
+   * fails closed. Distinct from GraphMetadata.version (an edit counter).
+   */
+  planVersion?: number;
   goal: string;
   risk_level: RiskLevel;
   nodes: DAGNode[];
@@ -228,6 +243,10 @@ export function validateDAG(plan: DAGPlan): ValidationResult {
   if (plan.risk_level !== undefined && !VALID_RISK_LEVELS.has(plan.risk_level)) {
     errors.push(`Plan risk_level must be one of L1|L2|L3|L4, got: ${String(plan.risk_level)}`);
   }
+  const versionClass = classifyPlanVersion(plan.planVersion);
+  if (versionClass === "unknown") {
+    errors.push(`Plan planVersion ${JSON.stringify(plan.planVersion)} is not supported (expected 3, 2, or absent)`);
+  }
 
   const nodeIds = new Set<string>();
   for (const node of plan.nodes) {
@@ -268,6 +287,19 @@ export function validateDAG(plan: DAGPlan): ValidationResult {
           seen.add(String(capability));
         }
       }
+    }
+
+    // PA-8: artifact scope is required and canonical on v3 implement nodes and
+    // forbidden everywhere else. Nothing is normalized; a malformed v3 plan
+    // never falls back to v2 semantics.
+    if (versionClass === "v3" && node.type === "implement") {
+      for (const error of artifactScopeErrors(node.artifacts)) {
+        errors.push(`Node ${node.id} ${error}`);
+      }
+    } else if (node.artifacts !== undefined) {
+      errors.push(versionClass === "v3"
+        ? `Node ${node.id} artifacts are only declared by implement nodes`
+        : `Node ${node.id} artifacts require planVersion ${ARTIFACT_PLAN_VERSION}`);
     }
 
     // v3.2: validate the optional intra-node execution annotation if present.
@@ -344,6 +376,7 @@ export function savePlanToYaml(plan: DAGPlan, path: string): void {
   // value across lines and corrupted the file on reload.
   const q = (s: string) => JSON.stringify(s);
   const lines: string[] = [
+    ...(plan.planVersion !== undefined ? [`planVersion: ${JSON.stringify(plan.planVersion)}`] : []),
     `goal: ${q(plan.goal)}`,
     `risk_level: ${plan.risk_level}`,
     "nodes:",
@@ -363,6 +396,8 @@ export function savePlanToYaml(plan: DAGPlan, path: string): void {
     if (n.model_hint !== undefined) lines.push(`    model_hint: ${n.model_hint}`);
     if (n.harness_hint !== undefined) lines.push(`    harness_hint: ${n.harness_hint}`);
     if (n.model_rationale !== undefined) lines.push(`    model_rationale: ${q(n.model_rationale)}`);
+    // PA-8: declared artifacts as a JSON array (lossless for any path text).
+    if (n.artifacts !== undefined) lines.push(`    artifacts: ${JSON.stringify(n.artifacts)}`);
     // v3.2: round-trip the optional intra-node execution annotation.
     if (n.executionPlan?.strategy !== undefined) lines.push(`    strategy: ${n.executionPlan.strategy}`);
     if (n.executionPlan?.rounds !== undefined) lines.push(`    rounds: ${n.executionPlan.rounds}`);
@@ -397,6 +432,7 @@ export function loadPlanFromYaml(path: string): DAGPlan {
         const obj = JSON.parse(trimmed) as Partial<DAGPlan>;
         if (obj && typeof obj === "object" && Array.isArray(obj.nodes)) {
           return {
+            ...(obj.planVersion !== undefined ? { planVersion: obj.planVersion } : {}),
             goal: obj.goal ?? "",
             risk_level: (obj.risk_level ?? "L2") as RiskLevel,
             nodes: obj.nodes.map((n) => finishNode(n as Partial<DAGNode>)),
@@ -419,6 +455,7 @@ export function loadPlanFromYaml(path: string): DAGPlan {
 function parseYaml(content: string): DAGPlan {
   const lines = content.split("\n");
   let goal = "";
+  let planVersion: number | undefined;
   let planRisk: RiskLevel = "L2";
   const nodes: DAGNode[] = [];
   let cur: Partial<DAGNode> | null = null;
@@ -464,7 +501,14 @@ function parseYaml(content: string): DAGPlan {
     // Top-level keys (goal / risk_level / nodes:).
     if (indent === 0) {
       inSubTasks = false; curSub = null;
-      if (line.startsWith("goal:")) goal = unquote(line.slice("goal:".length));
+      if (line.startsWith("planVersion:")) {
+        // Parsed exactly: anything but a JSON number is kept as an unsupported
+        // (fail-closed) discriminator rather than coerced.
+        const raw = line.slice("planVersion:".length).trim();
+        const parsedVersion: unknown = (() => { try { return JSON.parse(raw); } catch { return raw; } })();
+        planVersion = parsedVersion as number;
+      }
+      else if (line.startsWith("goal:")) goal = unquote(line.slice("goal:".length));
       else if (line.startsWith("risk_level:")) planRisk = unquote(line.slice("risk_level:".length)) as RiskLevel;
       continue;
     }
@@ -510,6 +554,14 @@ function parseYaml(content: string): DAGPlan {
     else if (line.startsWith("model_hint:")) cur.model_hint = unquote(line.slice("model_hint:".length));
     else if (line.startsWith("harness_hint:")) cur.harness_hint = unquote(line.slice("harness_hint:".length));
     else if (line.startsWith("model_rationale:")) cur.model_rationale = unquote(line.slice("model_rationale:".length));
+    else if (line.startsWith("artifacts:")) {
+      const raw = line.slice("artifacts:".length).trim();
+      try {
+        cur.artifacts = JSON.parse(raw) as string[];
+      } catch {
+        throw new ParseError(`node "${cur.id ?? "(unknown id)"}" artifacts must be a JSON array of strings`);
+      }
+    }
     else if (line.startsWith("strategy:")) {
       const v = unquote(line.slice("strategy:".length));
       ensurePlan().strategy = v as NonNullable<NodeExecutionAnnotation["strategy"]>;
@@ -526,7 +578,7 @@ function parseYaml(content: string): DAGPlan {
     }
   }
   if (cur?.id) nodes.push(finishNode(cur));
-  return { goal, risk_level: planRisk, nodes };
+  return { ...(planVersion !== undefined ? { planVersion } : {}), goal, risk_level: planRisk, nodes };
 }
 
 /**
@@ -578,6 +630,8 @@ function finishNode(p: Partial<DAGNode>): DAGNode {
     ...(p.model_hint !== undefined ? { model_hint: p.model_hint } : {}),
     ...(p.harness_hint !== undefined ? { harness_hint: p.harness_hint } : {}),
     ...(p.model_rationale !== undefined ? { model_rationale: p.model_rationale } : {}),
+    // PA-8 declared artifact scope (validated by validateDAG, never normalized).
+    ...(p.artifacts !== undefined ? { artifacts: p.artifacts } : {}),
   };
 }
 
@@ -602,6 +656,12 @@ export function parsePlanAgentOutput(text: string): DAGPlan {
   }
 
   const plan = parsed as DAGPlan;
+  // PA-8: governed Plan Agent output is planVersion 3. The structure schema
+  // already requires it; this states the contract at the parse boundary so a
+  // v2-shaped or version-less response can never be admitted as legacy.
+  if (plan.planVersion !== ARTIFACT_PLAN_VERSION) {
+    throw new Error(`Invalid planner structure: planVersion must be ${ARTIFACT_PLAN_VERSION}`);
+  }
   const v = validateDAG(plan);
   if (!v.valid) throw new Error(`Invalid DAG returned by model: ${v.errors.join("; ")}`);
   return plan;

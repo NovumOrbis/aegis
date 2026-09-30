@@ -81,7 +81,7 @@ function plan(goal: string, chain = true): DAGPlan {
         required_capabilities: ["fileRead"] as const,
       }]
     : [first];
-  return { goal, risk_level: "L1", nodes } as DAGPlan;
+  return { planVersion: 3, goal, risk_level: "L1", nodes } as DAGPlan;
 }
 
 function fetcher(value: DAGPlan): typeof fetch {

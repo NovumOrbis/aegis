@@ -87,6 +87,7 @@ function planFor(goal: string, nodeType: "implement" | "research" = "implement")
   const writeCaps = ["fileRead", "fileWrite"];
   const readCaps = ["fileRead"];
   return {
+    planVersion: 3,
     goal,
     risk_level: "L2",
     nodes: [
@@ -109,6 +110,7 @@ function planFor(goal: string, nodeType: "implement" | "research" = "implement")
         risk_level: "L2",
         estimated_tokens: 500,
         required_capabilities: nodeType === "implement" ? writeCaps : readCaps,
+        ...(nodeType === "implement" ? { artifacts: ["src/target.txt"] } : {}),
       },
     ],
   } as unknown as DAGPlan;

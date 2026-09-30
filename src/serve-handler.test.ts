@@ -40,6 +40,7 @@ function ctx() {
 
 function samplePlan(goal: string): DAGPlan {
   return {
+    planVersion: 3,
     goal,
     risk_level: "L2",
     nodes: [

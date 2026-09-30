@@ -20,6 +20,7 @@ function writeYaml(lines: string[]): void {
 }
 
 const VALID_AGENT_PLAN = {
+  planVersion: 3,
   goal: "test",
   risk_level: "L2",
   nodes: [

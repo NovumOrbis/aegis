@@ -148,6 +148,7 @@ function config(): RunConfig {
 
 function plan(goal: string): DAGPlan {
   return {
+    planVersion: 3,
     goal,
     risk_level: "L1",
     nodes: [

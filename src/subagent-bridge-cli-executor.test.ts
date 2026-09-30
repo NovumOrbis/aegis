@@ -279,6 +279,7 @@ process.stdout.write(JSON.stringify(argv.includes('--json-schema')
 
   it("extracts structured_output and ignores conflicting prose result", async () => {
     const validPlan = {
+      planVersion: 3,
       goal: "planner goal",
       risk_level: "L1",
       nodes: [

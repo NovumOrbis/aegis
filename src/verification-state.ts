@@ -7,6 +7,8 @@
 
 import { BADGE_THRESHOLDS } from "./quality-thresholds.js";
 import type { QualityBadge } from "./quality-scorer.js";
+import { ARTIFACT_REASON_CODES, isArtifactReasonCode, type ArtifactReasonCode } from "./artifact-scope.js";
+import { artifactReceiptProblem, planArtifactEvidence, type PlanArtifactEvidence } from "./artifact-subject.js";
 
 export const PERSISTED_VERIFICATION_STATES = [
   "VERIFIED",
@@ -37,6 +39,9 @@ export const VERIFICATION_REASON_CODES = [
   "policy_layer2_not_required",
   "precondition_failed_static",
   "legacy_no_evidence",
+  // PA-8: a known v3 implement node's captured artifact subject is missing,
+  // unauthenticated, or unsupported — never a quality verdict.
+  ...ARTIFACT_REASON_CODES,
 ] as const;
 
 export type VerificationReasonCode = (typeof VERIFICATION_REASON_CODES)[number];
@@ -116,6 +121,7 @@ const OPERATIONAL_UNVERIFIED_CODES = new Set<VerificationReasonCode>([
   "reviewer_invalid_response",
   "reviewer_exception",
   "reviewer_identity_divergence",
+  ...ARTIFACT_REASON_CODES,
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -309,8 +315,72 @@ function compatible(state: VerificationState, reason: VerificationReasonCode): b
   return reason === "legacy_no_evidence";
 }
 
+/**
+ * PA-8 VERIFIED invariant for a known v3 implement node (event-only).
+ *
+ * VERIFIED survives only when the latest terminal Layer-2 event is an actual
+ * artifact Judge PASS whose receipt equals the approved declared scope,
+ * recomputes its manifest digest, equals the referenced NODE_COMPLETED
+ * capture (including the response digest), and recomputes its invocation
+ * call id from reviewer_input_digest. Static PASS alone, consistency PASS
+ * alone, a response-only PASS, a policy skip, or a historical subjectless
+ * receipt never satisfies it. A known v3 implement node without a subject is
+ * INCOMPLETE/UNVERIFIED — never UNKNOWN_LEGACY. A static precondition skip
+ * (LS-1) stays SKIPPED, which is not VERIFIED.
+ */
+function enforceArtifactSubject(
+  result: NodeVerificationResult,
+  nodeId: string,
+  scope: readonly string[] | null,
+  allEvents: readonly VerificationEvidence[],
+  nodeEvents: readonly VerificationEvidence[],
+): NodeVerificationResult {
+  const unverified = (reasonCode: VerificationReasonCode): NodeVerificationResult => ({
+    ...result,
+    state: "UNVERIFIED",
+    reasonCode,
+    complete: false,
+  });
+  if (result.state === "VERIFIED") {
+    const terminal = latest(nodeEvents.filter(isTerminalLayer2Event));
+    if (terminal === undefined || terminal.event !== "AUDIT_PASS") return unverified("artifact_subject_absent");
+    const problem = artifactReceiptProblem(nodeId, terminal, allEvents, scope);
+    return problem === null ? result : unverified(problem);
+  }
+  if (result.state === "UNKNOWN_LEGACY" ||
+      (result.state === "SKIPPED" && result.reasonCode !== "precondition_failed_static")) {
+    const recorded = ordered(nodeEvents)
+      .map(reasonFromEvent)
+      .filter((reason): reason is ArtifactReasonCode => isArtifactReasonCode(reason))
+      .at(-1);
+    return unverified(recorded ?? (scope === null ? "artifact_subject_invalid" : "artifact_subject_absent"));
+  }
+  return result;
+}
+
 function deriveNodeVerificationFromInput(input: NodeVerificationInput): NodeVerificationResult {
   const allEvents = asEvents(input);
+  const nodeId = input.nodeId ?? input.node_id;
+  const base = deriveNodeVerificationFromEvidence(input, allEvents);
+  const plan = planArtifactEvidence(allEvents);
+  if (plan.versionClass === "unknown") {
+    // An unknown planner format fails closed for every scope.
+    return { ...base, state: "UNVERIFIED", reasonCode: "artifact_subject_invalid", complete: false };
+  }
+  if (nodeId === undefined || plan.versionClass !== "v3" || !plan.scopes.has(nodeId)) return base;
+  return enforceArtifactSubject(
+    base,
+    nodeId,
+    plan.scopes.get(nodeId) ?? null,
+    allEvents,
+    filterNodeEvents(nodeId, allEvents),
+  );
+}
+
+function deriveNodeVerificationFromEvidence(
+  input: NodeVerificationInput,
+  allEvents: readonly VerificationEvidence[],
+): NodeVerificationResult {
   const nodeId = input.nodeId ?? input.node_id;
   const events = filterNodeEvents(nodeId, allEvents);
   const requiredLayers = resolveRequiredLayers(input, events);
@@ -438,7 +508,12 @@ export function deriveNodeVerification(
 }
 
 function nodeIdsFromEvents(events: readonly VerificationEvidence[]): string[] {
-  return stableUnique(events.map(eventNodeId).filter((id): id is string => id !== undefined && id !== "*"));
+  const observed = events.map(eventNodeId).filter((id): id is string => id !== undefined && id !== "*");
+  // PA-8: every known v3 implement node is an owed scope even when it left no
+  // node-scoped event, so an execution cannot look VERIFIED without it.
+  const plan: PlanArtifactEvidence = planArtifactEvidence(events);
+  const owed = plan.versionClass === "v3" ? [...plan.scopes.keys()] : [];
+  return stableUnique([...observed, ...owed]);
 }
 
 function executionNodeResults(input: ExecutionVerificationInput): NodeVerificationResult[] {

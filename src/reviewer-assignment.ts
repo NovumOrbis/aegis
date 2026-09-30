@@ -5,6 +5,7 @@ import {
   bindInvocationAuthorityFromSource,
   catalogIdentityBinding,
   sha256Json,
+  type ArtifactAuditJudgeInvocationInput,
   type AuditJudgeInvocationInput,
   type BoundedContext,
   type InvocationAuthority,
@@ -126,7 +127,7 @@ export interface ReviewerInvocationAuthorityInput {
   readonly nodeId: string;
   readonly reviewerCallId: string;
   readonly assignment: ReviewerAssignment;
-  readonly input: AuditJudgeInvocationInput;
+  readonly input: AuditJudgeInvocationInput | ArtifactAuditJudgeInvocationInput;
   readonly context: BoundedContext;
   readonly workingDirectory: WorkingDirectoryAuthority;
   readonly toolCapabilityEnvelope: ToolCapabilityEnvelope;

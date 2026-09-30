@@ -34,11 +34,12 @@ function ctx() {
 
 function samplePlan(goal: string): DAGPlan {
   return {
+    planVersion: 3,
     goal,
     risk_level: "L2",
     nodes: [
       { id: "n1", name: "research", description: "Research phase", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
-      { id: "n2", name: "implement", description: "Implement phase", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 500, required_capabilities: ["fileRead", "fileWrite"] },
+      { id: "n2", name: "implement", description: "Implement phase", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 500, required_capabilities: ["fileRead", "fileWrite"], artifacts: ["package.json"] },
     ],
   };
 }

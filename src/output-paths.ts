@@ -67,6 +67,7 @@ import {
   fstatSync,
   writeSync,
   fsyncSync,
+  readSync,
 } from "fs";
 import { basename, dirname, join, parse, resolve, sep } from "path";
 import { atomicWriteFile } from "./atomic-file.js";
@@ -950,6 +951,87 @@ export class OutputScope {
     };
   }
 
+  // ── PA-8 captured artifact subject storage ──────────────────────────────
+  //
+  // `<outputs-root>/<execution-id>/<node-id>/artifacts/` holds one node's
+  // captured subject: `NNNNNN.snapshot` files named by canonical manifest
+  // index (never by repository source path) and a canonical `manifest.json`.
+  // Everything is inside this execution's marked, revalidated root; nothing is
+  // ever overwritten.
+
+  /** The node's captured-subject directory (validated; may not exist yet). */
+  artifactsDir(nodeId: string): string {
+    const dir = join(this.nodeDir(nodeId), ARTIFACTS_DIR_NAME);
+    assertContained(this.root, dir);
+    return dir;
+  }
+
+  /**
+   * Create the node's captured-subject directory EXCLUSIVELY. An existing
+   * directory — a published capture, or a crash leftover with no
+   * authenticated NODE_COMPLETED — is refused, never reused or overwritten.
+   */
+  createArtifactsDir(nodeId: string): void {
+    const nodeDir = this.nodeDir(nodeId);
+    this.revalidate();                       // mutation checkpoint
+    assertContained(this.root, nodeDir);
+    if (!existsSync(nodeDir)) mkdirSync(nodeDir, { recursive: false, mode: 0o700 });
+    if (observeIdentity(nodeDir)?.type !== "dir") {
+      throw new OutputAuthorityError(`node output directory ${nodeDir} is not a directory`, "not_a_directory", nodeDir);
+    }
+    const dir = this.artifactsDir(nodeId);
+    mkdirSync(dir, { recursive: false, mode: 0o700 }); // EEXIST: never reuse a capture
+    assertContained(this.root, dir);
+    if (observeIdentity(dir)?.type !== "dir") {
+      throw new OutputAuthorityError(`artifact capture directory ${dir} is not a directory`, "not_a_directory", dir);
+    }
+  }
+
+  /** Publish one captured-subject file with O_CREAT|O_EXCL|O_NOFOLLOW (never overwrites). */
+  publishArtifactFile(nodeId: string, name: string, data: Buffer): void {
+    assertArtifactStorageName(name);
+    const dir = this.artifactsDir(nodeId);
+    this.revalidate();                       // mutation checkpoint
+    assertContained(this.root, dir);
+    if (observeIdentity(dir)?.type !== "dir") {
+      throw new OutputAuthorityError(`artifact capture directory ${dir} is not a directory`, "not_a_directory", dir);
+    }
+    const path = join(dir, name);
+    if (typeof constants.O_NOFOLLOW !== "number" || constants.O_NOFOLLOW === 0) {
+      throw new OutputAuthorityError("O_NOFOLLOW unavailable for artifact capture storage", "identity_unavailable", path);
+    }
+    const fd = openSync(
+      path,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600,
+    );
+    try {
+      let offset = 0;
+      while (offset < data.length) offset += writeSync(fd, data, offset, data.length - offset);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /** Read one captured-subject file, no-follow and bounded (see readBoundedRegularFile). */
+  readArtifactFile(nodeId: string, name: string, maxBytes: number): BoundedReadResult {
+    assertArtifactStorageName(name);
+    const dir = this.artifactsDir(nodeId);
+    this.revalidate();
+    const dirIdentity = observeIdentity(dir);
+    if (dirIdentity === null) return { kind: "absent" };
+    if (dirIdentity.type !== "dir") {
+      throw new BoundedReadError(`artifact capture directory ${dir} is not a directory`, "not_regular", dir);
+    }
+    const result = readBoundedRegularFile(join(dir, name), maxBytes);
+    const after = observeIdentity(dir);
+    if (after === null || !sameObject(after, dirIdentity)) {
+      throw new BoundedReadError(`artifact capture directory ${dir} changed during the read`, "changed", dir);
+    }
+    return result;
+  }
+
   /** Node ids with an output present in this scope, symlinks excluded. */
   listNodeIds(): string[] {
     this.revalidate();
@@ -960,5 +1042,151 @@ export class OutputScope {
         return observeIdentity(join(dir, `${name}.txt`))?.type === "file";
       })
       .sort();
+  }
+}
+
+// ─── PA-8 narrow bounded no-follow file read ────────────────────────────────
+
+/** Name of the per-node captured-subject directory. */
+export const ARTIFACTS_DIR_NAME = "artifacts";
+
+const ARTIFACT_STORAGE_NAME = /^(?:[0-9]{6}\.snapshot|manifest\.json)$/;
+
+function assertArtifactStorageName(name: string): void {
+  if (!ARTIFACT_STORAGE_NAME.test(name)) {
+    throw new OutputAuthorityError(
+      `refusing artifact storage name ${JSON.stringify(name)}`,
+      "escaped_root",
+    );
+  }
+}
+
+/** Why a bounded read refused: the caller maps these to its own reason codes. */
+export type BoundedReadErrorCode = "symlink" | "not_regular" | "changed" | "io";
+
+export class BoundedReadError extends Error {
+  constructor(message: string, readonly code: BoundedReadErrorCode, readonly path: string) {
+    super(message);
+    this.name = "BoundedReadError";
+  }
+}
+
+export type BoundedReadResult =
+  | { kind: "absent" }
+  | { kind: "ok"; bytes: Buffer; identity: IdentitySnapshot }
+  | { kind: "too_large"; identity: IdentitySnapshot };
+
+export interface BoundedReadHooks {
+  /** Deterministic seam between the no-follow observation and the open. */
+  beforeOpen?: (path: string) => void;
+  /** Deterministic seam between the read and the post-read revalidation. */
+  afterRead?: (path: string) => void;
+}
+
+function descriptorSnapshot(fd: number, path: string): { identity: IdentitySnapshot; stat: import("fs").BigIntStats } {
+  const st = fstatSync(fd, { bigint: true });
+  if (st.ino === 0n) {
+    throw new BoundedReadError(`descriptor for ${path} reports unusable inode 0`, "io", path);
+  }
+  return {
+    stat: st,
+    identity: {
+      dev: st.dev,
+      ino: st.ino,
+      type: st.isSymbolicLink() ? "symlink" : st.isDirectory() ? "dir" : st.isFile() ? "file" : "other",
+      mode: Number(st.mode) & 0o7777,
+      uid: Number(st.uid),
+      gid: Number(st.gid),
+    },
+  };
+}
+
+/**
+ * Read at most `maxBytes` raw bytes of one regular file without following a
+ * symlink at the leaf (PA-8 narrow reader). The leaf is observed with lstat,
+ * opened O_RDONLY|O_NOFOLLOW|O_NONBLOCK (a substituted FIFO cannot hang the
+ * open), the descriptor is proven to be the observed object, and the size,
+ * change times and pathname identity are re-proven after the read. Any
+ * observable change fails closed. This is not a sandbox and does not defeat
+ * every hostile same-user race; it makes detectable contradictions fail.
+ */
+export function readBoundedRegularFile(
+  path: string,
+  maxBytes: number,
+  hooks: BoundedReadHooks = {},
+): BoundedReadResult {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new BoundedReadError(`invalid read bound ${maxBytes}`, "io", path);
+  }
+  let observed: IdentitySnapshot | null;
+  try {
+    observed = observeIdentity(path);
+  } catch (err) {
+    throw new BoundedReadError(err instanceof Error ? err.message : String(err), "io", path);
+  }
+  if (observed === null) return { kind: "absent" };
+  if (observed.type === "symlink") throw new BoundedReadError(`${path} is a symlink`, "symlink", path);
+  if (observed.type !== "file") throw new BoundedReadError(`${path} is not a regular file`, "not_regular", path);
+  if (typeof constants.O_NOFOLLOW !== "number" || constants.O_NOFOLLOW === 0) {
+    throw new BoundedReadError("O_NOFOLLOW is unavailable", "io", path);
+  }
+  hooks.beforeOpen?.(path);
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP" || code === "EMLINK" || code === "ENXIO") {
+      throw new BoundedReadError(`${path} changed between observation and open (${code})`, "changed", path);
+    }
+    throw new BoundedReadError(`cannot open ${path}: ${code ?? String(err)}`, "io", path);
+  }
+  try {
+    const before = descriptorSnapshot(fd, path);
+    if (before.identity.type !== "file" || !before.stat.isFile()) {
+      throw new BoundedReadError(`${path} opened a non-regular object`, "changed", path);
+    }
+    if (!sameObject(before.identity, observed)) {
+      throw new BoundedReadError(`${path} opened a different object than was observed`, "changed", path);
+    }
+    const limit = maxBytes + 1;
+    const buffer = Buffer.alloc(Math.min(limit, Math.max(0, Number(before.stat.size)) + 1));
+    let total = 0;
+    let chunk = buffer;
+    for (;;) {
+      if (total === chunk.length) {
+        if (chunk.length >= limit) break;
+        const grown = Buffer.alloc(Math.min(limit, Math.max(chunk.length * 2, 4096)));
+        chunk.copy(grown, 0, 0, total);
+        chunk = grown;
+      }
+      let n: number;
+      try {
+        n = readSync(fd, chunk, total, chunk.length - total, null);
+      } catch (err) {
+        throw new BoundedReadError(`cannot read ${path}: ${(err as NodeJS.ErrnoException).code ?? String(err)}`, "io", path);
+      }
+      if (n === 0) break;
+      total += n;
+    }
+    hooks.afterRead?.(path);
+    const after = descriptorSnapshot(fd, path);
+    if (after.stat.size !== before.stat.size || after.stat.mtimeNs !== before.stat.mtimeNs ||
+        after.stat.ctimeNs !== before.stat.ctimeNs || !sameObject(after.identity, before.identity)) {
+      throw new BoundedReadError(`${path} changed during the read`, "changed", path);
+    }
+    let leafNow: IdentitySnapshot | null;
+    try {
+      leafNow = observeIdentity(path);
+    } catch (err) {
+      throw new BoundedReadError(err instanceof Error ? err.message : String(err), "io", path);
+    }
+    if (leafNow === null || leafNow.type !== "file" || !sameObject(leafNow, before.identity)) {
+      throw new BoundedReadError(`${path} was replaced during the read`, "changed", path);
+    }
+    if (total > maxBytes) return { kind: "too_large", identity: before.identity };
+    return { kind: "ok", bytes: Buffer.from(chunk.subarray(0, total)), identity: before.identity };
+  } finally {
+    closeSync(fd);
   }
 }

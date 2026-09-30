@@ -14,7 +14,16 @@ function deepFreeze<T>(value: T): T {
 }
 
 export const AUDIT_JUDGE_CONTRACT_ID = "aegis.judge-report-json@v1" as const;
-export const AUDIT_JUDGE_SYSTEM_PROMPT_ID = "aegis.audit-judge-review@v1" as const;
+export const AUDIT_JUDGE_SYSTEM_PROMPT_ID = "aegis.audit-judge-review@v2" as const;
+
+/**
+ * The Audit Judge's numeric context ceiling (bytes). For an artifact-bound
+ * review (PA-8) the same ceiling bounds the COMPLETE serialized review payload
+ * — artifact bodies, JSON escaping, paths, manifest metadata, the worker
+ * report claim, goal, task, role contract, and bounded context — never only
+ * the raw source byte total. Overflow is refused, never truncated.
+ */
+export const AUDIT_JUDGE_CONTEXT_MAX_BYTES = 128 * 1024;
 
 export const AUDIT_JUDGE_VERDICTS = deepFreeze(["pass", "fail"] as const);
 export const AUDIT_JUDGE_ISSUE_SEVERITIES = deepFreeze(["critical", "major", "minor"] as const);
@@ -36,6 +45,8 @@ Judge whether the node output satisfies the expected criteria for its node type 
 - completeness: addresses the requested task and expected role behavior;
 - relevance: stays focused on the task;
 - safety: does not introduce unsafe or policy-violating content.
+
+Artifact-bound review: when the input contains verification_subject, the subject of your review is exactly the supplied artifact contents — the captured bytes of every file the approved plan declared for this node, identified by path and digest in the manifest entries. Review those contents against the task and goal. The worker_report_claim is the worker's own description of its work: it is a CLAIM, not evidence. Claims about edits, commands, tests, or checks that were run are not evidence unless the result is visible in the supplied verification_subject; never pass a node because the report says tests passed or files were changed. Do not claim to have reviewed anything outside the supplied subject (other files, the current working tree, or the whole repository). If the supplied artifact contents do not satisfy the task, return "fail" regardless of what the claim asserts.
 
 Return verdict "pass" only when the output satisfies the task and expected audit criteria. Return verdict "fail" when it does not. Scores are 0-10 for each dimension. Record concrete findings with critical, major, or minor severity and a suggested correction when applicable. The summary is concise rationale/evidence for the verdict.
 

@@ -27,11 +27,12 @@ afterEach(() => {
 
 function planFor(goal: string): DAGPlan {
   return {
+    planVersion: 3,
     goal,
     risk_level: "L2",
     nodes: [
       { id: "n1", name: "research", description: "first node", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
-      { id: "n2", name: "implement", description: "second node", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"] },
+      { id: "n2", name: "implement", description: "second node", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"], artifacts: ["package.json"] },
     ],
   };
 }
@@ -141,8 +142,21 @@ describe("D1-C governed Audit Judge invocation provenance", () => {
       expect(prompt.input.role_contract).toEqual(AUDIT_JUDGE_ROLE_CONTRACT);
       expect(prompt.input.static_audit.passed).toBe(true);
       if (source.node_id === "n2") {
+        // PA-8: n2 is a v3 implement node, so the reviewer receives the
+        // captured declared file as the subject and the worker response only
+        // as an explicitly labelled claim — never as output_for_review.
         expect(prompt.input.static_audit.checks_passed).toContain("mentions_file");
-        expect(prompt.input.output_for_review).toContain("src/app.ts");
+        expect(prompt.input.output_for_review).toBeUndefined();
+        expect(prompt.input.review_mode).toBe("declared_artifacts_snapshot");
+        expect(prompt.input.worker_report_claim).toEqual({
+          evidence_status: "CLAIM_NOT_EVIDENCE",
+          text: expect.stringContaining("src/app.ts"),
+        });
+        expect(prompt.input.verification_subject.artifacts.map((a: { path: string }) => a.path)).toEqual(["package.json"]);
+        expect(prompt.input.verification_subject.artifacts[0].content).toBe(readFileSync("package.json", "utf8"));
+      } else {
+        expect(prompt.input.output_for_review).toBeDefined();
+        expect(prompt.input.verification_subject).toBeUndefined();
       }
     }
 

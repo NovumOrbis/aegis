@@ -40,11 +40,12 @@ function defaultConfig(overrides: Partial<RunConfig> = {}): RunConfig {
 /** A trivial two-node DAG, returned by the stubbed decomposeTask fetcher. */
 function samplePlan(goal: string): DAGPlan {
   return {
+    planVersion: 3,
     goal,
     risk_level: "L2",
     nodes: [
       { id: "n1", name: "alpha", description: "first node alpha", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 100, required_capabilities: ["fileRead"] },
-      { id: "n2", name: "beta", description: "second node beta", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"] },
+      { id: "n2", name: "beta", description: "second node beta", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"], artifacts: ["package.json"] },
     ],
   };
 }
@@ -126,7 +127,9 @@ describe("startRun — skipSpec happy path", () => {
       nodes: [
         samplePlan(run.goal).nodes[0]!,
         {
-          ...samplePlan(run.goal).nodes[1]!,
+          // A test node declares no artifact scope (PA-8); keep this fixture
+          // about capability feasibility, not artifact-scope validation.
+          ...(({ artifacts: _artifacts, ...node }) => node)(samplePlan(run.goal).nodes[1]!),
           type: "test",
           required_capabilities: ["fileRead", "fileWrite"],
         },

@@ -56,7 +56,9 @@ import {
   stampDecision,
 } from "./decision-store.js";
 import { resolveNodePolicy, validateDecision } from "./policy-decision-guard.js";
-import { executionScopedOutputsDir } from "./output-paths.js";
+import { executionScopedOutputsDir, observeIdentity, type IdentitySnapshot } from "./output-paths.js";
+import { captureDeclaredArtifacts, type ArtifactRootAuthority } from "./artifact-subject.js";
+import { classifyPlanVersion, type ArtifactCaptureEvidence } from "./artifact-scope.js";
 import { createHash, randomUUID } from "crypto";
 import { realpathSync } from "fs";
 import { resolve } from "path";
@@ -1130,6 +1132,23 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
   //     in play, so the no-cwd path still lets the bridge pick claude/Omnigent.
   const workspaceCwd = workspaceForNode(node, params.workspace) ?? params.projectWorkingDirectory;
 
+  // PA-8: a known v3 implement node's review is bound to its declared
+  // artifacts. The capture root is the exact root resolved for THIS worker
+  // invocation (set below, before the worker runs) — never rediscovered later
+  // from process cwd, changed project config, or audit-time state.
+  const capturesArtifacts = classifyPlanVersion(plan.planVersion) === "v3" && node.type === "implement";
+  let artifactRoot: ArtifactRootAuthority | undefined;
+  const bindArtifactRoot = (root: string): void => {
+    if (!capturesArtifacts || artifactRoot !== undefined) return;
+    let identity: IdentitySnapshot | null = null;
+    try {
+      identity = observeIdentity(root);
+    } catch {
+      identity = null;
+    }
+    artifactRoot = { root, identityBeforeInvocation: identity };
+  };
+
   // CS-04 §3: assertExecutorIdentity BEFORE any executor is constructed.
   if (params.enforcePolicy && enforcedNp && enforcementDecision) {
     assertExecutorIdentity(enforcedNp, enforcementDecision, params, auditLog);
@@ -1212,6 +1231,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     executorVerification = preflight;
 
     const workerDirectory = workerWorkingDirectory(workspaceCwd, params.projectIdentity!);
+    bindArtifactRoot(workerDirectory.cwd);
     const workerRegistry = params.testExecutorTransport !== undefined
       ? new HarnessAdapterRegistry({
           claudeAdapter: new ClaudeCodeAdapter({ executor: params.testExecutorTransport }),
@@ -1577,6 +1597,20 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     appendNodeStarted();
   }
 
+  if (capturesArtifacts && artifactRoot === undefined) {
+    // Non-enforced compatibility path: the same resolution the worker's cwd
+    // receives (caller-resolved workspace, else this process's cwd), made
+    // once, before the worker runs.
+    const absolute = resolve(workspaceCwd ?? process.cwd());
+    let physical = absolute;
+    try {
+      physical = realpathSync(absolute);
+    } catch {
+      // capture fails closed on an unavailable root
+    }
+    bindArtifactRoot(physical);
+  }
+
   let result: SubAgentResult;
   try {
     const nodePlan = buildNodeExecutionPlan(node);
@@ -1643,6 +1677,22 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     settledInvocationIds.add(nodeInvocationCallId);
   }
 
+  // 4b. PA-8 capture: the worker has settled and its response is persisted;
+  //     capture the declared artifacts' exact bytes BEFORE the sole
+  //     NODE_COMPLETED append. Capture never fails the node: an absent,
+  //     unreadable, unsafe, oversized, or unsupported artifact is recorded as
+  //     explicit capture-failure evidence and later forces AUDIT_UNVERIFIED.
+  let artifactCapture: ArtifactCaptureEvidence | undefined;
+  if (capturesArtifacts) {
+    artifactCapture = captureDeclaredArtifacts({
+      root: artifactRoot ?? { root: resolve(workspaceCwd ?? process.cwd()), identityBeforeInvocation: null },
+      declared: node.artifacts ?? [],
+      outputsDir,
+      executionId,
+      nodeId: node.id,
+    });
+  }
+
   // 5. Cost from the model that actually ran, then write NODE_COMPLETED.
   const providerForCost = (provider !== undefined && provider !== null) ? provider : undefined;
   const cost = computeCost(result.inputTokens, result.outputTokens, concreteModel, providerForCost);
@@ -1668,6 +1718,10 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     output_path: result.outputPath,
     output_sha256: createHash("sha256").update(result.output, "utf8").digest("hex"),
     output_bytes: Buffer.byteLength(result.output, "utf8"),
+    // PA-8: NODE_COMPLETED means "worker execution and artifact-capture
+    // attempt have finished" — a complete captured subject or explicit
+    // capture-failure evidence. Digests and lengths only; no artifact bodies.
+    ...(artifactCapture !== undefined ? { artifact_capture: artifactCapture } : {}),
     ...(providerForCost !== undefined ? { provider: providerForCost } : {}),
     // CS-04 §8: new evidence fields for NODE_COMPLETED
     ...(enforcementDecision ? {

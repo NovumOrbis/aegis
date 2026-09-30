@@ -47,12 +47,14 @@ function node(overrides: Partial<DAGNode> = {}): DAGNode {
     risk_level: "L2",
     estimated_tokens: 100,
     required_capabilities: defaultCapabilities,
+    ...(type === "implement" ? { artifacts: ["package.json"] } : {}),
     ...overrides,
   };
 }
 
 function plan(overrides: Partial<DAGPlan> = {}): DAGPlan {
   return {
+    planVersion: 3,
     goal: "Alpha-A1 default reviewer",
     risk_level: "L2",
     nodes: [

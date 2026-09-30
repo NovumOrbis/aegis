@@ -804,6 +804,11 @@ function approvalPromptLines(engine, gatedDerivation) {
   lines.push(`   Plan tasks (${plan.nodes.length}):`);
   for (const node of plan.nodes) {
     lines.push(`     ${node.id}  ${node.type}  ${node.risk_level}  ${node.name}`);
+    // PA-8: the node's independent review is bound to exactly these files, as
+    // captured when it completes; the paths are part of the approved plan hash.
+    if (Array.isArray(node.artifacts) && node.artifacts.length > 0) {
+      lines.push(`         declared files (reviewed as captured at completion): ${node.artifacts.join(", ")}`);
+    }
   }
   if (set.tasks.length === 0) {
     lines.push(`   Type "go" to proceed or "abort" to cancel, then press Enter.`);
@@ -1408,6 +1413,12 @@ async function cmdDecompose(engine, args, ctx) {
       plan.nodes.map((n) => [n.id, n.name, n.type, n.risk_level, n.depends_on.length ? n.depends_on.join(",") : "-"])
     ) + "\n"
   );
+  // PA-8: show each implement node's declared artifact scope before approval.
+  const declared = plan.nodes.filter((n) => Array.isArray(n.artifacts) && n.artifacts.length > 0);
+  if (declared.length > 0) {
+    process.stdout.write("\nDeclared artifacts (each implement node's review is bound to these files as captured when it completes):\n");
+    for (const n of declared) process.stdout.write(`  ${n.id}: ${n.artifacts.join(", ")}\n`);
+  }
   process.stdout.write(`\nSaved plan to ${planPath}\n`);
   process.stdout.write("\nPlanning only: no execution authority, human approval, or full-run provenance was created.\n");
   process.stdout.write(`Next planning step: aegis policy-eval --project ${ctx.name}\n`);
@@ -1573,7 +1584,7 @@ async function cmdProject(engine, args) {
         ...summary,
         note: summary.workingDirectory === null
           ? "No target working directory is configured: workers run in the current directory of the process that runs the run (`aegis run`, or the dashboard that started it). Use `aegis project init <name> --working-dir <path>` to name your target repository."
-          : "Runs edit this directory in place. Inspect changes there with `git status` and `git diff`.",
+          : "Runs edit this directory in place. Inspect the complete change set there: `git diff` (tracked), `git diff --cached` (staged), and `git status --untracked-files=all` (untracked).",
       });
       return;
     }
@@ -1951,7 +1962,8 @@ Every command accepts --project <name> to operate on a project other than the
 resolved default (env AEGIS_PROJECT > cwd match > aegis.json activeProject).
 
 Runs edit the project's target working directory in place (no copy is made);
-inspect the result there with \`git status\` / \`git diff\`. Aegis state lives in
+inspect the complete change set there with \`git status --untracked-files=all\`,
+\`git diff\` and \`git diff --cached\`. Aegis state lives in
 ./.aegis of the directory you run aegis from, or in AEGIS_ROOT when set.`;
 
 /** Pull `--project <name>` out of argv before per-command parsing sees it. */
