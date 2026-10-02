@@ -24,6 +24,7 @@ import type { DAGPlan } from "./decomposer.js";
 import { startRun } from "./orchestration-runtime.js";
 import { contextForProject } from "./project-context.js";
 import { createRun, getRun } from "./run-store.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const CLI_BIN = join(__dirname, "../bin/aegis.js");
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
@@ -76,7 +77,7 @@ async function gatedProject(label: string, value: DAGPlan = plan()): Promise<{ d
   const root = join(dir, ".aegis");
   mkdirSync(root, { recursive: true });
   writeFileSync(join(root, "keyfile"), HMAC, { mode: 0o600 });
-  const ctx = contextForProject(PROJECT, root);
+  const ctx = boundTestContext(PROJECT, root);
   const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true } as never, GOAL);
   const fetcher = async () => ({
     ok: true, status: 200, json: async () => ({ content: [{ type: "text", text: JSON.stringify(value) }] }),

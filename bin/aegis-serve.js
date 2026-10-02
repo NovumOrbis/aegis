@@ -11,7 +11,7 @@
 
 async function main() {
   process.stderr.write(
-    "aegis-serve is not a supported Public Alpha execution entrypoint; " +
+    "aegis-serve is not a supported Public Pre-Alpha execution entrypoint; " +
       "use `aegis run --goal \"...\"` and `aegis await-approval <exec_id>`\n",
   );
   process.exitCode = 2;

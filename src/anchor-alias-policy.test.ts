@@ -18,6 +18,7 @@ import {
   writeFileSync,
   symlinkSync,
   unlinkSync,
+  renameSync,
   lstatSync,
   realpathSync,
 } from "fs";
@@ -92,10 +93,18 @@ describe("expected Darwin platform aliases", () => {
     expect(v.observedTarget).toBe("/private/tmp");
   });
 
+  it.skipIf(!isDarwin)("accepts the expected /etc alias", () => {
+    const v = classifyAnchorSymlink("/etc", "/some/domain/root");
+    expect(v.accepted).toBe(true);
+    if (!v.accepted) return;
+    expect(v.alias.path).toBe("/etc");
+    expect(v.observedTarget).toBe(realpathSync("/etc"));
+  });
+
   it.skipIf(!isDarwin)("an output root under /var opens successfully", () => {
-    // os.tmpdir() lives under /var on Darwin; this is the case a blanket
-    // ancestor-symlink refusal would have made permanently impossible.
-    const dir = mkdtempSync(join(tmpdir(), "aegis-alias-ok-"));
+    // Use /var explicitly: a test runner may set TMPDIR to /private/tmp, which
+    // is physically equivalent but does not traverse the lexical /var alias.
+    const dir = mkdtempSync(join("/var/tmp", "aegis-alias-ok-"));
     try {
       const root = join(dir, "outputs", EXEC);
       mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -147,6 +156,16 @@ describe("unexpected and mismatched aliases fail closed", () => {
     if (v.accepted) return;
     expect(v.code).toBe("not_in_policy");
     expect(v.reason).toMatch(/not general symlink trust/);
+  });
+
+  it.skipIf(!isDarwin)("rejects an arbitrary alias to /private/var", () => {
+    const link = join(dir, "private-var-alias");
+    symlinkSync("/private/var", link);
+
+    const v = classifyAnchorSymlink(link, join(dir, "domain"));
+    expect(v.accepted).toBe(false);
+    if (v.accepted) return;
+    expect(v.code).toBe("not_in_policy");
   });
 
   it("rejects a DECLARED alias path whose target is wrong", () => {
@@ -265,6 +284,25 @@ describe("alias retargeting between checkpoints", () => {
     expect(revalidateAlias(captured)).toMatch(/target of expected alias .* was replaced/);
   });
 
+  it("detects the alias containing parent being replaced", () => {
+    const a = join(dir, "A");
+    mkdirSync(a, { recursive: true });
+    const parent = join(dir, "parent");
+    mkdirSync(parent, { recursive: true });
+    const link = join(parent, "alias");
+    symlinkSync(a, link);
+    const captured = captureAlias(link, a);
+
+    const parked = `${parent}-parked`;
+    renameSync(parent, parked);
+    mkdirSync(parent, { recursive: true });
+    // Move the same link object back so only its containing-parent generation
+    // changed; link and target identity remain intact.
+    renameSync(join(parked, "alias"), link);
+
+    expect(revalidateAlias(captured)).toMatch(/containing directory .* was replaced/);
+  });
+
   it("reports a missing observable as a contradiction, not an absence", () => {
     const a = join(dir, "A");
     mkdirSync(a, { recursive: true });
@@ -281,7 +319,10 @@ describe("physical containment after alias resolution", () => {
   let dir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "aegis-alias-contain-"));
+    // Keep Darwin cases under the real lexical alias even when the test runner
+    // overrides TMPDIR to a physical /private path.
+    const base = isDarwin ? "/var/tmp" : tmpdir();
+    dir = mkdtempSync(join(base, "aegis-alias-contain-"));
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 

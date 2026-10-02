@@ -1,10 +1,9 @@
 /**
- * Canvas-mode (project-wide) coverage for the v4.9 DAG editor's server
- * endpoints: GET/POST /api/plan, POST /api/plan/validate. Detail mode's
- * equivalent surface is covered by bin-dashboard-plan-api.test.ts; this file
- * exercises the separate implementation inside runCanvasMode, including the
- * "execution in progress" lock generalized across every tracked execution
- * (PLAN_PATH is shared project-wide, not per-execution) and the CSRF guard.
+ * Canvas-mode (project-wide) coverage for the v4.9 DAG editor's read
+ * endpoint GET /api/plan (an internal diagnostic, not a stable public API).
+ * Detail mode's equivalent is covered by bin-dashboard-plan-api.test.ts. PA-9
+ * disabled POST /api/plan and POST /api/plan/validate in both modes; their
+ * refusal is covered by dashboard-unsupported-surface.test.ts.
  */
 
 import { describe, it, expect, afterEach } from "vitest";
@@ -141,99 +140,4 @@ describe("aegis dashboard canvas mode: /api/plan endpoints", () => {
     expect(typeof r.json.version).toBe("number");
   });
 
-  it("POST /api/plan/validate returns valid:true for a well-formed plan", async () => {
-    server = await spawnCanvas();
-    const r = await httpRequest(server.url + "/api/plan/validate", {
-      method: "POST",
-      body: JSON.stringify({ plan: validPlan() }),
-    });
-    expect(r.status).toBe(200);
-    expect(r.json.valid).toBe(true);
-  });
-
-  it("POST /api/plan/validate returns 403 on a cross-origin Origin header (CSRF guard)", async () => {
-    server = await spawnCanvas();
-    const r = await httpRequest(server.url + "/api/plan/validate", {
-      method: "POST",
-      headers: { Origin: "http://evil.example.com" },
-      body: JSON.stringify({ plan: validPlan() }),
-    });
-    expect(r.status).toBe(403);
-    expect(r.json.error).toBe("forbidden_cross_origin");
-  });
-
-  it("POST /api/plan returns 403 on a cross-origin Origin header (CSRF guard)", async () => {
-    server = await spawnCanvas();
-    const get = await httpRequest(server.url + "/api/plan");
-    const r = await httpRequest(server.url + "/api/plan", {
-      method: "POST",
-      headers: { Origin: "http://evil.example.com" },
-      body: JSON.stringify({ plan: validPlan(), version: get.json.version }),
-    });
-    expect(r.status).toBe(403);
-    expect(r.json.error).toBe("forbidden_cross_origin");
-  });
-
-  it("POST /api/plan saves the plan and returns a policyDecision", async () => {
-    server = await spawnCanvas();
-    const get = await httpRequest(server.url + "/api/plan");
-    const updated = validPlan("Build a different thing");
-    const post = await httpRequest(server.url + "/api/plan", {
-      method: "POST",
-      body: JSON.stringify({ plan: updated, version: get.json.version }),
-    });
-    expect(post.status).toBe(200);
-    expect(post.json.success).toBe(true);
-    expect(post.json.policyDecision).toBeTruthy();
-
-    const reread = await httpRequest(server.url + "/api/plan");
-    expect(reread.json.plan.goal).toBe("Build a different thing");
-  });
-
-  it("POST /api/plan returns 409 'plan changed' on version mismatch", async () => {
-    server = await spawnCanvas();
-    const r = await httpRequest(server.url + "/api/plan", {
-      method: "POST",
-      body: JSON.stringify({ plan: validPlan(), version: 1 }),
-    });
-    expect(r.status).toBe(409);
-    expect(r.json.error).toBe("plan changed");
-  });
-
-  it("POST /api/plan returns 400 with details on an invalid DAG", async () => {
-    server = await spawnCanvas();
-    const get = await httpRequest(server.url + "/api/plan");
-    const bad = validPlan();
-    bad.nodes[1]!.depends_on = ["nope"];
-    const r = await httpRequest(server.url + "/api/plan", {
-      method: "POST",
-      body: JSON.stringify({ plan: bad, version: get.json.version }),
-    });
-    expect(r.status).toBe(400);
-    expect(r.json.error).toBe("invalid_plan");
-    expect(Array.isArray(r.json.details)).toBe(true);
-  });
-
-  it("POST /api/plan returns 409 'execution in progress' when a tracked execution is past review", async () => {
-    // A NODE_STARTED with no terminal event puts that execution's phase at
-    // "executing" — PLAN_PATH is shared, so this must lock edits even though
-    // no --exec was passed and the request names no executionId itself.
-    server = await spawnCanvas([
-      { execution_id: "exec_a", event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "g", risk_level: "L1", nodes: [] },
-      { execution_id: "exec_a", event: "NODE_STARTED", seq: 2, ts: "2026-01-01T00:00:01Z", node_id: "n1", node_name: "Step", node_type: "research", model: "claude-sonnet-4-6" },
-    ]);
-    // Wait for the tailer to ingest the seeded log into executionsMap before
-    // relying on it to lock the plan — the canvas card shows up once it has.
-    await poll(
-      () => httpRequest(server!.url + "/api/canvas"),
-      (resp) => resp.json?.executions?.some((e: any) => e.executionId === "exec_a")
-    );
-    const get = await httpRequest(server.url + "/api/plan");
-    const r = await httpRequest(server.url + "/api/plan", {
-      method: "POST",
-      body: JSON.stringify({ plan: validPlan(), version: get.json.version }),
-    });
-    expect(r.status).toBe(409);
-    expect(r.json.error).toBe("execution in progress");
-  });
 });

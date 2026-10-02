@@ -14,6 +14,7 @@ import { createRun, getRun, type RunConfig } from "./run-store.js";
 import { resolveGate, startRun, submitSpecReply, type OrchestrationRuntimeOptions } from "./orchestration-runtime.js";
 import { MAX_SPEC_ANSWER_LENGTH, projectSpecRefinement, SpecReplyError } from "./spec-reply.js";
 import { loadSpecState, specPath, transcriptPath } from "./spec-state.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const ROOT = ".aegis/test-spec-reply";
 
@@ -24,7 +25,7 @@ beforeEach(cleanup);
 afterEach(cleanup);
 
 function ctx(project = "widget") {
-  return contextForProject(project, ROOT);
+  return boundTestContext(project, ROOT);
 }
 
 function config(overrides: Partial<RunConfig> = {}): RunConfig {

@@ -33,7 +33,7 @@ describe("G1 serve entrypoint closure", () => {
     const result = runEntrypoint(command);
     expect(result.status).toBe(2);
     expect(result.stdout).toBe("");
-    expect(result.stderr).toMatch(/not a supported Public Alpha execution entrypoint/i);
+    expect(result.stderr).toMatch(/not a supported Public Pre-Alpha execution entrypoint/i);
     expect(`${result.stdout}\n${result.stderr}`).not.toMatch(/listening at/i);
   });
 });

@@ -19,6 +19,7 @@ import {
 } from "./orchestration-runtime.js";
 import { projectSpecRefinement, SpecReplyError } from "./spec-reply.js";
 import { loadSpecState, specPath } from "./spec-state.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const ROOT = ".aegis/test-spec-confirm-binding";
 
@@ -28,7 +29,7 @@ function cleanup() {
 beforeEach(cleanup);
 afterEach(cleanup);
 
-const ctx = (project = "widget") => contextForProject(project, ROOT);
+const ctx = (project = "widget") => boundTestContext(project, ROOT);
 const config = (): RunConfig => ({ autonomy: "guarded", strategy: "intelligent" });
 
 const ASKING = JSON.stringify({ phase: "asking", questions: ["Who is the target user?"] });

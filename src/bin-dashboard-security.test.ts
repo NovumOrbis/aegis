@@ -3,20 +3,25 @@
  *
  * H3-5: Crashed runner/runtime failure appends ABORTED and marks run failed
  * H3-6: cancelRun falls back to process.kill(pid) when child is not in spawnedProcesses
- * H3-7: parseRunConfig validates/clamps autonomy, strategy, specMaxRounds
+ * H3-7: browser-supplied run configuration never reaches the runtime
  *
  * These tests exercise the real dashboard HTTP server, mirroring the pattern
- * in bin-dashboard-run-api.test.ts.
+ * in bin-dashboard-run-api.test.ts. PA-9: runs are created through the
+ * supported `POST /api/runs` route in a project with a registered target, and
+ * the approved executor is the test-only native role fixture.
  */
 
 import { describe, it, expect, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { ChildProcess, spawn } from "child_process";
+import { randomBytes } from "crypto";
+import { ChildProcess, execFileSync, spawn } from "child_process";
 import { AuditLog } from "./audit-log.js";
+import { createNativeRoleFixture, type NativeRoleFixture } from "./test-support/native-role-fixture.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
+const CLI_BIN = join(__dirname, "../bin/aegis.js");
 const STARTUP_TIMEOUT_MS = 8000;
 const HMAC_SECRET = "security-test-hmac-secret";
 const SECURITY_DASHBOARD_TOKEN = "security-test-dashboard-token";
@@ -27,6 +32,7 @@ interface ServerHandle {
   port: number;
   tmpDir: string;
   aegisRoot: string;
+  fixture: NativeRoleFixture;
 }
 
 function spawnDashboard(extraEnv: Record<string, string> = {}): Promise<ServerHandle> {
@@ -35,16 +41,27 @@ function spawnDashboard(extraEnv: Record<string, string> = {}): Promise<ServerHa
     const aegisRoot = join(tmpDir, ".aegis");
     mkdirSync(aegisRoot, { recursive: true });
     writeFileSync(join(aegisRoot, "keyfile"), HMAC_SECRET, { mode: 0o600 });
+    // The approved executor is a local fixture with no configured answers:
+    // any role call it receives fails without reaching a model.
+    const fixture = createNativeRoleFixture();
+    const env = {
+      ...process.env,
+      AEGIS_ROOT: aegisRoot,
+      AEGIS_HMAC_SECRET: HMAC_SECRET,
+      AEGIS_EXECUTOR: fixture.executable,
+      ...extraEnv,
+    };
+    const target = join(tmpDir, "target");
+    mkdirSync(target);
+    execFileSync(process.execPath, [CLI_BIN, "project", "init", PROJECT, "--working-dir", target], {
+      cwd: tmpDir,
+      env,
+      stdio: "ignore",
+    });
 
     const child = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
       cwd: tmpDir,
-      env: {
-        ...process.env,
-        AEGIS_ROOT: aegisRoot,
-        AEGIS_HMAC_SECRET: HMAC_SECRET,
-        AEGIS_DASHBOARD_TOKEN: SECURITY_DASHBOARD_TOKEN,
-        ...extraEnv,
-      },
+      env: { ...env, AEGIS_DASHBOARD_TOKEN: SECURITY_DASHBOARD_TOKEN },
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -62,7 +79,7 @@ function spawnDashboard(extraEnv: Record<string, string> = {}): Promise<ServerHa
           const info = JSON.parse(line);
           if (info.url && info.port) {
             clearTimeout(timer);
-            resolve({ child, url: info.url, port: info.port, tmpDir, aegisRoot });
+            resolve({ child, url: info.url, port: info.port, tmpDir, aegisRoot, fixture });
             return;
           }
         } catch { /* non-JSON line */ }
@@ -113,6 +130,18 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 40, 
 }
 
 const PROJECT = "security_test_proj";
+const MUTATION = { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" };
+
+/** New run through the supported route; returns the run id. */
+async function createRun(server: ServerHandle, goal: string): Promise<string> {
+  const resp = await httpRequest(server.url + `/api/runs?project=${PROJECT}`, {
+    method: "POST",
+    headers: MUTATION,
+    body: JSON.stringify({ goal, submission_id: randomBytes(16).toString("hex") }),
+  });
+  expect(resp.status, resp.body).toBe(201);
+  return (resp.json as Record<string, unknown>).runId as string;
+}
 
 describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
   let server: ServerHandle | null = null;
@@ -121,77 +150,53 @@ describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
     if (server) {
       try { server.child.kill("SIGTERM"); } catch { /* ignore */ }
       try { rmSync(server.tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      server.fixture.cleanup();
       server = null;
     }
   });
 
-  // ── H3-7: parseRunConfig validates enums and clamps numeric fields ──────────
-  // Invalid values are silently defaulted (not rejected 400) so the run is still
-  // created — but with safe clamped values that can't trigger unexpected runtime paths.
+  // ── H3-7: browser-supplied run configuration never reaches the runtime ───
+  // The legacy `POST /api/run` (which accepted autonomy/strategy/specMaxRounds
+  // and skipSpec from the browser) is disabled (PA-9); New run takes only the
+  // goal and a submission id, with server-owned defaults.
 
-  it("H3-7-1: POST /api/run with invalid autonomy is clamped to 'guarded' and run creates (201)", async () => {
+  it("H3-7-1: the legacy POST /api/run with browser config is refused (410) and creates nothing", async () => {
     server = await spawnDashboard();
     const resp = await httpRequest(server.url + "/api/run", {
       method: "POST",
-      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
-      body: JSON.stringify({ goal: "task", project: PROJECT, autonomy: "superuser", skipSpec: true }),
+      headers: MUTATION,
+      body: JSON.stringify({ goal: "task", project: PROJECT, autonomy: "superuser", strategy: "turbo-speed", specMaxRounds: "not-a-number", skipSpec: true }),
     });
-    // Clamped → still succeeds
-    expect(resp.status).toBe(201);
-    const runId = (resp.json as Record<string, unknown>).run_id as string;
-    // Fetch the run and verify the clamped config
-    const get = await httpRequest(server.url + `/api/run/${runId}?project=${PROJECT}`);
-    const run = (get.json as Record<string, unknown>).run as Record<string, unknown>;
-    const config = run.config as Record<string, unknown>;
-    expect(config.autonomy).toBe("guarded");
+    expect(resp.status).toBe(410);
+    expect((resp.json as Record<string, unknown>).error).toBe("unsupported_surface");
+    const runs = await httpRequest(server.url + `/api/runs?project=${PROJECT}`);
+    expect((runs.json as Record<string, unknown>).runs).toEqual([]);
   });
 
-  it("H3-7-2: POST /api/run with invalid strategy is clamped to 'intelligent' and run creates (201)", async () => {
+  it("H3-7-2: POST /api/runs refuses browser-selected configuration and records server defaults", async () => {
     server = await spawnDashboard();
-    const resp = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
-      body: JSON.stringify({ goal: "task", project: PROJECT, strategy: "turbo-speed", skipSpec: true }),
-    });
-    expect(resp.status).toBe(201);
-    const runId = (resp.json as Record<string, unknown>).run_id as string;
+    for (const [field, value] of [["autonomy", "superuser"], ["strategy", "turbo-speed"], ["specMaxRounds", "not-a-number"], ["skipSpec", true]] as const) {
+      const refused = await httpRequest(server.url + `/api/runs?project=${PROJECT}`, {
+        method: "POST",
+        headers: MUTATION,
+        body: JSON.stringify({ goal: "task", submission_id: randomBytes(16).toString("hex"), [field]: value }),
+      });
+      expect(refused.status, field).toBe(400);
+    }
+    const runId = await createRun(server, "task");
     const get = await httpRequest(server.url + `/api/run/${runId}?project=${PROJECT}`);
     const run = (get.json as Record<string, unknown>).run as Record<string, unknown>;
-    const config = run.config as Record<string, unknown>;
-    expect(config.strategy).toBe("intelligent");
-  });
-
-  it("H3-7-3: POST /api/run with NaN specMaxRounds clamps to 5 (default), run creates (201)", async () => {
-    server = await spawnDashboard();
-    const resp = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
-      body: JSON.stringify({ goal: "task", project: PROJECT, specMaxRounds: "not-a-number", skipSpec: true }),
-    });
-    // NaN specMaxRounds is clamped — run creation still succeeds
-    expect(resp.status).toBe(201);
-    const json = resp.json as Record<string, unknown>;
-    expect(typeof json.run_id).toBe("string");
-    const runId = json.run_id as string;
-    const get = await httpRequest(server.url + `/api/run/${runId}?project=${PROJECT}`);
-    const run = (get.json as Record<string, unknown>).run as Record<string, unknown>;
-    const config = run.config as Record<string, unknown>;
-    expect(config.specMaxRounds).toBe(5);
+    expect(run.config).toEqual({ autonomy: "guarded", strategy: "intelligent" });
   });
 
   // ── H3-5: Crashed runner/runtime failure marks run failed ─────────────────
 
-  it("H3-5-1: Missing provider credentials eventually marks the run failed with a reason", async () => {
+  it("H3-5-1: A failed Plan invocation eventually marks the run failed with a reason", async () => {
     server = await spawnDashboard();
-    // Start a run with skipSpec — the grandchild (aegis.js run) will exit non-zero
-    // when ANTHROPIC_API_KEY is absent (decompose fails fast), which is the H3-5 path
-    const create = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
-      body: JSON.stringify({ goal: "fail fast goal", project: PROJECT, skipSpec: true }),
-    });
-    expect(create.status).toBe(201);
-    const runId = (create.json as Record<string, unknown>).run_id as string;
+    // "fix the typo in the title" needs no spec refinement, so the spawned
+    // `aegis run` child plans at once. The approved executor (the fixture) has
+    // no Plan answer and exits non-zero, which is the H3-5 runtime-failure path.
+    const runId = await createRun(server, "fix the typo in the title");
 
     // Poll until the run reaches a terminal state.
     const srv = server!;
@@ -206,18 +211,16 @@ describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
     );
     const run = (result.json as Record<string, unknown>).run as Record<string, unknown>;
     expect(run.status).toBe("failed");
-    expect(run.failureReason).toBe("decompose failed: ANTHROPIC_API_KEY not set");
+    expect(String(run.failureReason)).toMatch(/plan/i);
+    // PA-9: no stale API-key credential inference is reported for the
+    // Claude Code executor path.
+    expect(String(run.failureReason)).not.toContain("ANTHROPIC_API_KEY");
+    expect(server.fixture.calls()).toEqual(["plan"]);
   });
 
   it("H3-5-2: A run that completes cleanly does not get marked cancelled", async () => {
     server = await spawnDashboard();
-    const create = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
-      body: JSON.stringify({ goal: "clean exit goal", project: PROJECT, skipSpec: true }),
-    });
-    expect(create.status).toBe(201);
-    const runId = (create.json as Record<string, unknown>).run_id as string;
+    const runId = await createRun(server, "build a todo api");
 
     // Cancel it ourselves — confirming the cancel machinery doesn't interfere with
     // runs that exit cleanly (this test mainly guards against regression where
@@ -235,13 +238,7 @@ describe("aegis-dashboard security (H3-5 / H3-6 / H3-7)", () => {
 
   it("H3-6-1: cancel still succeeds when run has a processInfo.pid but no live entry in spawnedProcesses", async () => {
     server = await spawnDashboard();
-    const create = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${SECURITY_DASHBOARD_TOKEN}`, "X-Aegis-Request": "1" },
-      body: JSON.stringify({ goal: "orphan test", project: PROJECT, skipSpec: true }),
-    });
-    expect(create.status).toBe(201);
-    const runId = (create.json as Record<string, unknown>).run_id as string;
+    const runId = await createRun(server, "build a todo api");
 
     // Cancel immediately — the grandchild might already have exited (not in map) or still running (in map).
     // Either way cancel must return 200 and status=cancelled.

@@ -27,7 +27,7 @@
 
 import { existsSync, readFileSync, statSync } from "fs";
 import { randomUUID } from "crypto";
-import { join } from "path";
+import { isAbsolute, join } from "path";
 import { verifyPolicySource } from "./policy-source-verify.js";
 import { AuditLog, newExecutionId, newReadOnlyAuditLog, type AuditEvent } from "./audit-log.js";
 import {
@@ -81,7 +81,7 @@ import {
 } from "./policy-gate.js";
 import { executeNode, finalizeCost, type ExecuteNodeResult } from "./execute-node.js";
 import type { AgentExecutor, AuditJudge } from "./subagent-bridge.js";
-import { loadProjectConfig, resolveCanonicalRoot } from "./project-context.js";
+import { canonicalTargetWorkingDirectory, tryLoadProjectConfig } from "./project-context.js";
 import type { ProjectContext } from "./project-context.js";
 import { Scheduler } from "./scheduler.js";
 import { resolveAnthropicBaseUrl } from "./env-config.js";
@@ -233,11 +233,6 @@ export interface OrchestrationRuntimeOptions {
   judge?: AuditJudge;
   /** Test-only adapter transport for pre-graph role calls. */
   testRoleTransport?: ClaudeAdapterTransport;
-  /**
-   * Dashboard child context. This is a product-surface marker only; it grants
-   * no lifecycle, policy, model, or invocation authority.
-   */
-  dashboardInspectionChild?: boolean;
   /** Test-only capture seam for the pre-graph approved Claude executable. */
   roleExecutorCommand?: string;
 }
@@ -510,38 +505,6 @@ function planTransportFromFetcher(
   };
 }
 
-/**
- * Test-only compatibility for the existing spawned dashboard fixtures. The
- * dashboard resolves a Spec gate in-process and therefore cannot pass the
- * CLI's option object; these variables are never consulted unless a fixture
- * explicitly supplies them, and they do not restore a production HTTP path.
- */
-function roleTransportFromEnvironment(): ClaudeAdapterTransport | undefined {
-  if (!process.env.AEGIS_TEST_DECOMPOSE_STUB && !process.env.AEGIS_TEST_SPEC_STUB) return undefined;
-  return async ({ authority }) => {
-    const raw = authority.role === "spec_agent"
-      ? process.env.AEGIS_TEST_SPEC_STUB
-      : process.env.AEGIS_TEST_DECOMPOSE_STUB;
-    if (!raw) throw new Error(`missing test stub for ${authority.role}`);
-    return raw;
-  };
-}
-
-function hasDeterministicPlanTransport(options: OrchestrationRuntimeOptions): boolean {
-  return options.testRoleTransport !== undefined ||
-    roleTransportFromEnvironment() !== undefined ||
-    options.decompose?.fetcher !== undefined;
-}
-
-function shouldFailClosedDashboardChild(
-  run: RunRecord,
-  options: OrchestrationRuntimeOptions,
-): boolean {
-  return options.dashboardInspectionChild === true &&
-    run.config.skipSpec === true &&
-    !hasDeterministicPlanTransport(options);
-}
-
 function makeSpecRunnerTransport(
   runner: NonNullable<SpecAgentOptions["runner"]>,
   input: SpecAgentInvocationInput,
@@ -688,6 +651,9 @@ async function invokePreGraphRole(
       throw new CancellationAdmissionBlockedError(authority.execution_id, authority.invocation_call_id);
     }
   }
+  // An injected in-process transport spawns no executor process; its
+  // settlement says so rather than reporting a process lifecycle.
+  const injected = transport !== undefined;
   try {
     const result = await roleRegistry(options, transport).invoke(request);
     if (auditLog !== undefined) {
@@ -697,9 +663,11 @@ async function invokePreGraphRole(
         role: authority.role,
         run_id: authority.run_id,
         business_outcome: "completed",
-        resource_outcome: "exited_and_closed",
+        resource_outcome: injected ? "no_process_spawned" : "exited_and_closed",
         observed_by: "harness_adapter",
-        process_result: { kind: "adapter_returned", ok: true },
+        process_result: injected
+          ? { kind: "injected_test_transport", ok: true }
+          : { kind: "adapter_returned", ok: true },
       });
     }
     return { authority, result };
@@ -711,11 +679,16 @@ async function invokePreGraphRole(
         role: authority.role,
         run_id: authority.run_id,
         business_outcome: "failed",
-        resource_outcome: error instanceof AgentInvocationError && error.model_id_invoked !== null
-          ? "unknown"
-          : "spawn_failed",
+        resource_outcome: injected
+          ? "no_process_spawned"
+          : error instanceof AgentInvocationError && error.model_id_invoked !== null
+            ? "unknown"
+            : "spawn_failed",
         observed_by: "harness_adapter",
-        process_result: { kind: "adapter_error", message: error instanceof Error ? error.message : String(error) },
+        process_result: {
+          kind: injected ? "injected_test_transport_error" : "adapter_error",
+          message: error instanceof Error ? error.message : String(error),
+        },
       });
     }
     throw new PreGraphRoleCallError(authority, error);
@@ -798,7 +771,7 @@ export async function invokeGovernedPlan(
     system_prompt_id: PLAN_AGENT_SYSTEM_PROMPT_ID,
     role_contract: PLAN_AGENT_ROLE_CONTRACT,
   };
-  const planTransport = options.testRoleTransport ?? roleTransportFromEnvironment() ?? seams.legacyPlanTransport;
+  const planTransport = options.testRoleTransport ?? seams.legacyPlanTransport;
 
   let planInvocation: PreGraphRoleInvocation;
   try {
@@ -1472,7 +1445,6 @@ async function decomposeAndPolicy(
   // boundary. It is used only when a library/test caller explicitly supplies
   // the old DecomposerOptions fetcher; CLI and Serve omit it entirely.
   const legacyPlanTransport = options.testRoleTransport === undefined &&
-    roleTransportFromEnvironment() === undefined &&
     options.decompose?.fetcher !== undefined
     ? planTransportFromFetcher(options.decompose.fetcher, options.decompose)
     : undefined;
@@ -2111,6 +2083,7 @@ async function runPostWaveAudit(
 
     let invocationResult: AgentInvocationResult | undefined;
     let injectedJudge: JudgeReport | undefined;
+    let judgeTransportInjected = false;
     let judge: JudgeReport;
     const admittedJudge = appendInvocationAdmission(log, {
       execution_id: executionId,
@@ -2138,6 +2111,7 @@ async function runPostWaveAudit(
             });
           }
         : auditJudgeTransport(options);
+      judgeTransportInjected = transport !== undefined;
       invocationResult = await roleRegistry(options, transport).invoke(prepared.request);
       const parsedJudge = parseJudgeAgentOutput(invocationResult.output, reviewerAssignment.modelId);
       judge = injectedJudge ?? parsedJudge;
@@ -2148,9 +2122,11 @@ async function runPostWaveAudit(
         run_id: runId,
         node_id: nodeId,
         business_outcome: "completed",
-        resource_outcome: "exited_and_closed",
+        resource_outcome: judgeTransportInjected ? "no_process_spawned" : "exited_and_closed",
         observed_by: "audit_judge_adapter",
-        process_result: { kind: "adapter_returned", ok: true },
+        process_result: judgeTransportInjected
+          ? { kind: "injected_test_transport", ok: true }
+          : { kind: "adapter_returned", ok: true },
       });
     } catch (err) {
       appendInvocationSettlement(log, {
@@ -2160,9 +2136,14 @@ async function runPostWaveAudit(
         run_id: runId,
         node_id: nodeId,
         business_outcome: "failed",
-        resource_outcome: invocationResult !== undefined || reviewerWasInvoked(err) ? "unknown" : "spawn_failed",
+        resource_outcome: judgeTransportInjected
+          ? "no_process_spawned"
+          : invocationResult !== undefined || reviewerWasInvoked(err) ? "unknown" : "spawn_failed",
         observed_by: "audit_judge_adapter",
-        process_result: { kind: "adapter_error", message: err instanceof Error ? err.message : String(err) },
+        process_result: {
+          kind: judgeTransportInjected ? "injected_test_transport_error" : "adapter_error",
+          message: err instanceof Error ? err.message : String(err),
+        },
       });
       const status = reviewerFailureStatus(err);
       let reasonCode:
@@ -2702,11 +2683,19 @@ async function runWaves(
   // implement/deliver (P0 invariant). Project config changes after binding apply
   // only to NEW runs, never to this run (P1 invariant).
   //
-  // Projects with no registered workingDirectory have no boundWorkspace; their
-  // workers run in process.cwd() — the existing in-place behavior. Only a bound
-  // workspace that has gone missing or is no longer a directory fails closed;
-  // a promised workspace is never silently dropped in favor of the caller's cwd.
+  // PA-9 (HD-4): startRun refuses a run that cannot bind a registered target,
+  // so an approved run always carries a boundWorkspace. A bound workspace that
+  // has gone missing or is no longer a directory fails closed here; the
+  // caller's cwd is never substituted for it.
   const projectWorkingDirectory = run.boundWorkspace;
+  if (projectWorkingDirectory === undefined) {
+    appendRuntimeTerminal(log, "ABORTED", executionId, {
+      reason: `execution refused: ${TARGET_WORKING_DIRECTORY_REQUIRED} — the run has no bound target working directory`,
+      policy_deny_code: TARGET_WORKING_DIRECTORY_REQUIRED,
+    });
+    rebuildRun(ctx, run.id);
+    return;
+  }
   if (projectWorkingDirectory !== undefined) {
     // P1: refuse corrupt workspace authority before any wave starts
     if (typeof projectWorkingDirectory !== "string" || !projectWorkingDirectory.startsWith("/")) {
@@ -2846,7 +2835,7 @@ async function runWaves(
             loadedDecision.decisionId,
             lease,
           ),
-          ...(projectWorkingDirectory !== undefined ? { projectWorkingDirectory } : {}),
+          projectWorkingDirectory,
           // CS-04: projectCtx no longer needed — endpoints come from PolicyDecision
           ...(options.testExecutorTransport !== undefined
             ? { testExecutorTransport: options.testExecutorTransport }
@@ -2958,6 +2947,43 @@ async function runWaves(
   rebuildRun(ctx, run.id);
 }
 
+/** PA-9 (HD-4): refusal code for a run whose project registers no usable target. */
+export const TARGET_WORKING_DIRECTORY_REQUIRED = "target_working_directory_required";
+
+/**
+ * Resolve the target a new run binds from its project's registered
+ * `workingDirectory`, validated by the same facility `aegis project init`
+ * uses. Read-only: the caller persists the result as the run's one
+ * `boundWorkspace`. A missing, empty, relative, unreadable, or invalid value
+ * is refused; nothing here falls back to `process.cwd()`. Git cleanliness is
+ * deliberately not consulted (HD-4: dirty Git is allowed).
+ */
+function resolveRunTargetBinding(
+  ctx: ProjectContext,
+): { ok: true; path: string } | { ok: false; detail: string } {
+  let configured: unknown;
+  try {
+    configured = tryLoadProjectConfig(ctx)?.workingDirectory;
+  } catch {
+    return { ok: false, detail: `the configuration of project "${ctx.name}" could not be read` };
+  }
+  if (typeof configured !== "string" || configured.trim().length === 0) {
+    return { ok: false, detail: `project "${ctx.name}" has no registered target working directory` };
+  }
+  if (!isAbsolute(configured)) {
+    return {
+      ok: false,
+      detail: `the registered target working directory "${configured}" is not an absolute path`,
+    };
+  }
+  try {
+    return { ok: true, path: canonicalTargetWorkingDirectory(configured) };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, detail: message.replace(/^Aegis: /, "") };
+  }
+}
+
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 /**
@@ -2990,17 +3016,23 @@ export async function startRun(
 
     // D0-C P1: bind the authoritative workspace before the run becomes
     // approval-eligible. Written once; never overwritten on resume or restart.
+    // PA-9 (HD-4): a run with no persisted binding must bind its project's
+    // registered target working directory here or be refused. Nothing after
+    // this point (Spec, Plan, approval, workers) runs unbound, and the
+    // process's current directory is never substituted for a target.
     if (run.boundWorkspace === undefined) {
-      try {
-        const projectConfig = loadProjectConfig(ctx);
-        if (projectConfig.workingDirectory && typeof projectConfig.workingDirectory === "string") {
-          const resolved = resolveCanonicalRoot(projectConfig.workingDirectory);
-          patchRun(ctx, runId, { boundWorkspace: resolved });
-          run = requireRun(ctx, runId);
-        }
-      } catch {
-        // No project.json or no workingDirectory → run without workspace binding
+      const target = resolveRunTargetBinding(ctx);
+      if (!target.ok) {
+        appendRuntimeTerminal(log, "ABORTED", run.executionId as string, {
+          reason: `execution refused: ${TARGET_WORKING_DIRECTORY_REQUIRED} — ${target.detail}. ` +
+            "Register the target repository with: aegis project init <name> --working-dir <existing-target-directory>",
+          policy_deny_code: TARGET_WORKING_DIRECTORY_REQUIRED,
+        });
+        rebuildRun(ctx, run.id);
+        return;
       }
+      patchRun(ctx, runId, { boundWorkspace: target.path });
+      run = requireRun(ctx, runId);
     }
 
     if (run.status === "draft") {
@@ -3013,15 +3045,6 @@ export async function startRun(
     if (run.status === "spec_refining") return;
 
     if (run.status === "spec_confirmed") {
-      if (shouldFailClosedDashboardChild(run, options)) {
-        if (!hasEvent(log.read(run.executionId as string), "ABORTED")) {
-          appendRuntimeTerminal(log, "ABORTED", run.executionId as string, {
-            reason: "decompose failed: ANTHROPIC_API_KEY not set",
-          });
-        }
-        rebuildRun(ctx, run.id);
-        return;
-      }
       // A graph binding or pre-approval event proves a prior owner reached a
       // durable phase. Recover that exact material rather than invoking the
       // planner a second time.
@@ -3485,7 +3508,7 @@ async function runSpecGateStep(
   };
   let specInvocation: PreGraphRoleInvocation;
   try {
-    const roleTransport = options.testRoleTransport ?? roleTransportFromEnvironment() ??
+    const roleTransport = options.testRoleTransport ??
       (options.specRunner !== undefined
         ? makeSpecRunnerTransport(options.specRunner, specInput)
         : undefined);

@@ -4,14 +4,17 @@
  * (orchestration-runtime.ts); the domain semantics are covered in
  * spec-reply.test.ts. These tests spawn the real CLI against the compiled
  * dist/ (built before the suite, like the other dashboard/CLI process tests;
- * a per-file rebuild would race the files that do rebuild) with the test-only
- * Spec Agent stub (AEGIS_TEST_SPEC_STUB), never a model.
+ * a per-file rebuild would race the files that do rebuild). PA-9: the Spec
+ * Agent is answered by the test-only native role fixture approved through
+ * `AEGIS_EXECUTOR` — a real spawned fixture process, never a model — and every
+ * run binds a registered target working directory.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { createNativeRoleFixture, type NativeRoleFixture } from "./test-support/native-role-fixture.js";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis.js");
@@ -29,18 +32,29 @@ interface CliResult { code: number; stdout: string; stderr: string }
 describe("aegis CLI: spec-reply", () => {
   let dir: string;
   let env: Record<string, string>;
+  let fixture: NativeRoleFixture;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "aegis-spec-reply-cli-"));
-    env = { AEGIS_ROOT: join(dir, ".aegis"), AEGIS_HMAC_SECRET: SECRET };
+    fixture = createNativeRoleFixture();
+    env = { AEGIS_ROOT: join(dir, ".aegis"), AEGIS_HMAC_SECRET: SECRET, AEGIS_EXECUTOR: fixture.executable };
+    const target = join(dir, "target");
+    mkdirSync(target);
+    const init = runCli(["project", "init", "spec-reply", "--working-dir", target]);
+    expect(init.code, init.stderr).toBe(0);
   });
-  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    fixture.cleanup();
+  });
 
   function runCli(args: string[], opts: { input?: string; stub?: string } = {}): CliResult {
+    if (opts.stub !== undefined) fixture.respondStructured("spec", JSON.parse(opts.stub));
+    else fixture.clear("spec");
     try {
       const stdout = execFileSync(process.execPath, [BIN, ...args], {
         cwd: dir,
-        env: { ...process.env, ...env, ...(opts.stub ? { AEGIS_TEST_SPEC_STUB: opts.stub } : {}) },
+        env: { ...process.env, ...env },
         encoding: "utf8",
         input: opts.input ?? "",
         stdio: ["pipe", "pipe", "pipe"],

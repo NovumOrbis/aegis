@@ -12,6 +12,7 @@ import { createRun, getRun, patchRun } from "./run-store.js";
 import { planGraphFromDAG } from "./plan-graph.js";
 import { startRun } from "./orchestration-runtime.js";
 import type { DAGPlan } from "./decomposer.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const roots: string[] = [];
 
@@ -57,7 +58,7 @@ function root(): string {
 describe("ADR-007 G3 governance projection", () => {
   it("projects an admissible waiting gate with safe exact binding context", async () => {
     const projectRoot = root();
-    const ctx = contextForProject("alpha", projectRoot);
+    const ctx = boundTestContext("alpha", projectRoot);
     const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true } as never, "inspect the service");
     await startRun(ctx, run.id, {
       decompose: { apiKey: "fixture", fetcher: async () => ({ ok: true, status: 200, text: async () => "", json: async () => ({ content: [{ type: "text", text: JSON.stringify(plan()) }] }) }) },
@@ -82,7 +83,7 @@ describe("ADR-007 G3 governance projection", () => {
 
   it("disables approval outside the waiting state", () => {
     const projectRoot = root();
-    const ctx = contextForProject("alpha", projectRoot);
+    const ctx = boundTestContext("alpha", projectRoot);
     const graph = planGraphFromDAG(plan(), { project: "alpha" });
     const run = createRun(ctx, graph, { autonomy: "guarded", strategy: "intelligent" }, graph.goal);
     patchRun(ctx, run.id, { executionId: "exec_running", status: "running" });
@@ -99,7 +100,7 @@ describe("ADR-007 G3 governance projection", () => {
 
   it("distinguishes unconfirmed cancellation from confirmed cancellation", () => {
     const projectRoot = root();
-    const ctx = contextForProject("alpha", projectRoot);
+    const ctx = boundTestContext("alpha", projectRoot);
     const graph = planGraphFromDAG(plan(), { project: "alpha" });
     const run = createRun(ctx, graph, { autonomy: "guarded", strategy: "intelligent" }, graph.goal);
     patchRun(ctx, run.id, { executionId: "exec_cancel", status: "running" });
@@ -135,7 +136,7 @@ describe("ADR-007 G3 governance projection", () => {
 
   it("fails closed when the audit chain is broken", () => {
     const projectRoot = root();
-    const ctx = contextForProject("alpha", projectRoot);
+    const ctx = boundTestContext("alpha", projectRoot);
     const log = new AuditLog(ctx.auditLogPath);
     log.append("PLAN_CREATED", "exec_broken", { goal: "broken" });
     appendFileSync(ctx.auditLogPath, "{\"event\":\"FORGED\"}\n");
@@ -148,7 +149,7 @@ describe("ADR-007 G3 governance projection", () => {
 
   it("projects attribution safely without turning it into identity or authority", async () => {
     const projectRoot = root();
-    const ctx = contextForProject("alpha", projectRoot);
+    const ctx = boundTestContext("alpha", projectRoot);
     const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true } as never, "inspect the service");
     await startRun(ctx, run.id, {
       decompose: { apiKey: "fixture", fetcher: async () => ({ ok: true, status: 200, text: async () => "", json: async () => ({ content: [{ type: "text", text: JSON.stringify(plan()) }] }) }) },
@@ -192,7 +193,7 @@ describe("ADR-007 G3 governance projection", () => {
 
   it("prefers verified audit attribution over a modified approval file", async () => {
     const projectRoot = root();
-    const ctx = contextForProject("alpha", projectRoot);
+    const ctx = boundTestContext("alpha", projectRoot);
     const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true } as never, "inspect the service");
     await startRun(ctx, run.id, {
       decompose: { apiKey: "fixture", fetcher: async () => ({ ok: true, status: 200, text: async () => "", json: async () => ({ content: [{ type: "text", text: JSON.stringify(plan()) }] }) }) },
@@ -249,7 +250,7 @@ describe("ADR-007 G3 governance projection", () => {
 
   it("fails closed on invalid approval-file attribution even when an audit event exists", async () => {
     const projectRoot = root();
-    const ctx = contextForProject("alpha", projectRoot);
+    const ctx = boundTestContext("alpha", projectRoot);
     const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true } as never, "inspect the service");
     await startRun(ctx, run.id, {
       decompose: { apiKey: "fixture", fetcher: async () => ({ ok: true, status: 200, text: async () => "", json: async () => ({ content: [{ type: "text", text: JSON.stringify(plan()) }] }) }) },

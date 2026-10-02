@@ -9,16 +9,20 @@
  * the configuration is exactly what `aegis run --goal` records without flags.
  * These tests drive the real dashboard server and the real CLI (compiled
  * dist/). No model is ever called: every goal engages the spec gate and stops
- * before the Spec Agent's first question, and the deterministic test role
- * stubs are set so that even a misrouted role call cannot reach a real model.
+ * before the Spec Agent's first question, and (PA-9) the approved executor is
+ * the test-only native role fixture, so even a misrouted role call reaches a
+ * local fixture process rather than a real model. Every project registers a
+ * target working directory, as `startRun` requires.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any -- HTTP/audit JSON fixtures are read untyped. */
 import { describe, it, expect, afterEach } from "vitest";
 import { ChildProcess, execFileSync, spawn } from "child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import http from "http";
+import { createNativeRoleFixture } from "./test-support/native-role-fixture.js";
+import { registerTestTarget } from "./test-support/test-target.js";
 
 const ROOT = process.cwd();
 const CLI = join(ROOT, "bin", "aegis.js");
@@ -28,11 +32,6 @@ const TOKEN = "dashboard-run-create-token";
 const GOAL = "build a todo api";
 const SUB_A = "a".repeat(32);
 const SUB_B = "b".repeat(32);
-// Test-only role transport (bin/aegis.js): never a real model call.
-const ROLE_STUBS = {
-  AEGIS_TEST_SPEC_STUB: JSON.stringify({ phase: "asking", questions: ["Who is the target user?"] }),
-  AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify({ goal: "unused", risk_level: "L1", nodes: [] }),
-};
 
 const MUTATION_HEADERS = {
   Authorization: `Bearer ${TOKEN}`,
@@ -53,8 +52,20 @@ afterEach(() => {
 
 function freshRoot(): Root {
   const dir = mkdtempSync(join(tmpdir(), "aegis-dash-run-create-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  return { dir, env: { AEGIS_ROOT: join(dir, ".aegis"), AEGIS_HMAC_SECRET: SECRET, ...ROLE_STUBS } };
+  // The approved executor is a local fixture: a misrouted Spec call gets a
+  // canned question; any other role call fails without reaching a model.
+  const fixture = createNativeRoleFixture();
+  fixture.respondStructured("spec", { phase: "asking", questions: ["Who is the target user?"] });
+  cleanups.push(() => { rmSync(dir, { recursive: true, force: true }); fixture.cleanup(); });
+  registerTestTarget(join(dir, ".aegis"), join(dir, "target"));
+  return { dir, env: { AEGIS_ROOT: join(dir, ".aegis"), AEGIS_HMAC_SECRET: SECRET, AEGIS_EXECUTOR: fixture.executable } };
+}
+
+/** `aegis project init <name>` with a registered target working directory. */
+function initProject(root: Root, name: string): number {
+  const target = join(root.dir, `target-${name}`);
+  mkdirSync(target);
+  return cli(root, ["project", "init", name, "--working-dir", target]).code;
 }
 
 function cli(root: Root, args: string[]): { code: number; stdout: string; stderr: string } {
@@ -304,8 +315,8 @@ describe("Dashboard New run (canvas mode)", () => {
 
   it("creates in the dashboard's selected listed project only, leaving other runs and projects untouched", async () => {
     const root = freshRoot();
-    expect(cli(root, ["project", "init", "alpha"]).code).toBe(0);
-    expect(cli(root, ["project", "init", "beta"]).code).toBe(0);
+    expect(initProject(root, "alpha")).toBe(0);
+    expect(initProject(root, "beta")).toBe(0);
     expect(cli(root, ["project", "switch", "alpha"]).code).toBe(0);
     const existing = [cli(root, ["run", "--goal", "build a widget"]), cli(root, ["run", "--goal", "build a gadget"])]
       .map((r) => { expect(r.code, r.stderr).toBe(0); const run = JSON.parse(r.stdout).run; expect(run.status).toBe("spec_refining"); return run; });
@@ -452,7 +463,6 @@ describe("Dashboard New run survives restarts and partial admissions", () => {
     // assignment could leave: an admitted draft with no execution id.
     const runsDir = join(root.dir, ".aegis", "runs");
     const runId = "run_00000000-0000-4000-8000-000000000001";
-    const { mkdirSync } = await import("fs");
     mkdirSync(runsDir, { recursive: true });
     const { createHash } = await import("crypto");
     writeFileSync(join(runsDir, `${runId}.json`), JSON.stringify({
@@ -475,8 +485,8 @@ describe("Dashboard New run survives restarts and partial admissions", () => {
 
   it("reports the exact --project a terminal recovery needs", async () => {
     const root = freshRoot();
-    expect(cli(root, ["project", "init", "alpha"]).code).toBe(0);
-    expect(cli(root, ["project", "init", "beta"]).code).toBe(0);
+    expect(initProject(root, "alpha")).toBe(0);
+    expect(initProject(root, "beta")).toBe(0);
     expect(cli(root, ["project", "switch", "alpha"]).code).toBe(0);
     const server = await startDashboard(root, ["--canvas"]);
     const beta = await create(server, { goal: GOAL, submission_id: SUB_A }, "?project=beta");

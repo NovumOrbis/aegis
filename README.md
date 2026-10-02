@@ -2,6 +2,15 @@
 
 > Spec-driven multi-agent orchestration for AI coding agents
 
+> **Aegis `v0.6.0-prealpha.1` — Public Pre-Alpha / Restricted Research
+> Preview.** Actively developed, restricted pre-alpha software for one operator
+> evaluating it on their own machine with Node.js 20+ and the Claude Code CLI.
+> It is not production-ready, not security-approved, and has no stable API or
+> persisted format; Phase 0 is open. Nothing has been published yet: no public
+> repository, tag, or packaged release exists. Status:
+> [`docs/status.md`](docs/status.md) · Security model: [`SECURITY.md`](SECURITY.md)
+> · Limitations: [`docs/known-limitations.md`](docs/known-limitations.md).
+
 Aegis takes a goal, clarifies it through Socratic spec refinement,
 decomposes the confirmed spec into a DAG of right-sized sub-agent tasks, and —
 only after a human approves the plan — has the Claude Code CLI carry those
@@ -27,11 +36,10 @@ Invited Private Alpha users: start with
 [`docs/private-alpha.md`](docs/private-alpha.md) — the supported flow, safety
 boundaries, known limitations, and what not to do, in one place.
 
-## Public Alpha scope
+## Preview scope
 
-Aegis is in **Public Alpha**. The Alpha is **local-first and
-single-operator**, with the Dashboard as the primary operator surface and the
-CLI as a supported, parallel path:
+This preview is **local-first and single-operator**, with the Dashboard as the
+primary operator surface and the CLI as a supported, parallel path:
 
 - a run starts from its goal alone — the dashboard's **New run**
   (`aegis dashboard --canvas`) or `aegis run --goal` — and Aegis supplies the
@@ -39,9 +47,11 @@ CLI as a supported, parallel path:
   `--spec-max-rounds`, while `--autonomy` and `--strategy` are refused because
   they have no effect on governed execution;
 - node execution runs through the **Claude Code CLI** on this machine — that is
-  the only executable runtime in this Alpha;
+  the only executable runtime in this preview;
 - a run edits the project's **target working directory** — the repository you
-  name with `aegis project init <name> --working-dir <path>` — in place;
+  name with `aegis project init <name> --working-dir <path>` — in place. A
+  project without a registered target cannot run: the run is refused before
+  any model is called, and Aegis never falls back to the current directory;
 - the dashboard (per [ADR-007](docs/adr/ADR-007-human-governance-ux-v1.md),
   ratified) is the normal **human governance control plane**: plan approval,
   cancellation, evaluator accept/reject, operator feedback, and owner
@@ -53,16 +63,17 @@ CLI as a supported, parallel path:
   Spec-refinement questions can be answered from either the CLI
   (`aegis spec-reply`) or the dashboard, through one shared writer.
 
-The supported execution path is `aegis run` → governed assignment → persisted
-`PolicyDecision` → terminal human approval → bound Claude Code execution. The
-historical `/aegis:orchestrate` Skill is retained in the repository for
-compatibility reference, but is not exported by the Alpha plugin and is not a
-supported execution entrypoint.
+The supported execution path is `aegis run` (or the dashboard's New run) →
+target binding → governed assignment → persisted `PolicyDecision` → human plan
+approval → bound Claude Code execution. The Claude Code plugin (`/aegis:*`
+skills and hooks) is **not part of this preview** and is excluded from its
+distribution; it is not a supported entrypoint.
 
-Not available in Public Alpha: multi-provider execution (OpenAI / DeepSeek /
+Not available in this preview: multi-provider execution (OpenAI / DeepSeek /
 Ollama / any OpenAI-compatible API, including `aegis serve`), remote execution,
-checkpoint resume, automatic retry, MoA (Mixture-of-Agents), and recursive
-orchestration.
+checkpoint resume, automatic retry, MoA (Mixture-of-Agents), recursive
+orchestration, plan editing, and provider settings. See
+[Not available in this preview](#not-available-in-this-preview).
 
 For a complete end-to-end walkthrough — bootstrap through final governance
 evidence, real-host and deterministic modes both covered — see
@@ -70,17 +81,17 @@ evidence, real-host and deterministic modes both covered — see
 
 ## Quick Start
 
-> Aegis is not yet published. There is no public clone URL — obtain the
-> repository through whatever access you have been granted, then run the steps
+> Aegis is not yet published. There is no public clone URL or package — obtain
+> the source through whatever access you have been granted, then run the steps
 > below from its root.
 
 ### Requirements
 
-- Node.js 18+ to run Aegis (the development test suite needs Node 20+).
+- Node.js 20 or newer.
 - git — you review and undo what Aegis changed with ordinary git.
 - **Claude Code CLI** (`npm install -g @anthropic-ai/claude-code`) — **required**.
   Node execution runs through the approved local `claude` binary; there is no
-  supported HTTP-API or alternative-provider execution path in this Alpha.
+  supported HTTP-API or alternative-provider execution path in this preview.
 - **Authentication is the Claude Code CLI's own login.** Every model call on
   the supported path — Spec Agent, Plan Agent, workers, and the independent
   Audit Judge — runs through the approved `claude` binary. Aegis starts it with
@@ -115,16 +126,18 @@ it from inside your target repository would put `.aegis/` there.
 ### 2. Choose the target repository and give Aegis a clean branch
 
 Aegis works on a **real repository you name** and **edits it in place**. Start
-from a committed state on a branch (or git worktree) you are prepared to throw
-away:
+from a clean, committed state on a branch (or git worktree) you are prepared to
+throw away:
 
 ```bash
 cd /absolute/path/to/your-repo
-git status                      # must be clean: commit or stash your work first
+git status                      # recommended: clean — commit or stash your work first
 git switch -c aegis/first-run   # or: git worktree add ../your-repo-aegis -b aegis/first-run
 ```
 
-Never point Aegis at a directory holding valuable uncommitted work.
+Aegis does not check whether the repository is clean — a dirty tree is allowed
+— but starting clean is the only way to tell the run's changes apart from
+yours. Never point Aegis at a directory holding valuable uncommitted work.
 
 ### 3. Initialize a project against it
 
@@ -141,9 +154,12 @@ file, or a path inside Aegis's own state directory is refused and nothing is
 written. Initializing never creates, copies, or modifies anything in the
 target directory.
 
-Without `--working-dir` no target is recorded, and workers run in whatever
-directory the process that runs the run was started from — name the target
-explicitly instead.
+The target is required. A project initialized without `--working-dir`, or
+whose recorded directory no longer exists, cannot run: `aegis run` and the
+dashboard's New run are refused with `target_working_directory_required`
+before any Spec, Plan, or worker call, and Aegis never substitutes the current
+directory. Each run binds its project's target once, when it first starts, and
+keeps that binding even if the project configuration changes later.
 
 ### 4. Check what Aegis will operate on
 
@@ -338,16 +354,20 @@ a run stands.
 
 ### 11. Read "verified" correctly
 
-A `VERIFIED` node means Aegis's independent reviewer reviewed **the response
-the worker model returned** — not your files, and not the diff. See
-[Verification state](#verification-state). Review the diff yourself before you
-rely on it.
+A `VERIFIED` node means Aegis's independent reviewer reviewed that task's
+subject: for an implementation task in a current (planVersion 3) plan, the
+declared files as they were captured when the task completed; for every other
+task, **the response the worker model returned**. It never means your current
+files, undeclared files, or the diff were verified. See
+[Verification state](#verification-state). Review the complete change set
+yourself before you rely on it.
 
 ### 12. Know the limits
 
-See [Not available in Public Alpha](#not-available-in-public-alpha) below and
-the Private Alpha guide's
-[known limitations](docs/private-alpha.md#c-known-limitations).
+See [Not available in this preview](#not-available-in-this-preview) below,
+[`docs/known-limitations.md`](docs/known-limitations.md), the Private Alpha
+guide's [known limitations](docs/private-alpha.md#c-known-limitations), and
+[`SECURITY.md`](SECURITY.md).
 
 ## Execution runtime
 
@@ -392,7 +412,7 @@ Every node carries one of three persisted verification states:
 
 | State | Meaning |
 |---|---|
-| `VERIFIED` | Layer-2 review of the returned response actually ran and concluded with a well-formed report. This covers **both** `verified_pass` and `verified_fail` — `VERIFIED` means *reviewed*, **not** *approved*, and the subject reviewed is the response, not the repository. |
+| `VERIFIED` | Layer-2 review of the task's subject actually ran and concluded with a well-formed report. This covers **both** `verified_pass` and `verified_fail` — `VERIFIED` means *reviewed*, **not** *approved*, and the subject reviewed is the declared-file snapshot or the returned response, never the current repository. |
 | `UNVERIFIED` | Layer-2 was owed but did not conclude (no eligible reviewer, missing credential, provider error, malformed report, …). |
 | `SKIPPED` | Layer-2 was not owed for this node, or a precondition failed before it could be owed. |
 
@@ -400,8 +420,8 @@ Every node carries one of three persisted verification states:
 this contract; it is never persisted.
 
 Verification state is never inferred from a numeric score or a quality badge.
-The Dashboard labels a verified run "Verified — response only" for the same
-reason.
+For response-only subjects the Dashboard labels a verified run "Verified —
+response only" for the same reason.
 
 ## Advanced: Plan Preparation and Inspection
 
@@ -415,8 +435,9 @@ aegis decompose --project myapp
 aegis policy-eval --project myapp
 ```
 
-Planning helpers never persist executable PolicyDecisions or policy/approval
-audit evidence, start workers, or create execution authority. `aegis schedule`
+These are the **Planning-only** group in `aegis --help`. Planning helpers never
+persist executable PolicyDecisions or policy/approval audit evidence, start
+workers, or create execution authority. `aegis schedule`
 may save the autonomy snapshot read by `autonomy-status`. Legacy stepwise
 commands `execute-node`, `audit-append` and `finalize-cost` fail closed. Use
 `aegis run` followed by `aegis await-approval` for execution (see Quick Start
@@ -424,15 +445,16 @@ above).
 
 ## Configuration
 
-The only configuration an Alpha user needs is the project's target working
-directory, set by `aegis project init <name> --working-dir <path>` and stored
-in `.aegis/projects/<name>/project.json`. There is no command to change it
-later; create a new project for a different repository.
+The only configuration you need is the project's target working directory,
+set by `aegis project init <name> --working-dir <path>` and stored in
+`.aegis/projects/<name>/project.json`. It is required before a run. There is
+no command to change it later; create a new project for a different
+repository.
 
 An optional project policy file (`.aegis/projects/<name>/policy.json`) can
 constrain model, tier, harness, and allow-list selection for PolicyGate;
 `aegis doctor` reports whether it is trusted. Policy authoring is not a
-documented product surface in this Alpha — run with the built-in defaults
+documented product surface in this preview — run with the built-in defaults
 unless you have been asked otherwise. Autonomy levels do not affect governed
 execution (`aegis run --goal` refuses `--autonomy`), and there is no supported
 way to add environment variables, proxies, or credentials to executor
@@ -447,9 +469,11 @@ children.
 - `bin/dashboard.html` — single-file dashboard UI (inspection, spec-refinement
   answers, and human governance: plan approval, cancellation, evaluator
   accept/reject)
-- `skills/` — exported inspection skills plus the legacy orchestrate source
-  (not exported in Public Alpha)
-- `docs/` — architecture, design, external references
+- `docs/` — architecture, design, status, known limitations, external
+  references
+
+The Claude Code plugin (`.claude-plugin/`, hooks, and the `/aegis:*` skills)
+is not part of this preview and is excluded from its distribution.
 
 ## Features
 
@@ -459,7 +483,7 @@ children.
   or the dashboard.
 - **Intelligent Model Selection** — right model per node (haiku for
   boilerplate, sonnet for business logic, opus for security-sensitive work),
-  all token usage measured, never estimated.
+  chosen by the deterministic PolicyGate from a static model catalog.
 - **Three-Layer Audit** — static checks, cross-model LLM judge, consistency
   checker, short-circuiting on the first failure. All three examine each
   task's returned response, except that the judge reviews an implementation
@@ -468,47 +492,71 @@ children.
 - **Runtime-Neutral Architecture** — orchestration is written against one
   `AgentExecutor` interface, and the model catalog carries metadata for
   providers beyond Anthropic. Knowing about a provider is not the same as
-  executing on one: **Public Alpha executes on the Claude Code CLI only.**
+  executing on one: **this preview executes on the Claude Code CLI only.**
 - **Dashboard Governance** — live token progress, streaming output, DAG view,
   audit layers, verification state, cost breakdown, plus the ADR-007 human
   governance control plane: spec-refinement answers and spec confirmation
   (which continues the run to its plan), plan approval, cancellation,
   evaluator accept/reject, operator feedback, and owner acknowledgement, and
   **New run** to start a run from its goal.
-- **Cost Tracking** — 100% measured, by-model and by-provider breakdown.
-- **Memory System** — project and personal memory, learns conventions and
-  successful patterns from past runs.
-- **Tamper-Evident Audit Log** — every event HMAC-chained; tamper detection
-  is mathematical, not trust-based.
+- **Cost Tracking** — per-model breakdown computed from the token usage the
+  Claude Code CLI reports and a static price catalog (not provider billing);
+  estimated tokens are labelled as such.
+- **HMAC-Chained Audit Log** — every event is chained to the previous one and
+  `aegis verify-chain` re-checks it. Tamper-evidence holds only while the HMAC
+  key stays secret from whoever can edit the log; with the default keyfile next
+  to the log it detects accidental corruption, not a same-user attacker (see
+  [`SECURITY.md`](SECURITY.md)).
 
-## Not available in Public Alpha
+Legacy and advanced commands (`memory`, `pattern`, `workspace`,
+`strategy-status`, and others grouped under *Legacy / advanced* in
+`aegis --help`) are historical or internal compatibility surfaces; the
+supported `aegis run` path does not use them.
+
+## Supported in this preview
+
+| Supported | Notes |
+|---|---|
+| Goal → spec refinement → plan → human plan approval → execution | Dashboard (`aegis dashboard --canvas`) or CLI (`aegis run`, `spec-reply`, `spec-confirm`, `await-approval`). |
+| Registered target repository, edited in place | `aegis project init <name> --working-dir <dir>` is required before a run. |
+| Local Claude Code CLI execution | The only executor; identity captured at approval and re-verified before each spawn. |
+| Gated-task confirmation, cancellation, evaluator accept/reject, operator feedback, owner acknowledgement | Through the same governance writers from the dashboard or the CLI. |
+| Artifact-bound review of implementation tasks (planVersion 3) | A declared, historical file snapshot — not current working-tree equality or whole-repository correctness. |
+| Inspection | `governance-status`, `run <id> --status`, `spec-status`, `cost-summary`, `quality-score`, `verify-chain`, `replay`, dashboard views. |
+
+## Not available in this preview
 
 These appear in the roadmap, in older changelog entries, or as architectural
-substrate. None of them is available to you in this Alpha:
+substrate. None of them is available to you in this preview:
 
 | Not available | Why |
 |---|---|
 | Multi-provider execution (OpenAI, DeepSeek, Ollama, OpenAI-compatible APIs) | An approved policy decision cannot carry a non-Claude executor; it fails closed at approval and again at execution. |
 | Direct HTTP-API execution / "no CLI required" | The enforced execution path constructs the executor from the approved local Claude Code CLI identity. There is no API fallback on that path. |
-| OpenAI-compatible `aegis serve` / `bin/aegis-serve.js` | Not a supported Public Alpha execution entrypoint; both launchers fail closed before opening a listener. |
-| Legacy `/aegis:orchestrate` Skill and stepwise worker driving | Retained for compatibility/history only; not exported or supported. Use the governed `aegis run` path. |
-| Remote execution | Disabled. The dashboard's HTTP surface serves inspection and status only; it is not an alternative execution path. |
+| OpenAI-compatible `aegis serve` / `bin/aegis-serve.js` | Not a supported entrypoint; both launchers fail closed before opening a listener. |
+| Claude Code plugin (`/aegis:*` skills, hooks) and the legacy `/aegis:orchestrate` Skill | Excluded from the preview distribution and unsupported. Use the governed `aegis run` path. |
+| Runs without a registered target directory | Refused (`target_working_directory_required`) before any model call. There is no current-directory fallback. |
+| Remote execution | Disabled. The dashboard HTTP surface is a local loopback application/API for the supported interactive workflow: run creation, spec interaction, approval/governance actions, cancellation, and status/inspection. It is not a remote execution service/API. Retained diagnostic GET endpoints are not stable public APIs. |
 | Checkpoint resume / execution resume | Disabled by a compile-time capability profile. Checkpoints are listed as evidence only. |
 | Automatic retry | Not implemented as a product behavior. |
 | MoA (Mixture-of-Agents) | Disabled by the same capability profile; it cannot be opted into. |
-| Recursive orchestration | Not part of the Alpha surface. |
+| Recursive orchestration | Not part of the preview surface. |
 | Isolated workspaces / repository copies | `aegis run` edits the configured target directory in place. The standalone `aegis workspace` commands are not used by `aegis run`. |
 | Whole-repository verification | Artifact-bound review covers only each implementation task's declared files, as captured when it completed (a historical subject; UTF-8 text only). Undeclared writes, the current working tree, and the complete diff are never reviewed; other checks are response-only. |
 | Forwarding credentials, proxies, or custom environment to executors | Executor children receive your environment minus provider/credential, proxy, and loader/runtime-injection variables; no extra variables can be approved. |
 | Dashboard run options | New run takes only a goal; `--skip-spec` and `--spec-max-rounds` are CLI-only, while `--autonomy` and `--strategy` are refused by governed `aegis run --goal`. |
-| Plan/DAG editing | Not implemented as a supported product control. |
-| Provider configuration | Not implemented as a supported product control. |
+| Plan/DAG editing | Not implemented as a supported product control; the dashboard's plan and graph write routes answer HTTP 410. |
+| Provider configuration | Not implemented as a supported product control; the provider-settings write and probe routes answer HTTP 410. |
 
 ## Publication status
 
-This repository is a **private development repository**. It is not the public
-distribution surface, and it is not published. Public Alpha distribution will
-use a separate, privacy-clean history when publication mechanics are ready.
+Aegis `v0.6.0-prealpha.1` has **not been published**: there is no public
+source repository, no tag, and no packaged release (see
+[`docs/status.md`](docs/status.md)). Development happens in a **private development repository**, which is not the public distribution surface and is
+not published. A public distribution, if separately authorized, will be a
+privacy-clean export with its own history that omits internal engineering
+material and the Claude Code plugin. Source publication and a packaged release
+are separate, explicit human decisions.
 
 ## License
 

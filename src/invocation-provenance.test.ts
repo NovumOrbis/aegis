@@ -8,6 +8,7 @@ import { startRun, type OrchestrationRuntimeOptions } from "./orchestration-runt
 import type { AgentExecutor } from "./subagent-bridge.js";
 import type { DAGPlan } from "./decomposer.js";
 import { AUDIT_JUDGE_ROLE_CONTRACT } from "./audit-judge-contract.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const ROOT = ".aegis/test-invocation-provenance";
 
@@ -71,7 +72,7 @@ function baseOptions(
 
 describe("D1-C governed Audit Judge invocation provenance", () => {
   it("routes the exact independent reviewer through Claude with no tools and HMAC-covered pass/fail evidence", async () => {
-    const c = contextForProject("provenance", ROOT);
+    const c = boundTestContext("provenance", ROOT);
     const goal = "build a governed widget";
     const seen: Array<{ authority: Record<string, unknown>; args: readonly string[] }> = [];
     const roleTransport = async ({ authority, args }: { authority: { role: string; model_id_bound: string; tool_capability_envelope: { allowed_tools: readonly string[]; network: false | "node_policy"; file_write: false | "node_policy"; shell: false | "node_policy"; git_ops: false | "node_policy" }; source_binding: Record<string, unknown> }; args: readonly string[] }) => {
@@ -167,7 +168,9 @@ describe("D1-C governed Audit Judge invocation provenance", () => {
       expect(provenance.harness_adapter_id).toBe("claude-code-adapter@v1");
       expect(provenance.executor_identity_digest).toMatch(/^[0-9a-f]{64}$/);
       expect(provenance.model_id_attempted).toBe(provenance.model_id_bound);
-      expect(provenance.model_id_invoked).toBe(provenance.model_id_bound);
+      // PA-9: an injected in-process transport invokes no model, so no
+      // invoked model is recorded for it.
+      expect(provenance.model_id_invoked).toBeUndefined();
       expect(provenance.invocation_call_id).toMatch(/^inv_/);
       expect(provenance.policy_decision_id).toBeTruthy();
       expect(provenance.node_id).toBeTruthy();
@@ -178,7 +181,7 @@ describe("D1-C governed Audit Judge invocation provenance", () => {
   });
 
   it("records an adapter-produced invalid report as UNVERIFIED without a retry", async () => {
-    const c = contextForProject("invalid-review", ROOT);
+    const c = boundTestContext("invalid-review", ROOT);
     const goal = "build a governed widget";
     let auditCalls = 0;
     const roleTransport = async ({ authority }: { authority: { role: string } }) => {
@@ -205,7 +208,7 @@ describe("D1-C governed Audit Judge invocation provenance", () => {
       const provenance = event["invocation_provenance"] as Record<string, unknown>;
       return provenance.outcome === "failed" &&
         provenance.failure_code === "reviewer_invalid_response" &&
-        provenance.model_id_invoked === provenance.model_id_bound;
+        provenance.model_id_invoked === undefined;
     })).toBe(true);
     expect(unverified.some((event) => event["provider_reported_model_id"] !== undefined)).toBe(false);
     expect(new AuditLog(c.auditLogPath).verify().valid).toBe(true);

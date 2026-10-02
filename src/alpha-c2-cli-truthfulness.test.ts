@@ -17,7 +17,7 @@ describe("Alpha-C2 CLI truthfulness closure", () => {
   it("real CLI help keeps doctor wiring and does not advertise an API fallback", () => {
     const help = execFileSync(process.execPath, [BIN, "--help"], { encoding: "utf8" });
 
-    expect(help).toContain("doctor                          read-only first-run readiness for Public Alpha (local Claude CLI)");
+    expect(help).toContain("doctor                          read-only first-run readiness check (local Claude Code CLI)");
     expect(help).toContain("run --goal <text>");
     expect(help).not.toMatch(/\bexecute-node\b/);
     expect(help).not.toMatch(/^  audit-append\b/m);
@@ -28,7 +28,7 @@ describe("Alpha-C2 CLI truthfulness closure", () => {
 
     const resumeLine = help.split("\n").find((line) => line.includes("resume <exec_id>"));
     expect(resumeLine).toMatch(/list checkpoint evidence/i);
-    expect(resumeLine).toMatch(/continuation disabled in Public Alpha/i);
+    expect(resumeLine).toMatch(/continuation is disabled \(no resume or retry\)/i);
     expect(resumeLine).not.toMatch(/\bcontinue\b/i);
 
     const approvalLine = help.split("\n").find((line) => line.includes("await-approval <exec_id>"));

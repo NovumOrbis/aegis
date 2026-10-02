@@ -29,6 +29,7 @@ import {
   rmSync,
   writeFileSync,
 } from "fs";
+import { execFileSync } from "child_process";
 import { join, resolve } from "path";
 import { tmpdir } from "os";
 import {
@@ -527,23 +528,75 @@ describe("T10 — read-only nodes receive the same boundWorkspace as file-writin
   });
 });
 
-// ─── Regression: no project config → no boundWorkspace → backward compat ──
+// ─── PA-9 (HD-4): unbound execution is refused; dirty Git is not ───────────
 
-describe("backward-compatibility — project without workingDirectory runs without workspace binding", () => {
-  it("no boundWorkspace set when project.json has no workingDirectory", async () => {
-    const ctx = makeProject("p-nowd");
+describe("PA-9 HD-4 — a run that cannot bind a registered target is refused before Spec or Plan", () => {
+  function countingOptions(goal: string): { options: never; planCalls: () => number } {
+    let calls = 0;
+    const fetcher = (async () => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({ content: [{ type: "text", text: JSON.stringify(planFor(goal)) }] }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    return {
+      options: { decompose: { apiKey: "k", fetcher }, testExecutorTransport: stubExec } as never,
+      planCalls: () => calls,
+    };
+  }
 
-    const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true } as never, "no-wd goal");
-    await startRun(ctx, run.id, startOptions("no-wd goal"));
-
+  async function expectRefused(ctx: ReturnType<typeof makeProject>, goal: string): Promise<void> {
+    const { options, planCalls } = countingOptions(goal);
+    const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true } as never, goal);
+    await startRun(ctx, run.id, options);
     const after = getRun(ctx, run.id)!;
+    expect(after.status).toBe("failed");
+    // Never silently bound to process.cwd() or anything else.
     expect(after.boundWorkspace).toBeUndefined();
+    expect(after.failureReason).toContain("target_working_directory_required");
+    expect(after.failureReason).toContain("aegis project init");
+    expect(planCalls()).toBe(0);
+    const events = eventsFor(ctx, after.executionId as string).map((event) => event.event);
+    for (const forbidden of ["SPEC_STARTED", "SPEC_SKIPPED", "PLAN_CREATED", "NODE_STARTED"]) {
+      expect(events, forbidden).not.toContain(forbidden);
+    }
+    expect(eventsFor(ctx, after.executionId as string).find((event) => event.event === "ABORTED")).toMatchObject({
+      policy_deny_code: "target_working_directory_required",
+    });
+  }
+
+  it("refuses a project whose project.json registers no workingDirectory", async () => {
+    await expectRefused(makeProject("p-nowd"), "no-wd goal");
   });
 
-  it("run without workingDirectory still reaches waiting_for_approval", async () => {
-    const ctx = makeProject("p-nowd2");
-    const run = await driveToApproval(ctx, "no-wd goal 2");
+  it("refuses an empty, a relative, and a missing registered workingDirectory", async () => {
+    await expectRefused(makeProject("p-empty", ""), "empty-wd goal");
+    await expectRefused(makeProject("p-relative", "relative/target"), "relative-wd goal");
+    await expectRefused(makeProject("p-missing", join(tmpRoot, "does-not-exist")), "missing-wd goal");
+  });
+
+  it("refuses a context with no project.json at all", async () => {
+    const root = aegisRoot();
+    mkdirSync(root, { recursive: true });
+    const ctx = contextForProject("p-noconfig", root);
+    ensureProjectDirs(ctx);
+    await expectRefused(ctx, "no-config goal");
+  });
+
+  it("allows a dirty Git target: uncommitted and untracked changes do not refuse the run", async () => {
+    const wsA = makeWorkspaceDir("ws-dirty-git");
+    execFileSync("git", ["init", "-q"], { cwd: wsA });
+    writeFileSync(join(wsA, "tracked.txt"), "one\n");
+    execFileSync("git", ["add", "tracked.txt"], { cwd: wsA });
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "init"], { cwd: wsA });
+    writeFileSync(join(wsA, "tracked.txt"), "two\n");
+    writeFileSync(join(wsA, "untracked.txt"), "new\n");
+    expect(execFileSync("git", ["status", "--porcelain"], { cwd: wsA, encoding: "utf8" }).trim()).not.toBe("");
+
+    const ctx = makeProject("p-dirty", wsA);
+    const run = await driveToApproval(ctx, "dirty git goal");
     expect(run.status).toBe("waiting_for_approval");
-    expect(run.boundWorkspace).toBeUndefined();
+    expect(run.boundWorkspace).toBe(realpath(wsA));
   });
 });

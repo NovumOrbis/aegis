@@ -15,6 +15,7 @@ import { contextForProject } from "./project-context.js";
 import { createRun, getRun } from "./run-store.js";
 import { startRun } from "./orchestration-runtime.js";
 import type { DAGPlan } from "./decomposer.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const HMAC = "plan-scope-test-secret";
@@ -43,7 +44,7 @@ const stub = (plan: DAGPlan) => async () => ({
 });
 
 async function gatedRun(root: string, project: string, goal: string, ids: string[]) {
-  const ctx = contextForProject(project, root);
+  const ctx = boundTestContext(project, root);
   const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true } as never, goal);
   await startRun(ctx, run.id, { decompose: { apiKey: "k", fetcher: stub(planFor(goal, ids)) } } as never);
   return getRun(ctx, run.id)!;

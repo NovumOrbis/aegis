@@ -21,6 +21,7 @@ import { contextForProject } from "./project-context.js";
 import { createRun, getRun } from "./run-store.js";
 import { startRun } from "./orchestration-runtime.js";
 import type { DAGPlan } from "./decomposer.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const HMAC = "governance-resume-test-secret";
@@ -58,7 +59,7 @@ const stub = (plan: DAGPlan) => async () => ({
 
 /** Drive the REAL runtime to the plan-approval gate and stop there. */
 async function gatedRun(root: string, project: string, goal: string, ids: string[]) {
-  const ctx = contextForProject(project, root);
+  const ctx = boundTestContext(project, root);
   const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true } as never, goal);
   const executor = safeTestExecutor();
   const previousExecutor = process.env.AEGIS_EXECUTOR;
@@ -347,7 +348,7 @@ describe("PROJECT-02 — project identity is part of governance object resolutio
 
     // Force the collision the defect assumed could not happen: give alpha's run
     // beta's execution id, so `executionId` alone no longer identifies a run.
-    const alphaCtx = contextForProject("alpha", root);
+    const alphaCtx = boundTestContext("alpha", root);
     const betaExec = beta.executionId as string;
     const alphaRunPath = join(alphaCtx.runsDir, `${alpha.id}.json`);
     const alphaRun = JSON.parse(readFileSync(alphaRunPath, "utf8")) as Record<string, unknown>;

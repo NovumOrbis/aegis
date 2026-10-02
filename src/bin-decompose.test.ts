@@ -1,8 +1,10 @@
 /**
  * `aegis decompose` CLI (fix/release-ux). Spawned against compiled dist/,
- * mirroring bin-spec.test.ts. The deterministic role transport is supplied
- * through the existing test-only adapter seam; the loopback server remains in
- * place as a tripwire proving no direct provider request is made.
+ * mirroring bin-spec.test.ts. PA-9: the Plan role is answered by the
+ * test-only native role fixture approved through `AEGIS_EXECUTOR`, so the CLI
+ * spawns a real executor process through its production path; the loopback
+ * server remains in place as a tripwire proving no direct provider request is
+ * made.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { execFileSync, execFile } from "child_process";
@@ -11,6 +13,7 @@ import { createServer, type Server, type IncomingMessage, type ServerResponse } 
 import { AddressInfo } from "net";
 import { tmpdir } from "os";
 import { join } from "path";
+import { createNativeRoleFixture, type NativeRoleFixture } from "./test-support/native-role-fixture.js";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis.js");
@@ -56,6 +59,7 @@ describe("aegis CLI: decompose", () => {
   let baseUrl: string;
   let handler: Handler;
   let requestCount: number;
+  let fixture: NativeRoleFixture;
 
   beforeAll(() => {
     execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "ignore" });
@@ -65,6 +69,7 @@ describe("aegis CLI: decompose", () => {
     dir = mkdtempSync(join(tmpdir(), "aegis-decompose-root-"));
     logPath = join(dir, "audit-log.jsonl");
     requestCount = 0;
+    fixture = createNativeRoleFixture();
 
     handler = (_req, res) => {
       res.statusCode = 404;
@@ -84,7 +89,7 @@ describe("aegis CLI: decompose", () => {
       AEGIS_ROOT: dir,
       AEGIS_AUDIT_LOG: logPath,
       AEGIS_ANTHROPIC_BASE_URL: baseUrl,
-      AEGIS_EXECUTOR: process.execPath,
+      AEGIS_EXECUTOR: fixture.executable,
       ANTHROPIC_API_KEY: "",
       ANTHROPIC_AUTH_TOKEN: "",
     };
@@ -93,10 +98,11 @@ describe("aegis CLI: decompose", () => {
   afterEach(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
+    fixture.cleanup();
   });
 
   function respondWithPlan(planObj: unknown): void {
-    env.AEGIS_TEST_DECOMPOSE_STUB = JSON.stringify(planObj);
+    fixture.respondStructured("plan", planObj);
     handler = (_req, res) => {
       res.statusCode = 200;
       res.setHeader("content-type", "application/json");
@@ -122,10 +128,12 @@ describe("aegis CLI: decompose", () => {
     expect(r.stdout).toContain("Next planning step: aegis policy-eval");
     expect(existsSync(planPath)).toBe(true);
     expect(requestCount).toBe(0);
+    // The Plan answer came from one spawned fixture process, not a provider.
+    expect(fixture.calls()).toEqual(["plan"]);
   });
 
   it("2. decomposes from --from-spec using the confirmed spec's refinedGoal", async () => {
-    env.AEGIS_TEST_DECOMPOSE_STUB = JSON.stringify(samplePlan("A REST Todo API"));
+    fixture.respondStructured("plan", samplePlan("A REST Todo API"));
     writeSpecFixture("exec_a", {
       goal: "build a todo thing", refinedGoal: "A REST Todo API",
       scope: { included: ["CRUD"], excluded: [] }, acceptanceCriteria: ["create todo"],

@@ -1,18 +1,13 @@
 #!/usr/bin/env node
 /**
- * Aegis CLI — thin bridge between the skill runtime and the verified engine.
+ * Aegis CLI — the supported command-line surface over the verified engine.
  *
- * This is what makes P2 (deterministic scheduling) and P4 (HMAC audit chain)
- * real at runtime: the `orchestrate` skill shells out to these commands instead
- * of re-implementing the logic in prose.
+ * `aegis --help` groups the commands into the supported workflow, read-only
+ * inspection, planning-only commands, and legacy/advanced compatibility
+ * surfaces; `aegis --version` prints the package version.
  *
- * Commands:
- *   aegis schedule <plan.yml>            print deterministic execution waves (planning only)
- *   aegis pattern-lookup <keywords>      query the pattern store for similar runs
- *   aegis cost-summary <execution_id>    human-readable per-model/harness cost breakdown
- *
- * Output is JSON on stdout for easy parsing by the skill. Errors go to stderr
- * with a non-zero exit code.
+ * Most commands print JSON on stdout. Errors go to stderr with a non-zero
+ * exit code.
  *
  * The compiled engine lives in ./dist (run `npm run build` once). If it is
  * missing, every command prints a clear remediation hint.
@@ -189,7 +184,7 @@ async function cmdAuditAppend(engine, args, ctx) {
   void args;
   void ctx;
   fail(
-    "aegis audit-append is not available in Public Alpha: audit events are written only by Aegis governance writers (run, spec-reply, spec-confirm, await-approval, dashboard)",
+    "aegis audit-append is not available in Public Pre-Alpha: audit events are written only by Aegis governance writers (run, spec-reply, spec-confirm, await-approval, dashboard)",
     2,
   );
 }
@@ -356,7 +351,7 @@ async function cmdFinalizeCost(engine, args, ctx) {
   void engine;
   void args;
   void ctx;
-  fail("aegis finalize-cost is not available in Public Alpha; use `aegis cost-summary <execution_id>` (the runtime records COST_SUMMARY itself)", 2);
+  fail("aegis finalize-cost is not available in Public Pre-Alpha; use `aegis cost-summary <execution_id>` (the runtime records COST_SUMMARY itself)", 2);
 }
 
 /** cost-summary <execution_id> [--project P] [--json] — human-readable cost breakdown (v4.2 §C). */
@@ -436,7 +431,7 @@ async function cmdExecuteNode(engine, args, ctx) {
   void engine;
   void args;
   void ctx;
-  fail("aegis execute-node is not available in Public Alpha; use `aegis run --goal \"...\"` and `aegis await-approval <exec_id>`", 2);
+  fail("aegis execute-node is not available in Public Pre-Alpha; use `aegis run --goal \"...\"` and `aegis await-approval <exec_id>`", 2);
 }
 
 /** verify-chain [--repair] — verify the audit chain; repair is unavailable. */
@@ -584,7 +579,7 @@ async function cmdPolicySign(engine, args, ctx) {
 /**
  * dashboard [--exec <id>] — launch the real-time dashboard server.
  * With no --exec, defaults to --canvas: a project-wide grid of every
- * execution (v4.1.0). --exec <id> still launches the single-execution
+ * execution. --exec <id> still launches the single-execution
  * detail view directly (v3.1.0, unchanged).
  */
 async function cmdDashboard(_engine, args, ctx) {
@@ -633,7 +628,7 @@ async function cmdServe(_engine, args, ctx) {
   void args;
   void ctx;
   fail(
-    "aegis serve is not a supported Public Alpha execution entrypoint; " +
+    "aegis serve is not a supported Public Pre-Alpha execution entrypoint; " +
       "use `aegis run --goal \"...\"` and `aegis await-approval <exec_id>`",
     2,
   );
@@ -1470,7 +1465,7 @@ async function cmdRun(engine, args, ctx) {
 
   if (rawGoal !== undefined) {
     if (args.includes("--autonomy") || args.includes("--strategy")) {
-      fail("--autonomy/--strategy have no effect on governed execution in Public Alpha and are not accepted", 2);
+      fail("--autonomy/--strategy have no effect on governed execution in Public Pre-Alpha and are not accepted", 2);
     }
     // Same admission rule and defaults as the dashboard's New run.
     try {
@@ -1497,27 +1492,21 @@ async function cmdRun(engine, args, ctx) {
 
   // CS-03 §6: pass policyConfigPath so orchestration-runtime uses loadPolicyForDecision.
   const runOptions = {};
-  // D1-L1: dashboard child context is passed to the runtime; lifecycle
-  // transitions remain owned by orchestration-runtime.startRun().
-  if (!goal && process.env.AEGIS_DASHBOARD_TOKEN !== undefined) {
-    runOptions.dashboardInspectionChild = true;
-  }
   if (process.env.AEGIS_POLICY_CONFIG) runOptions.policyConfigPath = process.env.AEGIS_POLICY_CONFIG;
-  // Test-only role transport seam. The integrated production path never reads
-  // these variables; when a lifecycle fixture supplies them, the bounded
-  // HarnessAdapter call receives deterministic role text without restoring a
-  // direct HTTP fallback or requiring ANTHROPIC_API_KEY.
-  if (process.env.AEGIS_TEST_DECOMPOSE_STUB || process.env.AEGIS_TEST_SPEC_STUB) {
-    runOptions.testRoleTransport = async ({ authority }) => {
-      const raw = authority.role === "spec_agent"
-        ? process.env.AEGIS_TEST_SPEC_STUB
-        : process.env.AEGIS_TEST_DECOMPOSE_STUB;
-      if (!raw) throw new Error(`missing test stub for ${authority.role}`);
-      return raw;
-    };
-  }
+  // PA-9: the CLI never injects a role or executor transport. Every Spec,
+  // Plan, worker, and review call goes through the approved local executor.
   await engine.startRun(ctx, runId, runOptions);
-  out(engine.getRunState(ctx, runId));
+  const state = engine.getRunState(ctx, runId);
+  out(state);
+  // PA-9 (HD-4): the runtime refused the run because its project registers no
+  // usable target repository. The refusal is already durable; say how to fix it.
+  if (state.run.status === "failed" &&
+      String(state.run.failureReason ?? "").includes(engine.TARGET_WORKING_DIRECTORY_REQUIRED)) {
+    fail(
+      `run ${runId} refused: no usable target working directory is registered for project "${ctx.name}". ` +
+        `Register your target repository with: aegis project init ${ctx.name} --working-dir <existing-target-directory>`
+    );
+  }
 }
 
 /**
@@ -1914,49 +1903,68 @@ async function cmdMemory(engine, args, ctx) {
 
 // ─── Dispatch ────────────────────────────────────────────────────────────────
 
-const USAGE = `aegis <command> [args] [--project <name>]
+/**
+ * The product version, read from this package's own package.json. There is no
+ * second version constant; this needs no engine import or project state.
+ */
+function packageVersion() {
+  return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+}
 
-Commands:
-  schedule <plan.yml>             (planning only) print waves (--autonomy <level> saves a snapshot)
-  batch-approve <exec_id>         legacy node-approval ledger (--plan, --decision, --scope-type/--scope); plan approval confirms gated tasks
-  autonomy-status <exec_id>       show the autonomy level + nodes pending approval
-  governance-status <exec_id>     show plan approval, cancellation, acceptance, feedback, owner ack (read-only)
-  capability-record [root]       probe and render the eight-row §7 filesystem record (--json)
-  doctor                          read-only first-run readiness for Public Alpha (local Claude CLI)
-  pattern-lookup <keywords>       query the pattern store (--risk L2)
-  pattern share <pattern-id>      promote a project pattern into the shared store
-  cost-summary <execution_id>     human-readable per-model/harness cost breakdown (--json)
-  workspace create <exec_id>      standalone: create a worktree/dir; \`aegis run\` does not use it (--target, --in-place)
-  workspace list <exec_id>        standalone: show a workspace created by \`workspace create\`
-  workspace clean <exec_id>       standalone: remove that workspace (--force) [--accept-unproven-termination]
-  quality-score <execution_id>    print badge and quality score (0-100)
-  strategy-status <goal>          show the adapted strategy for a goal (P4)
-  replay <execution_id>           reconstruct snapshot + parallel waves
-  verify-chain [--repair]                 verify the audit log HMAC chain; repair is unavailable (C1)
-  policy-eval <plan.yml>          (planning only) evaluate policy, print decision + per-node table
-  policy-sign [policy.json]       write policy.json.sig so PolicyGate trusts the file
-  dashboard [--exec <id>]         launch dashboard: canvas of all executions, or one (v4.1.0)
-  await-approval <exec_id>        block until Go/Abort decision in terminal
-  resume <exec_id>                list checkpoint evidence; continuation disabled in Public Alpha
-  spec <goal>                     (planning only) start spec refinement (--exec, --max-rounds N, --spec/--no-spec)
-  spec-advance <exec_id>          (planning only) recompute convergence verdict + next phase
-  spec-status <exec_id>           print the current spec, phase, open questions + transcript
-  spec-reply <exec_id>            answer the run's pending spec question (stdin/terminal; --turn, --show)
-  spec-confirm <exec_id>          lock the spec, write SPEC_CONFIRMED, gate decomposition
-  decompose                       (planning only) decompose a goal into a DAG plan (--goal <text> | --from-spec <exec_id>) (--plan <path>)
-  run --goal <text>               create + drive a run to its next gate or terminal state (--skip-spec, --spec-max-rounds N)
-  run <run_id>                    advance an existing run to its next gate or terminal state (--cancel, --reconcile-cancellation, --status)
-  project init <name>             create a new project (--working-dir <existing target repo>, --description)
+const USAGE = `aegis <command> [args] [--project <name>]
+aegis --version
+
+Aegis ${packageVersion()} — Public Pre-Alpha / Restricted Research Preview.
+
+Supported workflow:
+  project init <name>             create a new project (--working-dir <existing target repo>, --description); a run needs a registered target
   project list                    list all initialized projects with their target working directories
   project switch <name>           set the active project
   project current                 show the resolved project: Aegis storage root + target working directory
+  doctor                          read-only first-run readiness check (local Claude Code CLI)
+  run --goal <text>               create + drive a run to its next gate or terminal state (--skip-spec, --spec-max-rounds N)
+  run <run_id>                    advance an existing run to its next gate or terminal state
+  spec-reply <exec_id>            answer the run's pending spec question (stdin/terminal; --turn, --show)
+  spec-confirm <exec_id>          lock the spec, write SPEC_CONFIRMED, gate decomposition
+  await-approval <exec_id>        review the plan and decide Go/Abort in the terminal
+  run <run_id> --cancel           request cooperative cancellation (--reconcile-cancellation to settle it)
+  dashboard [--exec <id>]         launch the local dashboard: canvas of all executions, or one
+
+Inspection (read-only):
+  governance-status <exec_id>     show plan approval, cancellation, acceptance, feedback, owner ack
+  run <run_id> --status           show a run's current state
+  spec-status <exec_id>           print the current spec, phase, open questions + transcript
+  cost-summary <execution_id>     human-readable per-model/harness cost breakdown (--json)
+  quality-score <execution_id>    print badge and quality score (0-100)
+  verify-chain                    verify the audit log HMAC chain (repair is unavailable)
+  replay <execution_id>           reconstruct snapshot + parallel waves
+
+Planning-only (planning state never grants execution authority or approval):
+  decompose                       (planning only) decompose a goal into a DAG plan (--goal <text> | --from-spec <exec_id>) (--plan <path>)
+  spec <goal>                     (planning only) start spec refinement (--exec, --max-rounds N, --spec/--no-spec)
+  spec-advance <exec_id>          (planning only) recompute convergence verdict + next phase
+  policy-eval <plan.yml>          (planning only) evaluate policy, print decision + per-node table
+  schedule <plan.yml>             (planning only) print waves (--autonomy <level> saves a snapshot)
+
+Legacy / advanced (historical or internal compatibility surfaces; not part of the supported workflow):
   project delete <name> --force   delete a project (irreversible)
   project migrate                 move a flat .aegis/ layout into projects/default/
+  workspace create <exec_id>      standalone: create a worktree/dir; \`aegis run\` does not use it (--target, --in-place)
+  workspace list <exec_id>        standalone: show a workspace created by \`workspace create\`
+  workspace clean <exec_id>       standalone: remove that workspace (--force) [--accept-unproven-termination]
   memory show [--personal]        print Project (default) or Personal Memory as JSON
   memory edit [--personal]        open Project/Personal Memory in $EDITOR
   memory clear [--personal] --confirm   reset Project/Personal Memory to blank
   memory stats                    usage counts + last-updated dates for both layers
   memory update <exec_id>         extract + merge learnings from a completed execution (--plan)
+  pattern-lookup <keywords>       query the pattern store (--risk L2)
+  pattern share <pattern-id>      promote a project pattern into the shared store
+  strategy-status <goal>          show the adapted strategy for a goal (P4)
+  capability-record [root]        probe and render the eight-row §7 filesystem record (--json)
+  batch-approve <exec_id>         legacy node-approval ledger (--plan, --decision, --scope-type/--scope); plan approval confirms gated tasks
+  autonomy-status <exec_id>       show the autonomy level + nodes pending approval
+  policy-sign [policy.json]       write policy.json.sig so PolicyGate trusts the file
+  resume <exec_id>                list checkpoint evidence only; continuation is disabled (no resume or retry)
 
 Every command accepts --project <name> to operate on a project other than the
 resolved default (env AEGIS_PROJECT > cwd match > aegis.json activeProject).
@@ -1980,20 +1988,24 @@ async function main() {
     console.log(USAGE);
     process.exit(command ? 0 : 1);
   }
+  if (command === "--version") {
+    console.log(packageVersion());
+    process.exit(0);
+  }
 
   // Refuse these legacy authority-writing routes before engine imports or
   // project resolution can initialize shared storage, locks, keys, or workers.
   if (command === "audit-append") {
     fail(
-      "aegis audit-append is not available in Public Alpha: audit events are written only by Aegis governance writers (run, spec-reply, spec-confirm, await-approval, dashboard)",
+      "aegis audit-append is not available in Public Pre-Alpha: audit events are written only by Aegis governance writers (run, spec-reply, spec-confirm, await-approval, dashboard)",
       2,
     );
   }
   if (command === "execute-node") {
-    fail("aegis execute-node is not available in Public Alpha; use `aegis run --goal \"...\"` and `aegis await-approval <exec_id>`", 2);
+    fail("aegis execute-node is not available in Public Pre-Alpha; use `aegis run --goal \"...\"` and `aegis await-approval <exec_id>`", 2);
   }
   if (command === "finalize-cost") {
-    fail("aegis finalize-cost is not available in Public Alpha; use `aegis cost-summary <execution_id>` (the runtime records COST_SUMMARY itself)", 2);
+    fail("aegis finalize-cost is not available in Public Pre-Alpha; use `aegis cost-summary <execution_id>` (the runtime records COST_SUMMARY itself)", 2);
   }
 
   const { project, rest: args } = extractProjectFlag(rawArgs);

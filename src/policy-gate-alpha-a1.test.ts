@@ -27,6 +27,7 @@ import type { AgentExecutor, AuditJudge } from "./subagent-bridge.js";
 import type { DAGNode, DAGPlan } from "./decomposer.js";
 import type { JudgeReport } from "./llm-judge.js";
 import { deriveNodeVerification, type VerificationEvidence } from "./verification-state.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const RUNTIME_OUTPUT =
   "Implemented src/policy-gate.ts with bounded behavior and covered it with the requested verification evidence.";
@@ -132,7 +133,7 @@ async function runDefaultRuntime(judge?: AuditJudge): Promise<{
 }> {
   const root = temporaryProjectRoot("aegis-alpha-a1-runtime-");
   try {
-    const context = contextForProject("aegis-alpha-a1", root);
+    const context = boundTestContext("aegis-alpha-a1", root);
     const candidate = plan();
     const config: RunConfig = {
       autonomy: "guarded",

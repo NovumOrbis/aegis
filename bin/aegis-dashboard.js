@@ -296,6 +296,38 @@ function denyIfMutationBoundaryFails(req, res) {
   );
 }
 
+// ─── PA-9: unsupported hidden mutation surfaces ──────────────────────────────
+// These legacy write routes are not part of the supported Public Pre-Alpha
+// surface: New run is `POST /api/runs`, and plan approval, cancellation, Spec
+// reply/confirm, acceptance and the other governance writes go through their
+// canonical core writers. Each route below is refused with HTTP 410 before the
+// request body is read and before any file write, graph or plan save, runner
+// spawn, provider probe or network activity. No credential, header, or
+// environment setting re-enables them.
+const UNSUPPORTED_SURFACE_ROUTES = [
+  { method: "POST", pattern: /^\/api\/run$/ },
+  { method: "POST", pattern: /^\/api\/graphs$/ },
+  { method: "PUT", pattern: /^\/api\/graphs\/[^/]+$/ },
+  { method: "POST", pattern: /^\/api\/graphs\/[^/]+\/validate$/ },
+  { method: "POST", pattern: /^\/api\/plan$/ },
+  { method: "POST", pattern: /^\/api\/plan\/validate$/ },
+  { method: "PUT", pattern: /^\/api\/settings\/providers\/[^/]+$/ },
+  { method: "POST", pattern: /^\/api\/settings\/providers\/[^/]+\/probe$/ },
+];
+
+function denyIfUnsupportedSurface(res, method, pathname) {
+  if (!UNSUPPORTED_SURFACE_ROUTES.some((route) => route.method === method && route.pattern.test(pathname))) {
+    return false;
+  }
+  res.writeHead(410, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify({
+    error: "unsupported_surface",
+    reason: "unsupported_surface",
+    message: `${method} ${pathname} is not part of the supported Aegis surface`,
+  }));
+  return true;
+}
+
 function denyIfInvalidMutationHeader(req, res) {
   if (req.headers["x-aegis-request"] === "1") return false;
   res.writeHead(400, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -879,7 +911,7 @@ function serveHtml(res) {
 // handler resolves its own ProjectContext per request — so one implementation
 // serves both route-dispatch chains instead of duplicating it per mode.
 //
-// Node-execution itself stays out-of-process (§8.1): `POST /api/run` and a
+// Node-execution itself stays out-of-process (§8.1): `POST /api/runs` and a
 // converged `POST /api/run/:id/spec-confirm` each spawn exactly one
 // `node bin/aegis.js run <run_id> --project <project>` child via `spawn`,
 // never importing `startRun` directly. The lightweight gate functions
@@ -1139,6 +1171,11 @@ function createRunApi(engine) {
     };
   }
 
+  /**
+   * Legacy `POST /api/run` handler. PA-9: the route is disabled
+   * (`denyIfUnsupportedSurface` answers 410 before any routing), so this
+   * handler is unreachable; New run is `handleDashboardCreateRun`.
+   */
   function handleCreateRun(req, res) {
     if (denyIfMutationBoundaryFails(req, res)) return;
     readBodyCapped(req, res, (body) => {
@@ -1191,8 +1228,8 @@ function createRunApi(engine) {
   // from the run records on disk, never from process memory, so a lost
   // response, a dashboard restart, or a failure after the write is retried
   // safely. Advanced run options (autonomy, strategy, skip-spec, round cap,
-  // provider strategy) stay CLI flags; the broader `POST /api/run` is not a
-  // browser surface.
+  // provider strategy) stay CLI flags; the broader legacy `POST /api/run` is
+  // disabled (PA-9).
   const RUN_SUBMISSION_ID_RE = /^[0-9a-f]{32}$/;
   const ADMISSION_STATUS = {
     RUN_SUBMISSION_INVALID: 400,
@@ -3517,7 +3554,9 @@ async function runDetailMode(engine) {
     res.end(JSON.stringify({ error: "not_found" }));
   }
 
-  // ── v4.9: GET /api/plan, POST /api/plan, POST /api/plan/validate ──
+  // ── v4.9: GET /api/plan (internal diagnostic). PA-9: POST /api/plan and
+  // POST /api/plan/validate are refused by denyIfUnsupportedSurface first, so
+  // the POST branches below are unreachable. ──
   // The interactive DAG editor's server-side surface. The mtime of the plan
   // file doubles as an optimistic-concurrency version token (no separate
   // version store needed) and `phase !== 'review'` is the authoritative lock
@@ -3669,6 +3708,9 @@ async function runDetailMode(engine) {
     const parsedUrl = new URL(req.url, `http://127.0.0.1`);
     const pathname = parsedUrl.pathname;
     const method = req.method?.toUpperCase() ?? "GET";
+
+    // PA-9: refuse unsupported hidden write routes before any other handling.
+    if (denyIfUnsupportedSurface(res, method, pathname)) return;
 
     if (pathname === "/api/operator-session") {
       const selectDetail = () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH });
@@ -3838,17 +3880,19 @@ async function runDetailMode(engine) {
       if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
     }
 
-    // ── v4.9: GET /api/plan, POST /api/plan, POST /api/plan/validate ──
+    // ── v4.9: GET /api/plan (POST routes disabled by PA-9, refused above) ──
     const planApiMatch = pathname.match(/^\/api\/plan(?:\/(validate))?$/);
     if (planApiMatch) {
       handlePlanApi(req, res, method, planApiMatch[1]);
       return;
     }
 
-    // ── Dashboard Productization PR 2: provider settings endpoints ──
+    // ── Dashboard Productization PR 2: provider settings (GET only; PUT and
+    // probe are disabled by PA-9 and refused above) ──
     if (dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, parsedUrl)) return;
 
-    // ── Dashboard Productization PR 3: graph API endpoints ──
+    // ── Dashboard Productization PR 3: graph API (GET only; writes are
+    // disabled by PA-9 and refused above) ──
     if (dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl)) return;
 
     // ── POST /api/runs → New run is a canvas-mode surface; a detail-mode
@@ -4616,6 +4660,9 @@ async function runCanvasMode(engine) {
     const pathname = parsedUrl.pathname;
     const method = req.method?.toUpperCase() ?? "GET";
 
+    // PA-9: refuse unsupported hidden write routes before any other handling.
+    if (denyIfUnsupportedSurface(res, method, pathname)) return;
+
     if (pathname === "/api/operator-session") {
       const selectCanvas = () => resolveCanvasProject(parsedUrl, res);
       if (operatorSessionApi.handle(req, res, method, selectCanvas)) return;
@@ -4670,7 +4717,7 @@ async function runCanvasMode(engine) {
       return;
     }
 
-    // ── POST /api/plan/validate → returns { valid, errors } ──
+    // ── POST /api/plan/validate — unreachable: disabled by PA-9 (410 above) ──
     if (method === "POST" && pathname === "/api/plan/validate") {
       if (denyIfMutationBoundaryFails(req, res)) return;
       readBodyCapped(req, res, (body) => {
@@ -4713,7 +4760,7 @@ async function runCanvasMode(engine) {
       return;
     }
 
-    // ── POST /api/plan → save plan and return policyDecision ──
+    // ── POST /api/plan — unreachable: disabled by PA-9 (410 above) ──
     if (method === "POST" && pathname === "/api/plan") {
       if (denyIfMutationBoundaryFails(req, res)) return;
       readBodyCapped(req, res, (body) => {
@@ -4983,10 +5030,12 @@ async function runCanvasMode(engine) {
       return;
     }
 
-    // ── Dashboard Productization PR 2: provider settings endpoints ──
+    // ── Dashboard Productization PR 2: provider settings (GET only; PUT and
+    // probe are disabled by PA-9 and refused above) ──
     if (dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, parsedUrl)) return;
 
-    // ── Dashboard Productization PR 3: graph API endpoints ──
+    // ── Dashboard Productization PR 3: graph API (GET only; writes are
+    // disabled by PA-9 and refused above) ──
     if (dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl)) return;
 
     // ── POST /api/runs → Dashboard New run { goal, submission_id } ──

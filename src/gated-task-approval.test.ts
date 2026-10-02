@@ -38,6 +38,7 @@ import {
 import { contextForProject, type ProjectContext } from "./project-context.js";
 import { createRun, getGraph, getRun } from "./run-store.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 // ─── fixtures ────────────────────────────────────────────────────────────────
 
@@ -106,7 +107,7 @@ interface GatedRun {
 async function runToGate(value: DAGPlan, policy?: Record<string, unknown>): Promise<GatedRun> {
   const root = mkdtempSync(join(tmpdir(), "aegis-pa2-"));
   dirs.push(root);
-  const ctx = contextForProject("pa2", join(root, ".aegis"));
+  const ctx = boundTestContext("pa2", join(root, ".aegis"));
   if (policy !== undefined) {
     mkdirSync(ctx.root, { recursive: true });
     writeFileSync(ctx.policyPath, JSON.stringify(policy));

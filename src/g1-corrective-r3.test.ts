@@ -28,6 +28,7 @@ import {
 import { contextForProject } from "./project-context.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
 import type { DAGPlan } from "./decomposer.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const HMAC = "adr007-r3-corrective-test-secret";
 const PROJECT = "r3-corrective";
@@ -139,7 +140,7 @@ function delay(ms: number): Promise<void> {
 function context() {
   const root = mkdtempSync(join(tmpdir(), "aegis-r3-corrective-"));
   rootDirs.push(root);
-  return contextForProject(PROJECT, join(root, ".aegis"));
+  return boundTestContext(PROJECT, join(root, ".aegis"));
 }
 
 function config(): RunConfig {

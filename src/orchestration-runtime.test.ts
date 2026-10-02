@@ -20,6 +20,7 @@ import { planGraphFromDAG } from "./plan-graph.js";
 import { JudgeApiError } from "./llm-judge.js";
 import { evaluatePolicyWithConfig } from "./policy-gate.js";
 import { attachApprovedExecutor, computePlanHash, decisionPath, saveDecision } from "./decision-store.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const ROOT = ".aegis/test-orchestration-runtime";
 
@@ -30,7 +31,7 @@ beforeEach(cleanup);
 afterEach(cleanup);
 
 function ctx() {
-  return contextForProject("widget", ROOT);
+  return boundTestContext("widget", ROOT);
 }
 
 function defaultConfig(overrides: Partial<RunConfig> = {}): RunConfig {
@@ -364,7 +365,7 @@ describe("runWaves — project working directory binding (D0-C P0 corrective)", 
     return { executionId, runId: run.id };
   }
 
-  it("fails closed before any node starts when the registered working directory does not exist on disk", async () => {
+  it("fails closed at binding, before planning or any node, when the registered working directory does not exist on disk", async () => {
     const c = ctx();
     ensureProjectDirs(c);
     saveProjectConfig(c, {
@@ -379,13 +380,16 @@ describe("runWaves — project working directory binding (D0-C P0 corrective)", 
     const final = getRun(c, runId)!;
     const events = new AuditLog(c.auditLogPath).read(executionId);
     expect(final.status).toBe("failed");
+    expect(final.boundWorkspace).toBeUndefined();
     expect(executor).not.toHaveBeenCalled();
     expect(events.some((event) => event.event === "NODE_STARTED")).toBe(false);
-    expect(events.find((event) => event.event === "AUDIT_FAIL")).toMatchObject({
-      audit_layer: "workspace_binding",
-      policy_deny_code: "workspace_missing",
+    // PA-9 (HD-4): an unusable registered target is refused where the run
+    // would bind it, so no plan is requested for it either. (A target that
+    // disappears after binding still fails as workspace_missing at dispatch.)
+    expect(events.some((event) => event.event === "PLAN_CREATED")).toBe(false);
+    expect(events.find((event) => event.event === "ABORTED")).toMatchObject({
+      policy_deny_code: "target_working_directory_required",
     });
-    expect(events.some((event) => event.event === "ABORTED")).toBe(true);
   });
 
   it("proceeds normally (no workspace_missing) when the registered working directory exists on disk", async () => {
@@ -1069,7 +1073,7 @@ describe("sanitizeFailureMessage", () => {
   });
 
   it("flows through decomposeAndPolicy: long provider error is truncated in ABORTED.reason", async () => {
-    const c = contextForProject("san-test", ".aegis/test-sanitize");
+    const c = boundTestContext("san-test", ".aegis/test-sanitize");
     try {
       const bigBody = "err".repeat(100); // 300 chars
       const failFetcher = (async () =>

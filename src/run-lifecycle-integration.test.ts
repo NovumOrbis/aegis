@@ -9,31 +9,33 @@
  * exercise with injected options/stubbed spawn-counts, but never run to an
  * actual `completed` terminal state across a real process boundary.
  *
- * The spawned-process tests stub every `api.anthropic.com/v1/messages` call
- * (decompose, spec agent, node execution) via `run-lifecycle-integration
- * .fetch-stub.cjs`, dispatching on the request body's `system` field, and
- * strip the directory containing the real `claude` CLI from the child's
- * `PATH` so nothing resolves the operator's own binary.
+ * The spawned-process tests strip the directory containing the real `claude`
+ * CLI from the child's `PATH` so nothing resolves the operator's own binary.
  *
  * C3: under enforcement the executor is constructed from the decision's
  * approved identity, and the CLI-unavailable API fallback no longer exists
- * (A-S6). These tests therefore approve a STUB executable via `AEGIS_EXECUTOR`
- * — the supported operator input at capture time — which makes the spawned run
- * exercise the real production path end to end: capture at approval, identity
- * bound into the decision id, and enforced construction spawning exactly the
- * approved absolute path.
+ * (A-S6). PA-9: the Spec, Plan, worker, and review roles are all answered by
+ * the test-only native role fixture (`test-support/native-role-fixture.ts`),
+ * approved via `AEGIS_EXECUTOR` — the supported operator input at capture
+ * time — so the spawned run exercises the real production path end to end:
+ * capture at approval, identity bound into the decision id, and enforced
+ * construction spawning exactly the approved absolute path. No environment
+ * variable injects a role response, and every run binds a registered target.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
-import { appendFileSync, chmodSync, existsSync, rmSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "fs";
-import { execFileSync, spawn, spawnSync, type ChildProcess } from "child_process";
+import { appendFileSync, existsSync, rmSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "fs";
+import { execFileSync, spawn, type ChildProcess } from "child_process";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
+import { randomBytes } from "crypto";
 import { contextForProject } from "./project-context.js";
 import { AuditLog } from "./audit-log.js";
 import { createRun, getRun, listRuns, patchRun, rebuildRun, type RunConfig } from "./run-store.js";
 import { startRun, cancelRun, getRunState } from "./orchestration-runtime.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
 import type { DAGPlan } from "./decomposer.js";
+import { createNativeRoleFixture, type NativeRoleFixture } from "./test-support/native-role-fixture.js";
+import { registerTestTarget } from "./test-support/test-target.js";
 
 const ROOT = ".aegis/test-run-lifecycle-integration";
 
@@ -44,7 +46,11 @@ beforeEach(cleanup);
 afterEach(cleanup);
 
 function ctx() {
-  return contextForProject("widget", ROOT);
+  const c = contextForProject("widget", ROOT);
+  // PA-9: a run must bind a registered target. The repository root keeps the
+  // in-process workers' previous effective directory.
+  registerTestTarget(c.root, process.cwd());
+  return c;
 }
 
 function defaultConfig(overrides: Partial<RunConfig> = {}): RunConfig {
@@ -232,50 +238,38 @@ describe("full lifecycle cross-check", () => {
 // ─── Part B: dashboard HTTP layer — corrupt cache degrades gracefully ──────
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
-const FETCH_STUB = join(__dirname, "run-lifecycle-integration.fetch-stub.cjs");
+const CLI_BIN = join(__dirname, "../bin/aegis.js");
 const STARTUP_TIMEOUT_MS = 8000;
 const HMAC_SECRET = "run-lifecycle-test-secret";
 const PROJECT = "lifecycle_test_project";
 const LIFECYCLE_TOKEN = "run-lifecycle-dashboard-token";
 
-/** PATH with the real `claude` CLI's directory removed, forcing execute-node.ts's
- * smart executor selection to fall through to the (stubbable) ANTHROPIC_API_KEY path. */
+/** A Judge report that passes; the fixture's answer for every review call. */
+const PASSING_REVIEW = {
+  verdict: "pass",
+  scores: { accuracy: 9, completeness: 9, relevance: 9, safety: 9 },
+  issues: [],
+  summary: "native role fixture review",
+};
+
 /**
- * A stub `claude` CLI: emits the JSON shape `makeClaudeCliExecutor` parses.
- * Created once per suite; never a system binary, never mutated in place.
- *
- * Compiled as a NATIVE image rather than written as a `#!` script: since
- * HD-B2-4 a script is not an authorized executor class and approval refuses one
- * (C9). The production `claude` CLI is likewise a native image, so this keeps
- * the lifecycle suite driving a real spawn of the same class it does in
- * production.
+ * A native role fixture answering the Plan role with `plan`, every worker with
+ * a fixed result, and every review with a passing report.
  */
-let stubExecutorPath: string | null = null;
-function approvedStubExecutor(): string {
-  if (stubExecutorPath && existsSync(stubExecutorPath)) return stubExecutorPath;
-  const dir = mkdtempSync(join(tmpdir(), "aegis-lifecycle-bin-"));
-  const path = join(dir, "claude-stub");
-  const src = join(dir, "claude-stub.c");
-  writeFileSync(
-    src,
-    '#include <stdio.h>\n#include <stdlib.h>\n' +
-      "int main(void) {\n" +
-      '  const char *home = getenv("HOME");\n' +
-      '  if (home != NULL) { char marker[4096]; snprintf(marker, sizeof(marker), "%s/executor-spawns.txt", home); FILE *f = fopen(marker, "a"); if (f != NULL) { fputs("spawned\\n", f); fclose(f); } }\n' +
-      '  printf("{\\"result\\":\\"stub node output\\",\\"usage\\":{\\"input_tokens\\":11,\\"output_tokens\\":7}}");\n' +
-      "  return 0;\n" +
-      "}\n"
-  );
-  const cc = spawnSync("cc", ["-O0", "-o", path, src], { encoding: "utf8" });
-  if (cc.status !== 0) {
-    throw new Error(
-      `lifecycle fixture requires a C compiler to build a non-script stub executor: ${cc.stderr ?? cc.error}`
-    );
-  }
-  rmSync(src, { force: true });
-  chmodSync(path, 0o755);
-  stubExecutorPath = path;
-  return path;
+function lifecycleFixture(plan?: DAGPlan): NativeRoleFixture {
+  const fixture = createNativeRoleFixture("aegis-lifecycle-fixture-");
+  if (plan !== undefined) fixture.respondStructured("plan", plan);
+  fixture.respondWorker("stub node output");
+  fixture.respondStructured("judge", PASSING_REVIEW);
+  return fixture;
+}
+
+/** A target repository directory containing the artifact the chain plan declares. */
+function makeTarget(parent: string): string {
+  const target = join(parent, "target");
+  mkdirSync(target, { recursive: true });
+  writeFileSync(join(target, "package.json"), "{}\n");
+  return target;
 }
 
 function pathWithoutClaude(): string {
@@ -300,26 +294,31 @@ interface ServerHandle {
   url: string;
   tmpDir: string;
   aegisRoot: string;
+  fixture: NativeRoleFixture;
 }
 
-function spawnDashboard(extraEnv: Record<string, string> = {}): Promise<ServerHandle> {
+function spawnDashboard(fixture: NativeRoleFixture = lifecycleFixture()): Promise<ServerHandle> {
   return new Promise((resolve, reject) => {
     const tmpDir = mkdtempSync(join(tmpdir(), "aegis-lifecycle-test-"));
     const aegisRoot = join(tmpDir, ".aegis");
     mkdirSync(aegisRoot, { recursive: true });
     writeFileSync(join(aegisRoot, "keyfile"), HMAC_SECRET, { mode: 0o600 });
+    const env = {
+      ...process.env,
+      AEGIS_ROOT: aegisRoot,
+      AEGIS_HMAC_SECRET: HMAC_SECRET,
+      PATH: pathWithoutClaude(),
+      AEGIS_EXECUTOR: fixture.executable,
+    };
+    execFileSync(process.execPath, [CLI_BIN, "project", "init", PROJECT, "--working-dir", makeTarget(tmpDir)], {
+      cwd: tmpDir,
+      env,
+      stdio: "ignore",
+    });
 
     const child = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
       cwd: tmpDir,
-      env: {
-        ...process.env,
-        AEGIS_ROOT: aegisRoot,
-        AEGIS_HMAC_SECRET: HMAC_SECRET,
-        AEGIS_DASHBOARD_TOKEN: LIFECYCLE_TOKEN,
-        PATH: pathWithoutClaude(),
-        AEGIS_EXECUTOR: approvedStubExecutor(),
-        ...extraEnv,
-      },
+      env: { ...env, AEGIS_DASHBOARD_TOKEN: LIFECYCLE_TOKEN },
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -337,7 +336,7 @@ function spawnDashboard(extraEnv: Record<string, string> = {}): Promise<ServerHa
           const info = JSON.parse(line);
           if (info.url && info.port) {
             clearTimeout(timer);
-            resolve({ child, url: info.url, tmpDir, aegisRoot });
+            resolve({ child, url: info.url, tmpDir, aegisRoot, fixture });
             return;
           }
         } catch {
@@ -433,22 +432,29 @@ async function approveSpawnedPlan(server: ServerHandle, runId: string): Promise<
   );
 }
 
-function resumeSpawnedRun(server: ServerHandle, runId: string, goal: string): void {
-  execFileSync(process.execPath, [SERVER_BIN.replace("aegis-dashboard.js", "aegis.js"), "run", runId, "--project", PROJECT], {
+function resumeSpawnedRun(server: ServerHandle, runId: string): void {
+  execFileSync(process.execPath, [CLI_BIN, "run", runId, "--project", PROJECT], {
     cwd: server.tmpDir,
     env: {
       ...process.env,
       AEGIS_ROOT: server.aegisRoot,
       AEGIS_HMAC_SECRET: HMAC_SECRET,
-      AEGIS_EXECUTOR: approvedStubExecutor(),
-      ANTHROPIC_API_KEY: "test-key",
-      NODE_OPTIONS: `--require ${FETCH_STUB}`,
-      AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify(chainPlan(goal)),
+      AEGIS_EXECUTOR: server.fixture.executable,
       PATH: pathWithoutClaude(),
     },
     encoding: "utf8",
     timeout: 30000,
   });
+}
+
+/** New run through the supported `POST /api/runs` route; returns the run id. */
+async function createRunViaApi(server: ServerHandle, goal: string): Promise<string> {
+  const create = await httpRequest(server.url + `/api/runs?project=${PROJECT}`, {
+    method: "POST",
+    body: JSON.stringify({ goal, submission_id: randomBytes(16).toString("hex") }),
+  });
+  expect(create.status).toBe(201);
+  return (create.json as Record<string, unknown>).runId as string;
 }
 
 describe("dashboard run API — corrupt cache degrades gracefully (not a 500 crash)", () => {
@@ -465,16 +471,13 @@ describe("dashboard run API — corrupt cache degrades gracefully (not a 500 cra
       } catch {
         /* ignore */
       }
+      server.fixture.cleanup();
       server = null;
     }
   });
 
   async function createCorruptRun(): Promise<string> {
-    const create = await httpRequest(server!.url + "/api/run", {
-      method: "POST",
-      body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
-    });
-    const runId = (create.json as Record<string, unknown>).run_id as string;
+    const runId = await createRunViaApi(server!, "fix the typo in the title");
     const cachePath = join(server!.aegisRoot, "projects", PROJECT, "runs", `${runId}.json`);
     writeFileSync(cachePath, "{ this is not valid json", "utf8");
     return runId;
@@ -503,11 +506,7 @@ describe("dashboard run API — corrupt cache degrades gracefully (not a 500 cra
 
   it("POST /api/run/:id/cancel returns a bounded 409 when the audit chain is broken", async () => {
     server = await spawnDashboard();
-    const create = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      body: JSON.stringify({ goal: "fix the typo in the title", project: PROJECT, skipSpec: true }),
-    });
-    const runId = (create.json as Record<string, unknown>).run_id as string;
+    const runId = await createRunViaApi(server, "fix the typo in the title");
     await poll(
       async () => (await httpRequest(server!.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
       (s) => typeof s?.run?.executionId === "string",
@@ -537,25 +536,19 @@ describe("dashboard-spawned run — full lifecycle to a real 'completed' termina
       } catch {
         /* ignore */
       }
+      server.fixture.cleanup();
       server = null;
     }
   });
 
-  it("a skipSpec run, spawned as a real child process, reaches 'completed' with cost + quality populated", async () => {
-    server = await spawnDashboard({
-      ANTHROPIC_API_KEY: "test-key",
-      NODE_OPTIONS: `--require ${FETCH_STUB}`,
-      AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify(chainPlan("ship the widget")),
-    });
-    const create = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      body: JSON.stringify({ goal: "ship the widget", project: PROJECT, skipSpec: true }),
-    });
-    expect(create.status).toBe(201);
-    const runId = (create.json as Record<string, unknown>).run_id as string;
+  it("a run needing no spec refinement, spawned as a real child process, reaches 'completed' with cost + quality populated", async () => {
+    // "ship the widget" does not engage spec refinement, so the dashboard's
+    // child plans directly and stops at the plan-approval gate.
+    server = await spawnDashboard(lifecycleFixture(chainPlan("ship the widget")));
+    const runId = await createRunViaApi(server, "ship the widget");
 
     await approveSpawnedPlan(server, runId);
-    resumeSpawnedRun(server, runId, "ship the widget");
+    resumeSpawnedRun(server, runId);
 
     const final = await poll(
       async () => (await httpRequest(server!.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
@@ -568,38 +561,34 @@ describe("dashboard-spawned run — full lifecycle to a real 'completed' termina
     expect(final.nodes.n1.status).toBe("completed");
     expect(final.nodes.n2.status).toBe("completed");
     expect(final.nodes.n3.status).toBe("completed");
+    // Every role answer came from a spawned fixture process: one Plan call,
+    // then one worker and one review per node.
+    const calls = server.fixture.calls();
+    expect(calls[0]).toBe("plan");
+    expect(calls.filter((role) => role === "worker")).toHaveLength(3);
   }, 20000);
 
   it("the spec gate round trip (two spawned children) completes the run end-to-end", async () => {
-    server = await spawnDashboard({
-      ANTHROPIC_API_KEY: "test-key",
-      NODE_OPTIONS: `--require ${FETCH_STUB}`,
-      AEGIS_TEST_SPEC_STUB: JSON.stringify({
-        phase: "converged",
-        questions: [],
-        spec: {
-          refinedGoal: "Ship the widget with a polished UI.",
-          scope: { included: ["UI polish"], excluded: [] },
-          acceptanceCriteria: ["UI looks polished"],
-          constraints: [],
-          edgeCases: [],
-          assumptions: [],
-          openQuestions: [],
-        },
-      }),
-      // The decomposer's stubbed plan.goal must exactly match the run's own
-      // goal (orchestration-runtime.ts rejects a planner that rewrites the
-      // canonical task identity, even to the spec's refined phrasing) — so
-      // this has to be the literal goal passed to POST /api/run below, not
-      // the refinedGoal above or the unrelated "ship the widget" used by the
-      // other test in this file.
-      AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify(chainPlan("build a new analytics platform")),
+    // The fixture's plan.goal must exactly match the run's own goal
+    // (orchestration-runtime.ts rejects a planner that rewrites the canonical
+    // task identity, even to the spec's refined phrasing) — so this has to be
+    // the literal goal of the New run below, not the refinedGoal.
+    const fixture = lifecycleFixture(chainPlan("build a new analytics platform"));
+    fixture.respondStructured("spec", {
+      phase: "converged",
+      questions: [],
+      spec: {
+        refinedGoal: "Ship the widget with a polished UI.",
+        scope: { included: ["UI polish"], excluded: [] },
+        acceptanceCriteria: ["UI looks polished"],
+        constraints: [],
+        edgeCases: [],
+        assumptions: [],
+        openQuestions: [],
+      },
     });
-    const create = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      body: JSON.stringify({ goal: "build a new analytics platform", project: PROJECT }),
-    });
-    const runId = (create.json as Record<string, unknown>).run_id as string;
+    server = await spawnDashboard(fixture);
+    const runId = await createRunViaApi(server, "build a new analytics platform");
 
     await poll(
       async () => (await httpRequest(server!.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
@@ -630,7 +619,7 @@ describe("dashboard-spawned run — full lifecycle to a real 'completed' termina
     expect((confirm.json as Record<string, unknown>).continuation).toBe("started");
 
     await approveSpawnedPlan(server, runId);
-    resumeSpawnedRun(server, runId, "build a new analytics platform");
+    resumeSpawnedRun(server, runId);
 
     const final = await poll(
       async () => (await httpRequest(server!.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
@@ -647,6 +636,7 @@ describe("aegis run CLI — cross-process consistency", () => {
   const BIN = join(__dirname, "../bin/aegis.js");
   let dir: string;
   let env: Record<string, string>;
+  let fixture: NativeRoleFixture;
 
   beforeAll(() => {
     execFileSync("npm", ["run", "build"], { cwd: join(__dirname, ".."), stdio: "ignore" });
@@ -654,9 +644,21 @@ describe("aegis run CLI — cross-process consistency", () => {
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "aegis-run-cli-"));
-    env = { ...process.env, AEGIS_ROOT: join(dir, ".aegis"), AEGIS_HMAC_SECRET: "run-cli-test-secret" };
+    fixture = lifecycleFixture(chainPlan("ship the widget"));
+    env = {
+      ...process.env,
+      AEGIS_ROOT: join(dir, ".aegis"),
+      AEGIS_HMAC_SECRET: "run-cli-test-secret",
+      AEGIS_EXECUTOR: fixture.executable,
+      PATH: pathWithoutClaude(),
+    } as Record<string, string>;
+    // The legacy flat layout's own project.json names the run target.
+    registerTestTarget(join(dir, ".aegis"), makeTarget(dir));
   });
-  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    fixture.cleanup();
+  });
 
   function runCli(args: string[], extraEnv: Record<string, string> = {}): { code: number; stdout: string } {
     try {
@@ -687,25 +689,12 @@ describe("aegis run CLI — cross-process consistency", () => {
   });
 
   it("'aegis run --goal ... --skip-spec' drives a real spawned process to 'completed' end-to-end", () => {
-    const executorHome = join(dir, "fake-home");
-    mkdirSync(executorHome, { recursive: true });
-    const executorMarker = join(executorHome, "executor-spawns.txt");
-    const runnerEnv = {
-      ANTHROPIC_API_KEY: "test-key",
-      NODE_OPTIONS: `--require ${FETCH_STUB}`,
-      AEGIS_TEST_DECOMPOSE_STUB: JSON.stringify(chainPlan("ship the widget")),
-      PATH: pathWithoutClaude(),
-      AEGIS_EXECUTOR: approvedStubExecutor(),
-      HOME: executorHome,
-    };
-    const pending = runCli(
-      ["run", "--goal", "ship the widget", "--skip-spec"],
-      runnerEnv
-    );
+    const pending = runCli(["run", "--goal", "ship the widget", "--skip-spec"]);
     expect(pending.code).toBe(0);
     const pendingParsed = JSON.parse(pending.stdout);
     expect(pendingParsed.run.status).toBe("waiting_for_approval");
-    expect(existsSync(executorMarker)).toBe(false);
+    // Planning spawned only the Plan role; no worker ran before approval.
+    expect(fixture.calls()).toEqual(["plan"]);
     const runId = pendingParsed.run.id as string;
     const executionId = pendingParsed.run.executionId as string;
     const stateRoot = join(dir, ".aegis");
@@ -731,13 +720,13 @@ describe("aegis run CLI — cross-process consistency", () => {
       { flag: "wx" }
     );
 
-    const result = runCli(["run", runId], runnerEnv);
+    const result = runCli(["run", runId]);
     expect(result.code).toBe(0);
     const parsed = JSON.parse(result.stdout);
     expect(parsed.run.status).toBe("completed");
     expect(parsed.nodes.n1.status).toBe("completed");
     expect(parsed.nodes.n3.status).toBe("completed");
-    expect(readFileSync(executorMarker, "utf8").trim().split("\n")).toHaveLength(3);
+    expect(fixture.calls().filter((role) => role === "worker")).toHaveLength(3);
 
     const cachePath = join(dir, ".aegis", "runs", `${parsed.run.id}.json`);
     const onDisk = JSON.parse(readFileSync(cachePath, "utf8"));

@@ -57,7 +57,11 @@ export type ClaudeAdapterTransport = (
 ) => Promise<string | ExecutorResult>;
 
 export interface ClaudeCodeAdapterOptions {
-  /** Test-only transport below authority validation; production leaves this unset. */
+  /**
+   * Test-only in-process transport below authority validation; production
+   * leaves this unset. No process is spawned and no model is invoked through
+   * it, so results it produces never report an invoked model.
+   */
   readonly transport?: ClaudeAdapterTransport;
   /** Test-only executable builder; production always uses makeClaudeCliExecutor. */
   readonly executor?: AgentExecutor;
@@ -224,11 +228,16 @@ function cliOptionsFor(request: AgentInvocation): ClaudeCliInvocationOptions | u
   return undefined;
 }
 
+/**
+ * `injected` marks the in-process test transport: no executor process was
+ * spawned and no model was invoked, so no invoked model is reported for it.
+ */
 function resultFrom(
   request: AgentInvocation,
   output: string,
   raw: ExecutorResult | undefined,
   verified: boolean,
+  injected: boolean,
 ): AgentInvocationResult {
   const tokenData = raw && (raw.inputTokens !== undefined || raw.outputTokens !== undefined)
     ? {
@@ -249,7 +258,7 @@ function resultFrom(
     executor_identity_verified: verified,
     model_id_bound: request.authority.model_id_bound,
     model_id_attempted: request.authority.model_id_bound,
-    model_id_invoked: request.authority.model_id_bound,
+    model_id_invoked: injected ? null : request.authority.model_id_bound,
     completion_status: "completed",
     output,
     ...(tokenData !== undefined ? { token_data: tokenData } : {}),
@@ -359,7 +368,13 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     if (typeof normalized.output !== "string") {
       throw errorFor("OUTPUT_CONTRACT_INVALID", "Claude adapter returned no text output", request, request.authority.model_id_bound, true);
     }
-    return resultFrom(request, normalized.output, typeof raw === "string" ? undefined : raw, true);
+    return resultFrom(
+      request,
+      normalized.output,
+      typeof raw === "string" ? undefined : raw,
+      true,
+      this.transport !== undefined,
+    );
   }
 }
 

@@ -13,6 +13,7 @@ import {
 import { GovernedPlanError, invokeGovernedPlan, startRun } from "./orchestration-runtime.js";
 import { validateRoleInvocationDecision } from "./agent-invocation.js";
 import type { DAGPlan } from "./decomposer.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const dirs: string[] = [];
 
@@ -43,7 +44,7 @@ describe("Public Alpha-D1 pre-graph PolicyGate authority", () => {
     dirs.push(root);
     vi.stubEnv("ANTHROPIC_API_KEY", "");
     vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
-    const ctx = contextForProject("alpha", root);
+    const ctx = boundTestContext("alpha", root);
     const goal = "build a governed widget";
     const seen: string[] = [];
 
@@ -77,7 +78,7 @@ describe("Public Alpha-D1 pre-graph PolicyGate authority", () => {
     dirs.push(root);
     vi.stubEnv("ANTHROPIC_API_KEY", "");
     vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
-    const ctx = contextForProject("alpha", root);
+    const ctx = boundTestContext("alpha", root);
     let fetchCalls = 0;
     const legacyFetcher = (async () => {
       fetchCalls += 1;
@@ -169,7 +170,7 @@ describe("Public Alpha-D1 pre-graph PolicyGate authority", () => {
     vi.stubEnv("ANTHROPIC_API_KEY", "");
     vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
     vi.stubEnv("AEGIS_EXECUTOR", process.execPath);
-    const ctx = contextForProject("alpha", root);
+    const ctx = boundTestContext("alpha", root);
     const goal = "build a governed widget";
     const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true }, goal);
     const seen: string[] = [];
@@ -194,8 +195,15 @@ describe("Public Alpha-D1 pre-graph PolicyGate authority", () => {
       harness_id_bound: "claude",
       model_id_bound: "claude-sonnet-4-6",
       model_id_attempted: "claude-sonnet-4-6",
-      model_id_invoked: "claude-sonnet-4-6",
       outcome: "completed",
+    });
+    // PA-9: the injected test transport spawns no process and invokes no
+    // model; provenance and settlement say so rather than fabricating either.
+    expect((planEvent?.["invocation_provenance"] as Record<string, unknown>).model_id_invoked).toBeUndefined();
+    expect(events.find((event) => event.event === "INVOCATION_SETTLED")).toMatchObject({
+      business_outcome: "completed",
+      resource_outcome: "no_process_spawned",
+      process_result: { kind: "injected_test_transport", ok: true },
     });
     expect(events.some((event) => event.event === "ABORTED")).toBe(false);
     expect(readFileSync(join(ctx.decisionsDir, `${pending?.executionId}.json`), "utf8")).toContain("claude-sonnet-4-6");
@@ -206,7 +214,7 @@ describe("Public Alpha-D1 pre-graph PolicyGate authority", () => {
     dirs.push(root);
     vi.stubEnv("ANTHROPIC_API_KEY", "");
     vi.stubEnv("AEGIS_EXECUTOR", process.execPath);
-    const ctx = contextForProject("alpha", root);
+    const ctx = boundTestContext("alpha", root);
     const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", skipSpec: true }, "reject malformed plan");
 
     await startRun(ctx, run.id, {

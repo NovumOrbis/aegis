@@ -9,6 +9,7 @@ import { projectSpecRefinement, specCallBudget, redactSpecDiagnostics } from "./
 import { loadSpecState, specPath, transcriptPath } from "./spec-state.js";
 import { AuditLog } from "./audit-log.js";
 import { withExecutionLock, lifecycleLockPath } from "./execution-lock.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const roots: string[] = [];
 afterEach(() => { for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true }); });
@@ -18,7 +19,7 @@ const open = JSON.stringify({ phase: "converged", spec: { refinedGoal: "Todo API
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
 async function fixture(max = 5) {
   const root = mkdtempSync(join(tmpdir(), "aegis-spec-corrective-")); roots.push(root);
-  const ctx = contextForProject("test", root);
+  const ctx = boundTestContext("test", root);
   const run = createRun(ctx, null, { autonomy: "guarded", strategy: "intelligent", specMaxRounds: max }, "Build a REST API");
   await startRun(ctx, run.id);
   const id = getRun(ctx, run.id)!.executionId!;

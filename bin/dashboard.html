@@ -2431,7 +2431,7 @@ function viewFirstRun(){
       <div class="ico">${svg('shield')}</div>
       <h3>Inspect supervised agent work</h3>
       <p>Aegis shows the plan, execution status, audit evidence, verification state, and recorded
-         decisions. Public Alpha runs execute on the Claude Code CLI.</p>
+         decisions. Public Pre-Alpha runs execute on the Claude Code CLI.</p>
       <p style="margin-top:20px">${app.mode==='canvas'?'<button class="b b-agt b-sm" data-go="new">New run</button>':''}</p>
       <p class="t-meta" style="margin-top:20px">Start a run from its goal here (or with <code>aegis run --goal &quot;…&quot;</code>), then
          review and govern it here — answer and confirm its spec, approve or cancel its plan, and record
@@ -4046,7 +4046,7 @@ function impactPanel(s){
       <span class="t-cap">Recovery</span>
       ${app.checkpoints.length?`
         <p class="t-meta" style="margin-bottom:var(--x5)">Aegis kept a checkpoint after each completed task.
-          Checkpoints are shown as execution evidence. Resume is not available in Public Alpha.</p>
+          Checkpoints are shown as execution evidence. Resume is not available in Public Pre-Alpha.</p>
         <div class="ckpts">
           ${app.checkpoints.slice().reverse().map(c=>`<div class="ckpt">
             <span class="gl g-idle" aria-hidden="true"></span>
@@ -4063,7 +4063,7 @@ function impactPanel(s){
         ? `<p class="t-body" style="color:var(--tx2)">${r.done.length} task${r.done.length===1?'':'s'} completed before the failure,
              but no resumable checkpoint was recorded for this run.</p>`
         : `<p class="t-body" style="color:var(--tx3)">Nothing completed before the failure, so there is no checkpoint evidence to show.</p>`}
-      ${ownWords('Retry, reroute, revise, and resume are not offered here because this Public Alpha build does not support them.')}
+      ${ownWords('Retry, reroute, revise, and resume are not offered here because this Public Pre-Alpha build does not support them.')}
     </section>
   </aside>`;
 }
@@ -4452,7 +4452,7 @@ function ctxPanel(s){
       ${st(ts.g, ts.w)}
       <h2 class="t-panel">${esc(nameOf(n.nodeId, s))}</h2>
       ${(n.description||(planned&&planned.description))?`<p class="t-meta">${esc(n.description||planned.description)}</p>`:''}
-      ${running?`<p class="t-meta">Task controls are CLI-only in Public Alpha.</p>`:''}
+      ${running?`<p class="t-meta">Task controls are CLI-only in Public Pre-Alpha.</p>`:''}
     </div>
 
     <section class="ctx-sec"><span class="t-cap">Who did this</span>

@@ -15,6 +15,10 @@
  * disk. The fix makes `spawnRunner` pass through the raw, possibly
  * `undefined` project value instead of `ctx.name`, so the child performs the
  * same implicit resolution as the parent.
+ *
+ * PA-9: runs are created through the supported `POST /api/runs` route (the
+ * legacy `POST /api/run` is disabled), each root registers a target working
+ * directory, and the approved executor is the test-only native role fixture.
  */
 
 import { describe, it, expect, afterEach } from "vitest";
@@ -22,8 +26,12 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, execFileSync, spawn } from "child_process";
+import { randomBytes } from "crypto";
+import { createNativeRoleFixture, type NativeRoleFixture } from "./test-support/native-role-fixture.js";
+import { registerTestTarget } from "./test-support/test-target.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
+const CLI_BIN = join(__dirname, "../bin/aegis.js");
 const STARTUP_TIMEOUT_MS = 8000;
 const HMAC_SECRET = "project-resolution-test-secret";
 const PROJ_RES_TOKEN = "proj-res-dashboard-token";
@@ -34,6 +42,7 @@ interface ServerHandle {
   port: number;
   tmpDir: string;
   aegisRoot: string;
+  fixture: NativeRoleFixture;
 }
 
 function processLinesForParent(parentPid: number | undefined): string[] {
@@ -45,16 +54,29 @@ function processLinesForParent(parentPid: number | undefined): string[] {
     .filter((line) => line.startsWith(`${parentPid} `));
 }
 
-function spawnDashboard(): Promise<ServerHandle> {
+/**
+ * A canvas server over a legacy flat `.aegis/` whose own project.json names a
+ * target; `initProject` instead runs `aegis project init <name> --working-dir`.
+ */
+function spawnDashboard(initProject?: string): Promise<ServerHandle> {
   return new Promise((resolve, reject) => {
     const tmpDir = mkdtempSync(join(tmpdir(), "aegis-projres-test-"));
     const aegisRoot = join(tmpDir, ".aegis");
     mkdirSync(aegisRoot, { recursive: true });
     writeFileSync(join(aegisRoot, "keyfile"), HMAC_SECRET, { mode: 0o600 });
+    const fixture = createNativeRoleFixture();
+    const env = { ...process.env, AEGIS_ROOT: aegisRoot, AEGIS_HMAC_SECRET: HMAC_SECRET, AEGIS_EXECUTOR: fixture.executable };
+    const target = join(tmpDir, "target");
+    if (initProject === undefined) {
+      registerTestTarget(aegisRoot, target);
+    } else {
+      mkdirSync(target);
+      execFileSync(process.execPath, [CLI_BIN, "project", "init", initProject, "--working-dir", target], { cwd: tmpDir, env, stdio: "ignore" });
+    }
 
     const child = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
       cwd: tmpDir,
-      env: { ...process.env, AEGIS_ROOT: aegisRoot, AEGIS_HMAC_SECRET: HMAC_SECRET, AEGIS_DASHBOARD_TOKEN: PROJ_RES_TOKEN },
+      env: { ...env, AEGIS_DASHBOARD_TOKEN: PROJ_RES_TOKEN },
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -72,7 +94,7 @@ function spawnDashboard(): Promise<ServerHandle> {
           const info = JSON.parse(line);
           if (info.url && info.port) {
             clearTimeout(timer);
-            resolve({ child, url: info.url, port: info.port, tmpDir, aegisRoot });
+            resolve({ child, url: info.url, port: info.port, tmpDir, aegisRoot, fixture });
             return;
           }
         } catch {
@@ -122,6 +144,14 @@ async function httpRequest(
   });
 }
 
+/** New run through the supported route; no `project` follows the server's implicit selection. */
+function createRun(server: ServerHandle, project?: string): Promise<{ status: number; body: string; json: unknown }> {
+  return httpRequest(server.url + `/api/runs${project === undefined ? "" : `?project=${project}`}`, {
+    method: "POST",
+    body: JSON.stringify({ goal: "build a todo api", submission_id: randomBytes(16).toString("hex") }),
+  });
+}
+
 async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 40, gapMs = 150): Promise<T> {
   let last = await fn();
   for (let i = 0; i < tries && !ok(last); i++) {
@@ -146,16 +176,14 @@ describe("BUG 4: dashboard runs created without an explicit project must not dis
       } catch {
         /* ignore */
       }
+      server.fixture.cleanup();
       server = null;
     }
   });
 
-  it("1. POST /api/run without a project field spawns a child with no --project flag", async () => {
+  it("1. POST /api/runs without a project selection spawns a child with no --project flag", async () => {
     server = await spawnDashboard();
-    const create = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      body: JSON.stringify({ goal: "fix the typo in the title", skipSpec: true }),
-    });
+    const create = await createRun(server);
     expect(create.status).toBe(201);
 
     const aegisRunLine = processLinesForParent(server.child.pid).find((l) => l.includes("aegis.js") && l.includes("run"));
@@ -165,12 +193,9 @@ describe("BUG 4: dashboard runs created without an explicit project must not dis
 
   it("2. GET /api/runs (no ?project=) still lists a run created without a project, even after its spawned child has written to disk", async () => {
     server = await spawnDashboard();
-    const create = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      body: JSON.stringify({ goal: "fix the typo in the title", skipSpec: true }),
-    });
+    const create = await createRun(server);
     expect(create.status).toBe(201);
-    const runId = (create.json as Record<string, unknown>).run_id as string;
+    const runId = (create.json as Record<string, unknown>).runId as string;
 
     // Give the spawned grandchild (which independently re-resolves the
     // project context) time to start and patch the run record at least once.
@@ -191,11 +216,8 @@ describe("BUG 4: dashboard runs created without an explicit project must not dis
 
   it("3. GET /api/run/:id (no ?project=) still finds a run created without a project after its child runs", async () => {
     server = await spawnDashboard();
-    const create = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      body: JSON.stringify({ goal: "fix the typo in the title", skipSpec: true }),
-    });
-    const runId = (create.json as Record<string, unknown>).run_id as string;
+    const create = await createRun(server);
+    const runId = (create.json as Record<string, unknown>).runId as string;
 
     await poll(
       async () => (await httpRequest(server!.url + `/api/run/${runId}`)).json as Record<string, any>,
@@ -207,12 +229,9 @@ describe("BUG 4: dashboard runs created without an explicit project must not dis
     expect((resp.json as Record<string, unknown> as any).run.id).toBe(runId);
   });
 
-  it("4. POST /api/run WITH an explicit project still spawns the child with --project <name> (no regression)", async () => {
-    server = await spawnDashboard();
-    const create = await httpRequest(server.url + "/api/run", {
-      method: "POST",
-      body: JSON.stringify({ goal: "fix the typo in the title", project: "explicit_proj", skipSpec: true }),
-    });
+  it("4. POST /api/runs WITH an explicit project still spawns the child with --project <name> (no regression)", async () => {
+    server = await spawnDashboard("explicit_proj");
+    const create = await createRun(server, "explicit_proj");
     expect(create.status).toBe(201);
 
     const aegisRunLine = processLinesForParent(server.child.pid).find((l) => l.includes("aegis.js") && l.includes("run"));
@@ -236,6 +255,7 @@ describe("BUG 6: missing ?project= on a failed run lookup gets a helpful error",
       } catch {
         /* ignore */
       }
+      server.fixture.cleanup();
       server = null;
     }
   });

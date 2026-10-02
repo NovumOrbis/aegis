@@ -160,23 +160,26 @@ describe("CS-05 corrective: mutation routes require authentication", () => {
 
   // ── Run API ──────────────────────────────────────────────────────────────
 
-  it("CS-05-R1: POST /api/run without auth → 401", async () => {
+  it("CS-05-R1: POST /api/runs without auth → 401", async () => {
     server = await spawnCanvas();
-    const { status, json } = await post(server.url, "/api/run",
-      JSON.stringify({ goal: "test", project: "cs05_proj", skipSpec: true }),
+    const { status, json } = await post(server.url, "/api/runs",
+      JSON.stringify({ goal: "test", submission_id: "d".repeat(32) }),
       noAuth()
     );
     expect(status).toBe(401);
     expect((json as Record<string, unknown>).error).toBe("unauthorized");
   });
 
-  it("CS-05-R1-pass: POST /api/run with auth → not 401", async () => {
+  it("CS-05-R1-disabled: the legacy POST /api/run → 410 with or without auth (PA-9)", async () => {
     server = await spawnCanvas();
-    const { status } = await post(server.url, "/api/run",
-      JSON.stringify({ goal: "test", project: "cs05_proj", skipSpec: true }),
-      withAuth()
-    );
-    expect(status).not.toBe(401);
+    for (const headers of [noAuth(), withAuth()]) {
+      const { status, json } = await post(server.url, "/api/run",
+        JSON.stringify({ goal: "test", project: "cs05_proj", skipSpec: true }),
+        headers
+      );
+      expect(status).toBe(410);
+      expect((json as Record<string, unknown>).error).toBe("unsupported_surface");
+    }
   });
 
   it("CS-05-R2: POST /api/run/:id/cancel without auth → 401", async () => {
@@ -211,56 +214,56 @@ describe("CS-05 corrective: mutation routes require authentication", () => {
 
   // ── Graph API ────────────────────────────────────────────────────────────
 
-  it("CS-05-G1: POST /api/graphs without auth → 401", async () => {
+  it("CS-05-G1: POST /api/graphs → 410, disabled before auth or body (PA-9)", async () => {
     server = await spawnCanvas();
     const { status, json } = await post(server.url, "/api/graphs",
       JSON.stringify({ graph: {} }),
       noAuth()
     );
-    expect(status).toBe(401);
-    expect((json as Record<string, unknown>).error).toBe("unauthorized");
+    expect(status).toBe(410);
+    expect((json as Record<string, unknown>).error).toBe("unsupported_surface");
   });
 
-  it("CS-05-G2: PUT /api/graphs/:id without auth → 401", async () => {
+  it("CS-05-G2: PUT /api/graphs/:id → 410, disabled before auth or body (PA-9)", async () => {
     server = await spawnCanvas();
     const { status, json } = await put(server.url, "/api/graphs/graph_cs05_x",
       JSON.stringify({ expectedVersion: 1 }),
       noAuth()
     );
-    expect(status).toBe(401);
-    expect((json as Record<string, unknown>).error).toBe("unauthorized");
+    expect(status).toBe(410);
+    expect((json as Record<string, unknown>).error).toBe("unsupported_surface");
   });
 
-  it("CS-05-G3: POST /api/graphs/:id/validate without auth → 401", async () => {
+  it("CS-05-G3: POST /api/graphs/:id/validate → 410, disabled before auth or body (PA-9)", async () => {
     server = await spawnCanvas();
     const { status, json } = await post(server.url, "/api/graphs/graph_cs05_x/validate",
       JSON.stringify({}),
       noAuth()
     );
-    expect(status).toBe(401);
-    expect((json as Record<string, unknown>).error).toBe("unauthorized");
+    expect(status).toBe(410);
+    expect((json as Record<string, unknown>).error).toBe("unsupported_surface");
   });
 
   // ── Provider Settings API ────────────────────────────────────────────────
 
-  it("CS-05-P1: PUT /api/settings/providers/:id without auth → 401", async () => {
+  it("CS-05-P1: PUT /api/settings/providers/:id → 410, disabled before auth or body (PA-9)", async () => {
     server = await spawnCanvas();
     const { status, json } = await put(server.url, "/api/settings/providers/openai",
       JSON.stringify({ baseUrl: "https://api.openai.com" }),
       noAuth()
     );
-    expect(status).toBe(401);
-    expect((json as Record<string, unknown>).error).toBe("unauthorized");
+    expect(status).toBe(410);
+    expect((json as Record<string, unknown>).error).toBe("unsupported_surface");
   });
 
-  it("CS-05-P2: POST /api/settings/providers/:id/probe without auth → 401", async () => {
+  it("CS-05-P2: POST /api/settings/providers/:id/probe → 410, disabled before auth or body (PA-9)", async () => {
     server = await spawnCanvas();
     const { status, json } = await post(server.url, "/api/settings/providers/ollama/probe",
       JSON.stringify({ baseUrl: "http://localhost:11434" }),
       noAuth()
     );
-    expect(status).toBe(401);
-    expect((json as Record<string, unknown>).error).toBe("unauthorized");
+    expect(status).toBe(410);
+    expect((json as Record<string, unknown>).error).toBe("unsupported_surface");
   });
 
   // ── Canvas-exclusive routes ───────────────────────────────────────────────
@@ -275,23 +278,23 @@ describe("CS-05 corrective: mutation routes require authentication", () => {
     expect((json as Record<string, unknown>).error).toBe("unauthorized");
   });
 
-  it("CS-05-C2: POST /api/plan (canvas) without auth → 401", async () => {
+  it("CS-05-C2: POST /api/plan (canvas) → 410, disabled before auth or body (PA-9)", async () => {
     server = await spawnCanvas();
     const { status, json } = await post(server.url, "/api/plan",
       JSON.stringify({ plan: "" }),
       noAuth()
     );
-    expect(status).toBe(401);
-    expect((json as Record<string, unknown>).error).toBe("unauthorized");
+    expect(status).toBe(410);
+    expect((json as Record<string, unknown>).error).toBe("unsupported_surface");
   });
 
-  it("CS-05-C3: POST /api/plan/validate (canvas) without auth → 401", async () => {
+  it("CS-05-C3: POST /api/plan/validate (canvas) → 410, disabled before auth or body (PA-9)", async () => {
     server = await spawnCanvas();
     const { status, json } = await post(server.url, "/api/plan/validate",
       JSON.stringify({ plan: "" }),
       noAuth()
     );
-    expect(status).toBe(401);
-    expect((json as Record<string, unknown>).error).toBe("unauthorized");
+    expect(status).toBe(410);
+    expect((json as Record<string, unknown>).error).toBe("unsupported_surface");
   });
 });

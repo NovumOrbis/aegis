@@ -333,7 +333,7 @@ function localOnlyCheck(checks: DoctorCheck[]): void {
   checks.push({
     id: "execution-mode",
     status: "PASS",
-    summary: "Execution mode: LOCAL_ONLY (Public Alpha boundary).",
+    summary: "Execution mode: LOCAL_ONLY (Public Pre-Alpha boundary).",
   });
 }
 
@@ -352,7 +352,7 @@ function adapterRegistryCheck(checks: DoctorCheck[]): void {
       id: "alpha-adapters",
       status: "BLOCKED",
       summary: `Alpha adapter registry is not the exact supported set (${enabled.join(", ") || "none"}).`,
-      action: "Enable only the supported Claude Code adapter before running Public Alpha.",
+      action: "Enable only the supported Claude Code adapter before running Public Pre-Alpha.",
     });
     checks.push({
       id: "unsupported-adapters",
@@ -637,7 +637,7 @@ export function runDoctor(ctx: ProjectContext, dependencies: DoctorDependencies 
         id: "executor-policy",
         status: "BLOCKED",
         summary: `Policy resolves to unsupported executor "${decision.executor}".`,
-        action: "Select the local Claude executor; Omnigent and remote execution are outside Public Alpha.",
+        action: "Select the local Claude executor; Omnigent and remote execution are outside Public Pre-Alpha.",
       });
     } else {
       checks.push({
@@ -666,9 +666,9 @@ export function formatDoctorReport(report: DoctorReport): string {
   }
   lines.push("");
   lines.push(report.status === "BLOCKED"
-    ? "Result: Public Alpha is not ready on this machine."
+    ? "Result: Public Pre-Alpha is not ready on this machine."
     : report.status === "WARN"
-      ? "Result: Public Alpha runtime is locally inspectable with warnings."
-      : "Result: Public Alpha is ready for the locally supported runtime.");
+      ? "Result: Public Pre-Alpha runtime is locally inspectable with warnings."
+      : "Result: Public Pre-Alpha is ready for the locally supported runtime.");
   return lines.join("\n");
 }

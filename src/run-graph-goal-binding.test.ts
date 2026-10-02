@@ -17,6 +17,7 @@ import { startRun } from "./orchestration-runtime.js";
 import { planGraphFromDAG } from "./plan-graph.js";
 import type { DAGPlan } from "./decomposer.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const ROOT = ".aegis/test-run-graph-goal-binding";
 
@@ -29,7 +30,7 @@ afterEach(() => {
 });
 
 function ctx() {
-  return contextForProject("goal-binding", ROOT);
+  return boundTestContext("goal-binding", ROOT);
 }
 
 function config(overrides: Partial<RunConfig> = {}): RunConfig {

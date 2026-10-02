@@ -8,7 +8,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, rmSync } from "fs";
 import { EventEmitter } from "events";
 import type { IncomingMessage, ServerResponse } from "http";
-import { contextForProject } from "./project-context.js";
+import { boundTestContext } from "./test-support/test-target.js";
 import { createServeHandler, type ServeOptions } from "./serve-handler.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
 import type { DAGPlan } from "./decomposer.js";
@@ -29,7 +29,7 @@ afterEach(() => {
 });
 
 function ctx() {
-  return contextForProject("serve-cs01", ROOT);
+  return boundTestContext("serve-cs01", ROOT);
 }
 
 function samplePlan(goal: string): DAGPlan {

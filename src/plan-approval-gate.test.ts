@@ -8,6 +8,7 @@ import { createRun, getRun, type RunConfig } from "./run-store.js";
 import { getRunState, resolveGate, startRun, type OrchestrationRuntimeOptions } from "./orchestration-runtime.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
 import type { DAGPlan } from "./decomposer.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 const ROOT = ".aegis/test-plan-approval-gate";
 const BIN = join(process.cwd(), "bin", "aegis.js");
@@ -22,7 +23,7 @@ beforeEach(cleanup);
 afterEach(cleanup);
 
 function ctx() {
-  return contextForProject("widget", ROOT);
+  return boundTestContext("widget", ROOT);
 }
 
 function config(overrides: Partial<RunConfig> = {}): RunConfig {

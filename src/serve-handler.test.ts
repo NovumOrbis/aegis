@@ -9,7 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { EventEmitter } from "events";
 import type { IncomingMessage, ServerResponse } from "http";
-import { contextForProject } from "./project-context.js";
+import { boundTestContext } from "./test-support/test-target.js";
 import { createServeHandler, extractDeliverable, type ServeOptions } from "./serve-handler.js";
 import { AuditLog } from "./audit-log.js";
 
@@ -35,7 +35,7 @@ afterEach(() => {
 });
 
 function ctx() {
-  return contextForProject("serve", ROOT);
+  return boundTestContext("serve", ROOT);
 }
 
 function samplePlan(goal: string): DAGPlan {

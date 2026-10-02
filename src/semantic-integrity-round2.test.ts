@@ -34,6 +34,7 @@ import {
 } from "./verification-state.js";
 import { persistTestAuthority, cleanupTestAuthorities } from "./test-authority-fixtures.js";
 import type { NodeCheckpoint } from "./checkpoint-store.js";
+import { boundTestContext } from "./test-support/test-target.js";
 
 // The production Alpha capability is hard-disabled. This test-only module
 // substitution reaches the resume implementation to prove its authority guard;
@@ -61,7 +62,7 @@ beforeEach(cleanup);
 afterEach(cleanup);
 
 function ctx() {
-  return contextForProject("round2", ROOT);
+  return boundTestContext("round2", ROOT);
 }
 
 function config(overrides: Partial<RunConfig> = {}): RunConfig {

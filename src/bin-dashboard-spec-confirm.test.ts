@@ -8,7 +8,10 @@
  * sends only the `confirmTurnId` of the converged spec it displayed; the
  * server derives the run, readiness and the continuation. These tests drive
  * the real dashboard server against runs created by the real CLI (compiled
- * dist/), with the test-only role stubs so no model is ever called.
+ * dist/). PA-9: the Spec and Plan roles are answered by the test-only native
+ * role fixture approved through `AEGIS_EXECUTOR` (a real spawned fixture
+ * process, so no model is ever called), and each root registers a target
+ * working directory.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any -- HTTP/audit JSON fixtures are read untyped. */
 import { describe, it, expect, afterEach } from "vitest";
@@ -17,6 +20,8 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from "os";
 import { join } from "path";
 import http from "http";
+import { createNativeRoleFixture, type NativeRoleFixture } from "./test-support/native-role-fixture.js";
+import { registerTestTarget } from "./test-support/test-target.js";
 
 const ROOT = process.cwd();
 const CLI = join(ROOT, "bin", "aegis.js");
@@ -40,7 +45,8 @@ const PLAN = JSON.stringify({
     { id: "n2", name: "beta", description: "second node beta", type: "implement", depends_on: ["n1"], risk_level: "L2", estimated_tokens: 100, required_capabilities: ["fileRead", "fileWrite"], artifacts: ["package.json"] },
   ],
 });
-const STUBS = { AEGIS_TEST_SPEC_STUB: CONVERGED, AEGIS_TEST_DECOMPOSE_STUB: PLAN };
+interface RoleStubs { spec?: string; plan?: string }
+const STUBS: RoleStubs = { spec: CONVERGED, plan: PLAN };
 
 const MUTATION_HEADERS = {
   Authorization: `Bearer ${TOKEN}`,
@@ -48,7 +54,7 @@ const MUTATION_HEADERS = {
   "Content-Type": "application/json",
 };
 
-type Root = { dir: string; env: Record<string, string> };
+type Root = { dir: string; env: Record<string, string>; fixture: NativeRoleFixture };
 interface Server { child: ChildProcess; url: string }
 interface Resp { status: number; body: string; json: any }
 
@@ -61,15 +67,26 @@ afterEach(() => {
 
 function freshRoot(): Root {
   const dir = mkdtempSync(join(tmpdir(), "aegis-dash-spec-confirm-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  return { dir, env: { AEGIS_ROOT: join(dir, ".aegis"), AEGIS_HMAC_SECRET: SECRET } };
+  const fixture = createNativeRoleFixture();
+  cleanups.push(() => { rmSync(dir, { recursive: true, force: true }); fixture.cleanup(); });
+  registerTestTarget(join(dir, ".aegis"), join(dir, "target"));
+  return { dir, fixture, env: { AEGIS_ROOT: join(dir, ".aegis"), AEGIS_HMAC_SECRET: SECRET, AEGIS_EXECUTOR: fixture.executable } };
+}
+
+/** Configure the fixture's next Spec and Plan answers; an absent role has none. */
+function respond(root: Root, stubs: RoleStubs): void {
+  if (stubs.spec !== undefined) root.fixture.respondStructured("spec", JSON.parse(stubs.spec));
+  else root.fixture.clear("spec");
+  if (stubs.plan !== undefined) root.fixture.respondStructured("plan", JSON.parse(stubs.plan));
+  else root.fixture.clear("plan");
 }
 
 function cli(root: Root, args: string[], input = "", stub?: string): { code: number; stdout: string; stderr: string } {
+  respond(root, stub !== undefined ? { spec: stub } : {});
   try {
     const stdout = execFileSync(process.execPath, [CLI, ...args], {
       cwd: root.dir,
-      env: { ...process.env, ...root.env, ...(stub ? { AEGIS_TEST_SPEC_STUB: stub } : {}) },
+      env: { ...process.env, ...root.env },
       encoding: "utf8",
       input,
       stdio: ["pipe", "pipe", "pipe"],
@@ -93,11 +110,12 @@ function convergedRun(root: Root): { executionId: string; runId: string } {
   return { executionId: run.executionId, runId: run.id };
 }
 
-function startDashboard(root: Root, args: string[], env: Record<string, string> = STUBS): Promise<Server> {
+function startDashboard(root: Root, args: string[], stubs: RoleStubs = STUBS): Promise<Server> {
+  respond(root, stubs);
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [SERVER_BIN, ...args, "--no-open"], {
       cwd: root.dir,
-      env: { ...process.env, ...root.env, AEGIS_DASHBOARD_TOKEN: TOKEN, ...env },
+      env: { ...process.env, ...root.env, AEGIS_DASHBOARD_TOKEN: TOKEN },
       stdio: ["pipe", "pipe", "pipe"],
     });
     cleanups.push(() => child.kill("SIGTERM"));
@@ -350,7 +368,7 @@ describe("Dashboard spec confirmation (detail mode)", () => {
     const root = freshRoot();
     const a = convergedRun(root);
     const b = convergedRun(root);
-    const server = await startDashboard(root, ["--exec", a.executionId], { AEGIS_TEST_SPEC_STUB: CONVERGED });
+    const server = await startDashboard(root, ["--exec", a.executionId], { spec: CONVERGED });
     const shownB = JSON.parse(cli(root, ["spec-reply", b.executionId, "--show"]).stdout);
     expect(shownB.state).toBe("confirmation_ready");
     const auditBefore = auditText(root);
@@ -405,7 +423,7 @@ describe("CLI / Dashboard confirmation parity", () => {
     const b = convergedRun(viaDashboard);
 
     expect(cli(viaCli, ["spec-confirm", a.executionId]).code).toBe(0);
-    const server = await startDashboard(viaDashboard, ["--canvas"], { AEGIS_TEST_SPEC_STUB: CONVERGED });
+    const server = await startDashboard(viaDashboard, ["--canvas"], { spec: CONVERGED });
     const turn = (await displayed(server, b.executionId)).confirmTurnId;
     expect((await post(server, specRoute(b.executionId, "spec-confirm"), { turn_id: turn })).status).toBe(200);
 

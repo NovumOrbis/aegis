@@ -184,7 +184,7 @@ export function validateWorkerToolCapabilityEnvelope(
 ): WorkerToolCapabilityValidation {
   if (!isGovernedNodeType(nodeType)) {
     return invalidWorkerToolCapability(
-      `node type "${String(nodeType)}" has no canonical Public Alpha worker profile`,
+      `node type "${String(nodeType)}" has no canonical Public Pre-Alpha worker profile`,
     );
   }
   if (!Array.isArray(requiredCapabilities)) {
@@ -224,7 +224,7 @@ export function validateWorkerToolCapabilityEnvelope(
     // Explicitly retain the Public Alpha shell decision even if a future
     // profile accidentally lists Bash: generic Bash is never a worker grant.
     if (tool === "Bash") {
-      return invalidWorkerToolCapability("generic Bash is forbidden for Public Alpha worker authorities");
+      return invalidWorkerToolCapability("generic Bash is forbidden for Public Pre-Alpha worker authorities");
     }
     if (!canonicalTools.has(tool)) {
       return invalidWorkerToolCapability(
@@ -341,14 +341,14 @@ export function validateWorkerToolCapabilityEnvelope(
         }
         break;
       case "shell":
-        return invalidWorkerToolCapability("required capability \"shell\" is forbidden for Public Alpha workers");
+        return invalidWorkerToolCapability("required capability \"shell\" is forbidden for Public Pre-Alpha workers");
       case "gitOps":
         if (candidate.git_ops !== "node_policy" || !grantByCapability.gitOps) {
           return invalidWorkerToolCapability("required capability \"gitOps\" is absent from the worker envelope");
         }
         break;
       case "delegatedAgent":
-        return invalidWorkerToolCapability("required capability \"delegatedAgent\" is forbidden for Public Alpha workers");
+        return invalidWorkerToolCapability("required capability \"delegatedAgent\" is forbidden for Public Pre-Alpha workers");
       case "provider":
       case "harness":
         // These are decision metadata, not Claude CLI tools/effects. Their

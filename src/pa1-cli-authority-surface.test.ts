@@ -219,7 +219,7 @@ describe("PA-1 CLI authority surface closure", () => {
     const before = snapshotTree(f.dir);
     const result = runCli(["run", "--goal", "a governed fixture", flag, value], f.env);
     expect(result.code).toBe(2);
-    expect(result.stderr).toContain("--autonomy/--strategy have no effect on governed execution in Public Alpha and are not accepted");
+    expect(result.stderr).toContain("--autonomy/--strategy have no effect on governed execution in Public Pre-Alpha and are not accepted");
     expect(snapshotTree(f.dir)).toBe(before);
     expectNoExecutionAuthority(f.aegisRoot);
   });

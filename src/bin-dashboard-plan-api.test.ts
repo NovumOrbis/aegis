@@ -1,19 +1,18 @@
 /**
- * v4.9 DAG editor server endpoints: GET/POST /api/plan, POST /api/plan/validate.
+ * v4.9 DAG editor server endpoint GET /api/plan (an internal diagnostic, not a
+ * stable public API). PA-9 disabled POST /api/plan and POST /api/plan/validate;
+ * their refusal is covered by dashboard-unsupported-surface.test.ts.
  *
  * Spawns bin/aegis-dashboard.js directly (not via bin/aegis.js dashboard) since
  * that script alone prints the startup JSON line and PLAN_PATH (".aegis/current-plan.yml")
  * is resolved relative to cwd, mirroring bin-dashboard-cli.test.ts's harness.
  */
 import { describe, it, expect, beforeAll, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, realpathSync, rmSync, existsSync, statSync } from "fs";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, existsSync, statSync } from "fs";
 import { execFileSync, ChildProcess, spawn } from "child_process";
 import { tmpdir } from "os";
 import { join } from "path";
 import http from "http";
-import { writeSignedAuditFixture } from "./test-audit-fixtures.js";
-import { stampDecision } from "./decision-store.js";
-import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis-dashboard.js");
@@ -66,40 +65,6 @@ function validPlan(goal = "Build a thing") {
       },
     ],
   };
-}
-
-function makeDecisionRecord(tmpDir: string, execId: string) {
-  const canonicalRoot = realpathSync(join(tmpDir, ".aegis"));
-  return stampDecision({
-    executionId: execId,
-    riskLevel: "L2" as const,
-    autoExecute: false,
-    maxConcurrency: 1,
-    nodes: {
-      n1: {
-        nodeId: "n1", nodeType: "research", effectiveRisk: "L1" as const,
-        allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
-        requireHumanApproval: true, modelTier: "sonnet" as const,
-        harness: "claude", provider: null, modelId: "claude-sonnet-4-6", provenance: {},
-      },
-      n2: {
-        nodeId: "n2", nodeType: "implement", effectiveRisk: "L2" as const,
-        allowFileWrite: false, allowShell: false, allowNetwork: false, allowGitOps: false,
-        requireHumanApproval: true, modelTier: "sonnet" as const,
-        harness: "claude", provider: null, modelId: "claude-sonnet-4-6", provenance: {},
-      },
-    },
-    requireExecutionApproval: true,
-    executor: "claude" as const,
-    approvedExecutor: resolveLocalExecutorIdentity({ command: process.execPath }),
-    projectIdentity: { name: "default", canonicalRoot },
-    policySource: {
-      path: join(canonicalRoot, "policy.json"), present: false, sha256: null, signature: "absent" as const,
-    },
-    providerEndpoints: {},
-    rationale: "plan-api approval fixture",
-    decidedAt: new Date().toISOString(),
-  }, "test-plan-hash");
 }
 
 function spawnDashboard(tmpDir: string, execId: string): Promise<CliHandle> {
@@ -232,139 +197,6 @@ describe("aegis dashboard: /api/plan endpoints (v4.9 DAG editor)", () => {
     expect(r.json.plan.goal).toBe("Build a thing");
     expect(r.json.plan.nodes.length).toBe(2);
     expect(typeof r.json.version).toBe("number");
-  });
-
-  it("POST /api/plan/validate returns valid:true for a well-formed plan", async () => {
-    const tmpDir = freshTmpDir();
-    handle = await spawnDashboard(tmpDir, "exec_plan_validate_ok");
-    const r = await request(handle.url, "POST", "/api/plan/validate", { plan: validPlan() });
-    expect(r.status).toBe(200);
-    expect(r.json.valid).toBe(true);
-    expect(r.json.errors).toEqual([]);
-  });
-
-  it("POST /api/plan/validate returns valid:false with errors for a malformed plan", async () => {
-    const tmpDir = freshTmpDir();
-    handle = await spawnDashboard(tmpDir, "exec_plan_validate_bad");
-    const bad = validPlan();
-    bad.nodes[1]!.depends_on = ["does-not-exist"];
-    const r = await request(handle.url, "POST", "/api/plan/validate", { plan: bad });
-    expect(r.status).toBe(200);
-    expect(r.json.valid).toBe(false);
-    expect(r.json.errors.length).toBeGreaterThan(0);
-  });
-
-  it("POST /api/plan/validate rejects test shell requirements", async () => {
-    const tmpDir = freshTmpDir();
-    handle = await spawnDashboard(tmpDir, "exec_plan_validate_shell");
-    const invalid = validPlan();
-    invalid.nodes[1]!.type = "test";
-    invalid.nodes[1]!.required_capabilities = ["fileRead", "shell"];
-    const r = await request(handle.url, "POST", "/api/plan/validate", { plan: invalid });
-    expect(r.status).toBe(200);
-    expect(r.json.valid).toBe(false);
-    expect(r.json.errors.join(" ")).toContain('capability "shell"');
-  });
-
-  it("POST /api/plan rejects infeasible test authoring without overwriting the plan", async () => {
-    const tmpDir = freshTmpDir();
-    const planPath = join(tmpDir, ".aegis", "current-plan.yml");
-    writeFileSync(planPath, JSON.stringify(validPlan()), "utf8");
-    handle = await spawnDashboard(tmpDir, "exec_plan_infeasible");
-    const get = await request(handle.url, "GET", "/api/plan");
-    const invalid = validPlan("must not be saved");
-    invalid.nodes[1]!.type = "test";
-    invalid.nodes[1]!.required_capabilities = ["fileRead", "fileWrite"];
-    const post = await request(handle.url, "POST", "/api/plan", { plan: invalid, version: get.json.version });
-    expect(post.status).toBe(400);
-    expect(post.json.error).toBe("capability_infeasible");
-    expect(post.json.details.join(" ")).toContain('capability "fileWrite"');
-    const reread = await request(handle.url, "GET", "/api/plan");
-    expect(reread.json.plan.goal).toBe("Build a thing");
-  });
-
-  it("POST /api/plan saves the plan, re-evaluates policy, and returns success", async () => {
-    const tmpDir = freshTmpDir();
-    const planPath = join(tmpDir, ".aegis", "current-plan.yml");
-    writeFileSync(planPath, JSON.stringify(validPlan()), "utf8");
-    handle = await spawnDashboard(tmpDir, "exec_plan_save");
-
-    const get = await request(handle.url, "GET", "/api/plan");
-    expect(get.status).toBe(200);
-
-    const updated = validPlan("Build a different thing");
-    const post = await request(handle.url, "POST", "/api/plan", { plan: updated, version: get.json.version });
-    expect(post.status).toBe(200);
-    expect(post.json.success).toBe(true);
-    expect(post.json.policyDecision).toBeTruthy();
-
-    const reread = await request(handle.url, "GET", "/api/plan");
-    expect(reread.json.plan.goal).toBe("Build a different thing");
-  });
-
-  it("POST /api/plan returns 409 'plan changed' on version mismatch", async () => {
-    const tmpDir = freshTmpDir();
-    const planPath = join(tmpDir, ".aegis", "current-plan.yml");
-    writeFileSync(planPath, JSON.stringify(validPlan()), "utf8");
-    handle = await spawnDashboard(tmpDir, "exec_plan_conflict");
-
-    const post = await request(handle.url, "POST", "/api/plan", { plan: validPlan(), version: 1 });
-    expect(post.status).toBe(409);
-    expect(post.json.error).toBe("plan changed");
-  });
-
-  it("POST /api/plan returns 400 with details on an invalid DAG", async () => {
-    const tmpDir = freshTmpDir();
-    const planPath = join(tmpDir, ".aegis", "current-plan.yml");
-    writeFileSync(planPath, JSON.stringify(validPlan()), "utf8");
-    handle = await spawnDashboard(tmpDir, "exec_plan_invalid");
-
-    const get = await request(handle.url, "GET", "/api/plan");
-    const bad = validPlan();
-    bad.nodes[1]!.depends_on = ["nope"];
-    const post = await request(handle.url, "POST", "/api/plan", { plan: bad, version: get.json.version });
-    expect(post.status).toBe(400);
-    expect(post.json.error).toBe("invalid_plan");
-    expect(Array.isArray(post.json.details)).toBe(true);
-    expect(post.json.details.length).toBeGreaterThan(0);
-  });
-
-  it("POST /api/plan returns 409 'execution in progress' when phase is not review", async () => {
-    const tmpDir = freshTmpDir();
-    const planPath = join(tmpDir, ".aegis", "current-plan.yml");
-    writeFileSync(planPath, JSON.stringify(validPlan()), "utf8");
-    const execId = "exec_plan_locked";
-
-    // CS-07 / ADR-007 G1: signed PLAN_CREATED + pending gate evidence and a
-    // complete executable decision so the strict approval gate is live.
-    const auditLog = join(tmpDir, "audit-log.jsonl");
-    const decision = makeDecisionRecord(tmpDir, execId);
-    writeSignedAuditFixture(auditLog, [{
-      event: "PLAN_CREATED", execution_id: execId, goal: "Build a thing",
-      risk_level: "L2", node_count: 2, nodes: ["n1", "n2"],
-    }, {
-      event: "SCHEDULE_DECISION", execution_id: execId, gate: "plan_approval", outcome: "pending",
-      plan_hash: decision.planHash, decision_id: decision.decisionId,
-    }], "test-secret-for-plan-api-tests");
-
-    // CS-07: write a decision record so the challenge flow can proceed.
-    const decisionsDir = join(tmpDir, ".aegis", "decisions");
-    mkdirSync(decisionsDir, { recursive: true });
-    writeFileSync(join(decisionsDir, `${execId}.json`), JSON.stringify(decision));
-
-    handle = await spawnDashboard(tmpDir, execId);
-
-    const get = await request(handle.url, "GET", "/api/plan");
-
-    // Move phase out of "review" via the challenge-protected /approve flow.
-    const chal = await request(handle.url, "POST", "/challenge", { action: "go" });
-    expect(chal.status).toBe(200);
-    const approve = await request(handle.url, "POST", "/approve", { executionId: execId, decision: "go", challengeId: chal.json.challengeId });
-    expect(approve.status).toBe(200);
-
-    const post = await request(handle.url, "POST", "/api/plan", { plan: validPlan(), version: get.json.version });
-    expect(post.status).toBe(409);
-    expect(post.json.error).toBe("execution in progress");
   });
 
   it("GET /api/plan reflects the file's mtime as version, distinct across saves", async () => {

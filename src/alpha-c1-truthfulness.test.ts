@@ -342,7 +342,7 @@ describe("C1-05 README states the Claude Code CLI requirement truthfully", () =>
     expect(README).not.toMatch(/direct HTTP API executor is\s*\n?\s*the fallback/);
     expect(README).not.toMatch(/no claude CLI required/i);
     expect(README).toMatch(
-      /there is no\s*\n?\s*supported HTTP-API or alternative-provider execution path in this Alpha/,
+      /there is no\s*\n?\s*supported HTTP-API or alternative-provider execution path in this preview/,
     );
   });
 
@@ -461,14 +461,14 @@ describe("C1-07 no multi-provider execution claim remains in current docs", () =
   it("marks the roadmap's planned section as unavailable", () => {
     const planned = ROADMAP.slice(ROADMAP.indexOf("## Planned — Phase 3"));
     expect(planned).toMatch(
-      /\*\*planned work, not available in Public Alpha\*\*/,
+      /\*\*planned work, not available in this\s*\n?>?\s*preview\*\*/,
     );
     expect(planned).toContain("Nothing below describes a capability you can use today.");
   });
 
   it("states the single executable runtime explicitly", () => {
-    expect(README).toMatch(/Public Alpha executes on the Claude Code CLI only/);
-    expect(ARCHITECTURE).toMatch(/Public Alpha\s*\n?>\s*executes on the Claude Code CLI only/);
+    expect(README).toMatch(/this preview executes on the Claude Code CLI only/);
+    expect(ARCHITECTURE).toMatch(/this preview executes on the Claude Code CLI only/);
   });
 });
 
@@ -501,7 +501,7 @@ describe("C1-08 no current-Alpha checkpoint/MoA/resume claim remains", () => {
   });
 
   it("names the disabled capabilities in the README", () => {
-    const table = README.slice(README.indexOf("## Not available in Public Alpha"));
+    const table = README.slice(README.indexOf("## Not available in this preview"));
     for (const claim of [
       "Multi-provider execution",
       "Remote execution",
@@ -516,8 +516,11 @@ describe("C1-08 no current-Alpha checkpoint/MoA/resume claim remains", () => {
 
   it("does not describe the HTTP surface as a remote execution path", () => {
     expect(README).toMatch(
-      /The dashboard's HTTP surface serves inspection and status only; it is not an alternative execution path/,
+      /The dashboard HTTP surface is a local loopback application\/API for the supported interactive workflow/,
     );
+    expect(README).toContain("run creation, spec interaction, approval/governance actions, cancellation, and status/inspection");
+    expect(README).toContain("not a remote execution service/API");
+    expect(README).toContain("diagnostic GET endpoints are not stable public APIs");
   });
 });
 
@@ -581,8 +584,9 @@ describe("C1-10 the private historical repo is not described as already-public A
   it("states the publication boundary in the README", () => {
     expect(README).toContain("## Publication status");
     expect(README).toMatch(/\*\*private development repository\*\*/);
-    expect(README).toMatch(/It is not the public\s*\n?distribution surface, and it is not published/);
-    expect(README).toMatch(/privacy-clean history/);
+    expect(README).toMatch(/not the public distribution surface and is\s*\n?not published/);
+    expect(README).toMatch(/has \*\*not been published\*\*/);
+    expect(README).toMatch(/privacy-clean export/);
   });
 
   it("does not present a public clone or install command", () => {

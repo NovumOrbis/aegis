@@ -6,8 +6,10 @@
  * The route is a transport adapter over the same canonical writer the CLI's
  * `aegis spec-reply` uses. These tests drive the real dashboard server against
  * a run created by the real CLI (compiled dist/, built before the suite like
- * the other dashboard process tests), with the test-only Spec Agent stub
- * (AEGIS_TEST_SPEC_STUB) so no model is ever called.
+ * the other dashboard process tests). PA-9: the Spec Agent is answered by
+ * the test-only native role fixture approved through `AEGIS_EXECUTOR` (a real
+ * spawned fixture process, so no model is ever called), and each root
+ * registers a target working directory.
  */
 import { describe, it, expect, afterEach } from "vitest";
 import { ChildProcess, execFileSync, spawn } from "child_process";
@@ -16,6 +18,8 @@ import { tmpdir } from "os";
 import { join } from "path";
 import http from "http";
 import { withExecutionLock, lifecycleLockPath } from "./execution-lock.js";
+import { createNativeRoleFixture, type NativeRoleFixture } from "./test-support/native-role-fixture.js";
+import { registerTestTarget } from "./test-support/test-target.js";
 
 const ROOT = process.cwd();
 const CLI = join(ROOT, "bin", "aegis.js");
@@ -45,17 +49,30 @@ afterEach(() => {
   }
 });
 
-function freshRoot(): { dir: string; env: Record<string, string> } {
+interface Root { dir: string; env: Record<string, string>; fixture: NativeRoleFixture }
+
+function freshRoot(): Root {
   const dir = mkdtempSync(join(tmpdir(), "aegis-dash-spec-reply-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  return { dir, env: { AEGIS_ROOT: join(dir, ".aegis"), AEGIS_HMAC_SECRET: SECRET } };
+  const fixture = createNativeRoleFixture();
+  cleanups.push(() => { rmSync(dir, { recursive: true, force: true }); fixture.cleanup(); });
+  registerTestTarget(join(dir, ".aegis"), join(dir, "target"));
+  return { dir, fixture, env: { AEGIS_ROOT: join(dir, ".aegis"), AEGIS_HMAC_SECRET: SECRET, AEGIS_EXECUTOR: fixture.executable } };
 }
 
-function cli(root: { dir: string; env: Record<string, string> }, args: string[], input = "", stub?: string): { code: number; stdout: string; stderr: string } {
+/** The Spec Agent's next answer: a JSON reply, or raw non-JSON text for malformed-output cases. */
+function respondSpec(root: Root, stub?: string): void {
+  if (stub === undefined) { root.fixture.clear("spec"); return; }
+  let value: unknown;
+  try { value = JSON.parse(stub); } catch { value = stub; }
+  root.fixture.respondStructured("spec", value);
+}
+
+function cli(root: Root, args: string[], input = "", stub?: string): { code: number; stdout: string; stderr: string } {
+  respondSpec(root, stub);
   try {
     const stdout = execFileSync(process.execPath, [CLI, ...args], {
       cwd: root.dir,
-      env: { ...process.env, ...root.env, ...(stub ? { AEGIS_TEST_SPEC_STUB: stub } : {}) },
+      env: { ...process.env, ...root.env },
       encoding: "utf8",
       input,
       stdio: ["pipe", "pipe", "pipe"],
@@ -67,7 +84,7 @@ function cli(root: { dir: string; env: Record<string, string> }, args: string[],
   }
 }
 
-function createRefiningRun(root: { dir: string; env: Record<string, string> }): { executionId: string; runId: string } {
+function createRefiningRun(root: Root): { executionId: string; runId: string } {
   const r = cli(root, ["run", "--goal", "build a todo api"]);
   expect(r.code, r.stderr).toBe(0);
   const run = JSON.parse(r.stdout).run;
@@ -75,7 +92,8 @@ function createRefiningRun(root: { dir: string; env: Record<string, string> }): 
   return { executionId: run.executionId, runId: run.id };
 }
 
-function startDashboard(root: { dir: string; env: Record<string, string> }, args: string[], stub?: string): Promise<Server> {
+function startDashboard(root: Root, args: string[], stub?: string): Promise<Server> {
+  respondSpec(root, stub);
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [SERVER_BIN, ...args, "--no-open"], {
       cwd: root.dir,
@@ -83,7 +101,6 @@ function startDashboard(root: { dir: string; env: Record<string, string> }, args
         ...process.env,
         ...root.env,
         AEGIS_DASHBOARD_TOKEN: TOKEN,
-        ...(stub ? { AEGIS_TEST_SPEC_STUB: stub } : {}),
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -274,12 +291,17 @@ describe("Dashboard spec reply (canvas mode)", () => {
   it("does not disclose malformed model diagnostics through mutation or subsequent reads", async () => {
     const root = freshRoot(); const { executionId, runId } = createRefiningRun(root);
     const markers = ["/Users/private/secret", "C:\\Users\\private\\secret", "sk-test-secret", "Bearer abc123", "ANTHROPIC_API_KEY=sentinel", "at hidden.run"];
-    const server = await startDashboard(root, ["--canvas"], markers.join("\n"));
+    // PA-9: the reply comes through the real executor path, which only admits
+    // a structured envelope, so the diagnostics travel inside a
+    // contract-violating structured reply rather than as raw non-JSON text.
+    const server = await startDashboard(root, ["--canvas"], JSON.stringify({ phase: markers.join("\n"), questions: markers }));
     const turn = (await request(server.url + specPath(executionId, "spec"))).json.spec.turnId;
     const reply = await post(server, specPath(executionId, "spec-reply"), { turn_id: turn });
     expect(reply.status, reply.body).toBe(200);
     expect(reply.json.failure.code).toBe("SPEC_OUTPUT_REJECTED");
-    expect(auditText(root)).toContain("sk-test-secret");
+    // The marker-laden reply was produced by one spawned fixture process and
+    // processed by the server before it was rejected.
+    expect(root.fixture.calls()).toEqual(["spec"]);
     const reads = await Promise.all([specPath(executionId, "spec"), `/api/run/${runId}`, "/api/runs"].map(p => request(server.url + p)));
     for (const response of [reply, ...reads]) {
       expect(response.status, response.body).toBe(200);

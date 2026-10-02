@@ -11,7 +11,7 @@
  * the returned context.
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "fs";
+import { accessSync, constants, opendirSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "fs";
 import { isAbsolute, join, resolve, sep } from "path";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -363,7 +363,7 @@ export function tryLoadProjectConfig(ctx: ProjectContext): ProjectConfig | undef
 // copy, or modify the target directory.
 
 /** Why a target working directory was refused at `project init`. */
-export type TargetDirectoryRefusal = "missing_value" | "not_found" | "not_a_directory" | "inside_aegis_state";
+export type TargetDirectoryRefusal = "missing_value" | "not_found" | "not_a_directory" | "inside_aegis_state" | "unreadable";
 
 export class TargetDirectoryError extends Error {
   readonly code: TargetDirectoryRefusal;
@@ -405,6 +405,16 @@ export function canonicalTargetWorkingDirectory(input: unknown, aegisRoot: strin
     );
   }
   const canonical = realpathSync(absolute);
+  try {
+    // Admission checks the root only, not readability of every descendant.
+    accessSync(canonical, constants.R_OK | constants.X_OK);
+    opendirSync(canonical).closeSync();
+  } catch {
+    throw new TargetDirectoryError(
+      "unreadable",
+      `Aegis: working directory "${canonical}" is not readable/searchable by the current runtime user — grant root read/search access or choose an accessible target repository.`,
+    );
+  }
   const stateRoot = resolveCanonicalRoot(aegisRoot);
   if (canonical === stateRoot || canonical.startsWith(stateRoot + sep)) {
     throw new TargetDirectoryError(
