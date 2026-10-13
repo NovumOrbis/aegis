@@ -792,18 +792,45 @@ select{appearance:none;padding-right:var(--x8);cursor:pointer;
 .prov .msg{font-size:12px;color:var(--tx3);min-height:16px}
 
 /* ── DAG inspector ────────────────────────────────────────────────────── */
-#dagwrap{overflow:auto;border:1px solid var(--line);border-radius:var(--r2);background:var(--bg);max-height:560px}
+#dagwrap{overflow:auto;border:1px solid var(--line);border-radius:var(--r2);background:var(--bg);max-height:560px;
+  overscroll-behavior-x:contain}
 #dagwrap svg{display:block}
-.dag-node-card{font-family:var(--font);background:var(--s2);border:1px solid var(--line2);
-  border-radius:var(--r1);padding:var(--x4) var(--x5);font-size:12px;position:relative}
-.dag-node-card.selected{border-color:var(--agent);box-shadow:0 0 0 1px var(--agent)}
-.dag-node-card .dag-node-name{font-weight:550;font-size:12.5px;margin-bottom:var(--x2);white-space:nowrap;
-  overflow:hidden;text-overflow:ellipsis;max-width:150px}
-.dag-node-card .dag-node-badges{display:flex;gap:var(--x2);margin-bottom:var(--x2)}
-.dag-node-card .dag-node-foot{display:flex;justify-content:space-between;color:var(--tx3);
-  font-family:var(--mono);font-size:10.5px}
-.dag-edge-path{fill:none;stroke:var(--line2);stroke-width:1.5px;transition:stroke var(--f1)}
+/* More graph beyond an edge: a short fade on that edge, plus a count in the
+   header. Both follow the real scroll position; neither takes pointer input. */
+.dag-frame{position:relative}
+.dag-frame::before,.dag-frame::after{content:"";position:absolute;top:1px;bottom:1px;width:40px;pointer-events:none;
+  opacity:0;transition:opacity var(--m2) var(--ease);z-index:1}
+.dag-frame::before{left:1px;border-radius:var(--r2) 0 0 var(--r2);background:linear-gradient(to right,var(--bg),transparent)}
+.dag-frame::after{right:1px;border-radius:0 var(--r2) var(--r2) 0;background:linear-gradient(to left,var(--bg),transparent)}
+.dag-frame[data-more-left]::before,.dag-frame[data-more-right]::after{opacity:1}
+.dag-hint{font-family:var(--mono);font-size:11px;color:var(--agent);white-space:nowrap}
+.dag-hint:empty{display:none}
+/* A DAG card is a real button (keyboard, focus, click delegation via data-task).
+   The left rule carries the task's state tone; the word and glyph carry it too. */
+.dag-node-card{display:block;width:100%;height:100%;box-sizing:border-box;margin:0;text-align:left;cursor:pointer;
+  font:inherit;font-family:var(--font);color:var(--tx);background:var(--s2);border:1px solid var(--line2);
+  border-left-width:3px;border-radius:var(--r1);padding:var(--x4) var(--x5);font-size:12px;position:relative;
+  overflow:hidden;transition:border-color var(--m1) var(--ease),box-shadow var(--m1) var(--ease)}
+.dag-node-card:hover{border-color:var(--tx3)}
+.dag-node-card:focus-visible{outline:2px solid var(--agent);outline-offset:-4px}
+.dag-node-card[data-tone="bad"]{border-left-color:var(--bad)}
+.dag-node-card[data-tone="run"]{border-left-color:var(--agent)}
+.dag-node-card[data-tone="ok"]{border-left-color:var(--ok)}
+.dag-node-card[data-tone="unk"]{border-left-color:var(--unk)}
+.dag-node-card[data-tone="waive"]{border-left-color:var(--waive)}
+.dag-node-card.selected{border-color:var(--agent);box-shadow:inset 0 0 0 1px var(--agent)}
+.dag-node-card .dag-node-name{display:block;font-weight:550;font-size:12.5px;margin-bottom:var(--x2);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.dag-node-card .dag-node-badges{display:flex;gap:var(--x2);margin-bottom:var(--x3);min-height:18px}
+.dag-node-card .dag-node-foot{display:flex;justify-content:space-between;align-items:center;gap:var(--x3);
+  color:var(--tx3);font-family:var(--mono);font-size:10.5px}
+.dag-node-card .dag-node-foot .st{min-width:0}
+.dag-node-card .dag-node-foot .st .w{font-size:11px;font-family:var(--font);color:var(--tx2)}
+.dag-edge-path{fill:none;stroke:var(--line2);stroke-width:1.5px;transition:stroke var(--m1) var(--ease)}
 .dag-edge-path:hover{stroke:var(--agent)}
+/* Selected task: what it waits on (solid) and what waits on it (dashed). */
+.dag-edge-path.on{stroke:var(--agent);stroke-width:2px}
+.dag-edge-path.on.down{stroke-dasharray:5 4}
 
 /* ══ OPERATOR IDENTITY ══════════════════════════════════════════════════
    A compact, Dashboard-level indicator. It reflects the server's safe
@@ -1002,9 +1029,17 @@ button.op-chip.dim{cursor:pointer}
   .attn-card{grid-template-columns:auto minmax(0,1fr);row-gap:var(--x5)}
   .attn-card .b{grid-column:1/-1;width:100%}
   .split{grid-template-rows:minmax(0,1fr);grid-template-columns:minmax(0,1fr)}
+  /* On a phone the run page scrolls as one page. The desktop shell — a fixed
+     header above an internal scroller — left every run tab, the dependency
+     graph included, a band a few lines tall below a long header. */
+  .main{overflow-y:auto}
+  .split{flex:none;overflow:visible}
+  .split>.lead{overflow:visible}
+  .dag-sub{display:none}             /* the caption below the graph says it; the header keeps one line */
   .ctx{position:fixed;inset:0;z-index:150;max-height:none;border-top:none;
-    transform:translateX(100%);transition:transform var(--f3) var(--ease)}
-  .ctx.on{transform:translateX(0)}
+    transform:translateX(100%);visibility:hidden;
+    transition:transform var(--f3) var(--ease),visibility 0s linear var(--f3)}
+  .ctx.on{transform:translateX(0);visibility:visible;transition:transform var(--f3) var(--ease),visibility 0s}
   .ctx-back{display:inline-flex!important}
   .ov-bg{padding:6vh var(--x5) var(--x5)}
   .prov-grid{grid-template-columns:1fr}
@@ -1365,6 +1400,7 @@ function taskState(n, view){
   if(n.status==='FAILED'||n.status==='TIMED_OUT') return {g:'g-bad', w:'Failed'};
   if(n.status==='COMPLETED'){
     const e = evidenceOf(n, view || (typeof app!=='undefined' ? app.run : null));
+    if(e.conflictN)            return {g:'g-bad',   w:'Rejected in review · record inconsistent'};
     if(e.failedN)              return {g:'g-bad',   w:'Rejected in review'};
     if(e.standing==='none')    return {g:'g-none',  w:'Done · nothing checked it'};
     if(e.unverifiedN)          return {g:'g-unk',   w:'Done · verification incomplete'};
@@ -1395,21 +1431,26 @@ function evidenceOf(n, view){
   const executionState = view && view.badge && view.badge.verificationState;
   const rows = LAYERS.map(([key,label,blurb])=>{
     const lr = n && n.audit && n.audit[key];
-    let state = 'absent';
+    let state = 'absent', conflict = false;
     if(lr){
       // SKIPPED is an explicit non-obligation, not an unconcluded review. The
       // core keeps them distinct (both carry passed:null) and so must we.
-      if(lr.verificationState === 'SKIPPED') state = 'waived';
+      // A recorded rejection (AUDIT_FAIL) that the authority nonetheless
+      // classifies SKIPPED is a contradictory record, never "not owed": the
+      // recorded rejection is shown and the classification is left as reported.
+      if(lr.verificationState === 'SKIPPED' && lr.passed === false){ state = 'fail'; conflict = true; }
+      else if(lr.verificationState === 'SKIPPED') state = 'waived';
       else state = lr.passed === true ? 'pass' : lr.passed === false ? 'fail' : 'unverified';
     }
     else if(key==='llm_judge' && n && n.status==='COMPLETED' && executionState==='UNVERIFIED') state = 'unverified';
     else if(key==='llm_judge' && n && n.status==='COMPLETED' && executionState==='SKIPPED') state = 'waived';
     else if(n && n.currentLayer===key) state = 'running';
-    return { key, label, blurb, lr: lr||null, state,
+    return { key, label, blurb, lr: lr||null, state, conflict,
              reasonCode: (lr && lr.reasonCode) || null };
   });
   const recorded = rows.filter(r=>r.lr).length;
   const failedN  = rows.filter(r=>r.state==='fail').length;
+  const conflictN = rows.filter(r=>r.conflict).length;      // a subset of failedN
   const unverifiedN = rows.filter(r=>r.state==='unverified').length;
   const waivedN  = rows.filter(r=>r.state==='waived').length;
   const passedN  = rows.filter(r=>r.state==='pass').length;
@@ -1420,12 +1461,13 @@ function evidenceOf(n, view){
   // core requires SKIPPED to stay distinguishable. The exact layer counts are
   // still shown beside the standing, and the seal renders every unrecorded
   // layer as an empty outline.
-  if(failedN) standing = 'rejected';
+  if(conflictN) standing = 'conflict';
+  else if(failedN) standing = 'rejected';
   else if(recorded===0) standing = 'none';
   else if(unverifiedN) standing = 'unverified';
   else if(waivedN) standing = 'waived';
   else if(recorded < LAYERS.length) standing = 'partial';
-  return { rows, recorded, failedN, unverifiedN, waivedN, passedN, standing, total: LAYERS.length };
+  return { rows, recorded, failedN, conflictN, unverifiedN, waivedN, passedN, standing, total: LAYERS.length };
 }
 
 const STANDING_TEXT = {
@@ -1435,6 +1477,7 @@ const STANDING_TEXT = {
   unverified:['unk',  'Verification incomplete'],
   waived:   ['waive', 'Checked; review not owed'],
   rejected: ['bad',   'Rejected in review'],
+  conflict: ['bad',   'Review failure recorded — verification classification is inconsistent'],
 };
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -1897,7 +1940,7 @@ function evSeg(n, view, opts){
   const e = evidenceOf(n, view);
   const cls = { pass:'pass', fail:'fail', unverified:'unver', waived:'waive',
                 running:'run', absent:'absent' };
-  const t = e.rows.map(r=>`${r.label}: ${SEAL_WORD[r.state]}${r.reasonCode?` (${r.reasonCode})`:''}`).join(' · ');
+  const t = e.rows.map(r=>`${r.label}: ${SEAL_WORD[r.state]}${r.conflict?' — classification inconsistent':''}${r.reasonCode?` (${r.reasonCode})`:''}`).join(' · ');
   return `<span class="seal ${(opts&&opts.lg)?'lg':''}" title="${esc(t)}" role="img" aria-label="${esc(t)}"
     >${e.rows.map(r=>`<i class="${cls[r.state]||'absent'}"></i>`).join('')}</span>`;
 }
@@ -2073,7 +2116,7 @@ const EVENT_TONE = (ev) => ({
 function evidenceBlock(n, view){
   const e = evidenceOf(n, view);
   const [k,label] = STANDING_TEXT[e.standing] || ['none','Unknown'];
-  const gl = { full:'g-ok', rejected:'g-bad', none:'g-none', unverified:'g-unk',
+  const gl = { full:'g-ok', rejected:'g-bad', conflict:'g-bad', none:'g-none', unverified:'g-unk',
                waived:'g-waive', partial:'g-ok' }[e.standing] || 'g-none';
   const head = `<div class="standing ${k}">
       <span class="gl ${gl}" aria-hidden="true"></span>
@@ -2095,6 +2138,13 @@ function evidenceBlock(n, view){
     }
     else if(!lr){ badge = `<span class="chip dim">no result recorded</span>`;
       body = `<div style="color:var(--tx3)">${esc(r.blurb)} No result for this task is present in the audit log.</div>`; }
+    else if(r.conflict){
+      // Recorded AUDIT_FAIL, authority SKIPPED: both facts shown, neither restated.
+      badge = `<span class="chip bad">rejected · inconsistent</span>`;
+      body = `<div style="color:var(--bad)">Review failure recorded — verification classification is inconsistent.</div>`
+        + `<p class="t-meta" style="margin-top:var(--x3)">The audit log records this review as a rejection (AUDIT_FAIL), but the verification authority classifies this layer as SKIPPED. Aegis shows the recorded rejection; it does not treat this review as not owed or as passed.</p>`
+        + verdictDetail(lr) + provLine(lr, 'AUDIT_FAIL');
+    }
     else if(lr.verificationState === 'SKIPPED'){
       badge = `<span class="chip waive">not owed</span>`;
       body = `<div style="color:var(--tx3)">${esc(REASON_TEXT[lr.reasonCode] || 'Policy did not require this layer.')}</div>`
@@ -2108,27 +2158,45 @@ function evidenceBlock(n, view){
     }
     else {
       badge = lr.passed ? `<span class="chip ok">passed</span>` : `<span class="chip bad">rejected</span>`;
-      const kv = [];
-      if(lr.overallScore!=null) kv.push(['Score', `${lr.overallScore}/100`]);
-      if(lr.subScores) kv.push(['Breakdown',
-        `accuracy ${lr.subScores.accuracy} · completeness ${lr.subScores.completeness} · relevance ${lr.subScores.relevance} · safety ${lr.subScores.safety}`]);
-      kv.push(['Reviewed by', lr.reviewerModel || 'not recorded']);
-      if(lr.checksPassed&&lr.checksPassed.length) kv.push(['Passed', lr.checksPassed.join(', ')]);
-      if(lr.checksFailed&&lr.checksFailed.length) kv.push(['Failed', lr.checksFailed.join(', ')]);
-      if(lr.reason) kv.push(['Finding', lr.reason]);
-      if(lr.remediationAction) kv.push(['Remediation', lr.remediationAction.replace(/_/g,' ') + (lr.remediationReason?` — ${lr.remediationReason}`:'')]);
-      body = `<dl class="kv">${kv.map(([a,b])=>`<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join('')}</dl>`
-        + (Array.isArray(lr.issues)&&lr.issues.length
-            ? `<div class="issues">${lr.issues.map(is=>`<div class="issue">
-                <span class="sev ${esc(String((is&&is.severity)||'').toLowerCase())}">${esc((is&&is.severity)||'issue')}</span>
-                <span>${esc((is&&is.detail)||JSON.stringify(is))}</span></div>`).join('')}</div>`
-            : '')
-        + provLine(lr, lr.passed?'AUDIT_PASS':'AUDIT_FAIL');
+      body = verdictDetail(lr) + provLine(lr, lr.passed?'AUDIT_PASS':'AUDIT_FAIL');
     }
     return `<div class="ev"><div class="ev-hd"><span class="nm">${esc(r.label)}</span>${badge}</div>
       <div class="ev-bd">${body}</div></div>`;
   }).join('');
   return head + rows;
+}
+
+/** What a recorded verdict says: scores, reviewer, checks, finding, remediation and issues. */
+function verdictDetail(lr){
+  const kv = [];
+  if(lr.overallScore!=null) kv.push(['Score', `${lr.overallScore}/100`]);
+  if(lr.subScores) kv.push(['Breakdown',
+    `accuracy ${lr.subScores.accuracy} · completeness ${lr.subScores.completeness} · relevance ${lr.subScores.relevance} · safety ${lr.subScores.safety}`]);
+  kv.push(['Reviewed by', lr.reviewerModel || 'not recorded']);
+  if(lr.checksPassed&&lr.checksPassed.length) kv.push(['Passed', lr.checksPassed.join(', ')]);
+  if(lr.checksFailed&&lr.checksFailed.length) kv.push(['Failed', lr.checksFailed.join(', ')]);
+  if(lr.reason) kv.push(['Finding', lr.reason]);
+  if(lr.remediationAction) kv.push(['Remediation', lr.remediationAction.replace(/_/g,' ') + (lr.remediationReason?` — ${lr.remediationReason}`:'')]);
+  return `<dl class="kv">${kv.map(([a,b])=>`<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join('')}</dl>`
+    + (Array.isArray(lr.issues)&&lr.issues.length
+        ? `<div class="issues">${lr.issues.map(issueRow).join('')}</div>`
+        : '');
+}
+
+/**
+ * One reviewer issue. The Judge contract's fields are description + suggestion
+ * (src/llm-judge.ts JudgeIssue); historical records used `detail`. An issue
+ * with no readable text says so instead of dumping its JSON.
+ */
+function issueRow(is){
+  const o = is && typeof is==='object' ? is : {};
+  const sev = typeof o.severity==='string' && o.severity ? o.severity : 'issue';
+  const text = [o.description, o.detail].find(v=>typeof v==='string' && v.trim()) || '';
+  const fix = typeof o.suggestion==='string' && o.suggestion.trim() ? o.suggestion : '';
+  const cat = typeof o.category==='string' && o.category ? o.category : '';
+  return `<div class="issue">
+    <span class="sev ${esc(sev.toLowerCase())}">${esc(sev)}</span>
+    <span>${text ? esc(text) : '<span class="t-meta">The reviewer recorded this issue without a description.</span>'}${cat?` <span class="chip dim">${esc(cat)}</span>`:''}${fix?`<br><span class="t-meta">Suggested: ${esc(fix)}</span>`:''}</span></div>`;
 }
 
 /** Where a layer result came from, so a verdict is always attributable. */
@@ -3331,6 +3399,10 @@ function governanceStatusBanner(){
  * nowhere to live. Selecting a task still replaces it with that task.
  */
 function companionFor(s, mode){
+  // An aborted run whose events show no execution gets the conservative panel:
+  // the run-level standing describes work this page cannot see (C1-RJ1).
+  const pre = preExecutionEnd(s, app.events, (runStanding(s)||{}).verificationState);
+  if(pre && (app.sub !== 'lead' || mode === 'stopped')) return preExecutionPanel(s, pre);
   if(app.sub !== 'lead') return trustPanel(s);
   if(mode === 'clarify')   return clarifyColumn(s);
   if(mode === 'authorise') return decisionColumn(s);
@@ -4240,16 +4312,118 @@ function layerVerdict(l){
   return parts.join('<span class="q"> · </span>');
 }
 
+/**
+ * C1-RJ1 — how a run that ended in an abort stands when this page holds no
+ * execution evidence for it.
+ *
+ * The page never holds proof that it has every event of an execution: the
+ * audit seq is global to the project log, so an execution's own seqs are
+ * legitimately non-contiguous, and a snapshot plus a replay is not a complete
+ * history. So nothing here concludes that execution or review did NOT happen.
+ *
+ * null                 the run did not end in an abort, or execution evidence
+ *                      is present: the run-level review surfaces apply unchanged.
+ * 'rejection_recorded' this execution's events hold exactly one PLAN_CREATED,
+ *                      exactly one terminal plan_approval SCHEDULE_DECISION —
+ *                      outcome rejected, method human — and exactly one ABORTED,
+ *                      bound by the same non-empty sha256 plan_hash and
+ *                      decision_id, in the order PLAN_CREATED < rejection <
+ *                      ABORTED, with no conflicting record.
+ * 'uncertain'          anything else: a missing or malformed field, a binding
+ *                      or ordering mismatch, another execution's events, one
+ *                      seq with two contents, contradictory decisions, or a
+ *                      verified verdict with no execution evidence.
+ */
+function preExecutionEnd(s, events, verificationState){
+  if(!s || s.phase !== 'aborted' || typeof s.executionId !== 'string' || !s.executionId) return null;
+  const id = s.executionId;
+  const all = (events||[]).filter(e => e && typeof e === 'object');
+  const work = (e) => e.event==='EXECUTION_STARTED' || e.event==='NODE_STARTED'
+    || e.event==='NODE_COMPLETED' || e.event==='NODE_FAILED'
+    || (e.event==='INVOCATION_ADMITTED' && e.role!=='spec_agent' && e.role!=='plan_agent');
+  const nodeMoved = Object.values(s.nodes||{}).some(n => n && n.status && n.status!=='PENDING');
+  if(nodeMoved || all.some(e => e.execution_id === id && work(e))) return null;
+
+  if(verificationState === 'VERIFIED') return 'uncertain';
+  if(all.some(e => e.execution_id !== id)) return 'uncertain';
+  // An identical replay collapses; one seq carrying two different records is a contradiction.
+  const bySeq = new Map();
+  for(const e of all){
+    if(!Number.isInteger(e.seq)) return 'uncertain';
+    const key = canonicalEvent(e);
+    if(bySeq.has(e.seq)){ if(bySeq.get(e.seq) !== key) return 'uncertain'; continue; }
+    bySeq.set(e.seq, key);
+  }
+  const own = [...bySeq.keys()].sort((a, b) => a - b)
+    .map(seq => all.find(e => e.seq === seq));
+  const sha = (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+
+  const plans = own.filter(e => e.event==='PLAN_CREATED');
+  const gate = own.filter(e => e.event==='SCHEDULE_DECISION' && e.gate==='plan_approval');
+  const terminal = gate.filter(e => e.outcome!=='pending');
+  const aborts = own.filter(e => e.event==='ABORTED');
+  if(plans.length!==1 || terminal.length!==1 || aborts.length!==1) return 'uncertain';
+  const [plan] = plans, [rej] = terminal, [abort] = aborts;
+  if(!sha(plan.plan_hash)) return 'uncertain';
+  if(rej.outcome!=='rejected' || rej.method!=='human') return 'uncertain';
+  if(!sha(rej.decision_id) || rej.plan_hash!==plan.plan_hash) return 'uncertain';
+  if(gate.some(e => e.plan_hash!==rej.plan_hash || e.decision_id!==rej.decision_id)) return 'uncertain';
+  if(abort.plan_hash!==rej.plan_hash || abort.decision_id!==rej.decision_id) return 'uncertain';
+  if(!(plan.seq < rej.seq && rej.seq < abort.seq)) return 'uncertain';
+  return 'rejection_recorded';
+}
+
+/** One audit record as a key-order-independent string, so equal replays compare equal. */
+function canonicalEvent(v){
+  if(Array.isArray(v)) return `[${v.map(canonicalEvent).join(',')}]`;
+  if(v && typeof v === 'object')
+    return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonicalEvent(v[k])}`).join(',')}}`;
+  return JSON.stringify(v === undefined ? null : v);
+}
+
+/** The review companion for an aborted run whose events show no execution (C1-RJ1). */
+function preExecutionPanel(s, kind){
+  const own = (app.events||[]).filter(e => e && e.execution_id === s.executionId);
+  const rej = own.find(e => e.event==='SCHEDULE_DECISION' && e.outcome==='rejected');
+  const abort = own.find(e => e.event==='ABORTED');
+  const st = runStanding(s) || {};
+  const state = st.verificationState || (st.badge && st.badge.verificationState) || null;
+  const reason = st.reasonCode || (st.badge && st.badge.reasonCode) || null;
+  const recorded = kind==='rejection_recorded';
+  return `<aside class="ctx trust" aria-label="Aegis review" data-pre-execution="${esc(kind)}">
+    <div class="ctx-hd">
+      <span class="t-cap">Aegis review standing</span>
+      <h2 class="t-panel st-unk">${recorded ? 'Plan approval rejection recorded' : 'Not established'}</h2>
+    </div>
+    <section class="ctx-sec">
+      ${recorded
+        ? `<p class="t-body" style="color:var(--tx2)">The plan approval gate recorded a human rejection of this plan, and the run was aborted on that decision.</p>
+           ${record('plan approval rejected', `SCHEDULE_DECISION · seq ${esc(String(rej.seq))} → ABORTED · seq ${esc(String(abort.seq))}`, '')}`
+        : `${abort && abort.reason ? record(abort.reason, `ABORTED · seq ${esc(String(abort.seq))}`, '') : ''}`}
+      <p class="t-body" style="color:var(--tx2)">The available event evidence does not fully establish whether task execution or independent review occurred.</p>
+      <p class="t-meta">This page holds no task execution or review record for this run.</p>
+    </section>
+    ${state?`<section class="ctx-sec">
+      <span class="t-cap">Recorded verification fields</span>
+      <div class="row" style="gap:var(--x4)"><span class="chip mn">${esc(state)}</span>${reason?`<span class="chip mono">${esc(reason)}</span>`:''}</div>
+      ${ownWords('These are the values the verification projection recorded, shown as recorded — not as the outcome of a review.')}
+    </section>`:''}
+  </aside>`;
+}
+
 function leadStopped(s, r){
   const abort = (app.events||[]).slice().reverse().find(e=>e.event==='ABORTED');
   const cancelled = app.governance && app.governance.state==='cancelled';
   const unconfirmed = app.governance && app.governance.state==='cancellation_unconfirmed';
+  // An aborted run whose events show no execution states only what is recorded (C1-RJ1).
+  const pre = preExecutionEnd(s, app.events, (runStanding(s)||{}).verificationState);
+  const LIMIT = 'The available event evidence does not fully establish whether task execution or independent review occurred.';
   return `<div class="pad lead-col">
     <section class="asec">
       <div class="call ${unconfirmed?'bad':'dim'}">
         <div class="row" style="gap:10px;margin-bottom:8px"><span class="gl ${unconfirmed?'g-bad':'g-stop'}"></span><span class="t-cap">${cancelled?'Cancelled':unconfirmed?'Cancellation not confirmed':'Stopped'}</span></div>
-        <div class="t-panel">${cancelled?'The authoritative run projection confirms cancellation.':unconfirmed?'The cancellation request was not confirmed by the runtime.':'This run was stopped before it finished.'}</div>
-        <p class="t-body" style="color:var(--tx2);margin-top:8px">${r.done.length} task${r.done.length===1?'':'s'} completed before it was stopped.</p>
+        <div class="t-panel">${pre==='rejection_recorded'?'Plan approval rejection recorded.':pre==='uncertain'?'Not established.':cancelled?'The authoritative run projection confirms cancellation.':unconfirmed?'The cancellation request was not confirmed by the runtime.':'This run was stopped before it finished.'}</div>
+        <p class="t-body" style="color:var(--tx2);margin-top:8px">${pre?LIMIT:`${r.done.length} task${r.done.length===1?'':'s'} completed before it was stopped.`}</p>
         ${abort&&abort.reason?record(abort.reason, `ABORTED · seq ${esc(String(abort.seq))}`, ''):''}
       </div>
     </section>
@@ -4403,9 +4577,10 @@ function costView(s){
 function depsView(s){
   return `<div class="pad">
     <div class="sec-hd"><span class="t-cap">Dependency graph</span><span class="rule"></span>
-      <span class="t-meta">What blocks what</span></div>
-    <div id="dagwrap"><svg id="dag-svg"></svg></div>
-    <p class="t-meta" style="margin-top:12px">Each box is a task; arrows point from a task to the tasks that wait on it.</p>
+      <span class="dag-hint" id="dag-hint"></span><span class="t-meta dag-sub">What blocks what</span></div>
+    <div class="dag-frame" id="dag-frame"><div id="dagwrap"><svg id="dag-svg"></svg></div></div>
+    <p class="t-meta" style="margin-top:12px">Each box is a task; lines run from a task to the tasks that wait on it.
+      Select a task to open its detail — its links light up: solid to what it waits on, dashed to what waits on it.</p>
   </div>`;
 }
 
@@ -4421,12 +4596,12 @@ function depsView(s){
 function ctxPanel(s){
   const n = s.nodes[app.selected];
   const planned = planTasks(app.planFor===app.runId?app.plan:null).find(t=>t.id===app.selected);
-  if(!n && !planned) return `<aside class="ctx ${app.ctxOpen?'on':''}"><div class="ctx-hd">
-    <button class="b b-sec b-sm ctx-back" data-act="closectx">${svg('back')} Tasks</button>
+  if(!n && !planned) return `<aside class="ctx ${app.ctxOpen?'on':''}" id="${TASK_DETAIL_ID}" aria-label="Task detail"><div class="ctx-hd">
+    <button class="b b-sec b-sm ctx-back" id="task-detail-back" data-act="closectx">${svg('back')} Tasks</button>
     <h2 class="t-panel">No task selected</h2></div></aside>`;
-  if(!n) return `<aside class="ctx ${app.ctxOpen?'on':''}" aria-label="Task detail">
+  if(!n) return `<aside class="ctx ${app.ctxOpen?'on':''}" id="${TASK_DETAIL_ID}" aria-label="Task detail">
     <div class="ctx-hd">
-      <button class="b b-sec b-sm ctx-back" data-act="closectx">${svg('back')} Tasks</button>
+      <button class="b b-sec b-sm ctx-back" id="task-detail-back" data-act="closectx">${svg('back')} Tasks</button>
       <span class="st"><span class="gl g-plan" aria-hidden="true"></span><span class="w">Planned — not started</span></span>
       <h2 class="t-panel">${esc(planned.name)}</h2>
       ${planned.description?`<p class="t-meta">${esc(planned.description)}</p>`:''}
@@ -4436,23 +4611,25 @@ function ctxPanel(s){
         <div class="p"><dt>Kind</dt><dd>${esc(planned.type||'—')}</dd></div>
         <div class="p"><dt>Risk</dt><dd>${riskMeter(planned.riskLevel,{word:false})||'<span class="q">—</span>'}</dd></div>
         <div class="p"><dt>Budget</dt><dd class="num">${planned.estimatedTokens?esc(fmtTok(planned.estimatedTokens))+' tokens':'—'}</dd></div>
-        <div class="p"><dt>After</dt><dd>${(planned.dependsOn||[]).length?esc(planned.dependsOn.join(', ')):'<span class="q">nothing</span>'}</dd></div>
+        <div class="p"><dt>After</dt><dd>${(planned.dependsOn||[]).length?esc(planned.dependsOn.map(d=>nameOf(d, s)).join(', ')):'<span class="q">nothing</span>'}</dd></div>
       </dl>
       ${planned.modelRationale?record(planned.modelRationale, 'PlanGraph · modelRationale', ''):''}
     </section>
     <section class="ctx-sec"><span class="t-cap">Evidence</span>
       <p class="t-meta">This task has not run, so there is nothing to check yet.</p></section>
+    ${plannedActionsSection(planned.id, s)}
   </aside>`;
   const ts = taskState(n, s), e = evidenceOf(n, s);
   const running = n.status==='RUNNING';
+  const dur = taskDuration(n, Date.now());
   const rationale = n.modelRationale || (planned && planned.modelRationale);
-  return `<aside class="ctx ${app.ctxOpen?'on':''}" aria-label="Task detail">
+  return `<aside class="ctx ${app.ctxOpen?'on':''}" id="${TASK_DETAIL_ID}" aria-label="Task detail">
     <div class="ctx-hd">
-      <button class="b b-sec b-sm ctx-back" data-act="closectx">${svg('back')} Tasks</button>
+      <button class="b b-sec b-sm ctx-back" id="task-detail-back" data-act="closectx">${svg('back')} Tasks</button>
       ${st(ts.g, ts.w)}
       <h2 class="t-panel">${esc(nameOf(n.nodeId, s))}</h2>
       ${(n.description||(planned&&planned.description))?`<p class="t-meta">${esc(n.description||planned.description)}</p>`:''}
-      ${running?`<p class="t-meta">Task controls are CLI-only in Public Pre-Alpha.</p>`:''}
+      ${running?`<p class="t-meta">Task-level pause and resume are not available in this Public Pre-Alpha.</p>`:''}
     </div>
 
     <section class="ctx-sec"><span class="t-cap">Who did this</span>
@@ -4474,10 +4651,12 @@ function ctxPanel(s){
         `:''}
         <div class="p"><dt>Risk</dt><dd>${riskMeter((hasPolicy(s)&&n.effectiveRisk)||(planned&&planned.riskLevel),{word:false})||'<span class="q">not recorded</span>'}</dd></div>
         <div class="p"><dt>Started</dt><dd class="q">${n.startedAt?esc(hhmm(n.startedAt)):'—'}</dd></div>
-        <div class="p"><dt>Took</dt><dd class="q">${n.startedAt?esc(fmtDur((n.completedAt?new Date(n.completedAt):new Date()).getTime()-new Date(n.startedAt).getTime())):'—'}</dd></div>
+        <div class="p"><dt>${esc(dur.label)}</dt><dd class="q">${esc(dur.value)}</dd></div>
         ${n.costUsd?`<div class="p"><dt>Cost</dt><dd>${esc(fmtUsd(n.costUsd))}</dd></div>`:''}
       </dl>
     </section>
+
+    ${n.status==='COMPLETED'?recordedOutputSection(n):''}
 
     <section class="ctx-sec"><span class="t-cap">Aegis review evidence</span>${evidenceBlock(n, s)}</section>
 
@@ -4494,7 +4673,77 @@ function ctxPanel(s){
     ${running?`<section class="ctx-sec"><span class="t-cap">Live output</span>
       <div class="out" id="node-output-stream" aria-live="polite">${esc(app.output)||'<span style="color:var(--tx3)">Waiting for output…</span>'}</div>
     </section>`:''}
+
+    ${taskActionsSection(n, s)}
   </aside>`;
+}
+
+/**
+ * How long a task ran, only from recorded timestamps. A running task counts up
+ * from its start; a completed one is start → completion. The projection records
+ * no end time for a failed or timed-out task, so none is computed — measuring
+ * to "now" would invent a duration that keeps growing after the task stopped.
+ */
+function taskDuration(n, now){
+  const at = (iso) => { const t = typeof iso==='string' ? Date.parse(iso) : NaN; return Number.isFinite(t) ? t : null; };
+  const span = (a, b) => a==null || b==null || b < a ? null : b - a < 1000 ? 'under 1s' : fmtDur(b - a);
+  const start = at(n && n.startedAt);
+  switch(n && n.status){
+    case 'RUNNING':   return { label:'Running for', value: start==null ? 'start not recorded' : span(start, now) || 'not recorded' };
+    case 'COMPLETED': return { label:'Took', value: span(start, at(n.completedAt)) || 'not recorded' };
+    case 'FAILED': case 'TIMED_OUT': return { label:'Duration', value:'not recorded' };
+    case 'BLOCKED':   return { label:'Duration', value:'did not run' };
+    default:          return { label:'Duration', value:'not started' };
+  }
+}
+
+/**
+ * What the audit log recorded as this task's output. It is an excerpt
+ * (governed runs record the first 200 characters), so it is labelled as one
+ * and never presented as the complete output.
+ */
+function recordedOutputSection(n){
+  const mine = app.outputFor===n.nodeId;
+  const body = mine && app.output
+    ? `<div class="out" id="node-output-recorded">${esc(app.output)}</div>`
+    : `<p class="t-meta">${!mine || !app.outputDone ? 'Loading the recorded output…'
+        : app.outputUnavailable ? 'This dashboard could not read the recorded output for this task here, so none is shown. That does not mean nothing was recorded.'
+        : 'No output text was recorded for this task.'}</p>`;
+  return `<section class="ctx-sec"><span class="t-cap">Recorded output</span>${body}
+    <p class="t-meta" style="margin-top:var(--x4)">An excerpt from the audit log — it may be truncated (governed runs record the first 200 characters). Review the full change in the target repository.</p>
+  </section>`;
+}
+
+/**
+ * The human actions that actually exist for this task, in words. It adds no
+ * control: decisions and reviews stay on the run's existing governance surfaces.
+ */
+function taskActionsSection(n, s){
+  let line;
+  if(isGatedTask(n.nodeId) && leadMode(s)==='authorise')
+    line = 'This task runs only if you confirm it in the plan approval. Decide there — nothing on this panel approves it.';
+  else if(n.status==='RUNNING' || n.status==='PENDING')
+    line = 'This panel has no per-task controls. You can cancel the whole run; tasks already started settle cooperatively.';
+  else if(n.status==='COMPLETED')
+    line = 'Evaluator acceptance, feedback and owner acknowledgement are recorded per reviewed artifact in Human governance at the top of this run — not on this task.';
+  else
+    line = 'This task did not complete, so there is nothing to accept. The run-level outcome and Human governance at the top of this run record what happens next.';
+  return `<section class="ctx-sec"><span class="t-cap">What you can do</span><p class="t-meta">${esc(line)}</p></section>`;
+}
+
+/**
+ * A planned task that has not started. While the run awaits plan approval the
+ * decision is the run's, made in the existing approval surface; this only
+ * points there. It adds no control that approves, starts or skips anything.
+ */
+function plannedActionsSection(id, s){
+  const awaiting = leadMode(s)==='authorise';
+  const line = awaiting && isGatedTask(id)
+    ? 'This task is in the plan’s gated set: it runs only if you confirm it in the plan approval. Nothing on this panel approves it.'
+    : awaiting ? 'This task starts only after the plan is approved. The decision is made for the whole plan, in the plan approval.'
+    : 'This task has not started. Nothing on this panel starts, approves or skips it.';
+  return `<section class="ctx-sec"><span class="t-cap">What you can do</span><p class="t-meta">${esc(line)}</p>
+    ${awaiting?`<button class="b b-sec b-sm" style="margin-top:var(--x4)" data-act="openapproval">Open plan approval</button>`:''}</section>`;
 }
 
 /** How a model came to be chosen, in words rather than an enum. */
@@ -5052,6 +5301,7 @@ function handleRunMessage(msg){
     // The server's field is `node` (SseMessage.patch). Reading `msg.patch` here
     // silently dropped every live node update.
     if(id && msg.node){ app.run.nodes[id] = Object.assign({}, app.run.nodes[id]||{}, msg.node); }
+    if(id && id===app.outputFor && app.outputMode==='live' && app.run.nodes[id].status!=='RUNNING') syncOutputFor(id);
     if(msg.cost) app.run.cost = Object.assign({}, app.run.cost, msg.cost);
     if(msg.phase) app.run.phase = msg.phase;
     if(msg.currentNode!==undefined) app.run.currentNode = msg.currentNode;
@@ -5148,15 +5398,51 @@ function adoptCheckpoints(state){
 
 // ── live node output (SSE) ────────────────────────────────────────────────
 let outES = null;
+/**
+ * The server replays what the audit log recorded for the task, then sends one
+ * `node-status` frame, then streams new chunks. A RUNNING task keeps the stream
+ * (live); any other task needs only the replay, so the stream closes on that
+ * frame. The server marks NODE_FAILED text with this prefix — that is failure
+ * information (shown in the Failure section), never task output.
+ */
+const OUTPUT_ERROR_PREFIX = '[error] ';
+const outputModeFor = (n) => !n ? null : n.status==='RUNNING' ? 'live' : n.status==='COMPLETED' ? 'replay' : null;
 function connectOutput(nodeId){
-  disconnectOutput(); app.output=''; app.outputFor=nodeId;
+  closeOutputStream(); app.output=''; app.outputFor=nodeId;
+  app.outputMode = outputModeFor(app.run && app.run.nodes[nodeId]); app.outputDone = false; app.outputUnavailable = false;
   const path = `/api/node/${encodeURIComponent(nodeId)}/output`;
   const url = app.mode==='canvas' && app.runId
     ? `${path}?exec=${encodeURIComponent(app.runId)}` : path;
-  try{ outES = new EventSource(url); }catch{ return; }
-  outES.onmessage = (m)=>{ try{ const d=JSON.parse(m.data); if(d.chunk){ app.output+=d.chunk; scheduleRender(); } }catch{} };
+  let es;
+  try{ es = new EventSource(url); }catch{ app.outputDone = true; app.outputUnavailable = true; return; }
+  outES = es;
+  es.onmessage = (m)=>{
+    if(outES!==es) return;                              // a stream already replaced
+    let d; try{ d = JSON.parse(m.data); }catch{ return; }
+    if(typeof d.chunk==='string' && d.chunk){
+      if(!d.chunk.startsWith(OUTPUT_ERROR_PREFIX)){ app.output += d.chunk; scheduleRender(); }
+      return;
+    }
+    if(d.type==='node-status' && d.status!=='RUNNING'){  // replay complete; nothing more will stream
+      // UNKNOWN: this server holds no events for the task here, so it could
+      // not say what was recorded — that is not "nothing was recorded".
+      if(d.status==='UNKNOWN') app.outputUnavailable = true;
+      app.outputMode = 'replay'; app.outputDone = true; closeOutputStream(); scheduleRender();
+    }
+  };
+  es.onerror = ()=>{
+    if(outES!==es || app.outputMode==='live') return;    // a live stream reconnects on its own
+    app.outputDone = true; app.outputUnavailable = true; closeOutputStream(); scheduleRender();
+  };
 }
-function disconnectOutput(){ if(outES){ try{outES.close()}catch{}; outES=null; } app.outputFor=null; }
+function closeOutputStream(){ if(outES){ try{outES.close()}catch{}; outES=null; } }
+function disconnectOutput(){ closeOutputStream(); app.outputFor=null; app.outputMode=null; app.outputDone=false; app.outputUnavailable=false; }
+/** The selected task left RUNNING: replace the live stream by one complete replay, or close it. */
+function syncOutputFor(id){
+  const n = app.run && app.run.nodes[id];
+  if(n && n.status==='COMPLETED') connectOutput(id);
+  else { closeOutputStream(); app.outputMode = null; app.outputDone = true; }
+}
 
 // ── actions ───────────────────────────────────────────────────────────────
 /**
@@ -5452,6 +5738,9 @@ function render(){
   // a stable key and restored after the swap.
   const scrolls = {};
   for(const sel of SCROLLERS){ const el = root.querySelector(sel); if(el && el.scrollTop) scrolls[sel] = el.scrollTop; }
+  // The graph is drawn after the swap (drawDag), so its scroll and a focused
+  // card are carried over to it rather than restored here (captureDag/restoreDag).
+  captureDag(root.querySelector('#dagwrap'), focusKey);
   root.innerHTML = shell();
   for(const sel in scrolls){ const el = root.querySelector(sel); if(el) el.scrollTop = scrolls[sel]; }
   document.getElementById('layer').innerHTML = viewPalette();
@@ -5460,7 +5749,7 @@ function render(){
   if(app.route.name==='run' && app.sub==='deps') queueMicrotask(drawDag);
   applyMotion();
 }
-const SCROLLERS = ['.lead', '.ctx', '.scroll', '.stand', '.act', '.band.hg'];
+const SCROLLERS = ['#main', '.lead', '.ctx', '.scroll', '.stand', '.act', '.band.hg'];
 function toast(msg){
   const t = document.getElementById('toast'); t.textContent = msg; t.classList.add('on');
   clearTimeout(toast._t); toast._t = setTimeout(()=>t.classList.remove('on'), 4000);
@@ -5554,12 +5843,129 @@ function planTasks(planBody){
   }));
 }
 
+/** Card geometry. A card holds name, badges and a status line without clipping. */
+const DAG_W = 210, DAG_H = 84, DAG_GX = 90, DAG_GY = 30, DAG_PAD = 20;
+/** State glyph → card tone. Presentation only; the state itself comes from taskState(). */
+const DAG_TONE = { 'g-bad':'bad', 'g-block':'bad', 'g-run':'run', 'g-check':'run',
+                   'g-ok':'ok', 'g-unk':'unk', 'g-waive':'waive' };
+const dagCardId = (id) => `dag-n-${id}`;
+
+/**
+ * Layout of the canonical plan: a task's column is the length of its longest
+ * dependency chain, so tasks that can run in parallel share a column. Every
+ * planned task is placed, started or not. Pure — no DOM, no app state.
+ */
+function dagLayout(nodes){
+  const byId = new Map(nodes.map(n=>[n.id, n]));
+  const depth = {}, visiting = new Set();
+  const of = (id)=>{
+    if(depth[id]!=null) return depth[id];
+    if(visiting.has(id)) return 0;          // PlanGraph validation rejects cycles; never recurse forever
+    visiting.add(id);
+    const deps = ((byId.get(id)||{}).depends_on||[]).filter(d=>byId.has(d));
+    depth[id] = deps.length ? 1+Math.max(...deps.map(of)) : 0;
+    visiting.delete(id);
+    return depth[id];
+  };
+  nodes.forEach(n=>of(n.id));
+  const rows = {}, pos = {};
+  for(const n of nodes){
+    const d = depth[n.id], row = rows[d] = (rows[d]||0);
+    pos[n.id] = { x: d*(DAG_W+DAG_GX)+DAG_PAD, y: row*(DAG_H+DAG_GY)+DAG_PAD };
+    rows[d] = row+1;
+  }
+  const edges = nodes.flatMap(n=>(n.depends_on||[]).filter(d=>pos[d]).map(d=>({from:d, to:n.id})));
+  const xs = Object.values(pos).map(p=>p.x), ys = Object.values(pos).map(p=>p.y);
+  return { pos, edges,
+    width: (xs.length ? Math.max(...xs) : 0)+DAG_W+2*DAG_PAD,
+    height: (ys.length ? Math.max(...ys) : 0)+DAG_H+2*DAG_PAD };
+}
+
+/**
+ * SVG markup for the graph. Each card is a button carrying data-task, so the
+ * page's one click delegation (selectTask) and native keyboard activation
+ * apply; nothing here selects, authorises or mutates anything.
+ */
+function dagMarkup(nodes, runNodes, selected){
+  const L = dagLayout(nodes);
+  const edges = L.edges.map(e=>{
+    const a=L.pos[e.from], b=L.pos[e.to];
+    const x1=a.x+DAG_W, y1=a.y+DAG_H/2, x2=b.x, y2=b.y+DAG_H/2, mx=(x1+x2)/2;
+    const rel = selected && e.to===selected ? ' on up' : selected && e.from===selected ? ' on down' : '';
+    return `<path class="dag-edge-path${rel}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" d="M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}"/>`;
+  }).join('');
+  const cards = nodes.map(n=>{
+    const p = L.pos[n.id], rn = runNodes && runNodes[n.id];
+    const ts = rn ? taskState(rn) : {g:'g-plan', w:'Planned'};
+    const sel = n.id===selected, tier = rn && tierOf(rn.model);
+    const label = `${n.name||n.id} — ${ts.w}${n.risk_level?` — risk ${n.risk_level}`:''}`;
+    return `<foreignObject x="${p.x}" y="${p.y}" width="${DAG_W}" height="${DAG_H}">
+      <button xmlns="http://www.w3.org/1999/xhtml" type="button" id="${esc(dagCardId(n.id))}"
+        class="dag-node-card${sel?' selected':''}" data-task="${esc(n.id)}" data-tone="${DAG_TONE[ts.g]||'none'}"
+        aria-label="${esc(label)}"${sel?` aria-current="true" aria-controls="${TASK_DETAIL_ID}"`:''}>
+        <span class="dag-node-name">${esc(n.name||n.id)}</span>
+        <span class="dag-node-badges">${tier?`<span class="chip tier ${tier}">${tier}</span>`:''}${n.type?`<span class="chip">${esc(n.type)}</span>`:''}</span>
+        <span class="dag-node-foot">${st(ts.g, ts.w)}<span>${esc(n.risk_level||'')}</span></span>
+      </button></foreignObject>`;
+  }).join('');
+  return { width: L.width, height: L.height, xs: nodes.map(n=>L.pos[n.id].x),
+           svg: `<g aria-hidden="true">${edges}</g><g>${cards}</g>` };
+}
+
+/**
+ * How many cards a viewport hides on each side. A card counts as hidden when it
+ * is not fully inside [left, left + width). Pure — the positions come from the
+ * layout the graph was drawn with, so scrolling measures nothing but the wrapper.
+ */
+function dagOverflow(xs, left, width){
+  const hiddenLeft = xs.filter(x => x < left - 1).length;
+  const hiddenRight = xs.filter(x => x + DAG_W > left + width + 1).length;
+  return { left: hiddenLeft, right: hiddenRight };
+}
+const dagHintText = (o) => {
+  const t = (k) => `${k} more task${k===1?'':'s'}`;
+  return o.left && o.right ? `← ${o.left} more · ${o.right} more →` : o.right ? `${t(o.right)} →` : o.left ? `← ${t(o.left)}` : '';
+};
+/** Reflect the wrapper's real scroll position in the edge fades and the header count. */
+function syncDagOverflow(){
+  const wrap = document.getElementById('dagwrap'), frame = document.getElementById('dag-frame');
+  if(!wrap || !frame || !dagXs.length) return;
+  const o = dagOverflow(dagXs, wrap.scrollLeft, wrap.clientWidth);
+  frame.toggleAttribute('data-more-left', o.left > 0);
+  frame.toggleAttribute('data-more-right', o.right > 0);
+  const hint = document.getElementById('dag-hint'), text = dagHintText(o);
+  if(hint && hint.textContent !== text) hint.textContent = text;
+}
+let dagScrollQueued = false;
+function onDagScroll(){
+  if(dagScrollQueued) return; dagScrollQueued = true;
+  requestAnimationFrame(()=>{ dagScrollQueued = false; syncDagOverflow(); });
+}
+/** One observer for the page's one graph: a window or panel resize changes what fits. */
+const dagResize = typeof ResizeObserver==='function' ? new ResizeObserver(onDagScroll) : null;
+
+/**
+ * Scroll and focus survive the whole-shell re-render (SSE patches re-render the
+ * page) — for the run whose graph was drawn, never for the next run opened.
+ */
+let dagView = { runId:null, left:0, top:0 };
+let dagFocus = null;          // { runId, id } of the card to focus once the graph is drawn
+let dagXs = [];               // card x positions of the drawn graph
+
 async function drawDag(){
-  const wrap = document.getElementById('dagwrap'); if(!wrap) return;
-  const s = app.run; if(!s) return;
+  const runId = app.runId;
+  if(!document.getElementById('dagwrap') || !app.run) return;
   const planBody = await loadRunPlan();
+  // The operator may have opened another run or tab while the plan loaded:
+  // never draw one run's plan into another run's page.
+  if(app.runId!==runId || app.route.name!=='run' || app.sub!=='deps' || !app.run) return;
+  const wrap = document.getElementById('dagwrap'); if(!wrap) return;
   const nodes = planTasks(planBody);
   if(!nodes.length){
+    if(app.planState==='loading'){
+      wrap.innerHTML = `<div class="empty" style="padding:56px"><p>Loading this run's plan…</p></div>`;
+      return;
+    }
     const why = planBody && planBody.reason === 'plan_not_created_yet'
       ? 'This run has not been decomposed into tasks yet, so it has no dependency graph.'
       : planBody && planBody.reason === 'no_run_for_execution'
@@ -5569,42 +5975,73 @@ async function drawDag(){
       <h3>No dependency graph for this run</h3><p>${esc(why)}</p></div>`;
     return;
   }
-  const W=210,H=70,GX=90,GY=34;
-  const depth = {}; const of=(id)=>{ if(depth[id]!=null) return depth[id];
-    const n = nodes.find(x=>x.id===id); if(!n||!(n.depends_on||[]).length){ depth[id]=0; return 0; }
-    depth[id] = 1+Math.max(...(n.depends_on||[]).map(of)); return depth[id]; };
-  nodes.forEach(n=>of(n.id));
-  const cols = {}; nodes.forEach(n=>{ (cols[depth[n.id]] = cols[depth[n.id]]||[]).push(n); });
-  const pos = {}; Object.entries(cols).forEach(([d,list])=>list.forEach((n,i)=>{
-    pos[n.id] = { x: +d*(W+GX)+20, y: i*(H+GY)+20 }; }));
-  const w = Math.max(...Object.values(pos).map(p=>p.x))+W+40;
-  const h = Math.max(...Object.values(pos).map(p=>p.y))+H+40;
-  const edges = nodes.flatMap(n=>(n.depends_on||[]).map(d=>({from:d,to:n.id})));
-  const svgEl = document.getElementById('dag-svg');
-  svgEl.setAttribute('width', w); svgEl.setAttribute('height', h);
-  svgEl.innerHTML = `<g>${edges.map(e=>{
-    const a=pos[e.from], b=pos[e.to]; if(!a||!b) return '';
-    const x1=a.x+W, y1=a.y+H/2, x2=b.x, y2=b.y+H/2, mx=(x1+x2)/2;
-    return `<path class="dag-edge-path" d="M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}"/>`;
-  }).join('')}</g><g>${nodes.map(n=>{
-    const p=pos[n.id]; const rn=s.nodes[n.id]; const ts=rn?taskState(rn):{g:'g-idle',w:'Planned'};
-    return `<foreignObject x="${p.x}" y="${p.y}" width="${W}" height="${H}">
-      <div xmlns="http://www.w3.org/1999/xhtml" class="dag-node-card">
-        <div class="dag-node-name">${esc(n.name||n.id)}</div>
-        <div class="dag-node-badges">${(rn&&tierOf(rn.model))?`<span class="chip tier ${tierOf(rn.model)}">${tierOf(rn.model)}</span>`:''}
-          ${n.type?`<span class="chip">${esc(n.type)}</span>`:''}</div>
-        <div class="dag-node-foot"><span>${esc(ts.w)}</span><span>${esc(n.risk_level||'')}</span></div>
-      </div></foreignObject>`;
-  }).join('')}</g>`;
+  const svgEl = wrap.querySelector('#dag-svg'); if(!svgEl) return;
+  const m = dagMarkup(nodes, app.run.nodes, app.selected);
+  svgEl.setAttribute('width', m.width); svgEl.setAttribute('height', m.height);
+  svgEl.setAttribute('role', 'group'); svgEl.setAttribute('aria-label', 'Task dependency graph');
+  svgEl.innerHTML = m.svg;
+  dagXs = m.xs;
+  restoreDag(wrap, runId);
+  wrap.addEventListener('scroll', onDagScroll, { passive:true });
+  if(dagResize){ dagResize.disconnect(); dagResize.observe(wrap); }
+  syncDagOverflow();
+}
+
+/** Before a re-render: remember the graph's scroll and a focused card, tagged with the run that drawing belongs to. */
+function captureDag(dw, focusKey){
+  if(!dw || !dw.dataset.run) return;          // nothing drawn yet: an empty wrapper must not overwrite the real position
+  dagView = { runId: dw.dataset.run, left: dw.scrollLeft, top: dw.scrollTop };
+  // A focused card is carried only into the redraw of this same graph — never
+  // into a later visit, where it would pull focus from what the person clicked.
+  const sameGraph = app.route.name==='run' && app.sub==='deps' && app.runId===dw.dataset.run;
+  if(sameGraph && focusKey && focusKey.startsWith('dag-n-')) dagFocus = { runId: dw.dataset.run, id: focusKey };
+}
+
+/**
+ * After drawing run `runId`: restore only what was captured for that same run.
+ * A card that is gone (another run, a new plan) hands focus to the graph's tab.
+ */
+function restoreDag(wrap, runId){
+  wrap.dataset.run = runId;
+  if(dagView.runId===runId){ wrap.scrollLeft = dagView.left; wrap.scrollTop = dagView.top; }
+  const f = dagFocus; dagFocus = null;
+  if(f && f.runId===runId){
+    const el = document.getElementById(f.id) || document.getElementById('run-sub-deps');
+    if(el) el.focus({preventScroll:true});
+  }
 }
 
 // ═══ EVENT DELEGATION ══════════════════════════════════════════════════════
+const TASK_DETAIL_ID = 'task-detail';
+/** True where the task detail is a full-screen sheet (narrow layouts) rather than a side panel. */
+const detailIsSheet = () => { const c = document.getElementById(TASK_DETAIL_ID); return !!c && getComputedStyle(c).position==='fixed'; };
+
+/**
+ * Close the task detail and return focus to the control that opened it — the
+ * task's card or row as redrawn, not the element the re-render threw away. If
+ * that task is no longer on screen, focus lands on the current tab.
+ */
+function closeTaskDetail(){
+  const id = app.selected;
+  app.ctxOpen = false; app.decisionOpen = false; app.selected = null; disconnectOutput();
+  render();
+  if(!id || app.route.name!=='run') return;
+  if(app.sub==='deps'){ dagFocus = { runId: app.runId, id: dagCardId(id) }; return; }   // drawn after this render
+  const el = document.querySelector(`.lead [data-task="${cssEsc(id)}"]`) || document.getElementById(`run-sub-${app.sub}`);
+  if(el) el.focus({preventScroll:true});
+}
+
 function selectTask(id){
   app.selected = id; app.ctxOpen = true;
   const n = app.run && app.run.nodes[id];
-  if(n && n.status==='RUNNING'){ if(app.outputFor!==id) connectOutput(id); }
+  // Live output for a running task, the recorded excerpt for a completed one;
+  // nothing for planned, blocked or failed tasks (failure has its own section).
+  if(outputModeFor(n)){ if(app.outputFor!==id) connectOutput(id); }
   else disconnectOutput();
   render();
+  // A full-screen sheet covers the graph: move focus into it, so Tab reads the
+  // detail rather than the cards hidden behind it.
+  if(detailIsSheet()){ dagFocus = null; const back = document.getElementById('task-detail-back'); if(back) back.focus({preventScroll:true}); }
 }
 
 document.addEventListener('input',event=>{
@@ -5691,7 +6128,10 @@ document.addEventListener('click', (e)=>{
     }
     else if(a==='pausenode' || a==='resumenode' || a==='resume') return;
     else if(a==='toggleraw'){ app.showRaw = !app.showRaw; render(); }
-    else if(a==='closectx'){ app.ctxOpen=false; app.decisionOpen=false; app.selected=null; disconnectOutput(); render(); }
+    else if(a==='closectx') closeTaskDetail();
+    else if(a==='openapproval'){       // the run's existing approval surface, on its Overview
+      app.selected = null; app.ctxOpen = false; disconnectOutput(); app.sub = 'lead'; render();
+      const tab = document.getElementById('run-sub-lead'); if(tab) tab.focus({preventScroll:true}); }
     else if(a==='opendecision'){ app.decisionOpen=true; render(); }
     else if(a==='createrun'){ e.preventDefault(); createRunFromGoal(); }
     else if(a==='reloadproviders' || a==='saveprov' || a==='probeprov') return;
@@ -5733,7 +6173,7 @@ document.addEventListener('keydown', (e)=>{
     return;
   }
   if(typing) return;
-  if(e.key==='Escape' && app.selected){ app.selected=null; app.ctxOpen=false; disconnectOutput(); render(); return; }
+  if(e.key==='Escape' && app.selected){ closeTaskDetail(); return; }
   if(chord==='g'){ chord=null;
     if(e.key==='o') return nav({name:'overview'});
     if(e.key==='r') return nav({name:'runs'});

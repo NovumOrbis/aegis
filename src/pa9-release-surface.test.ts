@@ -189,7 +189,9 @@ describe("PA-9 Corrective R1 shipped classification and disclosure", () => {
     expect(dashboard.match(/public-alpha-read-only-contract/g)).toHaveLength(1);
     expect(dashboard.replace(template, "")).not.toContain("Public Alpha");
     for (const copy of ["Public Pre-Alpha runs execute", "Resume is not available in Public Pre-Alpha",
-      "this Public Pre-Alpha build", "CLI-only in Public Pre-Alpha"]) expect(dashboard).toContain(copy);
+      "this Public Pre-Alpha build", "Task-level pause and resume are not available in this Public Pre-Alpha"]) expect(dashboard).toContain(copy);
+    // No surface — CLI included — offers task-level controls, so none may be implied.
+    expect(dashboard).not.toContain("CLI-only in Public Pre-Alpha");
   });
 
   it.each(["PASS", "WARN", "BLOCKED"] as const)("doctor %s readiness identifies the current preview", (status) => {
