@@ -43,6 +43,8 @@ function modeHarness(): ModeHarness {
   const src = [
     fnSource("reality"),
     fnSource("isPrePlan"),
+    // WP-3 R5 (R4-E01): leadMode/runLiveness/runAttention consult the admission-refusal helper.
+    fnSource("isExecuting"), fnSource("admissionRefusal"), (HTML.match(/const ADMISSION_LAYERS = [^\n]+/) || [""])[0],
     fnSource("leadMode"),
     fnSource("runLiveness"),
     fnSource("runIsLive"),
@@ -78,6 +80,8 @@ function heroHarness(): HeroHarness {
     fnSource("evidenceOf"),
     fnSource("runFacts"),
     fnSource("specPhase"),
+    // WP-3 R5 (R4-E01): leadMode/runLiveness/runAttention consult the admission-refusal helper.
+    fnSource("isExecuting"), fnSource("admissionRefusal"), (HTML.match(/const ADMISSION_LAYERS = [^\n]+/) || [""])[0],
     fnSource("runAttention"),
     constLineSource("isSettled"),
     fnSource("attentionBucket"),

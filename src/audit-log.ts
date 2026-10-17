@@ -219,6 +219,13 @@ export interface PlanCreatedFields {
   risk_level: RiskLevel;
   node_count: number;
   nodes: string[];
+  /**
+   * WP-3 (F1): legacy plan-creation marker. The runtime always writes "auto"
+   * (the plan was generated, not authorised), before any plan gate exists.
+   * It is NOT approval evidence: approval is the plan_approval
+   * SCHEDULE_DECISION (see lifecycle-projection.ts), and no first-party
+   * projection reads this field. Kept unchanged for historical compatibility.
+   */
   approved_by: "human" | "auto";
 }
 
@@ -268,8 +275,114 @@ export interface NodeCompletedFields {
   aggregator_model?: string;
 }
 
+// ── WP-2 cost/token coverage (F2/F7) ──
+// The audit log records worker usage on NODE_COMPLETED only. Plan, Spec and
+// Audit Judge invocations are admitted and settled without any usage record,
+// so a sum of recorded usage is a SUBTOTAL, never the execution's total.
+
+export const COST_COVERAGE_CONTRACT = "aegis.cost-coverage.v1" as const;
+
+/**
+ * Coverage of the invocations KNOWN at `evaluated_through_seq`:
+ * - complete:       every known model invocation has measured (adapter-reported) usage and cost
+ * - partial:        some invocations have measured usage, some do not (missing or estimated)
+ * - none:           model invocations occurred but none has measured usage
+ * - no_invocations: the invocation set is computable and no model was invoked
+ * - incomputable:   the invocation set cannot be enumerated from the log (legacy /
+ *                   inconsistent), or the recorded usage cannot be represented
+ * Only with `scope === "terminal"` can a status describe the whole execution.
+ */
+export type CostCoverageStatus = "complete" | "partial" | "none" | "no_invocations" | "incomputable";
+
+/**
+ * - provisional: no trustworthy terminal boundary yet; more invocations may follow,
+ *                so coverage is "so far" and no execution-wide total is claimed
+ * - terminal:    EXECUTION_COMPLETED, ABORTED or a confirmed CANCELLATION_SETTLED is recorded
+ */
+export type CostCoverageScope = "provisional" | "terminal";
+
+/** Per-invocation usage evidence. `missing` is unknown usage, never zero. */
+export type InvocationUsageStatus = "measured" | "estimated" | "missing" | "no_model_call";
+
+export interface CostCoverageInvocation {
+  invocation_call_id: string;
+  role: string;
+  node_id?: string;
+  usage: InvocationUsageStatus;
+  /** Why usage is not measured (absent when `usage === "measured"`). */
+  reason?:
+    | "usage_not_recorded_for_role"
+    | "usage_record_role_mismatch"
+    | "node_identity_mismatch"
+    | "invocation_unsettled"
+    | "failed_usage_unknown"
+    | "settlement_not_executed"
+    | "usage_fields_incomplete"
+    | "usage_invalid"
+    | "cost_not_recorded"
+    | "duplicate_usage_records"
+    | "tokens_estimated"
+    | "no_process_spawned";
+}
+
+export interface CostCoverage {
+  coverage_contract: typeof COST_COVERAGE_CONTRACT;
+  status: CostCoverageStatus;
+  scope: CostCoverageScope;
+  /** The lifecycle event that established `scope: "terminal"`. */
+  terminal_event?: "EXECUTION_COMPLETED" | "ABORTED" | "CANCELLATION_SETTLED";
+  /** "ok", the invocation-coverage reason when incomputable, or "recorded_usage_unrepresentable". */
+  invocation_set: string;
+  /** Model invocations that may have consumed usage; null when incomputable. */
+  invocations_known: number | null;
+  invocations_measured: number;
+  invocations_estimated: number;
+  /** Invocations whose usage is unknown; null when incomputable. */
+  invocations_missing: number | null;
+  invocations_without_model_call: number;
+  /** role → count of invocations without measured usage (missing or estimated). */
+  unmeasured_by_role: Record<string, number>;
+  invocations: CostCoverageInvocation[];
+  /** NODE_COMPLETED usage records whose token/cost values are not valid measurements. */
+  invalid_usage_records: number;
+  /**
+   * Sum of the valid usage recorded in the log (NODE_COMPLETED): a SUBTOTAL.
+   * Tokens are safe integers, cost finite and nonnegative; null when the sum
+   * cannot be represented (then status is incomputable).
+   */
+  recorded_input_tokens: number | null;
+  recorded_output_tokens: number | null;
+  recorded_tokens: number | null;
+  /** Aegis price-table cost of the recorded tokens; not a provider bill. */
+  recorded_cost_usd: number | null;
+  /**
+   * Execution-wide totals: null (unknown) unless scope is terminal AND status
+   * is complete or no_invocations.
+   */
+  execution_total_tokens: number | null;
+  execution_total_cost_usd: number | null;
+  /** Cache-token usage is never recorded by the log; nothing is inferred for it. */
+  cache_usage: "not_recorded";
+  cost_basis: "aegis_price_table";
+  /**
+   * Highest audit seq this projection considered. A COST_SUMMARY is a
+   * snapshot (written before post-wave Audit Judge calls), so readers
+   * recompute from the full log.
+   */
+  evaluated_through_seq: number;
+}
+
+/** WP-2 D5: what the legacy-named `total_*` fields of a cost summary mean. */
+export type CostTotalSemantics = "recorded_subtotal";
+
 export interface CostSummaryFields {
   execution_id: string;
+  /**
+   * DEPRECATED SEMANTICS (WP-2): legacy-named fields holding the raw sum of
+   * usage on NODE_COMPLETED events — a recorded subtotal, never the
+   * execution-wide total (see `total_semantics`). Kept for wire
+   * compatibility; read `execution_total_*` for the total.
+   */
   total_input_tokens: number;
   total_output_tokens: number;
   total_cost_usd: number;
@@ -278,6 +391,18 @@ export interface CostSummaryFields {
   /** Backing provider breakdown (v4.7 — design: docs/design/multi-provider.md §3). Nodes on "claude" are excluded. */
   by_provider: Record<string, { tokens: number; cost: number; node_count: number }>;
   estimated_fraction: number;  // 0–1; expected 0.00 under forced spawn
+  // ── WP-2 explicit contract. Absent on COST_SUMMARY events written before
+  // WP-2; first-party readers (run-store) fill them from the full log. ──
+  /** Field-level marker for `total_input_tokens`/`total_output_tokens`/`total_cost_usd`. */
+  total_semantics?: CostTotalSemantics;
+  recorded_tokens?: number | null;
+  recorded_cost_usd?: number | null;
+  /** Execution-wide totals; null = unknown. */
+  execution_total_tokens?: number | null;
+  execution_total_cost_usd?: number | null;
+  cost_scope?: CostCoverageScope;
+  coverage_status?: CostCoverageStatus;
+  cost_coverage?: CostCoverage;
 }
 
 export interface NodeFailedFields {
@@ -309,7 +434,16 @@ export interface AuditResultFields {
 }
 
 export interface ExecutionCompletedFields {
-  total_tokens: number;
+  /**
+   * Execution-wide token total. WP-2: null when usage coverage is incomplete
+   * (unknown, never 0). Events written before WP-2 by the governed runtime
+   * carry a literal 0 that is NOT a measurement.
+   */
+  total_tokens: number | null;
+  /** WP-2 additive: tokens recorded in the log (a subtotal unless coverage is complete). */
+  recorded_tokens?: number;
+  /** WP-2 additive: `CostCoverageStatus` at the terminal event (scope is terminal). */
+  token_coverage?: CostCoverageStatus;
   duration_seconds: number;
   nodes_completed: number;
   nodes_failed: number;

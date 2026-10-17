@@ -193,6 +193,10 @@ describe("aegis CLI: quality-score verification truthfulness", () => {
   ] as const)("serializes %s state and reason from QualityScore", (state, reason, eventName) => {
     const executionId = `exec_cli_${state.toLowerCase()}`;
     append(executionId, { event: "PLAN_CREATED", goal: "quality fixture", risk_level: "L2", node_count: 1, nodes: ["n1"] });
+    // CVC-1: the planned task's own lifecycle evidence — a planned task that
+    // never completed cannot carry any of these verdicts.
+    append(executionId, { event: "NODE_STARTED", node_id: "n1" });
+    append(executionId, { event: "NODE_COMPLETED", node_id: "n1" });
     append(executionId, { event: "AUDIT_PASS", node_id: "n1", audit_layer: "static" });
     append(executionId, {
       event: eventName,

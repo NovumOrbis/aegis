@@ -434,6 +434,10 @@ select{appearance:none;padding-right:var(--x8);cursor:pointer;
 .run-row .c{display:block;min-width:0;font-size:12.5px;color:var(--tx2);font-variant-numeric:tabular-nums;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
 .run-row .c.r{text-align:right}
+/* WP-2: a cost qualifier ("partial", "so far") wraps rather than being cut off. */
+.run-row .c.c-cost{white-space:normal;text-overflow:clip}
+/* WP-3: a lifecycle qualifier ("— plan rejected", "— not started") wraps too. */
+.run-row .c.c-stand{white-space:normal;text-overflow:clip}
 .run-hd{display:grid;grid-template-columns:18px minmax(0,1fr) 132px 128px 92px 84px;gap:var(--x6);
   padding:var(--x4) var(--x9);border-bottom:1px solid var(--line2);position:sticky;top:0;background:var(--bg);z-index:2}
 .run-hd span{font-size:11px;font-weight:600;letter-spacing:.09em;text-transform:uppercase;color:var(--tx3)}
@@ -499,11 +503,21 @@ select{appearance:none;padding-right:var(--x8);cursor:pointer;
 .rhead .goal{flex:1;min-width:0;font-size:26px;line-height:1.25;font-weight:650;letter-spacing:-.02em;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .rhead .side{display:flex;align-items:center;gap:var(--x5);flex-shrink:0;padding-top:var(--x2)}
+/* WP-3: a header state carries its qualification ("— not yet executing",
+   "— records conflict"); it wraps rather than being cut off. */
+.rhead .side .st{white-space:normal;min-width:0}
+.rhead .side .st .w{white-space:normal;text-overflow:clip}
 .rhead .facts{display:flex;align-items:center;gap:var(--x5);flex-wrap:wrap}
 .f .v.tf-ok{color:var(--ok);font-weight:600}
 .f .v.tf-unk{color:var(--unk);font-weight:600}
 .f .v.tf-waive{color:var(--waive-tx);font-weight:600}
 .f .v.tf-bad{color:var(--bad);font-weight:600}
+/* WP-1A R2: the trust qualifier (e.g. a mixed verification scope) wraps rather
+   than being clipped on narrow screens; where it fits it stays on one line. */
+.rhead .facts .f.f-trust{min-width:0;max-width:100%}
+.rhead .facts .f.f-trust .v{white-space:normal;overflow-wrap:anywhere;min-width:0}
+.rhead .trust-caveat{display:none}
+@media(max-width:900px){.rhead .trust-caveat{display:block;margin-top:var(--x3);color:var(--tx2)}}
 @media(max-width:900px){.rhead{padding:var(--x5) var(--x6) var(--x4)}
   .rhead .goal{font-size:17px;-webkit-line-clamp:3}
   .rhead .facts{gap:var(--x4);font-size:12px}
@@ -1116,6 +1130,59 @@ const $$ = (sel, root) => [...(root||document).querySelectorAll(sel)];
 const fmtInt = (v) => (typeof v==='number'&&isFinite(v)?v:0).toLocaleString();
 function fmtUsd(v){ const x=typeof v==='number'&&isFinite(v)?v:0;
   return '$'+(x>=0.01||x===0?x.toFixed(2):x.toFixed(4)); }
+// WP-2 (F2): the single reading of cost coverage for every surface. A
+// recorded subtotal is never shown as the amount spent: "spent" is a figure
+// only for a finished run (scope "terminal") whose every model invocation was
+// measured, else "unknown". A running run's figures are "so far" (D2).
+const COST_ROLE = { plan_agent:'Plan', spec_agent:'Spec', task_executor:'Task', audit_judge:'Audit Judge' };
+function costTotalKnown(cov){ return !!cov && cov.scope==='terminal' && typeof cov.execution_total_cost_usd==='number'; }
+function costSoFar(cov){ return !!cov && cov.scope!=='terminal'; }
+function costSpentLabel(cov){ return costTotalKnown(cov) ? fmtUsd(cov.execution_total_cost_usd) : 'unknown'; }
+function costRecordedLabel(cov){ return cov && typeof cov.recorded_cost_usd==='number' ? fmtUsd(cov.recorded_cost_usd) : 'unknown'; }
+function costRecordedKey(cov){ return costSoFar(cov) ? 'recorded so far' : 'recorded'; }
+function costTokensLabel(cov, tokens){ return cov ? (typeof cov.recorded_tokens==='number' ? fmtInt(cov.recorded_tokens) : 'unknown') : fmtInt(tokens); }
+function costTokensKey(cov){ return costTotalKnown(cov) ? 'tokens' : costSoFar(cov) ? 'tokens so far' : 'tokens recorded'; }
+/** Short per-run cost label; the qualifier is never dropped. */
+function costRowLabel(cov){
+  if(!cov) return 'unknown';
+  if(costTotalKnown(cov)) return fmtUsd(cov.execution_total_cost_usd);
+  if(typeof cov.recorded_cost_usd!=='number' || cov.status==='none') return 'unknown';
+  if(costSoFar(cov)) return costRecordedLabel(cov)+' so far';
+  if(cov.status==='partial') return costRecordedLabel(cov)+' partial';
+  return costRecordedLabel(cov)+' recorded';
+}
+function costCoverageText(cov){
+  if(!cov) return 'Cost coverage was not evaluated. The total is unknown.';
+  const soFar = costSoFar(cov), sf = soFar ? ' so far' : '';
+  const tail = soFar ? ' The run has not finished, so no final total exists yet.' : '';
+  const invalid = cov.invalid_usage_records ? ` ${cov.invalid_usage_records} usage record(s) hold invalid values and are excluded.` : '';
+  const roles = Object.entries(cov.unmeasured_by_role||{}).map(([r,n])=>`${COST_ROLE[r]||r} ×${n}`).join(', ');
+  if(cov.status==='incomputable') return (cov.invocation_set==='recorded_usage_unrepresentable'
+    ? 'The recorded usage cannot be represented as a valid total. The total is unknown.'
+    : 'The model invocations of this run cannot be enumerated from its log. The total is unknown; the recorded figure is a subtotal.')+invalid;
+  if(cov.status==='no_invocations') return (soFar ? 'No model invocations so far.' : 'No model invocations occurred.')+tail+invalid;
+  if(cov.status==='complete') return `Usage measured for all ${cov.invocations_known} model invocations${sf}.`+
+    (soFar ? tail : ' Aegis price table, not a provider bill.')+invalid;
+  if(cov.status==='none') return `None of the ${cov.invocations_known} model invocations${sf} has measured usage`+
+    (roles?` (${roles})`:'')+'. The total is unknown.'+tail+invalid;
+  return `Usage measured for ${cov.invocations_measured} of ${cov.invocations_known} model invocations${sf}`+
+    (roles?` (no measured usage: ${roles})`:'')+'. The total is unknown; the recorded figure is a subtotal.'+tail+invalid;
+}
+function costCoverageFact(cov){
+  if(!cov || cov.invocations_known==null) return 'unknown';
+  return `${cov.invocations_measured} of ${cov.invocations_known} measured${costSoFar(cov)?' so far':''}`;
+}
+function spendFacts(cov, tokens, cls){
+  return fact('spent', costSpentLabel(cov), cls)+
+    (cov&&!costTotalKnown(cov)?fact(costRecordedKey(cov), costRecordedLabel(cov), cls):'')+
+    fact(costTokensKey(cov), costTokensLabel(cov, tokens), cls);
+}
+function spendRows(cov, tokens){
+  const cap = (k)=>k.charAt(0).toUpperCase()+k.slice(1);
+  return `<div class="p"><dt>Spent</dt><dd>${esc(costSpentLabel(cov))}</dd></div>`+
+    (cov&&!costTotalKnown(cov)?`<div class="p"><dt>${esc(cap(costRecordedKey(cov)))}</dt><dd>${esc(costRecordedLabel(cov))}</dd></div>`:'')+
+    `<div class="p"><dt>${esc(cap(costTokensKey(cov)))}</dt><dd class="num">${esc(costTokensLabel(cov, tokens))}</dd></div>`;
+}
 function fmtTok(t){ if(t==null) return '—';
   if(t>=1e6) return (t/1e6).toFixed(1).replace(/\.0$/,'')+'M';
   if(t>=1000) return Math.round(t/1000)+'K'; return String(t); }
@@ -1192,7 +1259,10 @@ function reality(st){
   const nodes = st ? Object.values(st.nodes||{}) : [];
   return {
     nodes,
-    started: nodes.length > 0,
+    // R4-E01: a node only exists because something named it (an audit row can
+    // seed a PENDING node). Work started only when a task left PENDING or
+    // recorded a start.
+    started: nodes.some(n => n && (n.status !== 'PENDING' || !!n.startedAt)),
     failed:  nodes.filter(n=>n.status==='FAILED'||n.status==='TIMED_OUT'),
     blocked: nodes.filter(n=>n.status==='BLOCKED'),
     running: nodes.filter(n=>n.status==='RUNNING'),
@@ -1226,13 +1296,59 @@ function leadMode(st){
   // the first NODE_STARTED — so there is a real window with zero nodes in which
   // the gate is already closed. Never re-offer a decision that has been made.
   if(st.phase==='executing') return 'supervise';
+  // WP-3 (F3): a recorded decision with nothing executing, or contradictory
+  // gate evidence, must never re-offer the decision nor read as Working; the
+  // header badge says which (runHeader).
+  if(st.phase==='approved' || st.phase==='unknown') return 'supervise';
+  if(st.lifecycle==='cancelling' || st.lifecycle==='cancellation_unconfirmed') return 'supervise';
+  // R4-E01: a recorded admission refusal is neither clarification nor a decision.
+  if(admissionRefusal(st) && !isExecuting(st)) return 'supervise';
   // A run that has no plan yet is being clarified or decomposed, not awaiting a
   // decision. The gate stays shut either way (canDecide is false without a
   // canonical plan), but rendering an approval prompt over a plan that does
   // not exist is a false PRODUCT state, so the surface is chosen from the
   // canonical projection rather than falling through.
   if(isPrePlan(st)) return 'clarify';
+  // UI-2: a plan with no approval request (lifecycle 'planning') is not
+  // awaiting a decision; only the gate evidence may open the approval surface.
+  if(st.lifecycle && st.lifecycle!=='waiting_for_approval') return 'supervise';
   return 'authorise';
+}
+
+/**
+ * R4-E01: an admission refusal (capability feasibility, policy decision, plan
+ * approval, workspace) recorded before any execution start, with no terminal
+ * yet — the crash window before the runtime's ABORTED. Read from the run's own
+ * events only; never inferred for another run.
+ */
+const ADMISSION_LAYERS = new Set(['capability_feasibility','policy_decision','plan_approval','workspace_authority','workspace_binding']);
+function admissionRefusal(st){
+  const a = (typeof app === 'object' && app) || null;
+  if(!a || !st || !st.executionId) return null;
+  const evs = st.executionId===a.runId ? (a.events||[])
+    : (a.eventsFor && a.eventsFor[st.executionId]) || null;
+  if(!evs) return null;
+  // R5-01 / R5B-01: the runtime also refuses after the plan gate exists
+  // (pending or approved, before execution), so the window is any lifecycle
+  // short of execution. A projection that says the run is executing, settled
+  // or contradictory always wins.
+  const supersededBy = ['running','completed','failed','rejected','cancelled','cancelling','cancellation_unconfirmed','unknown'];
+  if(st.lifecycle !== undefined && supersededBy.includes(st.lifecycle)) return null;
+  if(evs.some(e=>e && (e.event==='ABORTED' || e.event==='EXECUTION_COMPLETED' || e.event==='EXECUTION_STARTED' || e.event==='NODE_STARTED'))) return null;
+  // R5C-01: anchor on the latest admission refusal. After a refusal, a re-plan
+  // and a second refusal (two crash windows), the second one is current.
+  const i = evs.findLastIndex(e=>e && e.event==='AUDIT_FAIL' && typeof e.audit_layer==='string' && ADMISSION_LAYERS.has(e.audit_layer));
+  if(i < 0) return null;
+  // A later plan, policy decision or gate row means the run was re-planned or
+  // recovered after that refusal; the refusal no longer describes it.
+  if(evs.slice(i+1).some(e=>e && (e.event==='PLAN_CREATED' || e.event==='POLICY_DECISION' || e.event==='SCHEDULE_DECISION'))) return null;
+  const f = evs[i];
+  return { layer: f.audit_layer, reason: typeof f.reason==='string' ? f.reason : '' };
+}
+
+/** True only when the projection shows an execution actually running (legacy: phase). */
+function isExecuting(s){
+  return !!s && (s.lifecycle ? s.lifecycle==='running' : s.phase==='executing');
 }
 
 /**
@@ -1393,6 +1509,9 @@ const hasPolicy = (st) => !!(st && st.policy);
 /** Per-task lifecycle → status glyph + word. Renders supplied status only. */
 function taskState(n, view){
   if(!n) return {g:'g-idle', w:'Unknown'};
+  // R4-E01: after a recorded admission refusal a pending task is not queued work.
+  if(n.status==='PENDING' && view && typeof admissionRefusal==='function' && admissionRefusal(view))
+    return {g:'g-stop', w:'Not started — admission refused'};
   if(n.status==='PENDING')   return {g:'g-idle',w:'Queued'};
   if(n.status==='RUNNING')   return n.paused ? {g:'g-pause',w:'Paused by you'}
                                   : (n.currentLayer ? {g:'g-check',w:'Being checked'} : {g:'g-run',w:'Working'});
@@ -1419,7 +1538,7 @@ function taskState(n, view){
 /** The three audit layers, named for people rather than by field name. */
 const LAYERS = [
   ['static',     'Deterministic checks', 'Automated structural checks on the returned response.'],
-  ['llm_judge',  'Independent review',   'A different model reviews the returned response it did not write — not the repository files.'],
+  ['llm_judge',  'Model review',         'A review model assigned by policy reviews the returned response — not the repository files. Its independence from the worker has not been established.'],
   ['consistency','Cross-task consistency','Whether this response agrees with the responses of the tasks it depends on.'],
 ];
 
@@ -1490,28 +1609,30 @@ const STANDING_TEXT = {
 
 /** Every reason code the core can emit, said in the operator's language. */
 const REASON_TEXT = {
-  verified_pass:                 'Aegis’s independent reviewer checked the returned model response and accepted it. The repository files were not inspected.',
-  verified_fail:                 'Aegis’s independent reviewer checked the returned model response and rejected it. The repository files were not inspected.',
-  reviewer_assignment_absent:    'No reviewer was assigned, so the independent review never ran.',
-  reviewer_assignment_malformed: 'The reviewer assignment was unusable, so the independent review never ran.',
-  reviewer_credential_absent:    'No credential was available for the reviewer model, so the independent review never ran.',
-  reviewer_unauthorized:         'The reviewer model rejected our credential (401), so the independent review never ran.',
-  reviewer_forbidden:            'The reviewer model refused the request (403), so the independent review never ran.',
-  reviewer_provider_unavailable: 'The reviewer model’s provider was unavailable, so the independent review never ran.',
-  reviewer_network_error:        'The reviewer model could not be reached, so the independent review never ran.',
-  reviewer_timeout:              'The reviewer model did not answer in time, so the independent review never ran.',
+  verified_pass:                 'Aegis’s review model checked the returned response and accepted it. The repository files were not inspected.',
+  verified_fail:                 'Aegis’s review model checked the returned response and rejected it. The repository files were not inspected.',
+  reviewer_assignment_absent:    'No reviewer was assigned, so the model review never ran.',
+  reviewer_assignment_malformed: 'The reviewer assignment was unusable, so the model review never ran.',
+  reviewer_credential_absent:    'No credential was available for the reviewer model, so the model review never ran.',
+  reviewer_unauthorized:         'The reviewer model rejected our credential (401), so the model review never ran.',
+  reviewer_forbidden:            'The reviewer model refused the request (403), so the model review never ran.',
+  reviewer_provider_unavailable: 'The reviewer model’s provider was unavailable, so the model review never ran.',
+  reviewer_network_error:        'The reviewer model could not be reached, so the model review never ran.',
+  reviewer_timeout:              'The reviewer model did not answer in time, so the model review never ran.',
   reviewer_invalid_response:     'The reviewer model returned something we could not read as a verdict.',
-  reviewer_exception:            'The independent review failed with an internal error before reaching a verdict.',
+  reviewer_exception:            'The model review failed with an internal error before reaching a verdict.',
   reviewer_identity_divergence:  'The model that answered was not the reviewer we assigned, so its answer was not accepted.',
-  policy_layer2_not_required:    'Policy does not require independent review for this work, so none was owed.',
-  precondition_failed_static:    'The deterministic checks failed first, so independent review was never attempted.',
+  policy_layer2_not_required:    'Policy does not require a model review for this work, so none was owed.',
+  precondition_failed_static:    'The deterministic checks failed first, so the model review was never attempted.',
   legacy_no_evidence:            'This run recorded no verification evidence at all.',
-  artifact_subject_absent:       'A declared file, or the evidence of its capture, was missing, so the independent review was not run over it.',
-  artifact_subject_unreadable:   'A declared file could not be read when the task completed, so the independent review was not run over it.',
+  planned_task_not_completed:    'At least one planned task never completed, so the run as a whole was not verified, whatever the completed tasks earned.',
+  planned_task_binding_invalid:  'The run’s recorded plan task list is malformed, duplicated or contradictory, so which tasks were owed cannot be established and the run was not verified.',
+  artifact_subject_absent:       'A declared file, or the evidence of its capture, was missing, so the model review was not run over it.',
+  artifact_subject_unreadable:   'A declared file could not be read when the task completed, so the model review was not run over it.',
   artifact_subject_changed:      'The captured files or their recorded evidence did not match, so no review verdict over them was accepted.',
-  artifact_subject_too_large:    'The declared files are too large to review in one pass, so the independent review was not run (nothing was truncated).',
+  artifact_subject_too_large:    'The declared files are too large to review in one pass, so the model review was not run (nothing was truncated).',
   artifact_subject_invalid:      'A declared file was unsafe to capture (unsafe path, symlink, or not a regular file) or its capture record was malformed.',
-  artifact_subject_unsupported_encoding: 'A declared file is not supported text (invalid UTF-8 or control bytes), so the independent review was not run over it.',
+  artifact_subject_unsupported_encoding: 'A declared file is not supported text (invalid UTF-8 or control bytes), so the model review was not run over it.',
 };
 
 /**
@@ -1520,17 +1641,11 @@ const REASON_TEXT = {
  * files held when the task completed, not what they hold now.
  */
 const ARTIFACT_REASON_TEXT = {
-  verified_pass: 'Aegis’s independent reviewer examined the declared files exactly as captured when the task completed, and accepted them. The worker’s own report was treated as a claim, not evidence.',
-  verified_fail: 'Aegis’s independent reviewer examined the declared files exactly as captured when the task completed, and rejected them.',
+  verified_pass: 'Aegis’s review model examined the declared files exactly as captured when the task completed, and accepted them. The worker’s own report was treated as a claim, not evidence.',
+  verified_fail: 'Aegis’s review model examined the declared files exactly as captured when the task completed, and rejected them.',
 };
 const HISTORICAL_SUBJECT_LIMITATION = 'This verifies a historical captured subject. It does not establish current working-tree equality. Inspect the complete repository change set for changes outside the declared scope.';
 const CHANGE_SET_GUIDANCE_HTML = 'Inspect the complete change set: tracked changes (<code>git diff</code>), staged changes (<code>git diff --cached</code>) and untracked files (<code>git status --untracked-files=all</code>) — plain <code>git diff</code> alone omits staged and untracked changes.';
-
-/** True only when the OPEN run's projection shows no response-only task at all. */
-function allTasksArtifactBound(subjectMode){
-  const vs = typeof app!=='undefined' && app.governance && app.governance.verificationSubject;
-  return !!(subjectMode && vs && vs.mode==='declared_artifacts_snapshot' && Array.isArray(vs.responseOnlyNodeIds) && vs.responseOnlyNodeIds.length===0);
-}
 
 /** The verification subject mode of the OPEN run, from the governance projection. */
 function openSubjectMode(){
@@ -1551,43 +1666,83 @@ function openSubjectMode(){
  */
 function standingOf(src, subjectMode){
   if(!src) return { key:'unknown', state:null, reason:null, label:'Not known', tone:'unk',
-                    blurb:'', score:null, badge:null, capped:false };
-  const artifactBound = (subjectMode || src.verificationSubject) === 'declared_artifacts_snapshot';
+                    blurb:'', score:null, badge:null, capped:false, scope:null };
   const state  = src.verificationState || (src.badge && src.badge.verificationState) || null;
   const reason = src.reasonCode || (src.badge && src.badge.reasonCode) || null;
   const score  = typeof src.qualityScore === 'number' ? src.qualityScore
                : (src.badge && typeof src.badge.score === 'number' ? src.badge.score : null);
   const badge  = src.badge && typeof src.badge === 'object' ? src.badge.badge : (src.badge || null);
-  const blurb  = (reason && ((artifactBound && ARTIFACT_REASON_TEXT[reason]) || REASON_TEXT[reason])) || '';
-  if(state === 'VERIFIED')
-    return artifactBound
-      ? { key:'verifiedArtifacts', state, reason, score, badge, capped:false, tone:'ok',
-          // Only the open run's projection knows every task is artifact-bound;
-          // otherwise say that non-implementation tasks stayed response-only.
-          label: allTasksArtifactBound(subjectMode) ? 'Verified — declared files as captured'
-               : 'Verified — declared files as captured; other tasks response only', blurb }
-      : { key:'verified', state, reason, score, badge, capped:false, tone:'ok',
-          label:'Verified — response only', blurb };
+  // WP-1A (F9): what VERIFIED covered comes from each task's own verdict — the
+  // core's `verificationScope` — never from the plan's subject mode. Lacking
+  // it, only the OPEN run's per-task subject projection may stand in, and only
+  // when BOTH sides carry the same execution id; anything else (missing id,
+  // missing or malformed scope, another run's projection) claims no scope.
+  const ids = (v) => Array.isArray(v) ? v.filter(x=>typeof x==='string') : null;
+  let scope = null;
+  const sc = src.verificationScope;
+  if(sc && ['declared_artifacts','mixed','response_only','not_established'].indexOf(sc.kind) >= 0
+     && ids(sc.declaredArtifactNodeIds) && ids(sc.responseOnlyNodeIds) && ids(sc.unestablishedNodeIds))
+    scope = { kind:sc.kind, artifact:ids(sc.declaredArtifactNodeIds), response:ids(sc.responseOnlyNodeIds),
+              unestablished:ids(sc.unestablishedNodeIds) };
+  else {
+    const gov = subjectMode && typeof app!=='undefined' && app.governance;
+    const vs = gov && gov.verificationSubject;
+    const own = !!(vs && typeof src.executionId === 'string' && src.executionId
+                   && typeof gov.executionId === 'string' && gov.executionId === src.executionId);
+    const subj = own && Array.isArray(vs.nodes) ? vs.nodes : [];
+    const ro = own ? ids(vs.responseOnlyNodeIds) : null;
+    if(own && vs.mode==='response_only' && ro && ro.length && state==='VERIFIED')
+      scope = { kind:'response_only', artifact:[], response:ro, unestablished:[] };
+    else if(own && vs.mode==='declared_artifacts_snapshot' && ro && subj.length && state==='VERIFIED'
+            && subj.every(x=>x && x.verificationState==='VERIFIED' && x.reasonCode==='verified_pass'))
+      scope = { kind: ro.length ? 'mixed' : 'declared_artifacts', artifact:subj.map(x=>x.nodeId), response:ro, unestablished:[] };
+    else if(src.verificationSubject === 'response_only')
+      // A response-only plan has no declared-file subject, so no file claim can arise.
+      scope = { kind:'response_only', artifact:[], response:[], unestablished:[] };
+    else scope = { kind:'not_established', artifact:[], response:[], unestablished:[] };
+  }
+  // A single run-level reason sentence cannot describe a mixed scope truthfully
+  // (it would read as all-files or all-response); the per-task text says it.
+  const artifactBound = scope.kind === 'declared_artifacts';
+  const blurb  = scope.kind === 'mixed' ? ''
+               : (reason && ((artifactBound && ARTIFACT_REASON_TEXT[reason]) || REASON_TEXT[reason])) || '';
+  if(state === 'VERIFIED'){
+    if(scope.kind === 'declared_artifacts')
+      return { key:'verifiedArtifacts', state, reason, score, badge, capped:false, tone:'ok', scope,
+               label:'Verified — declared files as captured', blurb };
+    if(scope.kind === 'mixed')
+      return { key:'verifiedMixed', state, reason, score, badge, capped:false, tone:'ok', scope,
+               label:`Verified per task — declared files for ${scope.artifact.join(', ')}; response only for ${scope.response.join(', ')}`,
+               blurb };
+    if(scope.kind === 'response_only')
+      return { key:'verified', state, reason, score, badge, capped:false, tone:'ok', scope,
+               label:'Verified — response only', blurb };
+    return { key:'verifiedUnscoped', state, reason, score, badge, capped:false, tone:'unk', scope,
+             label:'Verified verdict recorded — scope not established', blurb:'' };
+  }
   if(state === 'UNVERIFIED')
-    return { key:'unverified', state, reason, score, badge,
+    return { key:'unverified', state, reason, score, badge, scope,
              // The core caps operational unverified evidence below Platinum.
              capped:true, tone:'unk', label:'Not verified', blurb };
   if(state === 'SKIPPED')
-    return { key:'skipped', state, reason, score, badge, capped:false, tone:'waive',
+    return { key:'skipped', state, reason, score, badge, capped:false, tone:'waive', scope,
              label:'Verification not owed', blurb };
   if(state === 'UNKNOWN_LEGACY')
-    return { key:'unchecked', state, reason, score, badge, capped:false, tone:'unk',
+    return { key:'unchecked', state, reason, score, badge, capped:false, tone:'unk', scope,
              label:'No verification evidence', blurb };
-  return { key:'unknown', state, reason, score, badge, capped:false, tone:'unk',
+  return { key:'unknown', state, reason, score, badge, capped:false, tone:'unk', scope,
            label:'Not known', blurb };
 }
 
+
 /** One sentence naming what the standing permits the operator to conclude. */
 const STANDING_MEANS = {
-  verifiedArtifacts: 'Aegis’s independent reviewer examined the exact bytes of every file the approved plan declared for each implementation task, captured when that task completed, and accepted them. Other tasks were reviewed on their returned response only. ' + HISTORICAL_SUBJECT_LIMITATION,
-  verified:   'Aegis’s independent reviewer examined the model’s returned response, which it did not write, and accepted it. That is response-only verification: no reviewer inspected the files in the target directory, so review those yourself with git status and git diff.',
-  unverified: 'The work completed, but the independent review never reached a verdict. This is not a pass and not a failure — it is an absence.',
-  skipped:    'Policy did not require an independent review here, so none is missing. The deterministic checks still applied.',
+  verifiedArtifacts: 'Aegis’s review model examined the exact bytes of every file the approved plan declared for each task, captured when that task completed, and accepted them. Every task in this run was reviewed this way. ' + HISTORICAL_SUBJECT_LIMITATION,
+  verifiedMixed: 'Verification differs by task. For the implementation tasks, Aegis’s review model examined the declared files exactly as captured when each task completed, and accepted them. The other tasks were reviewed on their returned response only: anything those responses say was done or checked is a claim, not execution evidence. No task’s review covers the whole repository. ' + HISTORICAL_SUBJECT_LIMITATION,
+  verified:   'Aegis’s review model examined the returned response and accepted it. That is response-only verification: no reviewer inspected the files in the target directory, and anything the response says was done or checked is a claim, not execution evidence. Review the changes yourself with git status and git diff.',
+  verifiedUnscoped: 'A verified verdict is recorded for this run, but the per-task verification evidence does not establish what it covered. No file-level or whole-run verification is claimed.',
+  unverified: 'The model review never reached a verdict. This is not a pass and not a failure — it is an absence.',
+  skipped:    'Policy did not require a model review here, so none is missing. The deterministic checks still applied.',
   unchecked:  'Nothing recorded a verdict on this work. There is no basis in the log for trusting or distrusting it.',
   unknown:    'The verification standing of this run could not be resolved.',
 };
@@ -1603,15 +1758,49 @@ const STANDING_MEANS = {
  * did decide, the persisted ApprovalRecord's `source`.
  */
 function gateActor(ev, st){
+  // WP-3 (F6): a recorded decision establishes that a decision was recorded and
+  // through which channel — never who made it. `who:'operator'` is an operator
+  // action with the identity the recorded attribution supports, which here is
+  // never a verified person: a Dashboard decision rides a shared credential.
+  const identityOf = (att) => {
+    const d = att && (att.decided_by || att.decidedBy);
+    const kind = d && (d.actor_kind || d.actorKind);
+    if(kind === 'automation') return 'recorded as an automated action';
+    if(kind === 'human_asserted') return 'approver self-asserted, identity not verified';
+    if(kind === 'unknown') return 'approver identity not established';
+    if(att) return 'approver identity not recorded';
+    // Browser-bound events have their attribution stripped server-side; the
+    // detail projection's approvalGate carries what it established — but only
+    // for the one decision it describes (C2-04).
+    const pid = boundGate ? boundGate.approverIdentity : null;
+    if(pid === 'automation') return 'recorded as an automated action';
+    if(pid === 'self_asserted_unverified') return 'approver self-asserted, identity not verified';
+    if(pid === 'not_recorded') return 'approver identity not recorded';
+    return 'approver identity not established';
+  };
+  const g = st && st.approvalGate;
+  const narrated = !!(ev && ev.event);
+  const boundGate = g && g.decisionRecorded && narrated && typeof ev.seq === 'number' && ev.seq === g.decisionSeq ? g : null;
   const rec = st && st.approval;
   if(rec && (rec.decision === 'go' || rec.decision === 'abort')){
-    return { who:'human', src: rec.source || 'terminal' };
+    // The record describes the current decision: it names who decided only
+    // that one (or, with no event, the record itself), never another round.
+    const recAtt = !narrated || boundGate ? rec.attribution : null;
+    return { who:'operator', src: rec.source || (ev && ev.source) || 'unknown',
+      identity: identityOf((ev && ev.attribution) || recAtt) };
   }
   const reason = ev && typeof ev.reason === 'string' ? ev.reason : '';
-  if(reason === 'autoExecute' || reason === 'auto_execute' || reason === 'autoexecute'){
+  // R4B-03: a human-method decision is never narrated as policy, whatever its reason.
+  // R4C-05: mirrors the projection's discriminated legacy policy row exactly.
+  if(ev && ev.method === 'auto' && ev.attribution === undefined && (ev.source === undefined || ev.source === 'policy')
+     && (reason === 'autoExecute' || reason === 'auto_execute' || reason === 'autoexecute')){
     return { who:'policy', src:'policy' };
   }
-  if(reason === 'requireExecutionApproval') return { who:'human', src:'unknown' };
+  const decided = ev && (ev.outcome === 'approved' || ev.outcome === 'rejected');
+  if(decided && (ev.method === 'human' || reason === 'requireExecutionApproval')){
+    return { who:'operator', src: (typeof ev.source === 'string' && ev.source) || 'unknown',
+      identity: identityOf(ev.attribution) };
+  }
   return { who:'unknown', src:'unknown' };
 }
 
@@ -1719,11 +1908,14 @@ function runLiveness(st){
   if(!st) return 'unknown';
   if(st.phase === 'complete') return 'settled';
   if(st.phase === 'aborted')  return 'stopped';
+  if(st.phase === 'unknown')  return 'unknown';
+  // R4-E01: after a recorded admission refusal nothing is planning or working.
+  if(admissionRefusal(st) && !isExecuting(st)) return 'unknown';
   const r = reality(st);
   if(r.failed.length || r.blocked.length) return 'stalled';
   if(r.paused.length && r.acting.length === 0) return 'held';
   if(r.acting.length) return 'executing';
-  if(st.phase === 'review') return isPrePlan(st) ? 'planning' : 'held';
+  if(st.phase === 'review') return (isPrePlan(st) || st.lifecycle === 'planning') ? 'planning' : 'held';
   if(st.phase === 'executing') return 'executing';
   return 'idle';
 }
@@ -1778,7 +1970,7 @@ function runEvidence(st){
   if(done.length < total) return { kind:'ok',
     label:`${done.length} of ${total} tasks checked so far` };
   if(settled && per.some(p=>p.standing==='waived') && !per.some(p=>p.standing==='full'))
-    return { kind:'waive', label:'Checked; independent review not owed' };
+    return { kind:'waive', label:'Checked; model review not owed' };
   if(settled) return { kind:'ok', label:'Every task checked and accepted' };
   return { kind:'unk', label:'Partly checked' };
 }
@@ -2040,15 +2232,18 @@ function narrate(e, st_){
   };
   const who = (id)=>{ const n=st_&&st_.nodes[id]; const t=n&&tierOf(n.model);
     return t?`<span class="who">${t}</span>`:'an agent'; };
-  const L = { static:'Deterministic checks', llm_judge:'Independent review', consistency:'Consistency check' };
+  const L = { static:'Deterministic checks', llm_judge:'Model review', consistency:'Consistency check' };
   switch(e.event){
     case 'PLAN_CREATED':   return `Aegis planned <b>${e.node_count||'?'} tasks</b> for this run.`;
     case 'POLICY_DECISION':
       // The event carries the execution-wide decision, not a node_id; the
       // baseline read `e.node_id` and rendered "Policy gated a task".
+      // WP-3 (F1): auto_execute / require_execution_approval:false is policy's
+      // own view only — the plan gate may still hold the run for a decision, so
+      // it is never presented as clearance or approval.
       return e.require_execution_approval
         ? `Policy classified this run <b>${esc(e.risk_level||'')}</b> and withheld execution pending a human decision.`
-        : `Policy classified this run <b>${esc(e.risk_level||'')}</b> and cleared it to run unattended.`;
+        : `Policy classified this run <b>${esc(e.risk_level||'')}</b>; policy added no execution approval requirement of its own.`;
     // R2: the plan gate is the governance moment of the whole run. Rendering it
     // as a bare "SCHEDULE_DECISION" twice made the one chain the operator most
     // needs to read — asked → decided → started — illegible.
@@ -2056,19 +2251,30 @@ function narrate(e, st_){
       if(e.gate !== 'plan_approval') return `<span style="color:var(--tx3)">${esc(e.event)}</span>`;
       if(e.outcome === 'pending')  return `Aegis paused the run for terminal approval before anything runs.`;
       const hash = e.plan_hash?` <span class="t-meta">(plan ${esc(String(e.plan_hash).slice(0,12))})</span>`:'';
+      // R4 (EXT-01/02): a decision row the projection did not bind to this run's
+      // request — unbound, duplicated or conflicting — is never narrated as an
+      // approval or rejection. (Payloads without approvalGate keep the old copy.)
+      const gp = st_ && st_.approvalGate;
+      if(gp && (e.outcome === 'approved' || e.outcome === 'rejected')
+         && !(gp.decisionRecorded && typeof e.seq === 'number' && e.seq === gp.decisionSeq)){
+        return `A plan-approval decision row was recorded but is not bound to this run\u2019s approval request, so it is not counted as ${e.outcome === 'approved' ? 'an approval' : 'a rejection'}.${hash}`;
+      }
       // Approved does NOT imply a person decided: the same event is written
       // when `autoExecute` lets a run proceed with no human involved. Saying
       // "You authorised the plan" there hands machine authority to the operator.
       const who = gateActor(e, st_);
+      const via = who.src === 'dashboard' ? 'the Dashboard' : who.src === 'terminal' ? 'the terminal' : 'an unrecorded channel';
       if(e.outcome === 'approved'){
-        if(who.who === 'human') return `Terminal approval was recorded${hash}`;
+        if(who.who === 'operator') return `Terminal approval was recorded via ${via} — ${esc(who.identity)}.${hash}`;
         if(who.who === 'policy') return `The plan gate opened automatically — no human decision was owed.${hash}`;
         return `The plan gate was cleared${hash}`;
       }
       if(e.outcome === 'rejected'){
         return who.who === 'policy'
           ? `Policy refused the plan — nothing was executed.`
-          : `Terminal approval was declined — nothing was executed.`;
+          : who.who === 'operator'
+            ? `Terminal approval was declined via ${via} — ${esc(who.identity)}. Nothing was executed.`
+            : `The plan was declined — nothing was executed.`;
       }
       return `Plan gate — ${esc(e.outcome||'unknown')}`;
     }
@@ -2090,7 +2296,12 @@ function narrate(e, st_){
     case 'NODE_RESUMED':   return `A resume of <b>${esc(nm(e.node_id))}</b> was requested from the dashboard. The runtime never enforced it.`;
     case 'EXECUTION_RESUMED': return `<span class="hum">You</span> resumed this run from a checkpoint`;
     case 'EXECUTION_COMPLETED': return `Run finished${e.quality_score!=null?` — quality ${e.quality_score}`:''}`;
-    case 'ABORTED':        return `<span class="hum">You</span> stopped this run${e.reason?` — ${esc(e.reason)}`:''}`;
+    // WP-3 (R2-01): only a recorded cancellation is an operator action, and even
+    // then the recorded actor is not a verified person.
+    case 'ABORTED':        return ((e.human_cancelled === true || e.cancelled === true || e.user_cancelled === true
+                             || e.cause === 'human_cancellation')
+                             ? `An operator cancellation stopped this run` : `The run was aborted`)
+                             + (e.reason?` — ${esc(e.reason)}`:'');
     case 'SPEC_STARTED':   return `Aegis asked to clarify the objective before planning.`;
     case 'SPEC_QUESTION':  return `Aegis asked a clarifying question.`;
     case 'SPEC_CONFIRMED': return `<span class="hum">You</span> confirmed the refined objective.`;
@@ -2222,6 +2433,17 @@ function runAttention(sum, det){
   if(sum && sum.status==='aborted') return null;
   if(!det){ if(sum.status==='failed') return {kind:'bad',head:'Failed',why:'Open the run to see what broke.'}; return null; }
   if(det.phase==='aborted') return null;
+  // R4-E01: a recorded admission refusal with no terminal yet.
+  const refusal = admissionRefusal(det);
+  if(refusal && !isExecuting(det)) return { kind:'bad', head:'Admission refused — not started',
+    why: (refusal.reason || refusal.layer) + ' Execution never started; the final outcome is not yet recorded.', act:'Investigate' };
+  // WP-3 (F3): a run with a cancellation request is never re-offered for approval.
+  if(det.lifecycle==='cancelling') return { kind:'hum', head:'Cancellation pending',
+    why:'A cancellation was requested; its outcome is not yet recorded.', act:'Open run' };
+  if(det.lifecycle==='cancellation_unconfirmed') return { kind:'bad', head:'Cancellation unconfirmed',
+    why:'A cancellation was requested but could not be confirmed.', act:'Investigate' };
+  if(det.phase==='unknown') return { kind:'bad', head:'State unknown',
+    why:'This run\u2019s approval, execution or terminal records contradict each other.', act:'Investigate' };
   const r = reality(det);
   if(r.failed.length||r.blocked.length){
     const f = r.failed[0];
@@ -2244,7 +2466,7 @@ function runAttention(sum, det){
       why: sp.question || 'Aegis is working out what you actually want before it plans anything.',
       act:'Answer', goal: sp.goal };
   }
-  if(!r.started && det.phase==='review'){
+  if(!r.started && det.phase==='review' && (!det.lifecycle || det.lifecycle==='waiting_for_approval')){
     const f = runFacts(app.eventsFor && app.eventsFor[sum.executionId] || []);
     return { kind:'hum', head:'Awaiting terminal approval',
       why: f.rationale || `${det.plan.riskLevel||'—'} · ${det.plan.nodeCount||0} tasks planned`, act:'Review plan' };
@@ -2389,9 +2611,14 @@ function standingColumn(items){
   if(!settled.length) return `<aside class="stand" aria-label="Aegis review standing">
     <div class="stand-hd"><span class="t-cap">Aegis review standing</span></div>
     <div class="stand-b"><p class="t-meta">Nothing has settled in this project yet.</p></div></aside>`;
-  const buckets = { verified:[], unverified:[], skipped:[], unchecked:[], unknown:[] };
-  settled.forEach(i=>{ buckets[standingOf(i.s).key].push(i); });
-  const order = [['verified','Response verified','ok'],['skipped','Review not owed','waive'],
+  // F9: each verified scope is its own bucket — a mixed or unscoped run is
+  // never counted as fully file-verified (or as plain response-verified).
+  const buckets = { verifiedArtifacts:[], verifiedMixed:[], verified:[], verifiedUnscoped:[],
+                    unverified:[], skipped:[], unchecked:[], unknown:[] };
+  settled.forEach(i=>{ (buckets[standingOf(i.s).key] || buckets.unknown).push(i); });
+  const order = [['verifiedArtifacts','Declared files verified','ok'],['verifiedMixed','Verified, scope differs by task','ok'],
+                 ['verified','Response verified','ok'],['verifiedUnscoped','Verified, scope not established','unk'],
+                 ['skipped','Review not owed','waive'],
                  ['unverified','Not verified','unk'],['unchecked','No evidence','unk'],
                  ['unknown','Not known','unk']];
   const total = settled.length;
@@ -2406,7 +2633,7 @@ function standingColumn(items){
       <span class="t-meta">${total} settled run${total===1?'':'s'}</span>
     </div>
     <div class="stand-b">
-      <p class="t-meta">Response-only: these checks cover what the models returned, not the files in your repository.</p>
+      <p class="t-meta">Each run’s checks cover only its recorded scope — returned responses, or declared files as captured — never the whole repository.</p>
       <div class="stand-bar" role="img" aria-label="${esc(order.filter(([k])=>buckets[k].length).map(([k,l])=>`${buckets[k].length} ${l}`).join(', '))}">
         ${order.filter(([k])=>buckets[k].length).map(([k,l,t])=>
           `<i class="sb-${t} k-${k}" style="flex:${buckets[k].length}" title="${esc(`${buckets[k].length} ${l}`)}"></i>`).join('')}
@@ -2429,8 +2656,15 @@ function standingColumn(items){
       ${app.agg&&app.agg.totalCost!=null?`<div class="stand-s">
         <span class="t-cap">This project</span>
         <dl class="pl">
-          <div class="p"><dt>Spent</dt><dd>${esc(fmtUsd(app.agg.totalCost))}</dd></div>
-          <div class="p"><dt>Tokens</dt><dd class="num">${esc(fmtInt(app.agg.totalTokens))}</dd></div>
+          ${(()=>{
+            // WP-2: a missing aggregate field is unknown, never a recorded $0.
+            const known = typeof app.agg.knownTotalCost==='number';
+            const rec = typeof app.agg.recordedCost==='number' ? fmtUsd(app.agg.recordedCost) : 'unknown';
+            const tok = typeof app.agg.recordedTokens==='number' ? fmtInt(app.agg.recordedTokens) : 'unknown';
+            return `<div class="p"><dt>Spent</dt><dd>${esc(known?fmtUsd(app.agg.knownTotalCost):'unknown')}</dd></div>`+
+              (known?'':`<div class="p"><dt>Recorded</dt><dd>${esc(rec)}</dd></div>`)+
+              `<div class="p"><dt>${known?'Tokens':'Tokens recorded'}</dt><dd class="num">${esc(tok)}</dd></div>`;
+          })()}
         </dl>
       </div>`:''}
     </div>
@@ -2519,12 +2753,18 @@ function viewFirstRun(){
 }
 
 // ═══ RUNS LIST ═════════════════════════════════════════════════════════════
-const RUN_FILTERS = [['all','All'],['attention','Awaiting approval'],['live','Working'],['done','Finished'],['unchecked','Unchecked']];
+const RUN_FILTERS = [['all','All'],['attention','Needs attention'],['live','Working'],['done','Finished'],['unchecked','Unchecked']];
+/** C2-03 / R4: only a run the projection reports as executing is Working. */
+function isWorkingRun(i){
+  return i.s.status==='running' && !!i.d && isExecuting(i.d) && reality(i.d).running.length > 0;
+}
+
 function viewRuns(){
   let items = app.runs.map(s=>({ s, d: app.runDetail[s.executionId], a: runAttention(s, app.runDetail[s.executionId]) }));
   const f = app.runFilter;
   if(f==='attention') items = items.filter(i=>i.a);
-  else if(f==='live') items = items.filter(i=>i.d && reality(i.d).running.length);
+  // C2-03: only a run the projection reports as executing is Working.
+  else if(f==='live') items = items.filter(isWorkingRun);
   else if(f==='done') items = items.filter(i=>i.s.status==='completed'||i.s.status==='aborted');
   else if(f==='unchecked') items = items.filter(i=>i.d && ['none','part'].includes(runEvidence(i.d).kind) && reality(i.d).done.length);
 
@@ -2548,20 +2788,30 @@ function runRow(i){
   const {s,d,a} = i;
   const ev = d ? runEvidence(d) : null;
   const g = a ? (a.kind==='bad'?'g-bad':'g-wait')
+          : s.status==='completed' && s.failedNodeCount>0 ? 'g-bad'
           : s.status==='completed' ? (ev&&ev.kind==='none'?'g-none':'g-ok')
           : s.status==='aborted' ? 'g-stop'
-          : d && reality(d).running.length ? 'g-run' : 'g-idle';
+          : s.status==='waiting_for_approval' ? 'g-wait'
+          : s.status==='unknown' ? 'g-bad'
+          : s.status==='running' && d && reality(d).running.length ? 'g-run' : 'g-idle';
+  // WP-3 (F3): only a card the projection reports as running may read Working.
   const standing = a ? a.head
+    : s.status==='completed' && s.failedNodeCount>0 ? `Finished — ${s.failedNodeCount} task${s.failedNodeCount===1?'':'s'} failed`
     : s.status==='completed' ? 'Finished'
-    : s.status==='aborted' ? 'Stopped'
-    : d && reality(d).running.length ? `Working · ${reality(d).done.length}/${s.nodeCount}` : 'Queued';
+    : s.status==='aborted' ? (s.lifecycle==='rejected' ? 'Stopped — plan rejected'
+      : s.lifecycle==='cancelled' ? 'Stopped — cancelled' : s.lifecycle==='failed' ? 'Stopped — failed' : 'Stopped')
+    : s.status==='waiting_for_approval' ? 'Awaiting terminal approval'
+    : s.status==='unknown' ? (s.lifecycle==='cancelling' ? 'Cancellation pending'
+      : s.lifecycle==='cancellation_unconfirmed' ? 'Cancellation unconfirmed' : 'State unknown')
+    : s.status==='not_started' ? (s.lifecycle==='approved_not_started' ? 'Approval recorded — not started' : s.lifecycle==='planning' ? (s.nodeCount ? 'Plan created — approval not yet requested' : 'Not started — no plan recorded') : 'Not started')
+    : s.status==='running' && d && reality(d).running.length ? `Working · ${reality(d).done.length}/${s.nodeCount}` : 'Queued';
   return `<button class="run-row" data-open="${esc(s.executionId)}">
     <span class="gl ${g}" aria-hidden="true"></span>
     <span style="min-width:0"><span class="nm">${esc(s.goal||'(no goal)')}</span>
       <span class="sub">${riskChip(s.riskLevel)?'':''}${esc(s.nodeCount)} tasks · ${esc(s.riskLevel||'')}</span></span>
-    <span class="c">${esc(standing)}</span>
+    <span class="c c-stand" title="${esc(standing)}">${esc(standing)}</span>
     <span class="c c-tok">${ev?esc(ev.label):'—'}</span>
-    <span class="c r c-cost">${esc(fmtUsd(typeof s.costUsd==='number'&&s.costUsd>0?s.costUsd:(s.estimatedCost||0)))}</span>
+    <span class="c r c-cost" title="${esc(costCoverageText(s.costCoverage))}">${esc(costRowLabel(s.costCoverage))}</span>
     <span class="c r c-dur">${esc(fmtAgo(s.startedAt))}</span>
   </button>`;
 }
@@ -3371,7 +3621,12 @@ function governanceStatusBanner(){
     notices.push({ tone:'hum', title:'Cancellation requested', code:'cancelling', text:'Waiting for the authoritative cancellation settlement.' });
   if(g && g.state==='cancellation_unconfirmed')
     notices.push({ tone:'bad', title:'Cancellation not confirmed', code:'cancellation_unconfirmed', text:'The cancellation request was not confirmed by the runtime. The Dashboard will not claim success.' });
-  if(g && g.state==='cancelled')
+  // R4A-02 (EXT-03): governance `state` reads cancellation records alone; when
+  // the run's own records conflict, the outcome is not presented as settled.
+  const runUnknown = app.run && (app.run.lifecycle==='unknown' || app.run.phase==='unknown');
+  if(g && g.state==='cancelled' && runUnknown)
+    notices.push({ tone:'bad', title:'Outcome not established', code:'records_conflict', text:'Cancellation was recorded, but this run\u2019s terminal records conflict. The Dashboard does not claim the run was cancelled, stopped or finished.' });
+  else if(g && g.state==='cancelled')
     notices.push({ tone:'dim', title:'Cancelled', code:'cancelled', text:'The authoritative run projection confirms cancellation.' });
   if(app.governanceMessage)
     notices.push({
@@ -3418,11 +3673,23 @@ function runHeader(s, mode, r){
     incident:['g-bad','Failed'], outcome:['g-ok','Finished'], stopped:['g-stop','Stopped'],
     clarify:['g-plan','Clarifying the objective'],
     loading:['g-idle','Loading'] }[mode];
+  if(s.lifecycle==='planning' && !isPrePlan(s)) badge[0]='g-plan', badge[1]='Plan created — approval not yet requested';
+  if(s.phase==='approved') badge[0]='g-wait', badge[1]='Approval recorded — not yet executing';
+  if(s.phase==='unknown') badge[0]='g-bad', badge[1]='State unknown — this run\u2019s records conflict';
+  if(s.lifecycle==='cancelling') badge[0]='g-wait', badge[1]='Cancellation pending';
+  if(s.lifecycle==='cancellation_unconfirmed') badge[0]='g-bad', badge[1]='Cancellation unconfirmed';
   if(app.governance && app.governance.state==='cancelling') badge[0]='g-wait', badge[1]='Cancellation pending';
   if(app.governance && app.governance.state==='cancellation_unconfirmed') badge[0]='g-bad', badge[1]='Cancellation unconfirmed';
   if(app.governance && app.governance.state==='cancelled') badge[0]='g-stop', badge[1]='Cancelled';
+  // EXT-03: a run whose own records conflict is never shown as definitely
+  // Cancelled/Stopped/Finished by a separate governance or phase badge.
+  if(s.phase==='unknown' || s.lifecycle==='unknown') badge[0]='g-bad', badge[1]='State unknown — this run\u2019s records conflict';
+  // R4-E01: the refusal is recorded, execution never started, and the terminal
+  // outcome (ABORTED) is not yet recorded.
+  if(admissionRefusal(s) && !isExecuting(s)) badge[0]='g-bad', badge[1]='Admission refused — execution not started; final outcome not established';
   // A run a person has paused is not "Working", whatever its nodes still say.
-  if(mode==='supervise' && live==='held') badge[0]='g-pause', badge[1]='Held for you';
+  if(mode==='supervise' && live==='held' && s.phase!=='approved' && s.phase!=='unknown' && s.lifecycle!=='unknown' && !/^cancel/.test(s.lifecycle||'')
+     && !(app.governance && /^cancel/.test(app.governance.state||''))) badge[0]='g-pause', badge[1]='Held for you';
   const ev = runEvidence(s);
   const total = s.plan.nodeCount || r.nodes.length;
   const stand = standingOf(runStanding(s), openSubjectMode());
@@ -3442,11 +3709,37 @@ function runHeader(s, mode, r){
       ${r.failed.length?fact('failed', String(r.failed.length),'bad'):''}
       ${r.blocked.length?fact('blocked', String(r.blocked.length),'bad'):''}
       ${r.done.length?'<span class="sep"></span>'+trustFact(stand, ev, mode):''}
-      ${(s.cost&&s.cost.totalTokens)?'<span class="sep"></span>'+fact('spent', fmtUsd(s.cost.estimatedCostUsd))+fact('tokens', fmtInt(s.cost.totalTokens)):''}
+      ${(s.cost&&s.cost.totalTokens)?(()=>{
+        // WP-2: same reading as spendFacts(), inlined so this lead stays self-contained.
+        const cov=s.cost.coverage, known=!!cov&&cov.scope==='terminal'&&typeof cov.execution_total_cost_usd==='number',
+          soFar=!!cov&&cov.scope!=='terminal', rec=cov&&typeof cov.recorded_cost_usd==='number'?fmtUsd(cov.recorded_cost_usd):'unknown',
+          tok=cov?(typeof cov.recorded_tokens==='number'?fmtInt(cov.recorded_tokens):'unknown'):fmtInt(s.cost.totalTokens);
+        return '<span class="sep"></span>'+fact('spent', known?fmtUsd(cov.execution_total_cost_usd):'unknown')+
+          (cov&&!known?fact(soFar?'recorded so far':'recorded', rec):'')+fact(known?'tokens':soFar?'tokens so far':'tokens recorded', tok);
+      })():''}
       <span class="sep"></span>${freshnessPill(s, fr, live)}
     </div>
+    ${trustCaveat(stand, mode)}
     ${targetDirectoryLine(app.governance)}
   </div>`;
+}
+
+/**
+ * WP-1A R2 — the response-only caveat, in the run header. Shown only on narrow
+ * screens (CSS), where the review companion is an off-canvas sheet; on desktop
+ * the same text is always visible in the companion beside the run.
+ */
+function trustCaveat(stand, mode){
+  if(mode !== 'outcome' || !stand || stand.state !== 'VERIFIED') return '';
+  const sc = stand.scope || {};
+  const text = stand.key === 'verifiedMixed'
+    ? `Response only for ${(sc.response||[]).join(', ')}: anything ${(sc.response||[]).length===1?'that response':'those responses'} says was done or checked is a claim, not execution evidence. No review covers the whole repository.`
+    : stand.key === 'verified'
+      ? 'Response only: no file was verified, and anything a response says was done or checked is a claim, not execution evidence.'
+      : stand.key === 'verifiedUnscoped'
+        ? 'What this verdict covered is not established; no file-level or whole-run verification is claimed.'
+        : '';
+  return text ? `<p class="t-meta trust-caveat">${esc(text)}</p>` : '';
 }
 
 /**
@@ -3494,7 +3787,7 @@ function trustFact(stand, ev, mode){
   const tone = settled ? ({ ok:'ok', unk:'unk', waive:'waive', bad:'bad' }[stand.tone] || 'unk')
                        : ({ ok:'ok', bad:'bad', waive:'waive' }[ev.kind] || 'unk');
   const word = settled && stand.state ? stand.label : ev.label;
-  return `<span class="f"><span class="k">${settled?'trust':'checks'}</span><span class="v tf-${esc(tone)}">${esc(word)}</span></span>`;
+  return `<span class="f f-trust"><span class="k">${settled?'trust':'checks'}</span><span class="v tf-${esc(tone)}">${esc(word)}</span></span>`;
 }
 
 /**
@@ -3770,7 +4063,7 @@ function decisionColumn(s){
         ${controlReason(controls.approve)}
         ${app.governanceMessage?`<div class="note ${app.governanceMessage.tone==='bad'?'bad':'agt'}" style="margin-top:var(--x5)">${esc(app.governanceMessage.text)}</div>`:''}
         ${approval?`<div class="note ${approval.decision==='go'?'agt':'bad'}" style="margin-top:var(--x5)">
-          Decision recorded: <b>${approval.decision==='go'?'approved':'rejected'}</b> from ${esc(approval.source||'dashboard')} at ${esc(hhmm(approval.decidedAt))}.</div>`:''}
+          Decision recorded: <b>${approval.decision==='go'?'approved':'rejected'}</b> from ${esc(approval.source||'dashboard')} at ${esc(hhmm(approval.decidedAt))} — ${esc(gateActor({}, {approval}).identity)}.</div>`:''}
       </div>
     </div>
   </aside>`;
@@ -3873,12 +4166,18 @@ function leadSupervise(s, r){
   const needs = [...r.paused, ...r.done.filter(n=>evidenceOf(n, s).failedN>0)];
   const g = app.governance;
   const cancel = g&&g.controls&&g.controls.cancel;
-  const cancellationState = g&&['cancelling','cancellation_unconfirmed','cancelled'].includes(g.state) ? g.state : null;
+  // EXT-03: when the run's own records conflict, the governance cancellation
+  // state is not presented as a settled outcome.
+  const cancellationState = g&&['cancelling','cancellation_unconfirmed','cancelled'].includes(g.state)
+    && !(s.lifecycle==='unknown' && g.state==='cancelled') ? g.state : null;
+  const refusal = !isExecuting(s) ? admissionRefusal(s) : null;
   return `<div class="pad lead-col">
+    ${refusal ? `<section class="asec"><div class="note bad"><div class="spread"><b>Admission refused</b><span class="chip mono">${esc(refusal.layer)}</span></div>
+      <span class="t-meta" style="display:block;margin-top:var(--x3)">${esc(refusal.reason || 'The admission check refused this run.')} Execution never started. The final outcome is not yet recorded.</span></div></section>` : ''}
     ${cancel&&cancel.visible ? `<section class="asec"><div class="note ${cancellationState==='cancellation_unconfirmed'?'bad':'hum'}">
-      <div class="spread"><span><b>${cancellationState==='cancelling'?'Cancellation requested':cancellationState==='cancellation_unconfirmed'?'Cancellation not confirmed':cancellationState==='cancelled'?'Cancelled':'Running'}</b></span>
-      ${cancellationState?'' : `<button class="b b-sec b-sm" data-act="cancelrun" ${cancel.enabled&&!app.approvalPending?'':'disabled'} title="${esc(cancel.reason||'')}">Cancel</button>`}</div>
-      <span class="t-meta" style="display:block;margin-top:var(--x3)">${esc(cancellationState==='cancelling'?'Waiting for the authoritative cancellation settlement.':cancellationState==='cancellation_unconfirmed'?'The cancellation request was not confirmed by the runtime. The Dashboard will not claim success.':cancellationState==='cancelled'?'The authoritative run projection confirms cancellation.':cancel.reason||'Cancellation is available while this execution is running.')}</span>
+      <div class="spread"><span><b>${cancellationState==='cancelling'?'Cancellation requested':cancellationState==='cancellation_unconfirmed'?'Cancellation not confirmed':cancellationState==='cancelled'?'Cancelled':isExecuting(s)?'Running':s.phase==='approved'?'Approval recorded — not yet executing':(s.phase==='unknown'||s.lifecycle==='unknown')?'State unknown':'Cancellation available'}</b></span>
+      ${cancellationState?'' : `<button class="b b-sec b-sm" data-act="cancelrun" ${cancel.enabled&&!app.approvalPending?'':'disabled'} title="${esc(isExecuting(s)?(cancel.reason||''):'')}">Cancel</button>`}</div>
+      <span class="t-meta" style="display:block;margin-top:var(--x3)">${esc(cancellationState==='cancelling'?'Waiting for the authoritative cancellation settlement.':cancellationState==='cancellation_unconfirmed'?'The cancellation request was not confirmed by the runtime. The Dashboard will not claim success.':cancellationState==='cancelled'?'The authoritative run projection confirms cancellation.':isExecuting(s)?(cancel.reason||'Cancellation is available while this execution is running.'):'Cancellation is available for this execution.')}</span>
     </div></section>` : ''}
     <section class="asec">
       <div class="mission">
@@ -3945,7 +4244,7 @@ function rightNowPanel(s){
     <div class="ctx-hd">
       <button class="b b-sec b-sm ctx-back" data-act="closectx">${svg('back')} Back</button>
       <h2 class="t-panel">Right now</h2>
-      <span class="t-meta">running for ${esc(elapsed)}</span>
+      <span class="t-meta">${isExecuting(s)?`running for ${esc(elapsed)}`:s.phase==='approved'?'not executing':(s.phase==='unknown'||s.lifecycle==='unknown')?'state unknown':''}</span>
     </div>
 
     <section class="ctx-sec">
@@ -3978,15 +4277,15 @@ function rightNowPanel(s){
 
     <section class="ctx-sec">
       <span class="t-cap">Next</span>
-      ${next?`<p class="t-body" style="color:var(--tx2)"><b>${esc(next.name)}</b> — ${next.ids.length} task${next.ids.length===1?'':'s'}, once the work above clears.</p>`
+      ${admissionRefusal(s) && !isExecuting(s) ? `<p class="t-meta">Nothing will run — admission was refused before execution started.</p>`
+        : next?`<p class="t-body" style="color:var(--tx2)"><b>${esc(next.name)}</b> — ${next.ids.length} task${next.ids.length===1?'':'s'}, once the work above clears.</p>`
             :`<p class="t-meta">Nothing further is queued.</p>`}
     </section>
 
     <section class="ctx-sec">
       <span class="t-cap">Spend so far</span>
       <dl class="pl">
-        <div class="p"><dt>Cost</dt><dd>${esc(fmtUsd(s.cost&&s.cost.estimatedCostUsd))}</dd></div>
-        <div class="p"><dt>Tokens</dt><dd class="num">${esc(fmtInt(s.cost&&s.cost.totalTokens))}</dd></div>
+        ${spendRows(s.cost&&s.cost.coverage, s.cost&&s.cost.totalTokens)}
       </dl>
     </section>
   </aside>`;
@@ -4003,7 +4302,7 @@ function leadIncident(s, r){
       <div class="call bad">
         <div class="row" style="gap:10px;margin-bottom:10px">
           <span class="gl g-bad"></span><span class="t-cap" style="color:var(--bad)">${
-            causeKind==='rejected'?'An independent review rejected this run’s output':'This run stopped on a failure'}</span>
+            causeKind==='rejected'?'A model review rejected this run’s output':'This run stopped on a failure'}</span>
         </div>
         ${cause?`<div class="t-panel" style="margin-bottom:var(--x5)">${esc(nameOf(cause.nodeId, s))}</div>`:
                 `<div class="t-panel">Work is blocked</div>`}
@@ -4100,7 +4399,6 @@ function blockedChain(s, r, cause){
 /** IMPACT & RECOVERY — the incident companion. */
 function impactPanel(s){
   const r = reality(s);
-  const spent = s.cost && s.cost.estimatedCostUsd;
   return `<aside class="ctx" id="checkpoint-panel" aria-label="Impact and recovery">
     <div class="ctx-hd">
       <button class="b b-sec b-sm ctx-back" data-act="closectx">${svg('back')} Back</button>
@@ -4111,7 +4409,11 @@ function impactPanel(s){
         <div class="p"><dt>Failed</dt><dd class="bad">${esc(String(r.failed.length))}</dd></div>
         <div class="p"><dt>Blocked by it</dt><dd class="bad">${esc(String(r.blocked.length))}</dd></div>
         <div class="p"><dt>Completed before</dt><dd>${esc(String(r.done.length))}</dd></div>
-        <div class="p"><dt>Spent</dt><dd>${esc(fmtUsd(spent))}</dd></div>
+        <div class="p"><dt>Spent</dt><dd>${esc((()=>{
+          // WP-2: same reading as costSpentLabel(), inlined so this panel stays self-contained.
+          const cov=s.cost&&s.cost.coverage;
+          return cov&&cov.scope==='terminal'&&typeof cov.execution_total_cost_usd==='number'
+            ? fmtUsd(cov.execution_total_cost_usd) : 'unknown'; })())}</dd></div>
       </dl>
     </section>
     <section class="ctx-sec">
@@ -4150,7 +4452,7 @@ function leadOutcome(s, r){
         <div class="row" style="gap:10px;margin-bottom:10px">
           <span class="gl ${standGlyph(stand)}"></span><span class="t-cap">Finished</span>
         </div>
-        <div class="t-panel" style="margin-bottom:var(--x4)">${r.done.length} of ${s.plan.nodeCount||r.nodes.length} tasks completed</div>
+        <div class="t-panel" style="margin-bottom:var(--x4)">${(pc=>pc.known?`${pc.completed.length} of ${pc.planned.length} planned tasks completed`:'Completion of the planned tasks is not established')(plannedCompletion(s))}</div>
         <p class="t-body" style="color:var(--tx2)">${esc(ev.label)}.</p>
       </div>
     </section>
@@ -4163,8 +4465,14 @@ function leadOutcome(s, r){
     <section class="asec">
       <div class="sec-hd"><span class="t-cap">Spend</span><span class="rule"></span></div>
       <div class="row wrap" style="gap:var(--x8)">
-        ${fact('cost', fmtUsd(s.cost&&s.cost.estimatedCostUsd),'s')}
-        ${fact('tokens', fmtInt(s.cost&&s.cost.totalTokens),'s')}
+        ${(()=>{
+          // WP-2: same reading as spendFacts(), inlined so this lead stays self-contained.
+          const cov=s.cost&&s.cost.coverage, known=!!cov&&cov.scope==='terminal'&&typeof cov.execution_total_cost_usd==='number',
+          soFar=!!cov&&cov.scope!=='terminal', rec=cov&&typeof cov.recorded_cost_usd==='number'?fmtUsd(cov.recorded_cost_usd):'unknown',
+          tok=cov?(typeof cov.recorded_tokens==='number'?fmtInt(cov.recorded_tokens):'unknown'):fmtInt(s.cost&&s.cost.totalTokens);
+          return fact('spent', known?fmtUsd(cov.execution_total_cost_usd):'unknown','s')+
+            (cov&&!known?fact(soFar?'recorded so far':'recorded', rec,'s'):'')+fact(known?'tokens':soFar?'tokens so far':'tokens recorded', tok,'s');
+        })()}
       </div>
     </section>
   </div>`;
@@ -4181,9 +4489,70 @@ const standGlyph = (st) => ({ ok:'g-ok', unk:'g-unk', waive:'g-waive', bad:'g-ba
  * open run is matched against it rather than reporting "not recorded".
  */
 function runStanding(s){
-  if(s && s.badge) return s.badge;
-  const sum = (app.runs||[]).find(x=>x.executionId === (s&&s.executionId || app.runId));
+  const id = s && typeof s.executionId === 'string' && s.executionId ? s.executionId : null;
+  // The badge belongs to the open run's own state, so it carries that run's
+  // id. Identity is never borrowed from presentation state (app.runId).
+  if(s && s.badge) return id ? Object.assign({}, s.badge, { executionId: id }) : s.badge;
+  const sum = id ? (app.runs||[]).find(x=>x.executionId === id) : null;
   return sum || null;
+}
+
+/**
+ * WP-1A R1 (C1) — which PLANNED tasks completed, matched by exact task id.
+ *
+ * The expected id set is the execution-bound plan: this execution's single
+ * PLAN_CREATED `nodes` list, cross-checked against the open run's governance
+ * plan (and its plan hash) when that projection carries the same execution
+ * id. A planned task counts once, and only when its latest terminal event is
+ * NODE_COMPLETED and the projected task agrees. "*", unknown and unplanned
+ * ids are never completion evidence; a terminal record for one, or any
+ * conflict, leaves completion NOT KNOWN rather than complete.
+ *   { known:false, why }                        nothing affirmative may be said
+ *   { known:true, planned:[ids], completed:[ids] }
+ */
+function plannedCompletion(s){
+  const id = s && typeof s.executionId === 'string' && s.executionId ? s.executionId : null;
+  const no = (why) => ({ known:false, why, planned:null, completed:[] });
+  if(!id) return no('execution identity missing');
+  const own = ((typeof app!=='undefined' && app.events) || []).filter(e => e && typeof e === 'object' && e.execution_id === id);
+  const ids = (v) => Array.isArray(v) && v.length && v.every(x => typeof x === 'string' && x && x !== '*')
+                     && new Set(v).size === v.length ? v : null;
+  const plans = new Map();
+  for(const e of own) if(e.event === 'PLAN_CREATED') plans.set(JSON.stringify([e.plan_hash ?? null, e.nodes ?? null, e.node_count ?? null]), e);
+  if(plans.size > 1) return no('conflicting plan records');
+  const pc = plans.size ? [...plans.values()][0] : null;
+  let planned = pc ? ids(pc.nodes) : null;
+  if(pc && !planned) return no('plan task list unusable');
+  if(pc && pc.node_count !== undefined && pc.node_count !== planned.length) return no('plan task count disagrees');
+  const gov = typeof app!=='undefined' && app.governance;
+  // An EMPTY governance task list means no plan graph is projected for this
+  // run — an absence, not a conflict; a non-empty one must agree exactly.
+  const gp = gov && typeof gov.executionId === 'string' && gov.executionId === id
+             && gov.plan && Array.isArray(gov.plan.nodes) && gov.plan.nodes.length ? gov.plan : null;
+  if(gp){
+    const gids = ids(gp.nodes.map(n => n && n.id));
+    if(!gids) return no('bound plan task list unusable');
+    if(planned && (gids.length !== planned.length || gids.some(x => planned.indexOf(x) < 0))) return no('plan records disagree');
+    if(pc && gp.planHash && pc.plan_hash && gp.planHash !== pc.plan_hash) return no('plan hash disagrees');
+    planned = planned || gids;
+  }
+  if(!planned) return no('no execution-bound plan');
+  if(s.plan && s.plan.nodeCount && s.plan.nodeCount !== planned.length) return no('plan task count disagrees');
+  const terminal = own.filter(e => e.event === 'NODE_COMPLETED' || e.event === 'NODE_FAILED');
+  if(terminal.some(e => planned.indexOf(e.node_id) < 0)) return no('terminal record for a task outside the plan');
+  const completed = [];
+  for(const pid of planned){
+    const t = terminal.filter(e => e.node_id === pid);
+    if(new Set(t.map(e => e.event)).size > 1 && t.some(e => !Number.isInteger(e.seq))) return no('terminal order unknown');
+    const bySeq = new Map();
+    for(const e of t){ if(bySeq.has(e.seq) && bySeq.get(e.seq) !== e.event) return no('one record, two outcomes'); bySeq.set(e.seq, e.event); }
+    const last = t.reduce((a, e) => (!a || e.seq > a.seq) ? e : a, null);
+    const evidenced = !!last && last.event === 'NODE_COMPLETED';
+    const status = s.nodes && s.nodes[pid] && s.nodes[pid].status;
+    if(evidenced !== (status === 'COMPLETED')) return no('task record and projection disagree');
+    if(evidenced) completed.push(pid);
+  }
+  return { known:true, planned, completed };
 }
 
 /**
@@ -4196,7 +4565,7 @@ function runStanding(s){
 function verificationSubjectBlock(){
   const vs = app.governance && app.governance.verificationSubject;
   if(!vs || vs.mode !== 'declared_artifacts_snapshot'){
-    return ownWords('Response-only verification: every check here — the deterministic checks, the independent review, and cross-task consistency — reads the text each model returned. None of them inspects the files written to the target directory. Inspect those changes with git status and git diff (including staged and untracked files) before relying on them.');
+    return ownWords('Response-only verification: every check here — the deterministic checks, the model review, and cross-task consistency — reads the text each model returned. None of them inspects the files written to the target directory. Anything a response reports doing or checking is a claim, not execution evidence. Inspect those changes with git status and git diff (including staged and untracked files) before relying on them.');
   }
   const nodes = (vs.nodes||[]).map(n=>{
     const files = (n.files&&n.files.length ? n.files : (n.declaredPaths||[]).map(p=>({path:p,status:'not recorded',shortSha256:null,bytes:null})));
@@ -4211,7 +4580,7 @@ function verificationSubjectBlock(){
   const responseOnly = (vs.responseOnlyNodeIds||[]);
   return `${ownWords('Subject: declared files captured at node completion (declared_artifacts_snapshot). The worker’s own report was given to the reviewer as a claim, not as evidence.')}
     ${nodes}
-    ${responseOnly.length?`<p class="t-meta subject-response-only">${esc(responseOnly.join(', '))}: response only — reviewed on the returned response, no files were captured for ${responseOnly.length===1?'this task':'these tasks'}.</p>`:''}
+    ${responseOnly.length?`<p class="t-meta subject-response-only">${esc(responseOnly.join(', '))}: response only — reviewed on the returned response, no files were captured for ${responseOnly.length===1?'this task':'these tasks'}. Any command, check or file action ${responseOnly.length===1?'its response reports':'their responses report'} is a claim, not execution evidence.</p>`:''}
     <p class="t-meta subject-limit">${esc(vs.limitation||HISTORICAL_SUBJECT_LIMITATION)}</p>
     <p class="t-meta">${CHANGE_SET_GUIDANCE_HTML}</p>`;
 }
@@ -4241,6 +4610,36 @@ function trustPanel(s){
   });
   const reviewer = (()=>{ for(const p of per){ const row=p.e.rows.find(x=>x.key==='llm_judge');
       if(row && row.lr && row.lr.reviewerModel) return row.lr.reviewerModel; } return null; })();
+  // F10: the assigned review model is an identity, not a qualification. The
+  // core records independent_review_suitable = UNKNOWN and no procedure
+  // establishes it, so independence is shown as not established — whatever
+  // is recorded is displayed as recorded, never translated into a claim.
+  const suitability = [...new Set((app.events||[])
+    .filter(e => e && e.execution_id === (s && s.executionId) && e.audit_layer === 'llm_judge'
+      && e.reviewer_provenance && typeof e.reviewer_provenance === 'object')
+    .map(e => String(e.reviewer_provenance.independent_review_suitable ?? 'not recorded')))];
+  // C1-RJ2 / WP-1A R1: completion comes from lifecycle evidence — EXECUTION_COMPLETED
+  // (phase 'complete') AND every task of the bound plan completed, matched by
+  // exact id (plannedCompletion) — never a raw count, the verification label,
+  // or the fact that the run stopped.
+  const pc = plannedCompletion(s);
+  const N = pc.known ? pc.planned.length : 0, k = pc.known ? pc.completed.length : 0;
+  const completion = !settled ? null
+    : !pc.known
+      ? (s.phase === 'aborted' ? 'This run was stopped. ' : '') + 'The recorded events do not establish which planned tasks completed.'
+    : s.phase === 'complete' && k === N && !r.failed.length && !r.blocked.length && !r.running.length
+      ? `All ${N} planned task${N===1?'':'s'} completed.`
+    : s.phase === 'aborted'
+      ? (k
+          ? `This run was stopped after ${k} of ${N} planned tasks completed; the rest did not complete. Nothing here covers work that did not run.`
+          : 'This run was stopped. No task is recorded as completed.')
+      : `The recorded events do not establish that every planned task completed (${k} of ${N} planned tasks recorded as completed).`;
+  const sc = stand.scope;
+  const scoreScope = stand.state !== 'VERIFIED' ? ''
+    : stand.key === 'verifiedArtifacts' ? 'The score and badge summarise recorded check outcomes. They cover the declared files as captured — not the whole repository or its current state.'
+    : stand.key === 'verifiedMixed' ? `The score and badge summarise recorded check outcomes. They do not mean every task was verified against files: ${sc.response.join(', ')} ${sc.response.length===1?'was':'were'} reviewed on the returned response only.`
+    : stand.key === 'verified' ? 'The score and badge summarise recorded check outcomes. Every review was response-only, so they do not mean any file was verified or that any action a response describes took place.'
+    : 'The score and badge summarise recorded check outcomes. The verification scope was not established, so they support no file-level or whole-run claim.';
   return `<aside class="ctx trust" aria-label="Aegis review">
     <div class="ctx-hd">
       <button class="b b-sec b-sm ctx-back" data-act="closectx">${svg('back')} Back</button>
@@ -4253,7 +4652,8 @@ function trustPanel(s){
 
     <section class="ctx-sec">
       ${settled
-        ? `<p class="t-body" style="color:var(--tx2)">${esc(STANDING_MEANS[stand.key]||'')}</p>
+        ? `<p class="t-body completion" style="color:var(--tx2)">${esc(completion)}</p>
+           <p class="t-body" style="color:var(--tx2)">${esc(STANDING_MEANS[stand.key]||'')}</p>
            ${stand.blurb?record(stand.blurb, `verification reason · ${esc(stand.reason||'')}`, stand.tone==='ok'?'':stand.tone):''}`
         : `<p class="t-body" style="color:var(--tx2)">This run has not reached the end, so there is no run-level verdict to report. What the checks recorded so far is below.</p>`}
     </section>
@@ -4269,8 +4669,9 @@ function trustPanel(s){
         <span class="n num" id="quality-badge">${esc(String(stand.score))}</span>
         ${stand.badge?`<span class="bd">${esc(stand.badge)}</span>`:''}
       </div>
-      ${stand.capped?ownWords('Because the independent review never concluded, this score is capped below the top band. It cannot rise above Gold on this evidence.'):''}
-      ${stand.key==='skipped'?ownWords('A high score here reflects the checks that were owed and passed. It is not a substitute for an independent review, which policy did not require.'):''}
+      ${scoreScope?ownWords(scoreScope):''}
+      ${stand.capped?ownWords('Because the model review never concluded, this score is capped below the top band. It cannot rise above Gold on this evidence.'):''}
+      ${stand.key==='skipped'?ownWords('A high score here reflects the checks that were owed and passed. It is not a substitute for a model review, which policy did not require.'):''}
       ${stand.key==='unchecked'?ownWords('This score reflects completion only. No verification evidence was recorded, so nothing here supports the output’s correctness.'):''}
     </section>`:''}
 
@@ -4283,11 +4684,13 @@ function trustPanel(s){
         </div>`).join('')}
       </div>
       <div class="row" style="gap:var(--x4);margin-top:var(--x5)">
-        <span class="t-cap" style="letter-spacing:.06em">Reviewer</span>
+        <span class="t-cap" style="letter-spacing:.06em">Review model</span>
         ${reviewer?`<span class="chip mn">${esc(reviewer)}</span>`
                   :`<span class="chip dim">not available for this run</span>`}
+        <span class="chip dim reviewer-independence">independence not established</span>
       </div>
       ${!reviewer?`<p class="t-meta" style="margin-top:var(--x4)">No reviewer identity was recorded, so Aegis cannot name who reviewed this work.</p>`:''}
+      <p class="t-meta" style="margin-top:var(--x4)">This names the model assigned to review, not a qualification. Aegis has not established that the review model is independent of the worker${suitability.length?` (recorded independence field: ${esc(suitability.join(', '))})`:''}.</p>
     </section>
 
     <section class="ctx-sec">
@@ -4397,10 +4800,10 @@ function preExecutionPanel(s, kind){
     </div>
     <section class="ctx-sec">
       ${recorded
-        ? `<p class="t-body" style="color:var(--tx2)">The plan approval gate recorded a human rejection of this plan, and the run was aborted on that decision.</p>
+        ? `<p class="t-body" style="color:var(--tx2)">The plan approval gate recorded a rejection decision for this plan (approver identity not established), and the run was aborted on that decision.</p>
            ${record('plan approval rejected', `SCHEDULE_DECISION · seq ${esc(String(rej.seq))} → ABORTED · seq ${esc(String(abort.seq))}`, '')}`
         : `${abort && abort.reason ? record(abort.reason, `ABORTED · seq ${esc(String(abort.seq))}`, '') : ''}`}
-      <p class="t-body" style="color:var(--tx2)">The available event evidence does not fully establish whether task execution or independent review occurred.</p>
+      <p class="t-body" style="color:var(--tx2)">The available event evidence does not fully establish whether task execution or model review occurred.</p>
       <p class="t-meta">This page holds no task execution or review record for this run.</p>
     </section>
     ${state?`<section class="ctx-sec">
@@ -4413,17 +4816,17 @@ function preExecutionPanel(s, kind){
 
 function leadStopped(s, r){
   const abort = (app.events||[]).slice().reverse().find(e=>e.event==='ABORTED');
-  const cancelled = app.governance && app.governance.state==='cancelled';
+  const cancelled = app.governance && app.governance.state==='cancelled' && s.lifecycle!=='unknown';
   const unconfirmed = app.governance && app.governance.state==='cancellation_unconfirmed';
   // An aborted run whose events show no execution states only what is recorded (C1-RJ1).
   const pre = preExecutionEnd(s, app.events, (runStanding(s)||{}).verificationState);
-  const LIMIT = 'The available event evidence does not fully establish whether task execution or independent review occurred.';
+  const LIMIT = 'The available event evidence does not fully establish whether task execution or model review occurred.';
   return `<div class="pad lead-col">
     <section class="asec">
       <div class="call ${unconfirmed?'bad':'dim'}">
         <div class="row" style="gap:10px;margin-bottom:8px"><span class="gl ${unconfirmed?'g-bad':'g-stop'}"></span><span class="t-cap">${cancelled?'Cancelled':unconfirmed?'Cancellation not confirmed':'Stopped'}</span></div>
         <div class="t-panel">${pre==='rejection_recorded'?'Plan approval rejection recorded.':pre==='uncertain'?'Not established.':cancelled?'The authoritative run projection confirms cancellation.':unconfirmed?'The cancellation request was not confirmed by the runtime.':'This run was stopped before it finished.'}</div>
-        <p class="t-body" style="color:var(--tx2);margin-top:8px">${pre?LIMIT:`${r.done.length} task${r.done.length===1?'':'s'} completed before it was stopped.`}</p>
+        <p class="t-body" style="color:var(--tx2);margin-top:8px">${pre?LIMIT:(pc=>pc.known?`${pc.completed.length} planned task${pc.completed.length===1?'':'s'} completed before it was stopped.`:'The recorded events do not establish which planned tasks completed before it was stopped.')(plannedCompletion(s))}</p>
         ${abort&&abort.reason?record(abort.reason, `ABORTED · seq ${esc(String(abort.seq))}`, ''):''}
       </div>
     </section>
@@ -4506,11 +4909,16 @@ function planStagesOnly(s, stages){
  */
 function actorLane(e, st_){
   switch(e.event){
-    case 'NODE_PAUSED': case 'NODE_RESUMED': case 'ABORTED': case 'EXECUTION_RESUMED':
+    case 'NODE_PAUSED': case 'NODE_RESUMED': case 'EXECUTION_RESUMED':
     case 'SPEC_CONFIRMED':
       return 'human';
+    // WP-3 (F6): the runtime also aborts on failure or a rejected plan; only a
+    // recorded cancellation is an operator action.
+    case 'ABORTED':
+      return (e.human_cancelled === true || e.cancelled === true || e.user_cancelled === true
+        || e.cause === 'human_cancellation') ? 'human' : 'break';
     case 'SCHEDULE_DECISION':
-      return gateActor(e, st_).who === 'human' ? 'human' : 'policy';
+      return gateActor(e, st_).who === 'operator' ? 'human' : 'policy';
     case 'POLICY_DECISION': return 'policy';
     case 'AUDIT_PASS': case 'AUDIT_FAIL': case 'AUDIT_UNVERIFIED': case 'AUDIT_SKIPPED':
       return 'check';
@@ -4519,7 +4927,7 @@ function actorLane(e, st_){
     default: return 'machine';
   }
 }
-const LANE_LABEL = { human:'You', policy:'Policy', machine:'Agent', check:'Verification', break:'Failure' };
+const LANE_LABEL = { human:'Operator', policy:'Policy', machine:'Agent', check:'Verification', break:'Failure' };
 
 function activityView(s){
   const all = app.events || [];
@@ -4560,10 +4968,11 @@ function costView(s){
   return `<div class="pad" id="cost-tracker" style="max-width:760px">
     <div class="sec"><div class="sec-hd"><span class="t-cap">Total</span><span class="rule"></span></div>
       <div class="row wrap" style="gap:28px">
-        ${fact('spent', fmtUsd(c.estimatedCostUsd),'s')}${fact('tokens', fmtInt(total),'s')}
+        ${spendFacts(c.coverage, total, 's')}
         ${fact('rate', c.burnRateTokensPerMin?fmtTok(Math.round(c.burnRateTokensPerMin))+' tok/min':'—')}
-        ${fact('measured', c.totalTokens>0?`${100-Math.round((c.estimatedFraction||0)*100)}%`:'—')}
+        ${fact('coverage', costCoverageFact(c.coverage))}
       </div>
+      <div class="note" id="cost-coverage" style="margin-top:14px">${esc(costCoverageText(c.coverage))} Cache tokens are not recorded.</div>
       ${c.anyEstimated?`<div class="note hum" style="margin-top:14px">Some token counts are estimated, not measured — this figure is not a bill.</div>`:''}
     </div>
     ${Object.keys(byTier).length?`<div class="sec"><div class="sec-hd"><span class="t-cap">By agent tier</span><span class="rule"></span></div>
@@ -5072,13 +5481,24 @@ function switchProject(projectName, legacy){
   loadOperatorSession();
 }
 
+/** Run `fn` over `items` with at most `limit` in flight; results keep item order. */
+async function mapLimited(items, limit, fn){
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => { while(next < items.length){ const i = next++; out[i] = await fn(items[i]); } };
+  await Promise.all(Array.from({length: Math.max(1, Math.min(limit, items.length))}, worker));
+  return out;
+}
+
 async function loadCanvas(){
   const epoch = app.projectEpoch;
   const c = await jget(withProject('/api/canvas'));
   if(epoch!==app.projectEpoch || !c) return;
   app.runs = c.executions||[];
   // /api/canvas returns the rollups at the top level, not under `aggregates`.
-  app.agg = { totalTokens:c.totalTokens, totalCost:c.totalCost, avgQuality:c.avgQuality,
+  app.agg = { totalTokens:c.totalTokens, totalCost:c.totalCost, recordedCost:c.recordedCost,
+              recordedTokens:c.recordedTokens, costSemantics:c.costSemantics,
+              knownTotalCost:c.knownTotalCost===undefined?null:c.knownTotalCost, avgQuality:c.avgQuality,
               patternsLearned:c.patternsLearned, activeExecutionId:c.activeExecutionId };
   render();
   // Execution reality per run — the Overview needs it to tell "awaiting a
@@ -5091,10 +5511,14 @@ async function loadCanvas(){
     if(d) app.runDetail[s.executionId] = d;
   }));
   if(epoch!==app.projectEpoch) return;
-  await Promise.all(targets.filter(s=>{
+  // R5B-02: each prefetch holds an event stream open briefly; run them a few at
+  // a time so the browser's per-host connection limit never starves later runs.
+  await mapLimited(targets.filter(s=>{
     const d = app.runDetail[s.executionId];
-    return d && !Object.keys(d.nodes||{}).length && d.phase==='review';
-  }).map(async (s)=>{ app.eventsFor[s.executionId] = await runEventsOnce(s.executionId); }));
+    // R5-02: a run in review whose tasks never started (an audit row can seed a
+    // PENDING node) also needs its events, e.g. to show an admission refusal.
+    return d && (d.phase==='review' || d.phase==='approved') && !Object.values(d.nodes||{}).some(n=>n && (n.status!=='PENDING' || n.startedAt));
+  }), 3, async (s)=>{ app.eventsFor[s.executionId] = await runEventsOnce(s.executionId); });
   render();
 }
 
@@ -5113,7 +5537,9 @@ async function ensureRunSummary(execId){
   const c = await jget(withProject('/api/canvas'));
   if(!c || epoch!==app.projectEpoch) return;
   app.runs = c.executions||[];
-  app.agg = { totalTokens:c.totalTokens, totalCost:c.totalCost, avgQuality:c.avgQuality,
+  app.agg = { totalTokens:c.totalTokens, totalCost:c.totalCost, recordedCost:c.recordedCost,
+              recordedTokens:c.recordedTokens, costSemantics:c.costSemantics,
+              knownTotalCost:c.knownTotalCost===undefined?null:c.knownTotalCost, avgQuality:c.avgQuality,
               patternsLearned:c.patternsLearned, activeExecutionId:c.activeExecutionId };
   scheduleRender();
 }
@@ -5295,7 +5721,10 @@ function handleRunMessage(msg){
   // R2: the projection's phase is authoritative and arrives on its own message,
   // because the transition that matters (EXECUTION_STARTED closing the plan
   // gate) happens before any node exists to carry a patch.
-  if(msg.type==='phase' && app.run){ app.run.phase = msg.phase; scheduleRender(); return; }
+  if(msg.type==='phase' && app.run){ app.run.phase = msg.phase; if(msg.lifecycle) app.run.lifecycle = msg.lifecycle;
+    if(msg.approvalGate) app.run.approvalGate = msg.approvalGate; scheduleRender(); return; }
+  // WP-2: cost coverage changed on a non-node event (a Plan or Audit Judge call).
+  if(msg.type==='cost' && app.run){ app.run.cost = msg.cost; scheduleRender(); return; }
   if(msg.type==='patch' && app.run){
     const id = msg.nodeId;
     // The server's field is `node` (SseMessage.patch). Reading `msg.patch` here
@@ -5335,7 +5764,7 @@ function motionForMessage(msg){
   }
   if(msg.type==='event'){ motionForEvent(msg.event); return; }
   if(msg.type==='phase' && app.run){
-    if(app.run.phase==='review' && msg.phase==='executing') moIntent('release','run');
+    if(app.run.phase==='review' && (msg.phase==='executing' || msg.phase==='approved')) moIntent('release','run');
     if(app.run.phase==='review' && msg.phase==='aborted')   moIntent('decline','run');
     return;
   }

@@ -17,10 +17,16 @@ import { AuditLog, newReadOnlyAuditLog, type AuditEvent } from "./audit-log.js";
 import { isValidExecutionId } from "./execution-id.js";
 import { analyzeCancellation } from "./cancellation.js";
 import { scoreExecution } from "./quality-scorer.js";
+import { computeCostCoverage, withCoverage } from "./cost-summary.js";
 import type { CostSummaryFields } from "./audit-log.js";
 import type { PlanGraph } from "./plan-graph.js";
 import type { ProjectContext } from "./project-context.js";
-import type { VerificationReasonCode, VerificationState } from "./verification-state.js";
+import {
+  deriveRunVerificationScope,
+  type RunVerificationScope,
+  type VerificationReasonCode,
+  type VerificationState,
+} from "./verification-state.js";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -77,12 +83,20 @@ export interface RunRecord {
   failureReason?: string;
   /** Final rollup, mirrored from the COST_SUMMARY event once finalize-cost runs. */
   cost?: CostSummaryFields;
-  /** Final quality score + verification state, mirrored from the audit log. */
+  /**
+   * Final quality score + verification state, mirrored from the audit log.
+   * `score`/`badge` score the recorded audit results and `verificationState`
+   * is the recorded reviewer verdict; neither certifies the whole run. WP-1A
+   * R2: `verificationScope` (additive; absent on records written before it)
+   * states what that verdict covered and whether every planned task completed
+   * — `everyPlannedTaskVerified` is the only whole-run claim.
+   */
   quality?: {
     score: number;
     badge: "Platinum" | "Gold" | "Silver" | "Bronze";
     verificationState: VerificationState;
     reasonCode: VerificationReasonCode;
+    verificationScope?: RunVerificationScope;
   };
   processInfo?: {
     pid?: number;
@@ -508,7 +522,12 @@ export function rebuildRunReadOnly(ctx: ProjectContext, runId: string): RunRecor
 
   const costEvents = events.filter(e => e.event === "COST_SUMMARY");
   const lastCost = costEvents[costEvents.length - 1];
-  if (lastCost !== undefined) rebuilt.cost = extractCost(lastCost);
+  // WP-2: COST_SUMMARY is a snapshot written before post-wave Audit Judge
+  // calls and before the terminal event, so its explicit cost contract
+  // (absent on historical events) is recomputed from the full log.
+  if (lastCost !== undefined) {
+    rebuilt.cost = withCoverage(extractCost(lastCost), computeCostCoverage(events, cached.executionId));
+  }
 
   if (rebuilt.status === "completed") {
     const score = scoreExecution(cached.executionId, log);
@@ -517,6 +536,7 @@ export function rebuildRunReadOnly(ctx: ProjectContext, runId: string): RunRecor
       badge: score.badge,
       verificationState: score.verificationState,
       reasonCode: score.reasonCode,
+      verificationScope: deriveRunVerificationScope(cached.executionId, events),
     };
   }
   const failureReason = deriveFailureReason(events, rebuilt.status);
@@ -557,7 +577,12 @@ export function rebuildRun(ctx: ProjectContext, runId: string): RunRecord | null
 
   const costEvents = events.filter(e => e.event === "COST_SUMMARY");
   const lastCost = costEvents[costEvents.length - 1];
-  if (lastCost !== undefined) rebuilt.cost = extractCost(lastCost);
+  // WP-2: COST_SUMMARY is a snapshot written before post-wave Audit Judge
+  // calls and before the terminal event, so its explicit cost contract
+  // (absent on historical events) is recomputed from the full log.
+  if (lastCost !== undefined) {
+    rebuilt.cost = withCoverage(extractCost(lastCost), computeCostCoverage(events, cached.executionId));
+  }
 
   if (rebuilt.status === "completed") {
     const score = scoreExecution(cached.executionId, log);
@@ -566,6 +591,7 @@ export function rebuildRun(ctx: ProjectContext, runId: string): RunRecord | null
       badge: score.badge,
       verificationState: score.verificationState,
       reasonCode: score.reasonCode,
+      verificationScope: deriveRunVerificationScope(cached.executionId, events),
     };
   }
   const failureReason = deriveFailureReason(events, rebuilt.status);

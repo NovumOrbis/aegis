@@ -64,6 +64,10 @@ describe("scoreExecution — badge tiers", () => {
   it("Platinum (≥90): all audit layers pass, no remediation", () => {
     const events = [
       ev(1, "PLAN_CREATED", { goal: "g", risk_level: "L1", node_count: 2, nodes: ["n1", "n2"] }),
+      // CVC-1: both planned tasks completed — Platinum is never earned by an
+      // execution whose planned tasks left no completion evidence.
+      ev(2, "NODE_COMPLETED", { node_id: "n1" }),
+      ev(3, "NODE_COMPLETED", { node_id: "n2" }),
       ...passes("n1", "n2"),
       ev(19, "AUDIT_PASS", {
         node_id: "n1",

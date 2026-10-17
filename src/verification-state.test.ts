@@ -22,12 +22,16 @@ const layer2 = (fields: Record<string, unknown>): VerificationEvidence => ({
 const required = { requiredLayers: ["static", "llm_judge"] as const, postP4: true };
 
 describe("P4-B verification-state authority", () => {
-  it("freezes persisted/read-side states and all 22 reason codes (16 + 6 PA-8 artifact codes)", () => {
+  it("freezes persisted/read-side states and all 24 reason codes (16 + 2 CVC-1 planned-task codes + 6 PA-8 artifact codes)", () => {
     expect(PERSISTED_VERIFICATION_STATES).toEqual(["VERIFIED", "UNVERIFIED", "SKIPPED"]);
     expect(READ_SIDE_VERIFICATION_STATES).toEqual(["UNKNOWN_LEGACY"]);
-    expect(VERIFICATION_REASON_CODES).toHaveLength(22);
-    expect(new Set(VERIFICATION_REASON_CODES).size).toBe(22);
-    expect(VERIFICATION_REASON_CODES.slice(16)).toEqual([
+    expect(VERIFICATION_REASON_CODES).toHaveLength(24);
+    expect(new Set(VERIFICATION_REASON_CODES).size).toBe(24);
+    expect(VERIFICATION_REASON_CODES.slice(16, 18)).toEqual([
+      "planned_task_not_completed",
+      "planned_task_binding_invalid",
+    ]);
+    expect(VERIFICATION_REASON_CODES.slice(18)).toEqual([
       "artifact_subject_absent",
       "artifact_subject_unreadable",
       "artifact_subject_changed",

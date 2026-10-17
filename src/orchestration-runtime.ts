@@ -80,6 +80,7 @@ import {
   type PolicySource,
 } from "./policy-gate.js";
 import { executeNode, finalizeCost, type ExecuteNodeResult } from "./execute-node.js";
+import { computeCostCoverage } from "./cost-summary.js";
 import type { AgentExecutor, AuditJudge } from "./subagent-bridge.js";
 import { canonicalTargetWorkingDirectory, tryLoadProjectConfig } from "./project-context.js";
 import type { ProjectContext } from "./project-context.js";
@@ -2936,9 +2937,16 @@ async function runWaves(
     throw error;
   }
   const status = sched.getStatus();
-  if (!hasEvent(log.read(executionId), "EXECUTION_COMPLETED")) {
+  const terminalEvents = log.read(executionId);
+  if (!hasEvent(terminalEvents, "EXECUTION_COMPLETED")) {
+    // WP-2 (F7): never write 0 for an unknown total. The execution-wide total
+    // is known only when every model invocation's usage is measured; otherwise
+    // it is null and the recorded subtotal is stated separately.
+    const coverage = computeCostCoverage(terminalEvents, executionId, { closingWith: "EXECUTION_COMPLETED" });
     appendRuntimeTerminal(log, "EXECUTION_COMPLETED", executionId, {
-      total_tokens: 0,
+      total_tokens: coverage.execution_total_tokens,
+      recorded_tokens: coverage.recorded_tokens,
+      token_coverage: coverage.status,
       duration_seconds: (Date.now() - startedAtMs) / 1000,
       nodes_completed: status.completed.length,
       nodes_failed: status.failed.length,

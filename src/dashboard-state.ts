@@ -5,7 +5,8 @@
  * toSseMessages(event, prevState, nextState) — produces SSE patches from a single new event.
  */
 
-import type { AuditEvent, RiskLevel } from "./audit-log.js";
+import type { AuditEvent, CostCoverage, RiskLevel } from "./audit-log.js";
+import { computeCostCoverage } from "./cost-summary.js";
 import type { PolicyDecision, NodePolicy, ModelSource, ModelTier } from "./policy-gate.js";
 import { computeParallelGroups, type NodeReplayState } from "./replay-engine.js";
 import {
@@ -18,9 +19,22 @@ import {
   type VerificationState,
 } from "./verification-state.js";
 
+import {
+  deriveExecutionLifecycle,
+  derivePlanApprovalGate,
+  type ExecutionLifecycle,
+  type PlanApprovalGateProjection,
+} from "./lifecycle-projection.js";
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-export type DashboardPhase = "review" | "executing" | "complete" | "aborted";
+/**
+ * WP-3 (F3): "approved" — an approval decision is recorded but execution has
+ * not begun; "unknown" — the plan gate and execution evidence contradict each
+ * other, so neither executing nor complete is claimed. `lifecycle` on the
+ * state carries the finer distinction.
+ */
+export type DashboardPhase = "review" | "approved" | "executing" | "complete" | "aborted" | "unknown";
 export type CurrentLayer = "static" | "llm_judge" | "consistency" | null;
 
 /**
@@ -107,7 +121,24 @@ export interface CostState {
   // ── v4.7 multi-provider breakdown (design: docs/design/multi-provider.md §3) ──
   costByProvider?: Record<string, CostBreakdownEntry>;
   estimatedFraction?: number;
+  // ── WP-2 (F2): `totalTokens` and `estimatedCostUsd` are recorded subtotals
+  // (or a heuristic), never the execution total. `coverage` says how much of
+  // the run's model usage the log records; its execution_total_* fields are
+  // null (unknown) unless every invocation was measured.
+  coverage?: CostCoverage;
+  /** WP-2 D5: field-level meaning of the legacy figures above. */
+  costSemantics?: typeof DASHBOARD_COST_SEMANTICS;
 }
+
+/**
+ * WP-2 D5: `estimatedCostUsd` is a recorded subtotal when cost was recorded,
+ * else a display heuristic (tokens × a weighted rate) — never measured spend.
+ */
+export const DASHBOARD_COST_SEMANTICS = {
+  totalTokens: "recorded_subtotal",
+  estimatedCostUsd: "recorded_subtotal_or_heuristic_estimate",
+  coverage: "execution_total_only_when_terminal_and_complete",
+} as const;
 
 export interface ApprovalRecord {
   decision: "go" | "abort";
@@ -206,6 +237,10 @@ export interface ExecutionCheckpoint {
 export interface DashboardState {
   executionId: string;
   phase: DashboardPhase;
+  /** WP-3 (F3): event-derived lifecycle (see lifecycle-projection.ts). */
+  lifecycle: ExecutionLifecycle;
+  /** WP-3 (F1/F6): plan-approval gate facts; never derived from PLAN_CREATED.approved_by. */
+  approvalGate: PlanApprovalGateProjection;
   plan: { goal: string; riskLevel: RiskLevel; nodeCount: number };
   policy: PolicyDecision | null;
   nodes: Record<string, DashboardNodeState>;
@@ -251,6 +286,8 @@ export type SseMessage =
   | { type: "snapshot"; state: DashboardState }
   | { type: "event"; event: AuditEvent }
   | { type: "patch"; nodeId: string; node: Partial<DashboardNodeState>; cost?: CostState; currentNode?: string | null; progress?: NodeProgressEntry }
+  /** WP-2: cost coverage changed on a non-node event (e.g. a Plan or Audit Judge admission). */
+  | { type: "cost"; cost: CostState }
   /**
    * R2: the run's governance phase changed.
    *
@@ -261,7 +298,7 @@ export type SseMessage =
    * transmitted, so the surface follows the audit log rather than the state it
    * happened to connect on.
    */
-  | { type: "phase"; phase: DashboardPhase }
+  | { type: "phase"; phase: DashboardPhase; lifecycle?: ExecutionLifecycle; approvalGate?: PlanApprovalGateProjection }
   | { type: "approval"; approval: ApprovalRecord }
   | { type: "quality"; badge: QualityBadgeState }
   | { type: "checkpoints"; checkpoints: ExecutionCheckpoint[] }
@@ -704,7 +741,6 @@ export function buildDashboardState(
   let hasAborted = false;
   let hasCompleted = false;
   let hasExecutionStarted = false;
-  let planGateOutcome: "pending" | "approved" | "rejected" | null = null;
   let updatedAt = new Date().toISOString();
 
   // v4.4 autonomy: track the latest AUTONOMY_DECISION per node + the latest level.
@@ -1011,16 +1047,6 @@ export function buildDashboardState(
         break;
       }
 
-      case "SCHEDULE_DECISION": {
-        if (str(e, "gate") === "plan_approval") {
-          const outcome = str(e, "outcome");
-          if (outcome === "pending") planGateOutcome = "pending";
-          else if (outcome === "approved") planGateOutcome = "approved";
-          else if (outcome === "rejected") planGateOutcome = "rejected";
-        }
-        break;
-      }
-
       case "COST_SUMMARY": {
         costSummary = readCostSummary(e);
         break;
@@ -1147,20 +1173,27 @@ export function buildDashboardState(
   // covers histories written before EXECUTION_STARTED existed.
   const anyNodeLeftPending = Object.values(nodes).some((n) => n.status !== "PENDING");
 
+  // WP-3 (F3): the plan gate is read through the shared projection, scoped to
+  // this execution. An approval decision alone no longer reads as executing,
+  // and contradictory gate/execution evidence never reads as executing or
+  // complete.
+  const scopeId = executionId || undefined;
+  const approvalGate = derivePlanApprovalGate(events, scopeId);
+  const lifecycle = deriveExecutionLifecycle(events, scopeId);
   let phase: DashboardPhase;
-  if (opts.approval?.decision === "abort" || planGateOutcome === "rejected") {
+  // EXT-03: contradictory evidence is "unknown" even when an ABORTED row exists.
+  if (lifecycle === "unknown") {
+    phase = "unknown";
+  } else if (opts.approval?.decision === "abort" || approvalGate.state === "rejected") {
     phase = "aborted";
-  } else if (hasAborted) {
+  } else if (hasAborted || lifecycle === "cancelled") {
     phase = "aborted";
   } else if (hasCompleted) {
     phase = "complete";
-  } else if (
-    hasExecutionStarted ||
-    planGateOutcome === "approved" ||
-    anyNodeLeftPending ||
-    opts.approval?.decision === "go"
-  ) {
+  } else if (hasExecutionStarted || anyNodeLeftPending) {
     phase = "executing";
+  } else if (approvalGate.state === "approved" || opts.approval?.decision === "go") {
+    phase = "approved";
   } else {
     phase = "review";
   }
@@ -1168,6 +1201,9 @@ export function buildDashboardState(
   // ── Final cost recalc ──
 
   cost.burnRateTokensPerMin = computeBurnRate(cost.totalTokens, cost.firstStartedAt);
+  const coverageExecutionId = executionId || events[0]?.execution_id;
+  if (coverageExecutionId) cost.coverage = computeCostCoverage(events, coverageExecutionId);
+  cost.costSemantics = DASHBOARD_COST_SEMANTICS;
 
   if (costSummary) {
     // COST_SUMMARY is the authoritative final rollup (written by finalize-cost).
@@ -1216,6 +1252,8 @@ export function buildDashboardState(
   return {
     executionId,
     phase,
+    lifecycle,
+    approvalGate,
     plan: {
       goal: planGoal,
       riskLevel: planRiskLevel,
@@ -1259,6 +1297,20 @@ const NODE_EVENTS = new Set<string>([
   "AUDIT_SKIPPED",
 ]);
 
+function coverageSignature(coverage: CostCoverage | undefined): string {
+  if (coverage === undefined) return "";
+  return [
+    coverage.status,
+    coverage.scope,
+    coverage.invocations_known,
+    coverage.invocations_measured,
+    coverage.invocations_estimated,
+    coverage.invocations_missing,
+    coverage.recorded_tokens,
+    coverage.recorded_cost_usd,
+  ].join("|");
+}
+
 export function toSseMessages(
   event: AuditEvent,
   prevState: DashboardState,
@@ -1270,8 +1322,21 @@ export function toSseMessages(
   // client, not only the ones that connect after it. EXECUTION_STARTED is the
   // case that matters most — it closes the plan gate before any node starts, so
   // there is no node patch to ride along with.
-  if (prevState.phase !== nextState.phase) {
-    messages.push({ type: "phase", phase: nextState.phase });
+  // C2-05: the gate projection rides the phase message so a decision that
+  // arrives live is narrated with the identity the projection established.
+  if (prevState.phase !== nextState.phase || prevState.lifecycle !== nextState.lifecycle ||
+      JSON.stringify(prevState.approvalGate) !== JSON.stringify(nextState.approvalGate)) {
+    messages.push({ type: "phase", phase: nextState.phase, lifecycle: nextState.lifecycle, approvalGate: nextState.approvalGate });
+  }
+
+  // Cost rides a node patch on node events; WP-2 coverage can also change on a
+  // Plan or Audit Judge admission, which gets its own message.
+  const costChanged =
+    prevState.cost.totalTokens !== nextState.cost.totalTokens ||
+    prevState.cost.estimatedCostUsd !== nextState.cost.estimatedCostUsd ||
+    coverageSignature(prevState.cost.coverage) !== coverageSignature(nextState.cost.coverage);
+  if (costChanged && !NODE_EVENTS.has(event.event)) {
+    messages.push({ type: "cost", cost: nextState.cost });
   }
 
   if (NODE_EVENTS.has(event.event)) {
@@ -1310,11 +1375,6 @@ export function toSseMessages(
         if (!prevNode || JSON.stringify(prevNode.audit) !== JSON.stringify(nextNode.audit)) {
           patch.audit = nextNode.audit;
         }
-
-        // Include cost on NODE_COMPLETED
-        const costChanged =
-          prevState.cost.totalTokens !== nextState.cost.totalTokens ||
-          prevState.cost.estimatedCostUsd !== nextState.cost.estimatedCostUsd;
 
         // v4.5: ride the per-node progress entry and any current-node change
         // along with the patch so the UI updates the bar without a full rebuild.

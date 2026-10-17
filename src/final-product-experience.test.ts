@@ -137,6 +137,8 @@ function freshnessHarness(): FreshnessHarness {
     fnSource("reality"),
     fnSource("isPrePlan"),
     fnSource("freshness"),
+    // WP-3 R5 (R4-E01): leadMode/runLiveness/runAttention consult the admission-refusal helper.
+    fnSource("isExecuting"), fnSource("admissionRefusal"), (HTML.match(/const ADMISSION_LAYERS = [^\n]+/) || [""])[0],
     fnSource("runLiveness"),
     fnSource("runIsLive"),
     "return { app, freshness, runIsLive };",
@@ -206,7 +208,9 @@ describe("FPX-VERIFY-01 — every persisted verification state is distinguishabl
   it("VERIFIED, UNVERIFIED, SKIPPED and UNKNOWN_LEGACY map to four different standings", () => {
     const h = verificationHarness();
     const keys = ["VERIFIED", "UNVERIFIED", "SKIPPED", "UNKNOWN_LEGACY"].map(
-      (s) => h.standingOf({ verificationState: s, reasonCode: "verified_pass" }).key);
+      // WP-1A: canvas summaries always carry their subject; a VERIFIED source
+      // with no scope evidence at all is deliberately "verifiedUnscoped".
+      (s) => h.standingOf({ verificationState: s, reasonCode: "verified_pass", verificationSubject: "response_only" }).key);
     expect(new Set(keys).size).toBe(4);
     expect(keys).toEqual(["verified", "unverified", "skipped", "unchecked"]);
   });
@@ -342,28 +346,37 @@ describe("FPX-EVIDENCE-01 — a run that failed does not report itself as fully 
 
 describe("FPX-ACTOR-01 — a machine-resolved gate is not a human authorisation", () => {
   it("SCHEDULE_DECISION approved with reason autoExecute is attributed to policy", () => {
+    // WP-3 R4 (R4C-05): the legacy policy row is written with method "auto"; the
+    // narration recognises exactly the shape the projection binds.
     const h = actorHarness();
-    const who = h.gateActor({ event: "SCHEDULE_DECISION", outcome: "approved", reason: "autoExecute" },
+    const who = h.gateActor({ event: "SCHEDULE_DECISION", outcome: "approved", method: "auto", reason: "autoExecute" },
       { approval: null });
     expect(who.who).toBe("policy");
-    expect(h.actorLane({ event: "SCHEDULE_DECISION", outcome: "approved", reason: "autoExecute" },
+    expect(h.actorLane({ event: "SCHEDULE_DECISION", outcome: "approved", method: "auto", reason: "autoExecute" },
       { approval: null })).toBe("policy");
   });
 
-  it("the same event IS attributed to the human when an ApprovalRecord exists", () => {
+  // WP-3 (F6): before WP-3 this asserted who === "human". An ApprovalRecord
+  // establishes that an operator decision was recorded and its channel — not
+  // who decided; a Dashboard decision's attribution is actor_kind "unknown".
+  it("the same event is an operator decision, identity not established, when an ApprovalRecord exists", () => {
     const h = actorHarness();
-    const st = { approval: { decision: "go", source: "dashboard", decidedAt: "2026-01-01T00:00:00Z" } };
+    const st = { approval: { decision: "go", source: "dashboard", decidedAt: "2026-01-01T00:00:00Z",
+      attribution: { decidedBy: { actorKind: "unknown", evidence: "shared_credential" } } } };
     const who = h.gateActor({ event: "SCHEDULE_DECISION", outcome: "approved", reason: "requireExecutionApproval" }, st);
-    expect(who.who).toBe("human");
+    expect(who.who).toBe("operator");
     expect(who.src).toBe("dashboard");
+    expect((who as { identity?: string }).identity).toBe("approver identity not established");
     expect(h.actorLane({ event: "SCHEDULE_DECISION", outcome: "approved" }, st)).toBe("human");
   });
 
-  it("actions only a person can take stay in the human lane", () => {
+  it("actions only a person can take stay in the operator lane; a runtime abort does not", () => {
     const h = actorHarness();
-    for (const e of ["NODE_PAUSED", "NODE_RESUMED", "ABORTED", "EXECUTION_RESUMED"]) {
+    for (const e of ["NODE_PAUSED", "NODE_RESUMED", "EXECUTION_RESUMED"]) {
       expect(h.actorLane({ event: e }, { approval: null })).toBe("human");
     }
+    expect(h.actorLane({ event: "ABORTED", human_cancelled: true }, { approval: null })).toBe("human");
+    expect(h.actorLane({ event: "ABORTED", reason: "plan approval rejected" }, { approval: null })).toBe("break");
   });
 
   it("verification and failure get their own lanes, distinct from agent activity", () => {
@@ -614,6 +627,7 @@ describe("FPX-TRUST-01 — a run-level verdict is only claimed for a settled run
       fnSource("evSeg"),
       fnSource("runStanding"),
       fnSource("layerVerdict"),
+      fnSource("plannedCompletion"),
       fnSource("trustPanel"),
       "return { app, trustPanel };",
     ].join("\n");

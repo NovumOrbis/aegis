@@ -43,6 +43,14 @@ function nodeCompleted(execId: string, ts: string, tokens: number): AuditEvent {
   });
 }
 
+/** CVC-1: a planned task's own lifecycle evidence (started, then completed). */
+function nodeLifecycle(execId: string, ts: string, nodeId: string): AuditEvent[] {
+  return [
+    ev(execId, "NODE_STARTED", ts, { node_id: nodeId }),
+    ev(execId, "NODE_COMPLETED", ts, { node_id: nodeId, tokens_used: 0 }),
+  ];
+}
+
 function executionCompleted(execId: string, ts: string, fields: Record<string, unknown> = {}): AuditEvent {
   return ev(execId, "EXECUTION_COMPLETED", ts, {
     total_tokens: 0,
@@ -118,10 +126,14 @@ describe("buildCanvasState", () => {
     expect(state.executions[0]!.estimatedCost).toBeGreaterThan(0);
   });
 
-  it("5. status is 'running' when no terminal event has landed", () => {
+  // WP-3 (F3): a plan with no execution evidence is not running. Before WP-3
+  // this asserted "running" for a lone PLAN_CREATED.
+  it("5. status is 'not_started' when a plan exists but nothing has executed", () => {
     const events = [planCreated("exec_a", "2026-06-20T09:00:00Z")];
     const state = buildCanvasState(events, "my-project");
-    expect(state.executions[0]!.status).toBe("running");
+    expect(state.executions[0]!.status).toBe("not_started");
+    expect(state.executions[0]!.lifecycle).toBe("planning");
+    expect(state.activeExecutionId).toBe("exec_a");
   });
 
   it("6. status is 'completed' when EXECUTION_COMPLETED has landed", () => {
@@ -187,8 +199,10 @@ describe("buildCanvasState", () => {
 
   it("12. computes avgQuality as the mean score over completed executions only", () => {
     const events = [
-      // exec_a: all audits pass → high score
+      // exec_a: both planned tasks completed, all audits pass → high score
       planCreated("exec_a", "2026-06-20T09:00:00Z"),
+      ...nodeLifecycle("exec_a", "2026-06-20T09:00:30Z", "n1"),
+      ...nodeLifecycle("exec_a", "2026-06-20T09:00:40Z", "n2"),
       auditPass("exec_a", "2026-06-20T09:01:00Z"),
       auditPass("exec_a", "2026-06-20T09:02:00Z"),
       executionCompleted("exec_a", "2026-06-20T09:10:00Z"),
@@ -214,14 +228,35 @@ describe("buildCanvasState", () => {
   });
 
   it("14. a Gold-or-better completed execution contributes to patternsLearned", () => {
+    // CVC-1: the fixture carries every planned task's lifecycle and audit
+    // evidence; the previous fixture left n2 without any and so described an
+    // incomplete plan, which is never learnable.
     const events = [
       planCreated("exec_a", "2026-06-20T09:00:00Z"),
+      ...nodeLifecycle("exec_a", "2026-06-20T09:00:30Z", "n1"),
+      ...nodeLifecycle("exec_a", "2026-06-20T09:00:40Z", "n2"),
       auditPass("exec_a", "2026-06-20T09:01:00Z"),
+      { ...auditPass("exec_a", "2026-06-20T09:01:30Z"), node_id: "n2" },
       executionCompleted("exec_a", "2026-06-20T09:10:00Z"),
     ];
     const state = buildCanvasState(events, "my-project");
     expect(state.executions[0]!.qualityScore).toBeGreaterThanOrEqual(75);
     expect(state.patternsLearned).toBe(1);
+  });
+
+  it("14b. CVC-1: a completed execution with a planned task that never ran contributes nothing to patternsLearned", () => {
+    const events = [
+      planCreated("exec_a", "2026-06-20T09:00:00Z"),
+      ...nodeLifecycle("exec_a", "2026-06-20T09:00:30Z", "n1"),
+      auditPass("exec_a", "2026-06-20T09:01:00Z"),
+      executionCompleted("exec_a", "2026-06-20T09:10:00Z"),
+    ];
+    const state = buildCanvasState(events, "my-project");
+    const card = state.executions[0]!;
+    expect(card.verificationState).toBe("UNVERIFIED");
+    expect(card.reasonCode).toBe("planned_task_not_completed");
+    expect(card.badge).not.toBe("Platinum");
+    expect(state.patternsLearned).toBe(0);
   });
 
   it("15. a sub-Gold completed execution does not contribute to patternsLearned", () => {

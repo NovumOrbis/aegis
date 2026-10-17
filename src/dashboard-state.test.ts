@@ -397,14 +397,16 @@ describe("buildDashboardState", () => {
     expect(state.phase).toBe("aborted");
   });
 
-  it("13. Approval 'go' → phase = 'executing'", () => {
+  // WP-3 (F3): an approval decision with no execution evidence is "approved",
+  // not "executing". Before WP-3 this asserted "executing".
+  it("13. Approval 'go' with nothing executed → phase = 'approved'", () => {
     const approval: ApprovalRecord = {
       decision: "go",
       source: "terminal",
       decidedAt: "2026-01-01T00:00:00Z",
     };
     const state = buildDashboardState([], { approval });
-    expect(state.phase).toBe("executing");
+    expect(state.phase).toBe("approved");
     expect(state.approval).toEqual(approval);
   });
 

@@ -29,6 +29,7 @@ import {
 } from "./operator-attribution.js";
 import { getRunState } from "./orchestration-runtime.js";
 import { getGraph, listRuns, type RunRecord, type RunStatus } from "./run-store.js";
+import { deriveExecutionLifecycle, type ExecutionLifecycle } from "./lifecycle-projection.js";
 import {
   describeTargetDirectory,
   tryLoadProjectConfig,
@@ -295,6 +296,12 @@ export interface GovernanceView {
   plan: GovernancePlanContext;
   /** PA-8 verification subject truth (read-only; grants nothing). */
   verificationSubject: GovernanceVerificationSubject;
+  /**
+   * WP-3 (R1-07): display-only, event-derived lifecycle (lifecycle-projection.ts).
+   * `state` keeps its control semantics — e.g. a rejected plan's ABORTED is
+   * `state:"failed"` — while this says "rejected". Never consulted for controls.
+   */
+  lifecycle: ExecutionLifecycle;
   controls: GovernanceControls;
 }
 
@@ -673,6 +680,7 @@ function unknownView(ctx: ProjectContext, executionId: string, code: string, rea
     cancellation: { requested: false, outcome: null, cancelRequestId: null, attribution: null },
     plan,
     verificationSubject: projectVerificationSubject([]),
+    lifecycle: "unknown",
     controls: controlsFor(code === "audit_integrity_failed" ? "audit_integrity_failed" : "unknown", admission, false, code === "audit_integrity_failed" ? "failed" : "verified"),
   };
 }
@@ -860,6 +868,7 @@ export function projectGovernanceView(
     },
     plan,
     verificationSubject: projectVerificationSubject(events),
+    lifecycle: deriveExecutionLifecycle(events, executionId),
     controls,
   };
 }

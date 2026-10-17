@@ -133,6 +133,7 @@ function harness(): Harness {
     fnSource("evSeg"),
     fnSource("runStanding"),
     fnSource("layerVerdict"),
+    fnSource("plannedCompletion"),
     fnSource("trustPanel"),
     fnSource("preExecutionEnd"),
     fnSource("canonicalEvent"),
@@ -161,7 +162,9 @@ function expectNoFalseClaims(html: string) {
 
 // ─── 1. the real C1-P1 shape ───────────────────────────────────────────────
 
-const LIMITATION = "The available event evidence does not fully establish whether task execution or independent review occurred.";
+// WP-1A (F10): the limitation names the step "model review" — reviewer
+// independence is not established, so the copy no longer asserts it.
+const LIMITATION = "The available event evidence does not fully establish whether task execution or model review occurred.";
 
 describe("C1-RJ1 · the real C1-P1 rejection: plan rejected, zero workers", () => {
   it("the projection is the one the page received: aborted, five planned tasks, no node state", () => {
@@ -172,11 +175,14 @@ describe("C1-RJ1 · the real C1-P1 rejection: plan rejected, zero workers", () =
     expect(s.plan.nodeCount).toBe(5);
   });
 
-  it("documents the defect: the unchanged review panel claims completed, reviewed work", () => {
+  it("documents the defect: the unchanged review panel claimed reviewed work (completion claim removed by WP-1A)", () => {
     const h = harness();
     const s = openRejected(h);
     const old = h.trustPanel(s);
-    expect(old).toContain("The work completed");
+    // C1-RJ2: the generic panel no longer claims completion for an aborted run;
+    // the response-only subject wording is why the RJ1 routing still matters.
+    expect(old).not.toContain("The work completed");
+    expect(old).toContain("This run was stopped. No task is recorded as completed.");
     expect(old).toContain("reviewed on the returned response");
   });
 
@@ -191,7 +197,10 @@ describe("C1-RJ1 · the real C1-P1 rejection: plan rejected, zero workers", () =
     const s = openRejected(h);
     const html = h.companionFor(s, "stopped");
     expect(html).toContain("Plan approval rejection recorded");
-    expect(html).toContain("recorded a human rejection of this plan");
+    // WP-3 (F6): method "human" means a human decision was required, not that
+    // a verified human made it. Before WP-3 this pinned "recorded a human rejection".
+    expect(html).toContain("recorded a rejection decision for this plan (approver identity not established)");
+    expect(html).not.toContain("human rejection");
     expect(html).toContain(LIMITATION);
     expect(html).toContain("SCHEDULE_DECISION · seq 9 → ABORTED · seq 10");
     expectNoFalseClaims(html);
@@ -236,6 +245,8 @@ describe("C1-RJ1 · the real C1-P1 rejection: plan rejected, zero workers", () =
 
 const VERIFIED_RUN: Raw[] = [
   { event: "PLAN_CREATED", seq: 1, goal: "g", risk_level: "L2", node_count: 1, nodes: ["n1"], plan_hash: "h1" },
+  // WP-3 R4 (EXT-01): runtime-realistic gate — the runtime writes the bound request before the decision.
+  { event: "SCHEDULE_DECISION", seq: 1.5, gate: "plan_approval", outcome: "pending", method: "human", plan_hash: "h1", decision_id: "d1" },
   { event: "SCHEDULE_DECISION", seq: 2, gate: "plan_approval", outcome: "approved", method: "human", plan_hash: "h1", decision_id: "d1" },
   { event: "EXECUTION_STARTED", seq: 3 },
   { event: "NODE_STARTED", seq: 4, node_id: "n1", node_name: "One", node_type: "code", model: "m" },
@@ -630,7 +641,7 @@ describe("C1-RJ1-R3 · leadStopped states only what is recorded", () => {
       "const esc = (s) => s == null ? '' : String(s).replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));",
       "const stageList = () => '<!--stageList-->';",
       fnSource("reality"), fnSource("record"), fnSource("runStanding"),
-      fnSource("preExecutionEnd"), fnSource("canonicalEvent"), fnSource("leadStopped"),
+      fnSource("preExecutionEnd"), fnSource("canonicalEvent"), fnSource("plannedCompletion"), fnSource("leadStopped"),
       "return { app, leadStopped, preExecutionEnd, reality };",
     ].join("\n"))() as Pick<Harness, "app" | "leadStopped" | "preExecutionEnd" | "reality">;
     lh.app.runId = "exec_part_0002"; lh.app.events = events;
@@ -638,7 +649,8 @@ describe("C1-RJ1-R3 · leadStopped states only what is recorded", () => {
     expect(lh.preExecutionEnd(s, events, "UNVERIFIED")).toBeNull();
     const html = lh.leadStopped(s, lh.reality(s));
     expect(html).toContain("This run was stopped before it finished.");
-    expect(html).toContain("1 task completed before it was stopped.");
+    // WP-1A R1: the count is of planned tasks, matched by exact id.
+    expect(html).toContain("1 planned task completed before it was stopped.");
     expect(html).toContain("operator cancelled");
     expect(html).toContain("<!--stageList-->");
     expect(html).not.toContain("Not established.");

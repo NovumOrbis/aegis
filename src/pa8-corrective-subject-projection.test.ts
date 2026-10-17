@@ -135,7 +135,6 @@ function dashboard(governance: GovernanceView): DashboardHarness {
     constObjSource("ARTIFACT_REASON_TEXT"),
     constLineSource("HISTORICAL_SUBJECT_LIMITATION"),
     constLineSource("CHANGE_SET_GUIDANCE_HTML"),
-    fnSource("allTasksArtifactBound"),
     fnSource("openSubjectMode"),
     constObjSource("STANDING_MEANS"),
     fnSource("standingOf"),
@@ -207,21 +206,25 @@ describe("PA-8 Corrective R1 — verification-subject projection truth", () => {
     // Mixed plan: the research node's review stays response-only and is named as such.
     expect(r.view.verificationSubject.responseOnlyNodeIds).toEqual(["n1"]);
 
+    // WP-1A (F9): the per-task scope comes from each task's own verdict.
+    expect(r.summary.verificationScope).toEqual({
+      kind: "mixed", declaredArtifactNodeIds: ["n2"], responseOnlyNodeIds: ["n1"], unestablishedNodeIds: [],
+    });
     const d = dashboard(r.view);
     const standing = d.standingOf(r.summary, d.openSubjectMode());
-    expect(standing.key).toBe("verifiedArtifacts");
-    expect(standing.label).toMatch(/declared files as captured/);
+    expect(standing.key).toBe("verifiedMixed");
     // The run-level label never implies response-only tasks had files reviewed.
-    expect(standing.label).toMatch(/other tasks response only/i);
-    expect(d.STANDING_MEANS["verifiedArtifacts"]).toMatch(/Other tasks were reviewed on their returned response only/);
+    expect(standing.label).toBe("Verified per task — declared files for n2; response only for n1");
+    expect(d.STANDING_MEANS["verifiedMixed"]).toMatch(/other tasks were reviewed on their returned response only/);
     const block = d.verificationSubjectBlock();
     expect(block).toContain("Reviewed 1 declared file captured at node completion.");
     expect(block).toMatch(/n1[^<]*response only/i);
-    // A plan whose every task is artifact-bound gets no "other tasks" suffix.
-    const allImplement = dashboard({ ...r.view, verificationSubject: { ...r.view.verificationSubject, responseOnlyNodeIds: [] } });
-    expect(allImplement.standingOf(r.summary, allImplement.openSubjectMode()).label).toBe("Verified — declared files as captured");
+    // A run whose every task is artifact-bound (core scope) gets the plain label.
+    const allImplement = { ...r.summary, verificationScope: {
+      kind: "declared_artifacts", declaredArtifactNodeIds: ["n2"], responseOnlyNodeIds: [], unestablishedNodeIds: [] } };
+    expect(d.standingOf(allImplement, d.openSubjectMode()).label).toBe("Verified — declared files as captured");
     // A list row without the open run's projection never drops the qualifier.
-    expect(d.standingOf(r.summary).label).toMatch(/other tasks response only/i);
+    expect(d.standingOf(r.summary).label).toBe(standing.label);
   });
 
   it("v2 / version-less historical plans keep the legacy response-only presentation", async () => {

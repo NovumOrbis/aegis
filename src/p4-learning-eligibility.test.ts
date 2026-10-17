@@ -68,7 +68,11 @@ function learningEvents(state: VerificationState, executionId: string): AuditEve
       node_count: 1,
       nodes: ["n1"],
     }),
-    event(executionId, 2, "AUDIT_PASS", {
+    // CVC-1: the planned task's own lifecycle evidence; without it the plan
+    // is incomplete and never learnable.
+    event(executionId, 2, "NODE_STARTED", { node_id: "n1" }),
+    event(executionId, 3, "NODE_COMPLETED", { node_id: "n1" }),
+    event(executionId, 4, "AUDIT_PASS", {
       node_id: "n1",
       audit_layer: "static",
       checks_passed: ["non_empty"],
@@ -77,7 +81,7 @@ function learningEvents(state: VerificationState, executionId: string): AuditEve
   ];
 
   if (state === "UNKNOWN_LEGACY") {
-    events.push(event(executionId, 3, "AUDIT_PASS", {
+    events.push(event(executionId, 5, "AUDIT_PASS", {
       node_id: "n1",
       audit_layer: "llm_judge",
       reviewer_model: "legacy-reviewer",
@@ -93,7 +97,7 @@ function learningEvents(state: VerificationState, executionId: string): AuditEve
       : state === "SKIPPED"
         ? "policy_layer2_not_required"
         : "reviewer_credential_absent";
-    events.push(event(executionId, 3, eventName, {
+    events.push(event(executionId, 5, eventName, {
       node_id: "n1",
       audit_layer: "llm_judge",
       verification_state: state,
@@ -103,7 +107,7 @@ function learningEvents(state: VerificationState, executionId: string): AuditEve
     }));
   }
 
-  events.push(event(executionId, 4, "EXECUTION_COMPLETED", {
+  events.push(event(executionId, 6, "EXECUTION_COMPLETED", {
     nodes_completed: 1,
     nodes_failed: 0,
   }));

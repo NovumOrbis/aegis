@@ -39,6 +39,10 @@ export const VERIFICATION_REASON_CODES = [
   "policy_layer2_not_required",
   "precondition_failed_static",
   "legacy_no_evidence",
+  // CVC-1: a task of the execution's authoritative plan never completed, or
+  // the plan's task binding itself is contradictory — never a quality verdict.
+  "planned_task_not_completed",
+  "planned_task_binding_invalid",
   // PA-8: a known v3 implement node's captured artifact subject is missing,
   // unauthenticated, or unsupported — never a quality verdict.
   ...ARTIFACT_REASON_CODES,
@@ -121,6 +125,8 @@ const OPERATIONAL_UNVERIFIED_CODES = new Set<VerificationReasonCode>([
   "reviewer_invalid_response",
   "reviewer_exception",
   "reviewer_identity_divergence",
+  "planned_task_not_completed",
+  "planned_task_binding_invalid",
   ...ARTIFACT_REASON_CODES,
 ]);
 
@@ -358,8 +364,74 @@ function enforceArtifactSubject(
   return result;
 }
 
+/**
+ * CVC-1 — the execution's planned task inventory, read from PLAN_CREATED.
+ *
+ * `absent`: no PLAN_CREATED carries a `nodes` list (legacy evidence; the
+ * pre-existing compatibility contract applies). `invalid`: the PLAN_CREATED
+ * records disagree (plan hash, node list, node count or execution id), or the
+ * list is empty, malformed, duplicated, contains "*", or contradicts its own
+ * node_count — no complete verification can rest on it. `trusted`: exactly
+ * one consistent inventory; every listed task is owed verification.
+ */
+type PlannedTaskBinding =
+  | { readonly kind: "absent" }
+  | { readonly kind: "invalid" }
+  | { readonly kind: "trusted"; readonly planned: readonly string[] };
+
+function plannedTaskBinding(events: readonly VerificationEvidence[]): PlannedTaskBinding {
+  const plans = events.filter((event) => event.event === "PLAN_CREATED");
+  if (!plans.some((plan) => plan["nodes"] !== undefined)) return { kind: "absent" };
+  const keys = new Set(plans.map((plan) => JSON.stringify([
+    plan["execution_id"] ?? null, plan["plan_hash"] ?? null, plan["nodes"] ?? null, plan["node_count"] ?? null,
+  ])));
+  if (keys.size !== 1) return { kind: "invalid" };
+  const plan = plans[0]!;
+  const nodes = plan["nodes"];
+  if (!Array.isArray(nodes) || nodes.length === 0 ||
+      !nodes.every((id): id is string => typeof id === "string" && id.length > 0 && id !== "*") ||
+      new Set(nodes).size !== nodes.length) return { kind: "invalid" };
+  if (plan["node_count"] !== undefined && plan["node_count"] !== nodes.length) return { kind: "invalid" };
+  return { kind: "trusted", planned: nodes };
+}
+
+const LIFECYCLE_EVENTS = new Set(["NODE_STARTED", "NODE_COMPLETED", "NODE_FAILED"]);
+
+/**
+ * A planned task completed only when its own latest lifecycle record (exact
+ * node id; never "*" or another task) is NODE_COMPLETED. Conflicting records
+ * at one seq establish nothing.
+ */
+function plannedTaskCompleted(nodeId: string, events: readonly VerificationEvidence[]): boolean {
+  const own = events.filter((event) => eventNodeId(event) === nodeId && LIFECYCLE_EVENTS.has(String(event.event)));
+  const bySeq = new Map<number, unknown>();
+  for (const event of own) {
+    if (typeof event.seq !== "number") continue;
+    if (bySeq.has(event.seq) && bySeq.get(event.seq) !== event.event) return false;
+    bySeq.set(event.seq, event.event);
+  }
+  return latest(own)?.event === "NODE_COMPLETED";
+}
+
 function deriveNodeVerificationFromInput(input: NodeVerificationInput): NodeVerificationResult {
   const allEvents = asEvents(input);
+  const nodeId = input.nodeId ?? input.node_id;
+  const base = deriveNodeVerificationFromPlanEvidence(input, allEvents);
+  // CVC-1: a task of the trusted plan that never completed is owed and
+  // unearned — never VERIFIED, SKIPPED or UNKNOWN_LEGACY. A substantive
+  // negative verdict it did receive keeps its own reason.
+  if (nodeId === undefined || base.reasonCode === "verified_fail") return base;
+  const binding = plannedTaskBinding(allEvents);
+  if (binding.kind !== "trusted" || !binding.planned.includes(nodeId) || plannedTaskCompleted(nodeId, allEvents)) {
+    return base;
+  }
+  return { ...base, state: "UNVERIFIED", reasonCode: "planned_task_not_completed", complete: false };
+}
+
+function deriveNodeVerificationFromPlanEvidence(
+  input: NodeVerificationInput,
+  allEvents: readonly VerificationEvidence[],
+): NodeVerificationResult {
   const nodeId = input.nodeId ?? input.node_id;
   const base = deriveNodeVerificationFromEvidence(input, allEvents);
   const plan = planArtifactEvidence(allEvents);
@@ -516,13 +588,18 @@ function nodeIdsFromEvents(events: readonly VerificationEvidence[]): string[] {
   return stableUnique([...observed, ...owed]);
 }
 
+/** CVC-1: the ids an execution owes — the caller's or observed ids plus every trusted planned task. */
+function owedNodeIds(ids: readonly string[], binding: PlannedTaskBinding): string[] {
+  return stableUnique([...ids, ...(binding.kind === "trusted" ? binding.planned : [])]);
+}
+
 function executionNodeResults(input: ExecutionVerificationInput): NodeVerificationResult[] {
   const supplied = input.nodeResults ?? input.nodes;
   if (supplied !== undefined) return [...supplied];
   if (input.nodeInputs !== undefined) return input.nodeInputs.map(deriveNodeVerificationFromInput);
 
   const events = asEvents(input);
-  const ids = input.requiredNodeIds ?? input.nodeIds ?? nodeIdsFromEvents(events);
+  const ids = owedNodeIds(input.requiredNodeIds ?? input.nodeIds ?? nodeIdsFromEvents(events), plannedTaskBinding(events));
   if (ids.length > 0) {
     return ids.map((nodeId) => {
       const nodeInput = {
@@ -575,7 +652,22 @@ function deriveExecutionFromInput(input: ExecutionVerificationInput): ExecutionV
     };
   }
 
-  const unverified = nodeResults.find((result) => result.state === "UNVERIFIED");
+  // CVC-1: contradictory plan task evidence, then an owed planned task that
+  // never completed, outrank any per-task reason — an incomplete execution is
+  // the execution-level fact, whatever its completed tasks earned.
+  const supplied = input.nodeResults !== undefined || input.nodes !== undefined || input.nodeInputs !== undefined;
+  if (!supplied && plannedTaskBinding(events).kind === "invalid") {
+    return {
+      state: "UNVERIFIED",
+      reasonCode: "planned_task_binding_invalid",
+      requiredLayers,
+      layersRun,
+      nodeResults,
+      complete: false,
+    };
+  }
+  const unverified = nodeResults.find((result) => result.reasonCode === "planned_task_not_completed") ??
+    nodeResults.find((result) => result.state === "UNVERIFIED");
   if (unverified !== undefined) {
     return {
       state: "UNVERIFIED",
@@ -631,6 +723,182 @@ export function deriveExecutionVerification(
   return Array.isArray(inputOrResults)
     ? deriveExecutionFromInput({ nodeResults: inputOrResults })
     : deriveExecutionFromInput(inputOrResults as ExecutionVerificationInput);
+}
+
+/**
+ * WP-1A (F9) — what a run's verification actually covered, task by task.
+ *
+ * `declared_artifacts`: every plan task was VERIFIED over its approved declared
+ * files as captured (authenticated receipt). `response_only`: every plan task
+ * was VERIFIED over its returned response alone. `mixed`: every plan task was
+ * VERIFIED, some over declared files and some over the response only.
+ * `not_established`: no plan evidence, an unknown planner format, or at least
+ * one plan task without a VERIFIED verdict of its own — no whole-run scope can
+ * be claimed. A response-only verdict reviews what the response says; any
+ * action or check it reports is a claim, never execution evidence.
+ *
+ * WP-1A R1 (C4): the scope never contradicts the execution authority. A
+ * positive kind requires `deriveExecutionVerification` to be VERIFIED too, and
+ * a task with any recorded negative verdict (an AUDIT_FAIL or a verified_fail,
+ * in any order relative to a later PASS) is never listed as verified. The id
+ * lists are per-task facts; only `kind` is a run-level claim.
+ */
+export type VerificationScopeKind = "declared_artifacts" | "mixed" | "response_only" | "not_established";
+
+export interface VerificationScope {
+  readonly kind: VerificationScopeKind;
+  readonly declaredArtifactNodeIds: readonly string[];
+  readonly responseOnlyNodeIds: readonly string[];
+  readonly unestablishedNodeIds: readonly string[];
+}
+
+/** Derive {@link VerificationScope} from the execution's own audit events (display only). */
+export function deriveVerificationScope(events: readonly VerificationEvidence[]): VerificationScope {
+  const plan = planArtifactEvidence(events);
+  const planCreated = [...events].reverse().find((event) => event.event === "PLAN_CREATED");
+  const listed = Array.isArray(planCreated?.["nodes"])
+    ? (planCreated["nodes"] as unknown[]).filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+  const nodeIds = stableUnique(listed.length > 0 ? listed : [...plan.nodeTypes.keys()]);
+  const execution = deriveExecutionFromInput({ events });
+  const declaredArtifactNodeIds: string[] = [];
+  const responseOnlyNodeIds: string[] = [];
+  const unestablishedNodeIds: string[] = [];
+  for (const nodeId of nodeIds) {
+    const result = deriveNodeVerificationFromInput({ nodeId, events });
+    const contradicted = filterNodeEvents(nodeId, events).some(
+      (event) => event.event === "AUDIT_FAIL" || reasonFromEvent(event) === "verified_fail",
+    );
+    if (result.state !== "VERIFIED" || result.reasonCode !== "verified_pass" || contradicted) {
+      unestablishedNodeIds.push(nodeId);
+    }
+    else if (plan.versionClass === "v3" && plan.scopes.has(nodeId)) declaredArtifactNodeIds.push(nodeId);
+    else responseOnlyNodeIds.push(nodeId);
+  }
+  const kind: VerificationScopeKind =
+    plan.versionClass === "unknown" || nodeIds.length === 0 || unestablishedNodeIds.length > 0 ||
+      execution.state !== "VERIFIED"
+      ? "not_established"
+      : responseOnlyNodeIds.length === 0
+        ? "declared_artifacts"
+        : declaredArtifactNodeIds.length === 0 ? "response_only" : "mixed";
+  return { kind, declaredArtifactNodeIds, responseOnlyNodeIds, unestablishedNodeIds };
+}
+
+/**
+ * WP-1A R2 — the execution-bound qualification that travels with a recorded
+ * quality verdict (RunRecord.quality, `quality-score`).
+ *
+ * Four separate facts, never merged:
+ *   - the numeric score / badge            → score of the recorded audit results
+ *   - `verificationState` (beside this)     → the recorded reviewer verdict
+ *   - `kind` + id lists                     → the scope of verified evidence
+ *   - `allPlannedTasksCompleted`            → whether every PLANNED task finished
+ * `everyPlannedTaskVerified` is the only whole-run claim: every task of the
+ * bound plan completed AND carries its own VERIFIED verdict, at the scope in
+ * `kind`. Only events of `executionId` are read; anything missing, malformed
+ * or contradictory fails closed (`not_established` / false).
+ */
+export interface RunVerificationScope extends VerificationScope {
+  readonly executionId: string | null;
+  readonly plannedNodeIds: readonly string[];
+  readonly completedPlannedNodeIds: readonly string[];
+  readonly allPlannedTasksCompleted: boolean;
+  readonly everyPlannedTaskVerified: boolean;
+  readonly label: string;
+  readonly limitation: string;
+}
+
+export const VERIFICATION_SCOPE_TEXT: Readonly<Record<VerificationScopeKind, { label: string; note: string }>> = {
+  declared_artifacts: {
+    label: "DECLARED-ARTIFACT VERIFICATION SCOPE",
+    note: "Every planned task was verified over its approved declared files as captured when it completed. This does not cover the whole repository, undeclared changes, or the current working tree.",
+  },
+  mixed: {
+    label: "MIXED VERIFICATION SCOPE",
+    note: "Some tasks were verified over their declared files as captured; the others were verified on their returned response only, and anything those responses say was done or checked is a claim, not execution evidence. The score and badge do not mean the whole run was verified against files.",
+  },
+  response_only: {
+    label: "RESPONSE-ONLY VERIFICATION SCOPE",
+    note: "Every task was verified on its returned response only. No file was verified, and anything a response says was done or checked is a claim, not execution evidence.",
+  },
+  not_established: {
+    label: "VERIFICATION SCOPE NOT ESTABLISHED",
+    note: "The recorded evidence does not establish what was verified, so the score and badge support no file-level or whole-run verification claim.",
+  },
+};
+
+/** Which planned tasks completed, matched by exact id; `null` when the plan binding cannot be trusted. */
+function plannedCompletionFromEvents(events: readonly VerificationEvidence[]): { planned: string[]; completed: string[] } | null {
+  const plans = new Map<string, VerificationEvidence>();
+  for (const event of events) {
+    if (event.event !== "PLAN_CREATED") continue;
+    plans.set(JSON.stringify([event["plan_hash"] ?? null, event["nodes"] ?? null, event["node_count"] ?? null]), event);
+  }
+  if (plans.size !== 1) return null;
+  const plan = [...plans.values()][0]!;
+  const nodes = plan["nodes"];
+  if (!Array.isArray(nodes) || nodes.length === 0 ||
+      !nodes.every((id): id is string => typeof id === "string" && id.length > 0 && id !== "*") ||
+      new Set(nodes).size !== nodes.length) return null;
+  const planned = nodes as string[];
+  if (plan["node_count"] !== undefined && plan["node_count"] !== planned.length) return null;
+  const lifecycle = events.filter((event) =>
+    event.event === "NODE_STARTED" || event.event === "NODE_COMPLETED" || event.event === "NODE_FAILED");
+  // A terminal record for "*" or an unplanned task is never completion evidence — it voids the claim.
+  if (lifecycle.some((event) => event.event !== "NODE_STARTED" && !planned.includes(String(event["node_id"])))) return null;
+  const completed: string[] = [];
+  for (const nodeId of planned) {
+    const own = lifecycle.filter((event) => event["node_id"] === nodeId);
+    if (own.length > 1 && own.some((event) => typeof event.seq !== "number" || !Number.isFinite(event.seq))) return null;
+    const bySeq = new Map<unknown, string | undefined>();
+    for (const event of own) {
+      if (bySeq.has(event.seq) && bySeq.get(event.seq) !== event.event) return null;
+      bySeq.set(event.seq, event.event);
+    }
+    const last = own.reduce<VerificationEvidence | undefined>(
+      (acc, event) => acc === undefined || (event.seq as number) > (acc.seq as number) ? event : acc, undefined);
+    if (last?.event === "NODE_COMPLETED") completed.push(nodeId);
+  }
+  return { planned, completed };
+}
+
+/** Derive {@link RunVerificationScope} for exactly one execution (display/report only). */
+export function deriveRunVerificationScope(
+  executionId: string | undefined | null,
+  events: readonly VerificationEvidence[],
+): RunVerificationScope {
+  const id = typeof executionId === "string" && executionId.length > 0 ? executionId : null;
+  const own = id === null ? [] : events.filter((event) => event["execution_id"] === id);
+  const completion = own.length > 0 ? plannedCompletionFromEvents(own) : null;
+  const scope = own.length > 0 ? deriveVerificationScope(own) : undefined;
+  const allPlannedTasksCompleted = completion !== null && completion.completed.length === completion.planned.length;
+  // A positive scope needs every planned task completed as well as verified.
+  const kind: VerificationScopeKind = scope !== undefined && allPlannedTasksCompleted ? scope.kind : "not_established";
+  const everyPlannedTaskVerified = kind !== "not_established";
+  const unestablished = kind === "not_established" && scope !== undefined
+    ? stableUnique([...scope.unestablishedNodeIds, ...(completion?.planned ?? []).filter((n) => !(completion?.completed ?? []).includes(n))])
+    : [...(scope?.unestablishedNodeIds ?? [])];
+  const text = VERIFICATION_SCOPE_TEXT[kind];
+  const limitation = everyPlannedTaskVerified
+    ? text.note
+    : `${text.note} The recorded verdict (verificationState) covers only the audit results present; it does not certify the whole run.` +
+      (completion === null
+        ? " Which planned tasks completed is not established."
+        : allPlannedTasksCompleted ? "" : ` Planned tasks not completed: ${completion.planned.filter((n) => !completion.completed.includes(n)).join(", ")}.`);
+  return {
+    executionId: id,
+    kind,
+    declaredArtifactNodeIds: [...(scope?.declaredArtifactNodeIds ?? [])],
+    responseOnlyNodeIds: [...(scope?.responseOnlyNodeIds ?? [])],
+    unestablishedNodeIds: unestablished,
+    plannedNodeIds: [...(completion?.planned ?? [])],
+    completedPlannedNodeIds: [...(completion?.completed ?? [])],
+    allPlannedTasksCompleted,
+    everyPlannedTaskVerified,
+    label: text.label,
+    limitation,
+  };
 }
 
 export function applyVerificationCap(score: number, state: VerificationState): number {

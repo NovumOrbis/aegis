@@ -277,6 +277,7 @@ async function cmdQualityScore(engine, args, ctx) {
 
   const BADGE_ICONS = { Platinum: "🏆", Gold: "🥇", Silver: "🥈", Bronze: "🥉" };
   const icon = BADGE_ICONS[result.badge] ?? "•";
+  const scope = await qualityVerificationScope(executionId, log, result.verificationState);
 
   out({
     execution_id: executionId,
@@ -289,8 +290,41 @@ async function cmdQualityScore(engine, args, ctx) {
     cost_variance: Math.round(result.costVariance * 100) + "%",
     verification_state: result.verificationState,
     reason_code: result.reasonCode,
-    summary: `${icon} ${result.badge} — ${result.score}/100`,
+    verification_scope: scope,
+    summary: `${icon} ${result.badge} — ${result.score}/100 · ${scope.label}`,
   });
+}
+
+/**
+ * WP-1A (F9, R2) — what this score's VERIFIED state actually covered, from the
+ * same execution-bound projection the run store persists
+ * (`deriveRunVerificationScope`). The numeric score and badge are unchanged;
+ * this qualifier says how far they reach. Anything other than a VERIFIED
+ * execution whose every planned task completed with its own verdict is
+ * "not established" — never a file or whole-run claim.
+ */
+async function qualityVerificationScope(executionId, log, verificationState) {
+  const { deriveRunVerificationScope, VERIFICATION_SCOPE_TEXT } = await import("../dist/verification-state.js");
+  const run = deriveRunVerificationScope(executionId, log.read(executionId));
+  // Fail closed on any disagreement with the score's own verification state.
+  const kind = verificationState === "VERIFIED" ? run.kind : "not_established";
+  const positive = kind !== "not_established";
+  return {
+    kind,
+    label: VERIFICATION_SCOPE_TEXT[kind].label,
+    declared_artifact_node_ids: positive ? [...run.declaredArtifactNodeIds] : [],
+    response_only_node_ids: positive ? [...run.responseOnlyNodeIds] : [],
+    unestablished_node_ids: positive
+      ? [...run.unestablishedNodeIds]
+      : [...new Set([...run.declaredArtifactNodeIds, ...run.responseOnlyNodeIds, ...run.unestablishedNodeIds])],
+    planned_node_ids: [...run.plannedNodeIds],
+    completed_planned_node_ids: [...run.completedPlannedNodeIds],
+    all_planned_tasks_completed: run.allPlannedTasksCompleted,
+    every_planned_task_verified: positive && run.everyPlannedTaskVerified,
+    note: VERIFICATION_SCOPE_TEXT[kind].note,
+    limitation: positive ? run.limitation : VERIFICATION_SCOPE_TEXT.not_established.note +
+      " The recorded verdict (verification_state) covers only the audit results present; it does not certify the whole run.",
+  };
 }
 
 /** strategy-status <goal> — show the adapted strategy for a goal, if any (P4). */
@@ -354,6 +388,54 @@ async function cmdFinalizeCost(engine, args, ctx) {
   fail("aegis finalize-cost is not available in Public Pre-Alpha; use `aegis cost-summary <execution_id>` (the runtime records COST_SUMMARY itself)", 2);
 }
 
+/**
+ * WP-2: human lines for cost coverage. Never prints a recorded subtotal as the
+ * execution total, and never prints "Measured: 100%" for a run whose Plan or
+ * Audit Judge usage is absent.
+ */
+function costCoverageLines(coverage) {
+  if (!coverage) return ["Execution total: UNKNOWN (usage coverage not evaluated)"];
+  const soFar = coverage.scope !== "terminal";
+  const sf = soFar ? " so far" : "";
+  const subtotal = typeof coverage.recorded_tokens === "number" && typeof coverage.recorded_cost_usd === "number"
+    ? `${coverage.recorded_tokens.toLocaleString()} tokens · $${coverage.recorded_cost_usd.toFixed(4)}`
+    : "UNKNOWN (recorded usage cannot be represented)";
+  const lines = [];
+  const known = coverage.invocations_known;
+  if (typeof coverage.execution_total_tokens === "number" && typeof coverage.execution_total_cost_usd === "number") {
+    lines.push(`Execution total: ${coverage.execution_total_tokens.toLocaleString()} tokens · $${coverage.execution_total_cost_usd.toFixed(4)}`);
+  } else if (soFar) {
+    lines.push("Execution total: UNKNOWN (run not finished — no final total yet)");
+  } else if (coverage.status === "incomputable") {
+    lines.push(coverage.invocation_set === "recorded_usage_unrepresentable"
+      ? "Execution total: UNKNOWN (recorded usage cannot be represented as a valid total)"
+      : "Execution total: UNKNOWN (model invocations cannot be enumerated from this log)");
+  } else {
+    lines.push("Execution total: UNKNOWN (usage not measured for every model invocation)");
+  }
+  if (typeof coverage.execution_total_cost_usd !== "number") {
+    const qualifier = soFar ? "so far" : coverage.status === "partial" ? "partial"
+      : coverage.status === "incomputable" ? "coverage unknown" : coverage.status === "none" ? "no invocation measured" : "recorded";
+    lines.push(`Recorded subtotal: ${subtotal} (${qualifier})`);
+  }
+  const roles = Object.entries(coverage.unmeasured_by_role)
+    .map(([role, n]) => `${role} ×${n}`).join(", ");
+  if (coverage.status === "incomputable") {
+    lines.push(`Coverage: UNKNOWN — invocation set ${coverage.invocation_set}`);
+  } else if (coverage.status === "no_invocations") {
+    lines.push(`Coverage: ${soFar ? "PROVISIONAL" : "COMPLETE"} — no model invocations${soFar ? " so far" : " occurred"}`);
+  } else {
+    const label = soFar ? `PROVISIONAL ${coverage.status.toUpperCase()}` : coverage.status.toUpperCase();
+    lines.push(`Coverage: ${label} — ${coverage.invocations_measured} of ${known} model invocations measured${sf}` +
+      (roles ? `; without measured usage: ${roles}` : ""));
+  }
+  if (coverage.invalid_usage_records > 0) {
+    lines.push(`Invalid usage records excluded: ${coverage.invalid_usage_records}`);
+  }
+  lines.push("Cost basis: Aegis price table applied to recorded tokens — not a provider bill; cache tokens not recorded");
+  return lines;
+}
+
 /** cost-summary <execution_id> [--project P] [--json] — human-readable cost breakdown (v4.2 §C). */
 async function cmdCostSummary(engine, args, ctx) {
   const executionId = args[0];
@@ -387,14 +469,20 @@ async function cmdCostSummary(engine, args, ctx) {
     return;
   }
 
-  const totalTokens = summary.total_input_tokens + summary.total_output_tokens;
+  // WP-2 (F2): the summed NODE_COMPLETED usage is a RECORDED SUBTOTAL. The
+  // execution total is printed only when every model invocation was measured.
+  const coverage = summary.cost_coverage;
+  // Breakdown shares are of the valid recorded subtotal.
+  const totalTokens = typeof coverage?.recorded_tokens === "number" ? coverage.recorded_tokens : 0;
   const lines = [];
   lines.push(`Cost Summary — ${executionId}`, "");
-  lines.push(`Total: ${totalTokens.toLocaleString()} tokens · $${summary.total_cost_usd.toFixed(4)}`);
-  const measuredPct = Math.round((1 - summary.estimated_fraction) * 100);
-  const estimatedPct = Math.round(summary.estimated_fraction * 100);
-  lines.push(`Measured: ${measuredPct}% (${estimatedPct}% estimated)`, "");
+  for (const line of costCoverageLines(coverage)) lines.push(line);
+  if (summary.estimated_fraction > 0) {
+    lines.push(`Recorded node usage: ${Math.round(summary.estimated_fraction * 100)}% of recorded nodes estimated, not adapter-reported`);
+  }
+  lines.push("");
 
+  lines.push("Breakdowns below are shares of the recorded subtotal.", "");
   lines.push("By model:");
   for (const [model, stats] of Object.entries(summary.by_model)) {
     const pct = totalTokens > 0 ? Math.round((stats.tokens / totalTokens) * 100) : 0;
@@ -459,6 +547,7 @@ async function cmdReplay(engine, args, ctx) {
   const log = new engine.AuditLog(logPath);
   const replayEngine = new engine.ReplayEngine(log);
   const snapshot = replayEngine.replay(executionId);
+  const replayCoverage = engine.computeCostCoverage(log.read(executionId), executionId);
   // U066: artifact paths come from the audit evidence and are verified for
   // execution/node scoping and digest before being surfaced. An unverified
   // path is reported as such, never printed as an authoritative artifact.
@@ -470,7 +559,15 @@ async function cmdReplay(engine, args, ctx) {
     execution_id: snapshot.executionId,
     plan: snapshot.plan,
     completed_at: snapshot.completedAt,
+    // WP-2 D5: `total_tokens` keeps its historical value (summed node
+    // tokens_used) but is a recorded subtotal; the execution total is the
+    // separate, nullable `execution_total_tokens`.
     total_tokens: snapshot.totalTokens,
+    total_tokens_semantics: "recorded_subtotal",
+    recorded_tokens: replayCoverage.recorded_tokens,
+    execution_total_tokens: replayCoverage.execution_total_tokens,
+    token_coverage: replayCoverage.status,
+    cost_scope: replayCoverage.scope,
     duration_seconds: snapshot.durationSeconds,
     parallel_groups: snapshot.parallelGroups,
     parallel_summary: snapshot.parallelSummary,

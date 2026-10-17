@@ -609,8 +609,9 @@ describe.skipIf(!CAN_RUN)("BROWSER-LIVE — rendered DOM converges on canonical 
  */
 const AWAITING_SEED = (nodes: string[]): [string, Record<string, unknown>][] => [
   ["PLAN_CREATED", { goal: "Harden parsePort so it accepts only integers from 1 through 65535.",
-    risk_level: "L2", node_count: nodes.length, nodes }],
-  ["SCHEDULE_DECISION", { gate: "plan_approval", outcome: "pending" }],
+    risk_level: "L2", node_count: nodes.length, nodes, plan_hash: "ph" }],
+  // WP-3 R4 (EXT-01): runtime-realistic gate — the runtime writes the bound request before the decision.
+  ["SCHEDULE_DECISION", { gate: "plan_approval", outcome: "pending", plan_hash: "ph", decision_id: "dv" }],
 ];
 
 /**
@@ -618,8 +619,9 @@ const AWAITING_SEED = (nodes: string[]): [string, Record<string, unknown>][] => 
  * an observer here: it never approves, and this test never posts to it.
  */
 const TERMINAL_APPROVAL_AND_START = (nodes: string[]): [string, Record<string, unknown>][] => [
-  ["SCHEDULE_DECISION", { gate: "plan_approval", outcome: "approved", source: "terminal" }],
-  ["EXECUTION_STARTED", { node_count: nodes.length }],
+  // WP-3 R4 (EXT-01): runtime-realistic gate — the runtime writes the bound request before the decision.
+  ["SCHEDULE_DECISION", { gate: "plan_approval", outcome: "approved", source: "terminal", plan_hash: "ph", decision_id: "dv" }],
+  ["EXECUTION_STARTED", { node_count: nodes.length, plan_hash: "ph", decision_id: "dv" }],
   ["NODE_STARTED", { node_id: nodes[0], node_name: "Harden parsePort", node_type: "code",
     model: "claude-haiku-4-5-20251001", model_tier: "haiku", harness: "claude-code", estimated_tokens: 4000 }],
 ];

@@ -210,10 +210,16 @@ describe("TRUTH-LIVE-01 — an already-open channel converges on external append
       ["EXECUTION_STARTED", { node_count: 3 }],
     ]);
 
+    // WP-3 (F3): a lone PLAN_CREATED is no longer projected as running, so the
+    // run is first delivered (added) as not started and then updated to
+    // running once EXECUTION_STARTED is read. Before WP-3 the added frame
+    // itself already claimed "running".
+    const added = await waitForFrame(stream.frames, EXEC, () => true);
     const got = await waitForFrame(stream.frames, EXEC, (x) => x.status === "running");
     stream.close();
-    expect(got.ok, `no frame for ${EXEC} within ${got.ms}ms; frames: ${stream.frames.map((f) => f.type).join(",")}`).toBe(true);
-    expect(got.frame!.type).toBe("execution-added");
+    expect(added.ok, `no frame for ${EXEC} within ${added.ms}ms; frames: ${stream.frames.map((f) => f.type).join(",")}`).toBe(true);
+    expect(added.frame!.type).toBe("execution-added");
+    expect(got.ok, `no running frame for ${EXEC} within ${got.ms}ms; frames: ${stream.frames.map((f) => f.type).join(",")}`).toBe(true);
   }, 30_000);
 
   it("the dashboard's own projection converges too, not just the stream", async () => {

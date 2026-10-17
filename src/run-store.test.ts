@@ -218,6 +218,10 @@ describe("rebuildRun", () => {
       node_count: 1,
       nodes: ["n1"],
     });
+    // CVC-1: the planned task's own lifecycle evidence — a planned task that
+    // never completed cannot carry any of these four verdicts.
+    log.append("NODE_STARTED", executionId, { node_id: "n1" });
+    log.append("NODE_COMPLETED", executionId, { node_id: "n1" });
     log.append("AUDIT_PASS", executionId, { node_id: "n1", audit_layer: "static" });
     log.append(layer2Event, executionId, {
       node_id: "n1",

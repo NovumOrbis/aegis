@@ -7,21 +7,44 @@
  * reduces a single execution's events into a DashboardState.
  */
 
-import type { AuditEvent, RiskLevel } from "./audit-log.js";
+import type { AuditEvent, CostCoverage, RiskLevel } from "./audit-log.js";
+import { computeCostCoverage } from "./cost-summary.js";
 import {
   applyVerificationCap,
   badgeEligibility,
   deriveExecutionVerification,
+  deriveVerificationScope,
   isLearningEligible,
   type VerificationEvidence,
   type VerificationReasonCode,
+  type VerificationScope,
   type VerificationState,
 } from "./verification-state.js";
 import { verificationSubjectMode } from "./artifact-subject.js";
+import {
+  deriveExecutionLifecycle,
+  derivePlanApprovalGate,
+  type ExecutionLifecycle,
+  type PlanApprovalGateProjection,
+} from "./lifecycle-projection.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-export type ExecutionStatus = "running" | "completed" | "aborted" | "failed";
+/**
+ * Coarse card status. WP-3 (F3): "running" is claimed only on execution
+ * evidence with no open, rejected or contradictory plan gate. A run held at
+ * its plan gate is "waiting_for_approval"; a planned or approved run that has
+ * not begun executing is "not_started"; contradictory evidence is "unknown".
+ * `lifecycle` carries the finer distinction.
+ */
+export type ExecutionStatus =
+  | "running"
+  | "completed"
+  | "aborted"
+  | "failed"
+  | "waiting_for_approval"
+  | "not_started"
+  | "unknown";
 
 export interface ExecutionSummary {
   executionId: string;
@@ -42,19 +65,70 @@ export interface ExecutionSummary {
    * implement node, and every historical plan, is response-only.
    */
   verificationSubject: "declared_artifacts_snapshot" | "response_only";
+  /**
+   * WP-1A (F9): per-task coverage behind `verificationState`, from each task's
+   * own verification authority. A run-level VERIFIED (and its score/badge) is
+   * never broader than this; `not_established` claims no whole-run scope.
+   */
+  verificationScope: VerificationScope;
   startedAt: string;
   completedAt?: string;
   status: ExecutionStatus;
+  /** WP-3 (F3): event-derived lifecycle (see lifecycle-projection.ts). */
+  lifecycle: ExecutionLifecycle;
+  /**
+   * WP-3 (R1-08): tasks whose latest node event is NODE_FAILED. A "completed"
+   * run (EXECUTION_COMPLETED: the run finished) can still carry failed tasks.
+   */
+  failedNodeCount: number;
+  /** WP-3 (F1/F6): plan-approval gate facts; never derived from PLAN_CREATED.approved_by. */
+  approvalGate: PlanApprovalGateProjection;
   // ── v4.2 §D.6 measured cost + model mix ──
   costUsd: number;                      // sum of measured per-node cost_usd (0 on legacy logs)
   modelMix: Record<string, number>;     // tier → fraction of tokens (0–1), e.g. { opus: 0.72, sonnet: 0.28 }
+  // ── WP-2 (F2): `totalTokens`/`costUsd`/`estimatedCost` are recorded
+  // subtotals (or a heuristic); the execution-wide totals below are null
+  // (unknown) unless every model invocation's usage was measured.
+  costCoverage: CostCoverage;
+  totalCostUsd: number | null;
+  executionTotalTokens: number | null;
+  /** WP-2 D5: field-level meaning of the legacy cost/token fields above. */
+  costSemantics: typeof EXECUTION_COST_SEMANTICS;
 }
+
+/**
+ * WP-2 D5: what each legacy figure is. `estimatedCost` is a display heuristic
+ * (tokens × a flat rate when nothing was recorded) — never measured spend.
+ */
+export const EXECUTION_COST_SEMANTICS = {
+  totalTokens: "recorded_subtotal",
+  costUsd: "recorded_subtotal",
+  estimatedCost: "heuristic_estimate",
+  totalCostUsd: "execution_total_or_null",
+  executionTotalTokens: "execution_total_or_null",
+} as const;
+
+export const PROJECT_COST_SEMANTICS = {
+  totalTokens: "recorded_subtotal",
+  totalCost: "heuristic_estimate",
+  recordedCost: "recorded_subtotal_or_null",
+  recordedTokens: "recorded_subtotal_or_null",
+  knownTotalCost: "execution_total_or_null",
+} as const;
 
 export interface CanvasState {
   projectName: string;
   executions: ExecutionSummary[];
   totalTokens: number;
   totalCost: number;
+  /** WP-2: sum of recorded cost across executions (a subtotal); null if not representable. */
+  recordedCost: number | null;
+  /** WP-2: sum of recorded tokens across executions (a subtotal); null if not representable. */
+  recordedTokens: number | null;
+  /** WP-2: project-wide spend; null unless every execution's total is known (terminal and complete). */
+  knownTotalCost: number | null;
+  /** WP-2 D5: field-level meaning of the project figures. */
+  costSemantics: typeof PROJECT_COST_SEMANTICS;
   avgQuality: number;
   patternsLearned: number;
   activeExecutionId?: string;
@@ -197,16 +271,11 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
   let summaryCost: number | undefined;           // total_cost_usd from COST_SUMMARY (authoritative)
   const tierTokens: Record<string, number> = {}; // tier → tokens, for modelMix
 
-  // M2: per-node latest lifecycle position (by event order, robust to missing
-  // seq) so we can tell a crashed/all-failed run apart from one still in flight.
-  let order = 0;
-  const lastStarted = new Map<string, number>();
-  const lastCompleted = new Map<string, number>();
-  const lastFailed = new Map<string, number>();
+  // M2's crashed/all-failed vs in-flight rule (node-event order) now lives in
+  // lifecycle-projection.ts, which also reads the plan gate (WP-3 F3).
 
   for (const rawEvent of events) {
     const e = rawEvent as Ev;
-    order += 1;
 
     switch (e.event) {
       case "PLAN_CREATED": {
@@ -216,14 +285,7 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
         if (!startedAt) startedAt = e.ts;
         break;
       }
-      case "NODE_STARTED": {
-        const id = str(e, "node_id");
-        if (id) lastStarted.set(id, order);
-        break;
-      }
       case "NODE_COMPLETED": {
-        const id = str(e, "node_id");
-        if (id) lastCompleted.set(id, order);
         const tokens = num(e, "tokens_used");
         totalTokens += tokens;
         measuredCost += num(e, "cost_usd");
@@ -232,11 +294,6 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
           const tier = tierOf(model);
           tierTokens[tier] = (tierTokens[tier] ?? 0) + tokens;
         }
-        break;
-      }
-      case "NODE_FAILED": {
-        const id = str(e, "node_id");
-        if (id) lastFailed.set(id, order);
         break;
       }
       case "COST_SUMMARY": {
@@ -262,30 +319,14 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
 
   if (!startedAt && events.length > 0) startedAt = events[0]!.ts;
 
-  // M2: an execution with no EXECUTION_COMPLETED/ABORTED is "failed" (not stuck
-  // forever on "running") when it has stopped making progress on a failure: a
-  // node's latest lifecycle state is FAILED and nothing is still in flight (every
-  // started node has since reached a terminal completed/failed event). A node
-  // that failed then succeeded on retry (completed after failed) is NOT failed.
-  let anyInFlight = false;
-  let anyTerminallyFailed = false;
-  for (const [id, startedOrder] of lastStarted) {
-    const completedOrder = lastCompleted.get(id) ?? -1;
-    const failedOrder = lastFailed.get(id) ?? -1;
-    if (startedOrder > completedOrder && startedOrder > failedOrder) anyInFlight = true;
-  }
-  for (const [id, failedOrder] of lastFailed) {
-    if (failedOrder > (lastCompleted.get(id) ?? -1)) anyTerminallyFailed = true;
-  }
-  const isFailed = anyTerminallyFailed && !anyInFlight;
-
-  const status: ExecutionStatus = hasAborted
-    ? "aborted"
-    : hasCompleted
-      ? "completed"
-      : isFailed
-        ? "failed"
-        : "running";
+  // WP-3 (F3): lifecycle comes from the shared projection, which reads the plan
+  // gate. ABORTED keeps its historical card status; otherwise "running" and
+  // "completed" are claimed only when the lifecycle establishes them.
+  const lifecycle = deriveExecutionLifecycle(events, executionId);
+  const approvalGate = derivePlanApprovalGate(events, executionId);
+  // EXT-03: contradictory evidence stays "unknown" even when an ABORTED row exists.
+  const status: ExecutionStatus = lifecycle === "unknown" ? "unknown"
+    : hasAborted ? "aborted" : cardStatus(lifecycle, hasCompleted);
 
   let durationSeconds: number;
   if (status === "completed" && completedDurationSeconds !== undefined) {
@@ -333,6 +374,8 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
     }
   }
 
+  const costCoverage = computeCostCoverage(events, executionId);
+
   return {
     executionId,
     goal,
@@ -346,12 +389,62 @@ function summarizeExecution(executionId: string, events: AuditEvent[]): Executio
     verificationState,
     reasonCode,
     verificationSubject: verificationSubjectMode(events),
+    verificationScope: deriveVerificationScope(events as readonly VerificationEvidence[]),
     startedAt,
     ...(completedAt !== undefined ? { completedAt } : {}),
     status,
+    lifecycle,
+    approvalGate,
+    failedNodeCount: countFailedNodes(events),
     costUsd,
     modelMix,
+    costCoverage,
+    totalCostUsd: costCoverage.execution_total_cost_usd,
+    executionTotalTokens: costCoverage.execution_total_tokens,
+    costSemantics: EXECUTION_COST_SEMANTICS,
   };
+}
+
+function countFailedNodes(events: readonly AuditEvent[]): number {
+  const latest = new Map<string, string>();
+  for (const e of events) {
+    const id = e["node_id"];
+    if (typeof id !== "string") continue;
+    if (e.event === "NODE_FAILED" || e.event === "NODE_TIMEOUT" || e.event === "NODE_COMPLETED") latest.set(id, e.event);
+  }
+  return [...latest.values()].filter(v => v !== "NODE_COMPLETED").length;
+}
+
+function cardStatus(lifecycle: ExecutionLifecycle, hasCompleted: boolean): ExecutionStatus {
+  switch (lifecycle) {
+    case "completed": return "completed";
+    case "failed": return "failed";
+    case "running": return "running";
+    case "waiting_for_approval": return "waiting_for_approval";
+    case "unknown": return "unknown";
+    case "rejected":
+    case "cancelled": return "aborted";
+    case "cancelling":
+    case "cancellation_unconfirmed": return hasCompleted ? "completed" : "unknown";
+    case "planning":
+    case "approved_not_started": return "not_started";
+  }
+}
+
+/** Sum of known amounts; null if any is unknown or the sum is not finite. */
+function finiteSum(values: Array<number | null>): number | null {
+  let sum = 0;
+  for (const v of values) {
+    if (v === null) return null;
+    sum += v;
+  }
+  return Number.isFinite(sum) ? sum : null;
+}
+
+/** Sum of known token counts; null if any is unknown or the sum is not a safe integer. */
+function safeIntegerSum(values: Array<number | null>): number | null {
+  const sum = finiteSum(values);
+  return sum !== null && Number.isSafeInteger(sum) ? sum : null;
 }
 
 // ─── buildCanvasState ──────────────────────────────────────────────────────────
@@ -365,6 +458,9 @@ export function buildCanvasState(events: AuditEvent[], projectName: string): Can
 
   const totalTokens = executions.reduce((sum, e) => sum + e.totalTokens, 0);
   const totalCost = executions.reduce((sum, e) => sum + e.estimatedCost, 0);
+  const recordedCost = finiteSum(executions.map((e) => e.costCoverage.recorded_cost_usd));
+  const recordedTokens = safeIntegerSum(executions.map((e) => e.costCoverage.recorded_tokens));
+  const knownTotalCost = finiteSum(executions.map((e) => e.totalCostUsd));
 
   const completed = executions.filter((e) => e.status === "completed");
   const avgQuality = completed.length > 0
@@ -378,10 +474,12 @@ export function buildCanvasState(events: AuditEvent[], projectName: string): Can
     (e) => e.qualityScore >= GOLD_THRESHOLD && isLearningEligible(e.verificationState),
   ).length;
 
-  const running = executions.filter((e) => e.status === "running");
+  // "Active" means not yet settled — a run held at its plan gate is active
+  // (it needs attention) without being claimed as running.
+  const active = executions.filter((e) => e.status !== "completed" && e.status !== "aborted" && e.status !== "failed");
   let activeExecutionId: string | undefined;
-  if (running.length > 0) {
-    activeExecutionId = running.reduce((latest, e) =>
+  if (active.length > 0) {
+    activeExecutionId = active.reduce((latest, e) =>
       new Date(e.startedAt).getTime() > new Date(latest.startedAt).getTime() ? e : latest
     ).executionId;
   }
@@ -391,6 +489,10 @@ export function buildCanvasState(events: AuditEvent[], projectName: string): Can
     executions,
     totalTokens,
     totalCost,
+    recordedCost,
+    recordedTokens,
+    knownTotalCost,
+    costSemantics: PROJECT_COST_SEMANTICS,
     avgQuality,
     patternsLearned,
     ...(activeExecutionId !== undefined ? { activeExecutionId } : {}),

@@ -61,9 +61,12 @@ describe("STATUS-01 — failed/blocked must never present as an approval flow", 
   it("an approved plan gate moves the run out of review even before a node starts", () => {
     seq = 0;
     const s = build([
-      ev("PLAN_CREATED", { goal: "g", risk_level: "L4", node_count: 5 }),
-      ev("SCHEDULE_DECISION", { gate: "plan_approval", outcome: "pending" }),
-      ev("SCHEDULE_DECISION", { gate: "plan_approval", outcome: "approved", plan_hash: "h" }),
+      ev("PLAN_CREATED", { goal: "g", risk_level: "L4", node_count: 5, plan_hash: "h" }), // WP-3 R4 (R4B-02): the runtime's PLAN_CREATED names the plan hash
+      // WP-3 (R1-03): a decision binds only by repeating the request's ids, as
+      // the runtime always writes them; the fixture previously omitted them on
+      // the request, which now projects "unknown".
+      ev("SCHEDULE_DECISION", { gate: "plan_approval", outcome: "pending", plan_hash: "h", decision_id: "d" }),
+      ev("SCHEDULE_DECISION", { gate: "plan_approval", outcome: "approved", plan_hash: "h", decision_id: "d" }),
       ev("EXECUTION_STARTED", { graph_id: "graph_1", plan_hash: "h" }),
     ]);
     expect(s.phase).toBe("executing");
@@ -72,9 +75,10 @@ describe("STATUS-01 — failed/blocked must never present as an approval flow", 
   it("a rejected plan gate is aborted, not review", () => {
     seq = 0;
     const s = build([
-      ev("PLAN_CREATED", { goal: "g", risk_level: "L4", node_count: 5 }),
-      ev("SCHEDULE_DECISION", { gate: "plan_approval", outcome: "pending" }),
-      ev("SCHEDULE_DECISION", { gate: "plan_approval", outcome: "rejected" }),
+      ev("PLAN_CREATED", { goal: "g", risk_level: "L4", node_count: 5, plan_hash: "h" }), // WP-3 R4 (R4B-02): the runtime's PLAN_CREATED names the plan hash
+      // WP-3 R4 (EXT-01): runtime-realistic gate — the runtime writes the bound request before the decision.
+      ev("SCHEDULE_DECISION", { gate: "plan_approval", outcome: "pending", plan_hash: "h", decision_id: "d" }),
+      ev("SCHEDULE_DECISION", { gate: "plan_approval", outcome: "rejected", plan_hash: "h", decision_id: "d" }),
     ]);
     expect(s.phase).toBe("aborted");
   });

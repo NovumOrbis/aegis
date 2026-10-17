@@ -51,7 +51,8 @@ function leadHarness(): { leadMode: (st: unknown) => string } {
   // surface. The sandbox must therefore lift it too. No assertion below is
   // changed — `reviewState()` carries a real PLAN_CREATED with node_count 2, so
   // it is still an authorise state and still asserted as one.
-  const src = [fnSource("reality"), fnSource("isPrePlan"), fnSource("leadMode"), "return { leadMode };"].join("\n");
+  // WP-3 R5 (R4-E01): leadMode consults the admission-refusal helper.
+  const src = [fnSource("reality"), fnSource("isPrePlan"), fnSource("isExecuting"), fnSource("admissionRefusal"), (HTML.match(/const ADMISSION_LAYERS = [^\n]+/) || [""])[0], fnSource("leadMode"), "return { leadMode };"].join("\n");
   return new Function(src)() as { leadMode: (st: unknown) => string };
 }
 
@@ -64,6 +65,8 @@ function harness(): Harness {
     constSource("PLAN_BLOCK_TEXT"),
     constSource("canDecide"),
     fnSource("reality"),
+    // WP-3 R5 (R4-E01): leadMode/runLiveness/runAttention consult the admission-refusal helper.
+    fnSource("isExecuting"), fnSource("admissionRefusal"), (HTML.match(/const ADMISSION_LAYERS = [^\n]+/) || [""])[0],
     fnSource("leadMode"),
     "return { app, planGateBlock, canDecide, leadMode, PLAN_BLOCK_TEXT };",
   ].join("\n");
@@ -189,9 +192,9 @@ describe("PLAN-VISIBILITY-03 — the correct canonical plan unlocks the decision
     h.app.plan = GOOD_PLAN;
 
     const executing = buildDashboardState([
-      ev("PLAN_CREATED", 1, { goal: "g", node_count: 2, nodes: ["n1", "n2"] }),
-      ev("SCHEDULE_DECISION", 2, { gate: "plan_approval", outcome: "pending" }),
-      ev("SCHEDULE_DECISION", 3, { gate: "plan_approval", outcome: "approved" }),
+      ev("PLAN_CREATED", 1, { goal: "g", node_count: 2, nodes: ["n1", "n2"], plan_hash: "ph" }),
+      ev("SCHEDULE_DECISION", 2, { gate: "plan_approval", outcome: "pending", plan_hash: "ph", decision_id: "dv" }),
+      ev("SCHEDULE_DECISION", 3, { gate: "plan_approval", outcome: "approved", plan_hash: "ph", decision_id: "dv" }),
       ev("EXECUTION_STARTED", 4, { goal: "g", graph_id: "graph_x" }),
     ], { executionId: "exec_vis_0001" });
 
@@ -214,10 +217,10 @@ describe("PLAN-VISIBILITY-03 — the correct canonical plan unlocks the decision
 describe("EXECUTION-STATE-01 — EXECUTION_STARTED outranks the node-count heuristic", () => {
   const started = () => buildDashboardState([
     ev("SPEC_SKIPPED", 1, {}),
-    ev("PLAN_CREATED", 2, { goal: "g", risk_level: "L2", node_count: 2, nodes: ["n1", "n2"] }),
+    ev("PLAN_CREATED", 2, { goal: "g", risk_level: "L2", node_count: 2, nodes: ["n1", "n2"], plan_hash: "ph" }),
     ev("POLICY_DECISION", 3, { risk_level: "L2" }),
-    ev("SCHEDULE_DECISION", 4, { gate: "plan_approval", outcome: "pending" }),
-    ev("SCHEDULE_DECISION", 5, { gate: "plan_approval", outcome: "approved" }),
+    ev("SCHEDULE_DECISION", 4, { gate: "plan_approval", outcome: "pending", plan_hash: "ph", decision_id: "dv" }),
+    ev("SCHEDULE_DECISION", 5, { gate: "plan_approval", outcome: "approved", plan_hash: "ph", decision_id: "dv" }),
     ev("EXECUTION_STARTED", 6, { goal: "g", graph_id: "graph_x" }),
   ], { executionId: "exec_vis_0001" });
 
@@ -262,15 +265,19 @@ describe("EXECUTION-STATE-01 — the projection reaches the page", () => {
 
   it("a phase transition is transmitted, not only carried in the opening snapshot", async () => {
     const { toSseMessages } = await import("./dashboard-state.js");
+    // WP-3 (F3): the runtime always records the approval decision before
+    // EXECUTION_STARTED; execution after a still-pending gate is contradictory
+    // and now projects "unknown", so the fixture records the decision.
     const before = [
-      ev("PLAN_CREATED", 1, { goal: "g", node_count: 2, nodes: ["n1", "n2"] }),
-      ev("SCHEDULE_DECISION", 2, { gate: "plan_approval", outcome: "pending" }),
+      ev("PLAN_CREATED", 1, { goal: "g", node_count: 2, nodes: ["n1", "n2"], plan_hash: "ph" }),
+      ev("SCHEDULE_DECISION", 2, { gate: "plan_approval", outcome: "pending", plan_hash: "ph", decision_id: "dv" }),
+      ev("SCHEDULE_DECISION", 3, { gate: "plan_approval", outcome: "approved", plan_hash: "ph", decision_id: "dv" }),
     ];
-    const startEv = ev("EXECUTION_STARTED", 3, { goal: "g", graph_id: "graph_x" });
+    const startEv = ev("EXECUTION_STARTED", 4, { goal: "g", graph_id: "graph_x" });
     const prev = state(before);
     const next = state([...before, startEv]);
 
-    expect(prev.phase).toBe("review");
+    expect(prev.phase).toBe("approved");
     expect(next.phase).toBe("executing");
 
     const msgs = toSseMessages(startEv, prev, next);
@@ -281,18 +288,28 @@ describe("EXECUTION-STATE-01 — the projection reaches the page", () => {
 
   it("an unchanged phase transmits nothing extra", async () => {
     const { toSseMessages } = await import("./dashboard-state.js");
-    const before = [ev("PLAN_CREATED", 1, { goal: "g", node_count: 2, nodes: ["n1", "n2"] })];
-    const gateEv = ev("SCHEDULE_DECISION", 2, { gate: "plan_approval", outcome: "pending" });
+    // WP-3 (F3): the gate request itself changes the lifecycle (planning →
+    // waiting_for_approval), which is transmitted; an event that changes
+    // neither phase nor lifecycle transmits nothing extra.
+    const before = [
+      ev("PLAN_CREATED", 1, { goal: "g", node_count: 2, nodes: ["n1", "n2"], plan_hash: "ph" }),
+      ev("SCHEDULE_DECISION", 2, { gate: "plan_approval", outcome: "pending", plan_hash: "ph", decision_id: "dv" }),
+    ];
+    const otherEv = ev("SPEC_SKIPPED", 3, { goal: "g", reason: "RunConfig.skipSpec" });
     const prev = state(before);
-    const next = state([...before, gateEv]);
+    const next = state([...before, otherEv]);
     expect(prev.phase).toBe(next.phase);
-    expect(toSseMessages(gateEv, prev, next).some((m) => m.type === "phase")).toBe(false);
+    expect(prev.lifecycle).toBe(next.lifecycle);
+    expect(toSseMessages(otherEv, prev, next).some((m) => m.type === "phase")).toBe(false);
+
+    const gateStep = toSseMessages(before[1]!, state(before.slice(0, 1)), prev);
+    expect(gateStep.find((m) => m.type === "phase")).toMatchObject({ type: "phase", phase: "review", lifecycle: "waiting_for_approval" });
   });
 
   it("the page applies node patches from the field the server actually sends", async () => {
     const { toSseMessages } = await import("./dashboard-state.js");
     const before = [
-      ev("PLAN_CREATED", 1, { goal: "g", node_count: 2, nodes: ["n1", "n2"] }),
+      ev("PLAN_CREATED", 1, { goal: "g", node_count: 2, nodes: ["n1", "n2"], plan_hash: "ph" }),
       ev("EXECUTION_STARTED", 2, { goal: "g", graph_id: "graph_x" }),
     ];
     const startEv = ev("NODE_STARTED", 3, { node_id: "n1" });

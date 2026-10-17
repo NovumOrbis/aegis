@@ -423,7 +423,9 @@ describe("aegis-dashboard server", () => {
   });
 
   // ── 12. GET /state shows phase "executing" after "go" approval ────────────
-  it("POST /approve go transitions state.phase to executing", async () => {
+  // WP-3 (F3): an approval decision with no execution evidence is "approved",
+  // not "executing". Before WP-3 this asserted "executing".
+  it("POST /approve go transitions state.phase to approved (not executing)", async () => {
     server = await spawnServer(TEST_EXEC_ID, [
       { event: "PLAN_CREATED", seq: 1, ts: "2026-01-01T00:00:00Z", goal: "Test plan", risk_level: "L1", node_count: 2, nodes: ["n1","n2"] },
     ], {}, true);
@@ -435,7 +437,8 @@ describe("aegis-dashboard server", () => {
     });
     const resp = await httpRequest(server.url + "/state");
     const json = resp.json as Record<string, unknown>;
-    expect(json.phase).toBe("executing");
+    expect(json.phase).toBe("approved");
+    expect(json.lifecycle).not.toBe("running");
   });
 
   // ── 13. GET /events returns text/event-stream content-type ────────────────

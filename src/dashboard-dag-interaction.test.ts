@@ -530,7 +530,9 @@ describe("WP3-A review evidence — recorded verdict versus authority classifica
     // the actual provenance and the authority's own reason code are kept, verbatim
     expect(html).toContain("AUDIT_FAIL · llm_judge · SKIPPED · policy_layer2_not_required");
     expect(html).toContain("Lower tier applied to the whole volume.");
-    const judgeRow = html.slice(html.indexOf("Independent review</span>"), html.indexOf("Cross-task consistency</span>"));
+    // WP-1A (F10): the layer is labelled "Model review" (independence not established).
+    expect(html.indexOf("Model review</span>")).toBeGreaterThan(-1);
+    const judgeRow = html.slice(html.indexOf("Model review</span>"), html.indexOf("Cross-task consistency</span>"));
     expect(judgeRow).not.toMatch(/chip waive|chip ok|so none was owed/);    // never "not owed", never "passed"
     // the UI restates nothing: the projected record is untouched
     expect(JSON.stringify(n)).toBe(before);

@@ -30,11 +30,24 @@ Print a structured report with these sections:
 #### Execution Timeline
 | Time     | Event              | Node | Detail                    |
 |----------|--------------------|------|---------------------------|
-| 10:23:45 | PLAN_CREATED       | —    | 4 nodes, approved by human|
+| 10:23:45 | PLAN_CREATED       | —    | 4 nodes planned           |
+| 10:23:45 | SCHEDULE_DECISION  | —    | Plan approval requested   |
+| 10:23:46 | SCHEDULE_DECISION  | —    | Plan approval recorded via dashboard — approver identity not established |
 | 10:23:46 | NODE_STARTED       | n1   | Security scan             |
 | 10:25:12 | NODE_COMPLETED     | n1   | ✓ 1,423 tokens            |
 | 10:25:12 | AUDIT_PASS         | n1   | Static checks passed      |
 | ...      | ...                | ...  | ...                       |
+
+Approval attribution: report a plan approval only from a
+`SCHEDULE_DECISION` with `gate: "plan_approval"` and `outcome: "approved"` or
+`"rejected"` bound to the pending request (same `plan_hash` and `decision_id`).
+`PLAN_CREATED.approved_by` is a legacy plan-creation marker (the runtime always
+writes `"auto"`) and `POLICY_DECISION.auto_execute` is policy's own view; neither
+is evidence that anyone approved the plan. For who decided, use the decision's
+`attribution.decided_by`: `actor_kind: "unknown"` is "approver identity not
+established", `"human_asserted"` is "self-asserted, not verified", and
+`"automation"` is an automated action. Never describe an approver as a verified
+human or name a person the record does not name.
 
 #### Cost Summary
 Token counts come from the `tokens_used` field of each `NODE_COMPLETED` event.

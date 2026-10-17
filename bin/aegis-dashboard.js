@@ -4537,9 +4537,16 @@ async function runCanvasMode(engine) {
       }
       broadcastCanvas({
         type: "aggregates",
+        // WP-2 D1: the same project cost figures /api/canvas returns. The
+        // client replaces its aggregates with this object, so omitting a
+        // field here would erase it (a recorded subtotal became "$0.00").
         state: {
           totalTokens: canvas.totalTokens,
           totalCost: canvas.totalCost,
+          recordedCost: canvas.recordedCost,
+          recordedTokens: canvas.recordedTokens,
+          knownTotalCost: canvas.knownTotalCost,
+          costSemantics: canvas.costSemantics,
           avgQuality: canvas.avgQuality,
           bestQuality: canvas.executions.reduce((m, e) => Math.max(m, e.qualityScore), 0),
           patternsLearned: canvas.patternsLearned,
@@ -4812,7 +4819,9 @@ async function runCanvasMode(engine) {
         // started/completed/failed events instead, so it catches in-flight
         // runs even before any approval is recorded.
         for (const summary of buildCanvas().executions) {
-          if (summary.status === "running") {
+          // WP-3: lock on any unsettled run (waiting, not started, unknown and
+          // cancelling included), not only one the projection calls running.
+          if (summary.status !== "completed" && summary.status !== "aborted" && summary.status !== "failed") {
             res.writeHead(409, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "execution in progress" }));
             return;
