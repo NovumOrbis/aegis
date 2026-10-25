@@ -467,6 +467,8 @@ function evidenceHarness(): EvidenceHarness {
     fnSource("provLine"),
     fnSource("issueRow"),
     fnSource("verdictDetail"),
+    // F5 A0: evidenceBlock appends the recorded reviewer identity lines for llm_judge rows.
+    HTML.slice(HTML.indexOf("// ═══ F5 A0 — MODEL IDENTITY"), HTML.indexOf("/** Where a layer result came from, so a verdict is always attributable. */")),
     fnSource("evidenceBlock"),
     "return { app, evidenceOf, taskState, evidenceBlock };",
   ].join("\n");

@@ -104,6 +104,22 @@ const TAILER_RECONCILE_MS = (() => {
 const TAILER_DISABLE_WATCH = process.env.AEGIS_TAILER_DISABLE_WATCH === "1";
 
 const AUDIT_LOG_PATH = process.env.AEGIS_AUDIT_LOG ?? ".aegis/audit-log.jsonl";
+
+// F8 (X2-01): the log-wide invocation index the tool-ledger projection needs
+// to prove a worker call id is unique across executions. Cached per log file
+// by size and mtime; an unreadable log yields no index, which makes every
+// ledger read "transcript not available", never "recorded".
+const invocationIndexCache = new Map();
+function invocationIndexForLog(engine, logPath) {
+  let st;
+  try { st = fs.statSync(logPath); } catch { return undefined; }
+  const hit = invocationIndexCache.get(logPath);
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.index;
+  let index;
+  try { index = engine.buildInvocationIndex(new engine.AuditLog(logPath).read()); } catch { return undefined; }
+  invocationIndexCache.set(logPath, { size: st.size, mtimeMs: st.mtimeMs, index });
+  return index;
+}
 const APPROVALS_DIR = process.env.AEGIS_APPROVALS_DIR ?? ".aegis/approvals";
 const PLAN_PATH = ".aegis/current-plan.yml";
 const URL_FILE_PATH = ".aegis/dashboard.url";
@@ -3301,6 +3317,7 @@ async function runDetailMode(engine) {
   // ── Rebuild state from current events array ──
   function rebuildState() {
     state = buildDashboardState(events, {
+      invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH),
       plan: plan ?? undefined,
       policy: policy ?? undefined,
       approval: approval ?? undefined,
@@ -3755,6 +3772,7 @@ async function runDetailMode(engine) {
             const prevReplay = replayState;
             const allSoFar = events.slice(0, events.indexOf(event) + 1);
             replayState = buildDashboardState(allSoFar, {
+              invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH),
               plan: plan ?? undefined,
               policy: policy ?? undefined,
               approval: approval ?? undefined,
@@ -4497,7 +4515,7 @@ async function runCanvasMode(engine) {
       // ── Detail channel: scoped DashboardState diffing for this execId ──
       if (detailClients.has(execId)) {
         const prevDetail = detailState.get(execId) ?? buildDashboardState([], { executionId: execId });
-        const nextDetail = buildDashboardState(executionsMap.get(execId), { executionId: execId });
+        const nextDetail = buildDashboardState(executionsMap.get(execId), { executionId: execId, invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH) });
         detailState.set(execId, nextDetail);
         // `shutdown` is DETAIL mode's "this server is going away after the
         // linger" notice. Canvas mode serves every execution and never shuts
@@ -4523,7 +4541,7 @@ async function runCanvasMode(engine) {
       } else {
         // Keep detailState fresh even with no subscribers yet, so the first
         // subscriber's snapshot is immediately consistent.
-        detailState.set(execId, buildDashboardState(executionsMap.get(execId), { executionId: execId }));
+        detailState.set(execId, buildDashboardState(executionsMap.get(execId), { executionId: execId, invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH) }));
       }
 
       // ── Canvas channel: rebuild and announce the affected card ──
@@ -4960,7 +4978,7 @@ async function runCanvasMode(engine) {
         res.end(JSON.stringify({ error: "execution_not_found", executionId: id, project: selection.name }));
         return;
       }
-      const ds = buildDashboardState(group, { executionId: id });
+      const ds = buildDashboardState(group, { executionId: id, invocationIndex: invocationIndexForLog(engine, selection.auditLogPath ?? AUDIT_LOG_PATH) });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ project: selection.name, ...ds, governance: projectGovernanceView(selection.ctx, id) }, null, 2));
       return;
@@ -4993,8 +5011,8 @@ async function runCanvasMode(engine) {
         // Detail channel, scoped to one execution.
         const group = executionEventsForProject(selection, execParam);
         const ds = selection.active
-          ? detailState.get(execParam) ?? buildDashboardState(group, { executionId: execParam })
-          : buildDashboardState(group, { executionId: execParam });
+          ? detailState.get(execParam) ?? buildDashboardState(group, { executionId: execParam, invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH) })
+          : buildDashboardState(group, { executionId: execParam, invocationIndex: invocationIndexForLog(engine, selection.auditLogPath ?? AUDIT_LOG_PATH) });
         let set;
         if (selection.active) {
           set = detailClients.get(execParam);

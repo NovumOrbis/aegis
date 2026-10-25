@@ -22,6 +22,7 @@ import type { HarnessAdapter, HarnessCapabilities, HarnessIdentity } from "./har
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import {
   buildClaudeCliArgs,
+  claudeCliToolEnvelope,
   makeClaudeCliExecutor,
   type AgentExecutor,
   type ClaudeCliInvocationOptions,
@@ -35,6 +36,7 @@ import { AUDIT_JUDGE_ROLE_CONTRACT } from "./audit-judge-contract.js";
 import { PLAN_AGENT_ROLE_CONTRACT } from "./planner-contract.js";
 import { SPEC_AGENT_OUTPUT_SCHEMA, SPEC_AGENT_SYSTEM, SPEC_AGENT_SYSTEM_PROMPT_ID } from "./spec-agent.js";
 import { CLAUDE_EXPLICIT_DENIAL_TOOLS } from "./node-capability-authority.js";
+import { isToolActivityObservation, type ToolActivityInvocation, type ToolActivityObservation } from "./tool-activity.js";
 import {
   existsSync,
   lstatSync,
@@ -225,7 +227,31 @@ function cliOptionsFor(request: AgentInvocation): ClaudeCliInvocationOptions | u
       request.input.system_prompt_id === SPEC_AGENT_SYSTEM_PROMPT_ID) {
     return { jsonSchema: SPEC_AGENT_OUTPUT_SCHEMA, appendSystemPrompt: SPEC_AGENT_SYSTEM };
   }
+  // F8: workers run in transcript mode so the CLI-reported tool calls can be
+  // recorded (record-and-display only). No-tool roles keep the JSON envelope.
+  if (request.authority.role === "task_executor") return { toolTranscript: true };
   return undefined;
+}
+
+/**
+ * F8: the worker's ledger entry. Only a transcript parsed by the adapter's
+ * own production executor counts (L1-05). An injected transport or executor
+ * seam, a plain-string result, or a result without an observation is
+ * `unavailable: not_observed` — never zero calls, never a seam-supplied record.
+ */
+function toolActivityFor(
+  request: AgentInvocation,
+  allowedTools: readonly string[],
+  raw: string | ExecutorResult,
+  productionExecutor: boolean,
+): ToolActivityInvocation {
+  const observed: ToolActivityObservation | undefined =
+    productionExecutor && typeof raw !== "string" ? raw.toolActivity : undefined;
+  return {
+    ...(observed ?? { status: "unavailable" as const, reason: "not_observed" as const }),
+    invocation_call_id: request.authority.invocation_call_id,
+    envelope: claudeCliToolEnvelope(allowedTools),
+  };
 }
 
 /**
@@ -238,6 +264,7 @@ function resultFrom(
   raw: ExecutorResult | undefined,
   verified: boolean,
   injected: boolean,
+  toolActivity?: ToolActivityInvocation,
 ): AgentInvocationResult {
   const tokenData = raw && (raw.inputTokens !== undefined || raw.outputTokens !== undefined)
     ? {
@@ -262,6 +289,7 @@ function resultFrom(
     completion_status: "completed",
     output,
     ...(tokenData !== undefined ? { token_data: tokenData } : {}),
+    ...(toolActivity !== undefined ? { tool_activity: toolActivity } : {}),
   };
 }
 
@@ -361,7 +389,17 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         raw = await executor(prompt, allowedTools, request.authority.model_id_bound, cliOptions);
       }
     } catch (error) {
-      throw transportError(request, error, true);
+      const failure = transportError(request, error, true);
+      // F8 (L3-04): a worker call that failed after its transcript was read
+      // keeps that ledger — only from the adapter's own production executor.
+      if (request.authority.role === "task_executor" && this.transport === undefined && this.executor === undefined &&
+          error instanceof Error && isToolActivityObservation((error as Error & { toolActivity?: unknown }).toolActivity)) {
+        Object.defineProperty(failure, "toolActivity", {
+          value: toolActivityFor(request, allowedTools, { output: "", toolActivity: (error as Error & { toolActivity: ToolActivityObservation }).toolActivity }, true),
+          enumerable: false,
+        });
+      }
+      throw failure;
     }
 
     const normalized = typeof raw === "string" ? { output: raw } : raw;
@@ -374,6 +412,9 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       typeof raw === "string" ? undefined : raw,
       true,
       this.transport !== undefined,
+      request.authority.role === "task_executor"
+        ? toolActivityFor(request, allowedTools, raw, this.transport === undefined && this.executor === undefined)
+        : undefined,
     );
   }
 }

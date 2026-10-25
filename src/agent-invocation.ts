@@ -411,6 +411,11 @@ export interface AgentInvocationResult {
     readonly total_tokens?: number;
     readonly estimated: boolean;
   };
+  /**
+   * F8: workers only — the CLI-reported tool calls for this invocation and the
+   * exact envelope it was given. Record-and-display only.
+   */
+  readonly tool_activity?: import("./tool-activity.js").ToolActivityInvocation;
 }
 
 export type AgentInvocationErrorCode =

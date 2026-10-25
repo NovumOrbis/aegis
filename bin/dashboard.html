@@ -696,7 +696,7 @@ select{appearance:none;padding-right:var(--x8);cursor:pointer;
 .ctx-sec>.t-cap{display:block;margin-bottom:var(--x5)}
 .pl{display:flex;flex-direction:column;gap:var(--x4);margin:0}
 .pl .p{display:grid;grid-template-columns:104px minmax(0,1fr);gap:var(--x5);align-items:baseline}
-.pl dt{font-size:12px;color:var(--tx3)} .pl dd{font-size:13px;margin:0;min-width:0;word-break:break-word}
+.pl dt{font-size:12px;color:var(--tx3);min-width:0;overflow-wrap:anywhere} .pl dd{font-size:13px;margin:0;min-width:0;word-break:break-word}
 .pl dd.q{color:var(--tx2)}
 .out{font-family:var(--mono);font-size:12px;line-height:1.6;color:var(--tx2);background:var(--bg);
   border:1px solid var(--line);border-radius:var(--r1);padding:var(--x5);max-height:220px;overflow:auto;
@@ -1538,7 +1538,7 @@ function taskState(n, view){
 /** The three audit layers, named for people rather than by field name. */
 const LAYERS = [
   ['static',     'Deterministic checks', 'Automated structural checks on the returned response.'],
-  ['llm_judge',  'Model review',         'A review model assigned by policy reviews the returned response — not the repository files. Its independence from the worker has not been established.'],
+  ['llm_judge',  'Model review',         'A review model reviews the returned response — not the repository files. Policy assignment of the review model is not established from available evidence, and its independence from the worker has not been established.'],
   ['consistency','Cross-task consistency','Whether this response agrees with the responses of the tasks it depends on.'],
 ];
 
@@ -1609,30 +1609,30 @@ const STANDING_TEXT = {
 
 /** Every reason code the core can emit, said in the operator's language. */
 const REASON_TEXT = {
-  verified_pass:                 'Aegis’s review model checked the returned response and accepted it. The repository files were not inspected.',
-  verified_fail:                 'Aegis’s review model checked the returned response and rejected it. The repository files were not inspected.',
-  reviewer_assignment_absent:    'No reviewer was assigned, so the model review never ran.',
-  reviewer_assignment_malformed: 'The reviewer assignment was unusable, so the model review never ran.',
-  reviewer_credential_absent:    'No credential was available for the reviewer model, so the model review never ran.',
-  reviewer_unauthorized:         'The reviewer model rejected our credential (401), so the model review never ran.',
-  reviewer_forbidden:            'The reviewer model refused the request (403), so the model review never ran.',
-  reviewer_provider_unavailable: 'The reviewer model’s provider was unavailable, so the model review never ran.',
-  reviewer_network_error:        'The reviewer model could not be reached, so the model review never ran.',
-  reviewer_timeout:              'The reviewer model did not answer in time, so the model review never ran.',
-  reviewer_invalid_response:     'The reviewer model returned something we could not read as a verdict.',
-  reviewer_exception:            'The model review failed with an internal error before reaching a verdict.',
-  reviewer_identity_divergence:  'The model that answered was not the reviewer we assigned, so its answer was not accepted.',
-  policy_layer2_not_required:    'Policy does not require a model review for this work, so none was owed.',
-  precondition_failed_static:    'The deterministic checks failed first, so the model review was never attempted.',
+  verified_pass:                 'Aegis’s model review checked the returned response and accepted it. The repository files were not inspected.',
+  verified_fail:                 'Verification reason: verified_fail. A rejection is recorded for this layer. The repository files were not inspected.',
+  reviewer_assignment_absent:    'Verification reason: reviewer_assignment_absent. A completed model review is not established from available evidence.',
+  reviewer_assignment_malformed: 'Verification reason: reviewer_assignment_malformed. A completed model review is not established from available evidence.',
+  reviewer_credential_absent:    'Verification reason: reviewer_credential_absent (classified as no usable reviewer credential). A completed model review is not established from available evidence.',
+  reviewer_unauthorized:         'Verification reason: reviewer_unauthorized (classified as an HTTP 401 response). A completed model review is not established from available evidence.',
+  reviewer_forbidden:            'Verification reason: reviewer_forbidden (classified as an HTTP 403 response). A completed model review is not established from available evidence.',
+  reviewer_provider_unavailable: 'Verification reason: reviewer_provider_unavailable (classified as a provider-unavailable response). A completed model review is not established from available evidence.',
+  reviewer_network_error:        'Verification reason: reviewer_network_error (classified as a network or connection error). A completed model review is not established from available evidence.',
+  reviewer_timeout:              'Verification reason: reviewer_timeout (classified as a reviewer timeout). A completed model review is not established from available evidence.',
+  reviewer_invalid_response:     'Verification reason: reviewer_invalid_response (the review record could not be read as a verdict). A completed model review is not established from available evidence.',
+  reviewer_exception:            'Verification reason: reviewer_exception (classified as an internal error). A completed model review is not established from available evidence.',
+  reviewer_identity_divergence:  'Verification reason: reviewer_identity_divergence. The reviewer identity could not be reconciled, so no review answer was accepted.',
+  policy_layer2_not_required:    'Verification reason: policy_layer2_not_required (a model review is classified as not owed for this work).',
+  precondition_failed_static:    'Verification reason: precondition_failed_static (the deterministic checks are classified as failed, so no model review verdict is counted).',
   legacy_no_evidence:            'This run recorded no verification evidence at all.',
-  planned_task_not_completed:    'At least one planned task never completed, so the run as a whole was not verified, whatever the completed tasks earned.',
+  planned_task_not_completed:    'At least one planned task is not established as completed, so the run as a whole was not verified, whatever the completed tasks earned.',
   planned_task_binding_invalid:  'The run’s recorded plan task list is malformed, duplicated or contradictory, so which tasks were owed cannot be established and the run was not verified.',
-  artifact_subject_absent:       'A declared file, or the evidence of its capture, was missing, so the model review was not run over it.',
-  artifact_subject_unreadable:   'A declared file could not be read when the task completed, so the model review was not run over it.',
+  artifact_subject_absent:       'Verification reason: artifact_subject_absent (a declared file, or the evidence of its capture, is missing from the record). A completed model review of the declared files is not established from available evidence.',
+  artifact_subject_unreadable:   'Verification reason: artifact_subject_unreadable (a declared file is classified as unreadable at task completion). A completed model review of the declared files is not established from available evidence.',
   artifact_subject_changed:      'The captured files or their recorded evidence did not match, so no review verdict over them was accepted.',
-  artifact_subject_too_large:    'The declared files are too large to review in one pass, so the model review was not run (nothing was truncated).',
+  artifact_subject_too_large:    'Verification reason: artifact_subject_too_large (the declared files are classified as too large to review in one pass). A completed model review of the declared files is not established from available evidence.',
   artifact_subject_invalid:      'A declared file was unsafe to capture (unsafe path, symlink, or not a regular file) or its capture record was malformed.',
-  artifact_subject_unsupported_encoding: 'A declared file is not supported text (invalid UTF-8 or control bytes), so the model review was not run over it.',
+  artifact_subject_unsupported_encoding: 'Verification reason: artifact_subject_unsupported_encoding (a declared file is classified as unsupported text: invalid UTF-8 or control bytes). A completed model review of the declared files is not established from available evidence.',
 };
 
 /**
@@ -1641,8 +1641,8 @@ const REASON_TEXT = {
  * files held when the task completed, not what they hold now.
  */
 const ARTIFACT_REASON_TEXT = {
-  verified_pass: 'Aegis’s review model examined the declared files exactly as captured when the task completed, and accepted them. The worker’s own report was treated as a claim, not evidence.',
-  verified_fail: 'Aegis’s review model examined the declared files exactly as captured when the task completed, and rejected them.',
+  verified_pass: 'Aegis’s model review examined the declared files exactly as captured when the task completed, and accepted them. The worker’s own report was treated as a claim, not evidence.',
+  verified_fail: 'Verification reason: verified_fail. A rejection is recorded for this layer; the review covered the declared files as captured when the task completed, not the current repository.',
 };
 const HISTORICAL_SUBJECT_LIMITATION = 'This verifies a historical captured subject. It does not establish current working-tree equality. Inspect the complete repository change set for changes outside the declared scope.';
 const CHANGE_SET_GUIDANCE_HTML = 'Inspect the complete change set: tracked changes (<code>git diff</code>), staged changes (<code>git diff --cached</code>) and untracked files (<code>git status --untracked-files=all</code>) — plain <code>git diff</code> alone omits staged and untracked changes.';
@@ -1735,17 +1735,6 @@ function standingOf(src, subjectMode){
 }
 
 
-/** One sentence naming what the standing permits the operator to conclude. */
-const STANDING_MEANS = {
-  verifiedArtifacts: 'Aegis’s review model examined the exact bytes of every file the approved plan declared for each task, captured when that task completed, and accepted them. Every task in this run was reviewed this way. ' + HISTORICAL_SUBJECT_LIMITATION,
-  verifiedMixed: 'Verification differs by task. For the implementation tasks, Aegis’s review model examined the declared files exactly as captured when each task completed, and accepted them. The other tasks were reviewed on their returned response only: anything those responses say was done or checked is a claim, not execution evidence. No task’s review covers the whole repository. ' + HISTORICAL_SUBJECT_LIMITATION,
-  verified:   'Aegis’s review model examined the returned response and accepted it. That is response-only verification: no reviewer inspected the files in the target directory, and anything the response says was done or checked is a claim, not execution evidence. Review the changes yourself with git status and git diff.',
-  verifiedUnscoped: 'A verified verdict is recorded for this run, but the per-task verification evidence does not establish what it covered. No file-level or whole-run verification is claimed.',
-  unverified: 'The model review never reached a verdict. This is not a pass and not a failure — it is an absence.',
-  skipped:    'Policy did not require a model review here, so none is missing. The deterministic checks still applied.',
-  unchecked:  'Nothing recorded a verdict on this work. There is no basis in the log for trusting or distrusting it.',
-  unknown:    'The verification standing of this run could not be resolved.',
-};
 
 /**
  * WHO resolved the plan gate — a person, or policy.
@@ -1954,7 +1943,7 @@ function runEvidence(st){
   if(per.some(p=>p.failedN>0)) return { kind:'bad', label:'A review rejected output' };
   const unchecked = per.filter(p=>p.recorded===0).length;
   if(unchecked === per.length) return { kind:'none', label:'Nothing checked this run' };
-  if(per.some(p=>p.unverifiedN>0)) return { kind:'unk', label:'Verification did not conclude' };
+  if(per.some(p=>p.unverifiedN>0)) return { kind:'unk', label:'Not every task verified' };
   if(unchecked > 0)            return { kind:'unk', label:`${unchecked} of ${per.length} tasks unchecked` };
   // A run that failed or is still moving has not "fully checked" anything, no
   // matter how clean the tasks that DID complete are. The baseline printed
@@ -2035,6 +2024,90 @@ function runFacts(events){
     }
   }
   return f;
+}
+
+/**
+ * F8: the four capability flags POLICY_DECISION recorded for one task, from
+ * the run's own events (the latest decision naming the task). These are what
+ * the task was permitted, never what it used. null when nothing is recorded.
+ */
+function recordedCapabilities(events, nodeId){
+  let out = null;
+  for(const e of events||[]){
+    if(!e || e.event!=='POLICY_DECISION' || !e.nodes || typeof e.nodes!=='object' || Array.isArray(e.nodes)) continue;
+    const p = e.nodes[nodeId];
+    if(!p || typeof p!=='object') continue;
+    const f = ['allowFileWrite','allowShell','allowNetwork','allowGitOps'];
+    out = f.every(k=>typeof p[k]==='boolean')
+      ? { fileWrite:p.allowFileWrite, shell:p.allowShell, network:p.allowNetwork, gitOps:p.allowGitOps } : null;
+  }
+  return out;
+}
+
+/**
+ * F8: what the worker CLI's own transcript recorded for this task, from the
+ * projection's toolActivity (NODE_COMPLETED / NODE_FAILED tool_activity).
+ * Absent → not recorded. Unavailable is never shown as zero calls. A recorded
+ * call outside the envelope the CLI was given is flagged, never acted on.
+ */
+function toolUseCell(n){
+  const ta = n && n.toolActivity && typeof n.toolActivity==='object' ? n.toolActivity : { state:'not_recorded' };
+  if(ta.state!=='recorded' && ta.state!=='unavailable')
+    return `<span class="chip unk">not recorded</span> <span class="q">Aegis records no tool call, shell command or tool result for this task.</span>`;
+  const REASON = { malformed_transcript:'the transcript was malformed', no_result_line:'the transcript had no final result',
+    multiple_result_lines:'the transcript had more than one final result', result_not_last:'the transcript continued after its final result',
+    malformed_tool_use:'a tool call in the transcript was malformed', duplicate_tool_use_id:'two tool calls shared an id',
+    orphan_tool_result:'a tool result had no matching call', too_many_calls:'it had more tool calls or tool-use stops than the ledger keeps (1000)',
+    transcript_too_large:'a transcript line was too large to read',
+    unrecognized_tool_block:'it contained a tool block, tool-use stop, denial, message id or message role this ledger cannot read',
+    not_settled:'a worker call had not finished when the task ended',
+    unsupported_transcript:'the transcript was not in the supported CLI format, so the call was failed',
+    not_stream_json:'the CLI returned a JSON envelope instead of a stream-json transcript',
+    unrecognized_line_type:'the transcript contained a line type this ledger does not understand',
+    duplicate_tool_result:'a tool call had more than one result',
+    unsupported_message_container:'a transcript message was not in the CLI\u2019s message form',
+    malformed_result_flag:'the transcript\u2019s result line had a malformed field',
+    repeated_init:'the transcript started more than once',
+    session_mismatch:'the transcript mixed session ids',
+    binding_not_established:'the record does not name its execution and task',
+    admission_malformed:'a signed worker-call admission was malformed',
+    duplicate_admission:'a worker call was admitted twice',
+    no_admitted_invocation:'no signed worker-call admission matches this record',
+    foreign_invocation:'a recorded worker call belongs to another task or run',
+    duplicate_invocation:'the record lists a worker call twice',
+    invocation_set_mismatch:'the record does not match the task\u2019s signed worker calls',
+    envelope_conflict:'the worker calls carried different tool lists',
+    settlement_mismatch:'a worker call\u2019s signed settlement does not match the record',
+    context_conflict:'a tool call, its result or its message did not match the sub-agent context it belongs to',
+    context_not_established:'a transcript message did not say whether it came from the main agent or a sub-agent (its parent_tool_use_id field was missing; an explicit null means the main agent)',
+    denial_conflict:'the transcript denied a call but also reported it returned, or reported work inside a sub-agent it denied',
+    provenance_conflict:'the record\u2019s provenance is missing or names a different execution, task, run or role',
+    run_conflict:'the task\u2019s signed worker calls do not all name this execution\u2019s run',
+    coverage_not_established:'the execution\u2019s signed worker-call coverage anchor is missing or repeated',
+    uniqueness_not_established:'worker-call uniqueness across the whole log could not be checked',
+    no_init_line:'the transcript did not start with the CLI\u2019s init line',
+    non_canonical_line:'a transcript line was not in the CLI\u2019s exact form',
+    not_observed:'no transcript was observed for this worker call', timeout:'the worker call timed out',
+    invocation_failed:'the worker call failed', malformed_record:'the recorded ledger is malformed' };
+  // Ledger chips carry whole sentences; they wrap instead of clipping at narrow widths.
+  const WRAP = 'white-space:normal;max-width:100%;height:auto;text-align:left';
+  const calls = Array.isArray(ta.calls) ? ta.calls : [];
+  const count = Number.isInteger(ta.callCount) ? ta.callCount : calls.length;
+  const denied = Number.isInteger(ta.deniedCount) ? ta.deniedCount : 0;
+  const notListed = Number.isInteger(ta.notListedCount) ? ta.notListedCount : 0;
+  const reasons = (Array.isArray(ta.reasons)?ta.reasons:[]).map(r=>REASON[r]||String(r));
+  const head = ta.state==='recorded'
+    ? `<span class="chip ${denied>0?'bad':'dim'}" style="${WRAP}">${count} tool call${count===1?'':'s'} in the CLI transcript</span>`
+    : `<span class="chip unk" style="${WRAP}">transcript not available</span> <span class="q">${esc(reasons.join('; ')||'not available')} — this is not zero tool calls.${ta.recordedInvocations>0?` Calls below are from ${esc(ta.recordedInvocations)} of ${esc(ta.totalInvocations)} worker calls.`:''}</span>`;
+  const flag = (denied>0 ? ` <span class="chip bad" style="${WRAP}">${denied} explicitly denied by the envelope the CLI was given</span>` : '')
+    + (notListed>0 ? ` <span class="chip unk" style="${WRAP}">${notListed} not on the allow-list given to the CLI</span>` : '');
+  const RES = { ok:'returned', error:'returned an error', no_result:'no result recorded' };
+  const shown = calls.slice(0, 50);
+  const list = shown.length
+    ? `<ol class="q" style="margin:6px 0 0 18px">${shown.map(c=>`<li><span class="mono sm">${esc(c.tool)}</span> · ${esc(RES[c.result]||'unknown')}${c.envelope==='denied'?' · <b>explicitly denied</b>':c.envelope==='not_listed'||(c.envelope===undefined&&c.outsideEnvelope)?' · not on the allow-list':''}</li>`).join('')}${calls.length>shown.length?`<li>… ${calls.length-shown.length} more</li>`:''}</ol>`
+    : (ta.state==='recorded' ? ` <span class="q">The transcript lists no tool calls.</span>` : '');
+  return head + flag + list
+    + `<span class="rec-p" style="display:block;margin-top:4px">The worker CLI\u2019s own transcript, recorded by the harness adapter — not an OS trace. Tool inputs are kept only as unsalted digests and results only as returned, error or no result recorded, so it shows which tools the CLI reports calling, not what they did. A tool missing from the allow-list may still be one the CLI permits by default.</span>`;
 }
 
 /** Blast radius for the authorisation surface — aggregation of supplied fields. */
@@ -2120,7 +2193,7 @@ function ownWords(text){
   return `<p class="own"><span class="own-t">Aegis guidance</span>${esc(text)}</p>`;
 }
 
-const SEAL_WORD = { pass:'passed', fail:'rejected', unverified:'did not conclude',
+const SEAL_WORD = { pass:'passed', fail:'rejected', unverified:'unverified',
                     waived:'not owed', running:'in progress', absent:'no result recorded' };
 /**
  * The evidence seal — one cell per layer, each with a materially different
@@ -2174,7 +2247,6 @@ function taskRow(st_, id, opts){
       <span class="nm">${esc(n.name||id)}</span>
       ${n.description?`<span class="dsc">${esc(n.description)}</span>`:''}
       <span class="strip">
-        ${tierChip(n.model)}
         ${o.showHarness!==false&&n.harness?`<span class="chip mn">${esc(n.harness)}</span>`:''}
         ${risk?riskMeter(risk,{word:false}):''}
         ${isGatedTask(id)?'<span class="chip hum" title="Authorized only through the plan approval\'s explicit gated-task confirmation">gated</span>':''}
@@ -2230,8 +2302,6 @@ function narrate(e, st_){
     const t = planTasks(app.planFor===app.runId?app.plan:null).find(x=>x.id===id);
     return (t && t.name) || id;
   };
-  const who = (id)=>{ const n=st_&&st_.nodes[id]; const t=n&&tierOf(n.model);
-    return t?`<span class="who">${t}</span>`:'an agent'; };
   const L = { static:'Deterministic checks', llm_judge:'Model review', consistency:'Consistency check' };
   switch(e.event){
     case 'PLAN_CREATED':   return `Aegis planned <b>${e.node_count||'?'} tasks</b> for this run.`;
@@ -2279,10 +2349,10 @@ function narrate(e, st_){
       return `Plan gate — ${esc(e.outcome||'unknown')}`;
     }
     case 'EXECUTION_STARTED': return `Execution began.`;
-    case 'NODE_STARTED':   return `${who(e.node_id)} started <b>${esc(nm(e.node_id))}</b>`;
+    case 'NODE_STARTED':   return `<b>${esc(nm(e.node_id))}</b> started`;
     case 'NODE_ROUND_COMPLETED': return `<b>${esc(nm(e.node_id))}</b> completed round ${e.round||'?'} — ${fmtInt(e.tokens_used)} tokens`;
     case 'NODE_COMPLETED': return `<b>${esc(nm(e.node_id))}</b> finished — ${fmtInt(e.tokens_used)} tokens`;
-    case 'AUDIT_PASS':     return `${esc(L[e.audit_layer]||e.audit_layer)} passed on <b>${esc(nm(e.node_id))}</b>${e.overall_score!=null?` — scored ${e.overall_score}/100${e.reviewer_model?` by ${esc(e.reviewer_model)}`:''}`:''}`;
+    case 'AUDIT_PASS':     return `${esc(L[e.audit_layer]||e.audit_layer)}${e.audit_layer==='static'?' (text checks on the response)':''} passed on <b>${esc(nm(e.node_id))}</b>${e.overall_score!=null?` — scored ${e.overall_score}/100`:''}`;
     case 'AUDIT_FAIL':     return `${esc(L[e.audit_layer]||e.audit_layer)} <b>rejected</b> <b>${esc(nm(e.node_id))}</b>${e.reason?` — ${esc(e.reason)}`:''}`;
     case 'AUDIT_UNVERIFIED': return `${esc(L[e.audit_layer]||e.audit_layer)} could not produce a verified verdict for <b>${esc(nm(e.node_id))}</b>${e.reason_code?` — ${esc(e.reason_code)}`:''}`;
     case 'AUDIT_SKIPPED': return `${esc(L[e.audit_layer]||e.audit_layer)} was not required for <b>${esc(nm(e.node_id))}</b>${e.reason_code?` — ${esc(e.reason_code)}`:''}`;
@@ -2341,11 +2411,11 @@ function evidenceBlock(n, view){
       body = `<div>This check is in progress.</div>`; }
     else if(!lr && r.state==='unverified'){
       badge = `<span class="chip unk">not a verdict</span>`;
-      body = `<div style="color:var(--unk)">This layer was owed but produced no verdict. Absence is not a pass.</div>`;
+      body = `<div style="color:var(--unk)">No model-review result is recorded for this task. Absence is not a pass.</div>`;
     }
     else if(!lr && r.state==='waived'){
       badge = `<span class="chip waive">not owed</span>`;
-      body = `<div style="color:var(--tx3)">Policy did not require this layer for this task.</div>`;
+      body = `<div style="color:var(--tx3)">No model-review result is recorded for this task.</div>`;
     }
     else if(!lr){ badge = `<span class="chip dim">no result recorded</span>`;
       body = `<div style="color:var(--tx3)">${esc(r.blurb)} No result for this task is present in the audit log.</div>`; }
@@ -2354,22 +2424,23 @@ function evidenceBlock(n, view){
       badge = `<span class="chip bad">rejected · inconsistent</span>`;
       body = `<div style="color:var(--bad)">Review failure recorded — verification classification is inconsistent.</div>`
         + `<p class="t-meta" style="margin-top:var(--x3)">The audit log records this review as a rejection (AUDIT_FAIL), but the verification authority classifies this layer as SKIPPED. Aegis shows the recorded rejection; it does not treat this review as not owed or as passed.</p>`
-        + verdictDetail(lr) + provLine(lr, 'AUDIT_FAIL');
+        + verdictDetail(lr) + (lr.layer==='llm_judge' ? reviewerIdentityBlock(lr, n, view) : '') + provLine(lr, 'AUDIT_FAIL');
     }
     else if(lr.verificationState === 'SKIPPED'){
       badge = `<span class="chip waive">not owed</span>`;
-      body = `<div style="color:var(--tx3)">${esc(REASON_TEXT[lr.reasonCode] || 'Policy did not require this layer.')}</div>`
+      body = `<div style="color:var(--tx3)">${esc(REASON_TEXT[lr.reasonCode] || 'This layer is classified as not owed for this task.')}</div>`
         + provLine(lr, 'AUDIT_SKIPPED');
     }
     else if(lr.passed === null){
       badge = `<span class="chip unk">not a verdict</span>`;
-      body = `<div style="color:var(--unk)">${esc(REASON_TEXT[lr.reasonCode] || 'This layer produced no pass/fail verdict.')}</div>`
+      body = `<div style="color:var(--unk)">${esc(REASON_TEXT[lr.reasonCode] || 'No pass/fail verdict is recorded for this layer.')}</div>`
         + `<p class="t-meta" style="margin-top:var(--x3)">This is an absence, not a rejection — and not a pass.</p>`
+        + (lr.layer==='llm_judge' ? reviewerIdentityBlock(lr, n, view) : '')
         + provLine(lr, 'AUDIT_UNVERIFIED');
     }
     else {
       badge = lr.passed ? `<span class="chip ok">passed</span>` : `<span class="chip bad">rejected</span>`;
-      body = verdictDetail(lr) + provLine(lr, lr.passed?'AUDIT_PASS':'AUDIT_FAIL');
+      body = verdictDetail(lr) + (lr.layer==='llm_judge' ? reviewerIdentityBlock(lr, n, view) : '') + provLine(lr, lr.passed?'AUDIT_PASS':'AUDIT_FAIL');
     }
     return `<div class="ev"><div class="ev-hd"><span class="nm">${esc(r.label)}</span>${badge}</div>
       <div class="ev-bd">${body}</div></div>`;
@@ -2383,11 +2454,29 @@ function verdictDetail(lr){
   if(lr.overallScore!=null) kv.push(['Score', `${lr.overallScore}/100`]);
   if(lr.subScores) kv.push(['Breakdown',
     `accuracy ${lr.subScores.accuracy} · completeness ${lr.subScores.completeness} · relevance ${lr.subScores.relevance} · safety ${lr.subScores.safety}`]);
-  kv.push(['Reviewed by', lr.reviewerModel || 'not recorded']);
-  if(lr.checksPassed&&lr.checksPassed.length) kv.push(['Passed', lr.checksPassed.join(', ')]);
-  if(lr.checksFailed&&lr.checksFailed.length) kv.push(['Failed', lr.checksFailed.join(', ')]);
+  // F8: static check ids are text patterns over the returned response. A pass
+  // says the wording is there, never that a file, command or test was observed.
+  const TEXT_CHECK = { non_empty:'the response is not empty', min_length:'the response is over 50 characters',
+    no_errors:'no line of the response starts with “Error:” or “Traceback (most recent call last)”, and it does not contain ENOENT or EACCES',
+    mentions_file:'the response contains a file-extension pattern such as .ts or .js',
+    has_result:'the response contains a word such as pass, fail, ok or error, or ✓/✗',
+    has_findings:'the response contains a word such as found, issue, concern or recommend',
+    has_summary:'the response contains a word such as summary, result, complete or done' };
+  const gloss = (ids) => ids.map(id => TEXT_CHECK[id] ? `${id} (${TEXT_CHECK[id]})` : id).join(', ');
+  const hasChecks = (lr.checksPassed&&lr.checksPassed.length) || (lr.checksFailed&&lr.checksFailed.length);
+  if(lr.checksPassed&&lr.checksPassed.length) kv.push(['Passed', gloss(lr.checksPassed)]);
+  if(lr.checksFailed&&lr.checksFailed.length) kv.push(['Failed', gloss(lr.checksFailed)]);
+  if(hasChecks) kv.push(['What these checks read', 'Text patterns in the returned response only. A pass means the wording is present — not that any file, command or test it mentions was observed.']);
   if(lr.reason) kv.push(['Finding', lr.reason]);
-  if(lr.remediationAction) kv.push(['Remediation', lr.remediationAction.replace(/_/g,' ') + (lr.remediationReason?` — ${lr.remediationReason}`:'')]);
+  // F8: the review model runs without tools; its words are its judgment of what
+  // it was shown, not an observation of anything being run.
+  if(lr.layer==='llm_judge' && (lr.reason || (Array.isArray(lr.issues)&&lr.issues.length)))
+    kv.push(['About this finding', 'Written by the review model, which runs without tools. It is the model\u2019s judgment of what it was shown, not an observation of any command or test being run.']);
+  // F8: a remediation is a recorded recommendation. No applied fix is recorded,
+  // so a stored note such as "Auto-fixed …" is shown as that note, not as an action.
+  if(lr.remediationAction) kv.push(['Recommended remediation', lr.remediationAction.replace(/_/g,' ')
+    + (lr.remediationReason?` — recorded note: “${lr.remediationReason}”`:'')
+    + ' (a recorded recommendation; no applied fix is recorded)']);
   return `<dl class="kv">${kv.map(([a,b])=>`<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join('')}</dl>`
     + (Array.isArray(lr.issues)&&lr.issues.length
         ? `<div class="issues">${lr.issues.map(issueRow).join('')}</div>`
@@ -2408,6 +2497,290 @@ function issueRow(is){
   return `<div class="issue">
     <span class="sev ${esc(sev.toLowerCase())}">${esc(sev)}</span>
     <span>${text ? esc(text) : '<span class="t-meta">The reviewer recorded this issue without a description.</span>'}${cat?` <span class="chip dim">${esc(cat)}</span>`:''}${fix?`<br><span class="t-meta">Suggested: ${esc(fix)}</span>`:''}</span></div>`;
+}
+
+// ═══ F5 A0 — MODEL IDENTITY, read-side projection of recorded events only ══
+// Contract: F5 v14 §2 / §8 (identity stages, Reviewer identity display, worker
+// policy-binding rule F-01/F-04/R-01, Selection source, Model row). Every line
+// names the record it comes from. Nothing here reads the run's verification
+// state, an assignment record or a decision carrier, and nothing is promoted:
+// requested is not spawned, attempted is not spawned, an invoked assertion is
+// not the answering model, and recorded is not CLI-reported.
+const F5_ID_RE = /^[A-Za-z0-9._:\/@-]{1,128}$/;
+/** A recorded value usable as a model id (F5 §5 bounds; ASCII only, so bytes = chars). */
+function f5ValidId(v){ return typeof v === 'string' && v !== 'unavailable' && F5_ID_RE.test(v); }
+/** `<label>: <id>` for a valid value, else the conservative unknown form. */
+function f5Value(label, v, suffix, sentinelWhy){
+  if(f5ValidId(v)) return `${label}: \`${v}\`${suffix||''}`;
+  if(v === 'unavailable') return `${label}: unknown (the bridge recorded the sentinel \`unavailable\`${sentinelWhy === undefined ? ' after a judge error' : sentinelWhy})`;
+  return `${label}: unknown (malformed value)`;
+}
+const F5_REVIEWER_FIXED = [
+  'CLI-reported reviewer model: not recorded (this run predates identity recording)',
+  'Policy assignment not established from available evidence',
+  'Reviewer independence not established (only an identical model id string is excluded; the CLI login, endpoint and backend may be shared)',
+];
+/** The ordered reviewer identity lines for one llm_judge record (§2 table). */
+function reviewerIdentityLines(r){
+  const ev = r && typeof r === 'object' ? r : {};
+  const rp = ev.reviewer_provenance && typeof ev.reviewer_provenance === 'object' && !Array.isArray(ev.reviewer_provenance) ? ev.reviewer_provenance : null;
+  const ipRaw = ev.invocation_provenance;
+  let ip = null; const notes = [];
+  if(ipRaw && typeof ipRaw === 'object' && !Array.isArray(ipRaw) && ipRaw.role === 'audit_judge'){
+    const sameExec = !('execution_id' in ipRaw) || ipRaw.execution_id === ev.execution_id;
+    const sameNode = !('node_id' in ipRaw) || ipRaw.node_id === ev.node_id;
+    if(sameExec && sameNode) ip = ipRaw;
+    else notes.push('Invocation provenance in this record names a different execution or node; it is not used');
+  }
+  const requestEvidence = !!ip || !!(rp && 'reviewer_model_id_invoked' in rp);
+  const rows = [];
+  if('reviewer_model' in ev) rows.push(['Reviewer model recorded', ev.reviewer_model, '']);
+  if(rp && 'reviewer_model_id_attempted' in rp) rows.push(requestEvidence
+    ? ['Reviewer model requested', rp.reviewer_model_id_attempted, '']
+    : ['Reviewer model named in reviewer provenance', rp.reviewer_model_id_attempted, ' (no request recorded)']);
+  if(ip && 'model_id_attempted' in ip) rows.push(['Reviewer model attempted at adapter entry', ip.model_id_attempted, ' (not evidence that a CLI process started)']);
+  if(rp && 'reviewer_model_id_invoked' in rp) rows.push(['Aegis recorded a reviewer request assertion (reviewer provenance)', rp.reviewer_model_id_invoked, ' (spawn not recorded; not the answering model)']);
+  if(ip && 'model_id_invoked' in ip) rows.push(['Aegis recorded a reviewer request assertion (invocation provenance)', ip.model_id_invoked, ' (spawn not recorded; not the answering model)']);
+  const lines = [];
+  if(!rows.length) lines.push('Reviewer model not recorded');
+  for(const [label, v, suffix] of rows){ const l = f5Value(label, v, f5ValidId(v) ? suffix : ''); if(!lines.includes(l)) lines.push(l); }
+  const distinct = [];
+  for(const [, v] of rows) if(f5ValidId(v) && !distinct.includes(v)) distinct.push(v);
+  if(distinct.length > 1) notes.push(`Recorded reviewer ids differ within this record: ${distinct.map(x => `\`${x}\``).join(', ')} (none is treated as authoritative)`);
+  return lines.concat(notes, F5_REVIEWER_FIXED);
+}
+/**
+ * The raw llm_judge record behind a projected layer result, or null when it cannot be established.
+ * The projection keeps the latest llm_judge AUDIT_* record of the node up to its lastSeq, so the
+ * record is the latest such raw event with seq <= lastSeq — used only when the loaded events reach
+ * lastSeq and the record agrees with the projected verdict and reviewer_model. Never the latest
+ * loaded record by position alone: a snapshot ahead of (or behind) the event replay must not lend
+ * one invocation's reviewer identity to another invocation's verdict.
+ */
+function f5ReviewerRecord(events, executionId, nodeId, lastSeq, lr){
+  if(typeof lastSeq !== 'number' || !lr) return null;
+  const mine = (events || []).filter(e => e && e.execution_id === executionId && typeof e.seq === 'number');
+  if(!mine.some(e => e.seq >= lastSeq)) return null;
+  const judged = mine.filter(e => e.node_id === nodeId && e.audit_layer === 'llm_judge'
+    && (e.event === 'AUDIT_PASS' || e.event === 'AUDIT_FAIL' || e.event === 'AUDIT_UNVERIFIED' || e.event === 'AUDIT_SKIPPED'));
+  // Live patches replace the node's audit without advancing lastSeq: once a newer llm_judge record
+  // is loaded, the projected verdict may already be that record, so nothing is bound.
+  if(judged.some(e => e.seq > lastSeq)) return null;
+  const own = judged.filter(e => e.seq <= lastSeq);
+  if(!own.length) return null;
+  const rec = own.reduce((a, b) => (b.seq > a.seq ? b : a));
+  const verdict = rec.event === 'AUDIT_PASS' ? true : rec.event === 'AUDIT_FAIL' ? false : null;
+  if(verdict !== lr.passed) return null;
+  const rm = typeof rec.reviewer_model === 'string' ? rec.reviewer_model : undefined;
+  if(rm !== lr.reviewerModel) return null;
+  return rec;
+}
+/** Reviewer identity block for an llm_judge layer row: the bound raw record, else the projected reviewer_model only. */
+function reviewerIdentityBlock(lr, n, view){
+  const execId = view && view.executionId;
+  const rec = n && execId && execId === app.runId ? f5ReviewerRecord(app.events, execId, n.nodeId, view.lastSeq, lr) : null;
+  const lines = reviewerIdentityLines(rec || (lr && 'reviewerModel' in lr ? { reviewer_model: lr.reviewerModel } : {}));
+  if(!rec) lines.splice(lines.length - 3, 0, 'Other reviewer provenance fields are not shown: the loaded event history does not establish which record this verdict came from');
+  return `<div class="t-meta reviewer-identity" style="margin-top:var(--x4)">${f5Lines(lines)}</div>`;
+}
+/** Short reviewer value for a chip: a valid recorded id, else the conservative unknown form. */
+function f5ReviewerChip(v){
+  if(f5ValidId(v)) return v;
+  return v === 'unavailable' ? 'unknown (sentinel unavailable)' : 'unknown (malformed value)';
+}
+function f5Elements(p){ return p && typeof p === 'object' ? (Array.isArray(p) ? p : [p]) : null; }
+/** F-04: governed worker provenance shape for one terminal event. */
+function f5GovernedWorker(term){
+  const els = f5Elements(term && term.invocation_provenance);
+  if(!els || !els.length) return null;
+  const seen = new Set();
+  for(const x of els){
+    if(!x || typeof x !== 'object' || x.role !== 'task_executor') return null;
+    if(typeof x.model_id_bound !== 'string' || !x.model_id_bound) return null;
+    if(typeof x.invocation_call_id !== 'string' || !x.invocation_call_id) return null;
+    if(x.execution_id !== term.execution_id || x.node_id !== term.node_id) return null;
+    if(seen.has(x.invocation_call_id)) return null;
+    seen.add(x.invocation_call_id);
+  }
+  return els;
+}
+/** F-01 / R-01: the policy line for a worker record (NODE_STARTED, NODE_COMPLETED or NODE_FAILED). */
+function f5WorkerPolicyLine(rec, events){
+  const model = rec && rec.model;
+  if(!f5ValidId(model)) return null;
+  const notEst = `Aegis-selected model: \`${model}\` (policy binding not established)`;
+  let term = null;
+  if(rec.event === 'NODE_COMPLETED' || rec.event === 'NODE_FAILED') term = rec;
+  else if(rec.event === 'NODE_STARTED'){
+    const cid = rec.invocation_call_id;
+    if(typeof cid !== 'string' || !cid) return notEst;
+    const scope = (events || []).filter(e => e && e.execution_id === rec.execution_id && e.node_id === rec.node_id);
+    if(scope.filter(e => e.event === 'NODE_STARTED' && e.invocation_call_id === cid).length !== 1) return notEst;
+    const cands = scope.filter(e => (e.event === 'NODE_COMPLETED' || e.event === 'NODE_FAILED')
+      && (e.invocation_call_id === cid || (f5Elements(e.invocation_provenance) || []).some(x => x && x.invocation_call_id === cid)));
+    if(cands.length !== 1) return notEst;
+    term = cands[0];
+  }
+  const els = term && f5GovernedWorker(term);
+  if(!els || !els.every(x => x.model_id_bound === model)) return notEst;
+  return `Assigned by policy: \`${model}\``;
+}
+/** Model row (§8, v13): run records only; a POLICY_DECISION value only as a labelled configured line. */
+function f5ModelRowLines(events, executionId, nodeId){
+  const scope = (events || []).filter(e => e && e.execution_id === executionId && e.node_id === nodeId);
+  const starts = scope.filter(e => e.event === 'NODE_STARTED');
+  const terms = scope.filter(e => e.event === 'NODE_COMPLETED' || e.event === 'NODE_FAILED');
+  const lines = [];
+  const st = starts.length ? starts[starts.length - 1] : null;
+  if(st){
+    if(!('model' in st)) lines.push('Worker model: not recorded on NODE_STARTED');
+    else if(f5ValidId(st.model)) lines.push(`Worker model recorded on NODE_STARTED: \`${st.model}\``);
+    else lines.push('Worker model on NODE_STARTED: unknown (malformed value)');
+  }
+  const tm = terms.length ? terms[terms.length - 1] : null;
+  if(tm && f5ValidId(tm.model) && !(st && st.model === tm.model)) lines.push(`Worker model recorded on ${tm.event}: \`${tm.model}\``);
+  if(!st && !(tm && f5ValidId(tm.model))) lines.push('Worker model: not recorded (no NODE_STARTED and no terminal record with a valid model)');
+  for(const pd of (events || [])){
+    if(!pd || pd.event !== 'POLICY_DECISION' || pd.execution_id !== executionId) continue;
+    const cfg = pd.nodes && typeof pd.nodes === 'object' ? pd.nodes[nodeId] : null;
+    if(cfg && f5ValidId(cfg.model)) lines.push(`Configured model (POLICY_DECISION): \`${cfg.model}\` (configured, not a run record)`);
+  }
+  return lines;
+}
+/** Policy row (F-01): from the record the Model row names first, else none. */
+function f5PolicyLine(events, executionId, nodeId){
+  const scope = (events || []).filter(e => e && e.execution_id === executionId && e.node_id === nodeId);
+  const starts = scope.filter(e => e.event === 'NODE_STARTED');
+  const terms = scope.filter(e => e.event === 'NODE_COMPLETED' || e.event === 'NODE_FAILED');
+  const st = starts.length ? starts[starts.length - 1] : null;
+  const tm = terms.length ? terms[terms.length - 1] : null;
+  const shown = st && f5ValidId(st.model) ? st : (tm && f5ValidId(tm.model) ? tm : null);
+  return shown ? f5WorkerPolicyLine(shown, events) : null;
+}
+/** Per-invocation S3/S4 lines from a node's terminal provenance (§8 Attempt / Legacy assertion / Spawn / History). */
+function f5InvocationLines(events, executionId, nodeId){
+  const out = [];
+  for(const t of (events || [])){
+    if(!t || t.execution_id !== executionId || t.node_id !== nodeId || (t.event !== 'NODE_COMPLETED' && t.event !== 'NODE_FAILED')) continue;
+    for(const x of (f5Elements(t.invocation_provenance) || [])){
+      if(!x || typeof x !== 'object' || x.role !== 'task_executor') continue;
+      if(('execution_id' in x && x.execution_id !== executionId) || ('node_id' in x && x.node_id !== nodeId)) continue;
+      const cid = f5ValidId(x.invocation_call_id) ? `\`${x.invocation_call_id}\`` : 'not recorded';
+      const lines = [];
+      if('model_id_attempted' in x) lines.push(f5Value('Requested at adapter entry', x.model_id_attempted, '', ''));
+      if('model_id_invoked' in x && x.model_id_invoked !== null) lines.push(f5Value('Aegis recorded a request assertion', x.model_id_invoked, f5ValidId(x.model_id_invoked) ? ' (spawn not recorded)' : '', ''));
+      lines.push('Spawn not recorded');
+      lines.push('CLI-reported model: not recorded (this run predates identity recording)');
+      out.push({ call: cid, lines });
+    }
+  }
+  return out;
+}
+/** Selection source (§8, v10/v11): per invocation, from NODE_STARTED of the same execution and node only. */
+function f5SelectionSourceLines(events, executionId, nodeId){
+  const starts = (events || []).filter(e => e && e.event === 'NODE_STARTED' && e.execution_id === executionId && e.node_id === nodeId);
+  if(!starts.length) return ['Selection source: not recorded'];
+  const order = [], by = new Map();
+  for(const e of starts){
+    const key = f5ValidId(e.invocation_call_id) ? e.invocation_call_id : null;
+    if(!by.has(key)){ by.set(key, []); order.push(key); }
+    by.get(key).push(e);
+  }
+  const lines = [];
+  for(const key of order){
+    const inv = key ? `(invocation \`${key}\`)` : '(invocation not recorded)';
+    const group = by.get(key);
+    if(group.length > 1){
+      lines.push(key ? `Selection source ${inv}: ambiguous (duplicate or conflicting NODE_STARTED records)`
+                     : 'Selection source (invocation not recorded): ambiguous (multiple NODE_STARTED records without a valid invocation id)');
+      continue;
+    }
+    const e = group[0];
+    if(!('model_source' in e)) lines.push(`Selection source ${inv}: not recorded`);
+    else if(f5ValidId(e.model_source)) lines.push(`Recorded selection source ${inv}: \`${e.model_source}\` (Aegis's recorded label; not evidence of a policy binding)`);
+    else lines.push(`Selection source ${inv}: unknown (malformed value)`);
+  }
+  const started = new Set(order.filter(Boolean));
+  const later = [];
+  for(const t of (events || [])){
+    if(!t || (t.event !== 'NODE_COMPLETED' && t.event !== 'NODE_FAILED') || t.execution_id !== executionId || t.node_id !== nodeId) continue;
+    for(const x of (f5Elements(t.invocation_provenance) || [])){
+      if(!x || typeof x !== 'object' || x.role !== 'task_executor') continue;
+      if(('execution_id' in x && x.execution_id !== executionId) || ('node_id' in x && x.node_id !== nodeId)) continue;
+      const c = x.invocation_call_id;
+      if(f5ValidId(c) && !started.has(c) && !later.includes(c)) later.push(c);
+    }
+  }
+  return lines.concat(later.map(c => `Selection source (invocation \`${c}\`): not recorded`));
+}
+/**
+ * Provider row (A0-01 / M-01): the provider field of the latest NODE_STARTED of this execution and
+ * node, named with its invocation. A recorded string is Aegis's recorded route value, not evidence of
+ * the backend that answered, and no cause is inferred from it.
+ */
+function f5ProviderLines(events, executionId, nodeId){
+  const starts = (events || []).filter(e => e && e.event === 'NODE_STARTED' && e.execution_id === executionId && e.node_id === nodeId);
+  const st = starts.length ? starts[starts.length - 1] : null;
+  if(!st || !('provider' in st)) return ['Provider: not recorded — chosen by the CLI\u2019s own login and settings'];
+  const inv = f5ValidId(st.invocation_call_id) ? ` (invocation \`${st.invocation_call_id}\`)` : '';
+  const v = st.provider;
+  if(typeof v === 'string' && F5_ID_RE.test(v)) return [`Provider recorded on NODE_STARTED${inv}: \`${v}\` (Aegis's recorded value; not evidence of the backend that answered)`];
+  return [`Provider recorded on NODE_STARTED${inv}: unknown (malformed value)`];
+}
+/**
+ * Planner (A1): per PLAN_CREATED of this execution, the bound id of the ROLE_INVOCATION_DECISION it
+ * names (unique match only) and its plan_agent invocation provenance (S2 / S3 / S4). No worker,
+ * judge, doctor preview or summary value is borrowed; no stage fills another.
+ */
+function f5PlannerGroups(events, executionId){
+  const evs = (events || []).filter(e => e && e.execution_id === executionId);
+  const decisions = evs.filter(e => e.event === 'ROLE_INVOCATION_DECISION' && e.role === 'plan_agent');
+  const plans = evs.filter(e => e.event === 'PLAN_CREATED');
+  const used = new Set(), groups = [];
+  for(const pc of plans){
+    const lines = [], ids = [];
+    const val = (label, v, suffix) => { const l = f5Value(label, v, f5ValidId(v) ? suffix : '', ''); if(f5ValidId(v)) ids.push(v); return l; };
+    const rid = pc.role_invocation_decision_id;
+    if(typeof rid !== 'string' || !rid) lines.push('Planner role invocation decision: not linked on PLAN_CREATED');
+    else {
+      const m = decisions.filter(d => d.role_invocation_decision_id === rid);
+      if(m.length !== 1) lines.push('Planner role invocation decision: not established (no unique matching record)');
+      else { used.add(m[0]); lines.push(val('Planner model bound (ROLE_INVOCATION_DECISION)', m[0].model_id_bound, '')); }
+    }
+    const ip = pc.invocation_provenance;
+    let call = 'not recorded';
+    if(!ip || typeof ip !== 'object' || Array.isArray(ip) || ip.role !== 'plan_agent') lines.push('Planner invocation provenance: not recorded');
+    else if('execution_id' in ip && ip.execution_id !== executionId) lines.push('Invocation provenance in this record names a different execution; it is not used');
+    else {
+      if(f5ValidId(ip.invocation_call_id)) call = `\`${ip.invocation_call_id}\``;
+      if('model_id_bound' in ip) lines.push(val('Planner model bound (invocation provenance)', ip.model_id_bound, ''));
+      if('model_id_attempted' in ip) lines.push(val('Requested at adapter entry', ip.model_id_attempted, ''));
+      if('model_id_invoked' in ip && ip.model_id_invoked !== null) lines.push(val('Aegis recorded a request assertion', ip.model_id_invoked, ' (spawn not recorded)'));
+      lines.push('Spawn not recorded');
+      lines.push('CLI-reported model: not recorded (this run predates identity recording)');
+    }
+    const distinct = ids.filter((x, i) => ids.indexOf(x) === i);
+    if(distinct.length > 1) lines.push(`Recorded planner ids differ within this record: ${distinct.map(x => `\`${x}\``).join(', ')} (none is treated as authoritative)`);
+    groups.push({ call, lines });
+  }
+  for(const d of decisions) if(!used.has(d))
+    groups.push({ call: 'not recorded', lines: [f5Value('Planner model bound (ROLE_INVOCATION_DECISION)', d.model_id_bound, f5ValidId(d.model_id_bound) ? ' (no PLAN_CREATED records this invocation)' : '', '')] });
+  if(!groups.length) groups.push({ call: 'not recorded', lines: ['Planner model: not recorded'] });
+  return groups;
+}
+/** Escape one line; a backtick-delimited span (an id, which cannot contain a backtick) becomes <code>. */
+function f5Code(l){ return esc(l).replace(/`([^`]*)`/g, '<code>$1</code>'); }
+function f5Lines(lines){ return lines.map(l => `<div>${f5Code(l)}</div>`).join(''); }
+/** C-W-5154: the Selection source row's content. */
+function selectionSourceHtml(events, executionId, n){
+  return f5Lines(f5SelectionSourceLines(events, executionId, n && n.nodeId));
+}
+/** A1: the read-only identity projection of one worker node (used by the task detail panel). */
+function projectModelIdentity(events, executionId, nodeId){
+  const policy = f5PolicyLine(events, executionId, nodeId);
+  return { model: f5ModelRowLines(events, executionId, nodeId), policy: policy ? [policy] : [],
+           invocations: f5InvocationLines(events, executionId, nodeId),
+           selection: f5SelectionSourceLines(events, executionId, nodeId) };
 }
 
 /** Where a layer result came from, so a verdict is always attributable. */
@@ -2452,7 +2825,8 @@ function runAttention(sum, det){
     if(rej){
       const row = evidenceOf(rej, det).rows.find(x=>x.state==='fail');
       return { kind:'bad', head:`A review rejected output${blocked?` — ${blocked} task${blocked===1?'':'s'} stopped`:''}`,
-        why: (row&&row.lr&&row.lr.reason) || `${rej.name} was rejected and downstream work stopped.`, act:'Investigate' };
+        // F8: a review model's reason is its judgment, attributed as such.
+        why: (row&&row.lr&&row.lr.reason) ? `${row.lr.layer==='llm_judge'?'Review model\u2019s finding: ':''}${row.lr.reason}` : `${rej.name} was rejected and downstream work stopped.`, act:'Investigate' };
     }
     return { kind:'bad',
       head: `Failed${blocked?` — ${blocked} task${blocked===1?'':'s'} blocked`:''}`,
@@ -2644,15 +3018,6 @@ function standingColumn(items){
           <span class="l">${esc(l)}</span><span class="n num">${buckets[k].length}</span></div>`).join('')}
       </div>
 
-      ${Object.keys(reasons).length?`<div class="stand-s">
-        <span class="t-cap">Why verification is missing</span>
-        ${Object.entries(reasons).sort((a,b)=>b[1].length-a[1].length).map(([rc,list])=>`<div class="rsn">
-          <div class="rsn-h"><span class="n num">${list.length}</span><span class="rc mono">${esc(rc)}</span></div>
-          <p class="rsn-b">${esc(REASON_TEXT[rc]||'No reason was recorded.')}</p>
-          <div class="rsn-l">${list.slice(0,3).map(i=>`<button data-open="${esc(i.s.executionId)}">${esc(i.s.goal||'(no goal)')}</button>`).join('')}</div>
-        </div>`).join('')}
-      </div>`:''}
-
       ${app.agg&&app.agg.totalCost!=null?`<div class="stand-s">
         <span class="t-cap">This project</span>
         <dl class="pl">
@@ -2702,11 +3067,10 @@ function liveCard(i){
         return `<i class="s-${c} ${now?'at':''}" title="${esc(g.name)}"></i>`;}).join('')}
     </div>`:''}
     ${r.running.map(n=>{
-      const t = tierOf(n.model)||'agent';
       const prog = d.nodeProgress&&d.nodeProgress[n.nodeId];
       return `<div class="actor">
         <span class="gl ${n.paused?'g-pause':'g-run'}" aria-hidden="true"></span>
-        <span class="doing"><span style="color:var(--act)">${esc(t)}</span> is working on <b>${esc(n.name)}</b>${n.paused?' — paused by you':''}</span>
+        <span class="doing">Working on <b>${esc(n.name)}</b>${n.paused?' — paused by you':''}</span>
         <span class="t-meta num">${prog&&prog.used?fmtInt(prog.used)+' tok':''}</span>
       </div>`;
     }).join('')}
@@ -4195,7 +4559,7 @@ function leadSupervise(s, r){
         return `<button class="call hum" style="display:block;width:100%;margin-bottom:8px" data-task="${esc(n.nodeId)}">
           <div class="row" style="gap:8px"><span class="gl ${n.paused?'g-pause':'g-bad'}"></span>
           <b>${esc(nameOf(n.nodeId, s))}</b><span class="chip dim">${n.paused?'paused by you':'review rejected the output'}</span></div>
-          ${rej&&rej.lr&&rej.lr.reason?`<div class="t-meta" style="margin-top:6px">${esc(rej.lr.reason)}</div>`:''}
+          ${rej&&rej.lr&&rej.lr.reason?`<div class="t-meta" style="margin-top:6px">${rej.lr.layer==='llm_judge'?'Review model\u2019s finding: ':''}${esc(rej.lr.reason)}</div>`:''}
         </button>`;}).join('')}
     </section>`:''}
 
@@ -4252,7 +4616,6 @@ function rightNowPanel(s){
       ${cur.length?cur.map(n=>{ const p=s.nodeProgress&&s.nodeProgress[n.nodeId];
         return `<button class="actor-card" data-task="${esc(n.nodeId)}">
           <div class="row" style="gap:var(--x4)"><span class="gl g-run" aria-hidden="true"></span>
-            ${tierChip(n.model)||'<span class="chip agt">agent</span>'}
             ${n.harness?`<span class="chip mn">${esc(n.harness)}</span>`:''}</div>
           <div class="nm">${esc(nameOf(n.nodeId, s))}</div>
           ${(n.modelRationale||taskPlanned(n.nodeId).modelRationale)?`<div class="why">${esc(n.modelRationale||taskPlanned(n.nodeId).modelRationale)}</div>`:''}
@@ -4309,7 +4672,7 @@ function leadIncident(s, r){
         ${f&&f.error?record(failureSummary(f.error), `NODE_FAILED · ${esc(f.nodeId)}`, 'bad'):''}
         ${causeKind==='rejected'&&rejected[0]?(()=>{ const row=evidenceOf(rejected[0], s).rows.find(x=>x.state==='fail');
           return row&&row.lr ? record(row.lr.reason||'The reviewer rejected the output.',
-            `AUDIT_FAIL · ${esc(row.lr.layer)}${row.lr.reviewerModel?` · reviewer ${esc(row.lr.reviewerModel)}`:''}`, 'bad') : ''; })():''}
+            `AUDIT_FAIL · ${esc(row.lr.layer)}`, 'bad') : ''; })():''}
       </div>
     </section>
 
@@ -4652,9 +5015,7 @@ function trustPanel(s){
 
     <section class="ctx-sec">
       ${settled
-        ? `<p class="t-body completion" style="color:var(--tx2)">${esc(completion)}</p>
-           <p class="t-body" style="color:var(--tx2)">${esc(STANDING_MEANS[stand.key]||'')}</p>
-           ${stand.blurb?record(stand.blurb, `verification reason · ${esc(stand.reason||'')}`, stand.tone==='ok'?'':stand.tone):''}`
+        ? `<p class="t-body completion" style="color:var(--tx2)">${esc(completion)}</p>`
         : `<p class="t-body" style="color:var(--tx2)">This run has not reached the end, so there is no run-level verdict to report. What the checks recorded so far is below.</p>`}
     </section>
 
@@ -4670,9 +5031,6 @@ function trustPanel(s){
         ${stand.badge?`<span class="bd">${esc(stand.badge)}</span>`:''}
       </div>
       ${scoreScope?ownWords(scoreScope):''}
-      ${stand.capped?ownWords('Because the model review never concluded, this score is capped below the top band. It cannot rise above Gold on this evidence.'):''}
-      ${stand.key==='skipped'?ownWords('A high score here reflects the checks that were owed and passed. It is not a substitute for a model review, which policy did not require.'):''}
-      ${stand.key==='unchecked'?ownWords('This score reflects completion only. No verification evidence was recorded, so nothing here supports the output’s correctness.'):''}
     </section>`:''}
 
     <section class="ctx-sec">
@@ -4685,12 +5043,17 @@ function trustPanel(s){
       </div>
       <div class="row" style="gap:var(--x4);margin-top:var(--x5)">
         <span class="t-cap" style="letter-spacing:.06em">Review model</span>
-        ${reviewer?`<span class="chip mn">${esc(reviewer)}</span>`
+        ${reviewer?`<span class="chip mn">${esc(f5ReviewerChip(reviewer))}</span>`
                   :`<span class="chip dim">not available for this run</span>`}
         <span class="chip dim reviewer-independence">independence not established</span>
       </div>
       ${!reviewer?`<p class="t-meta" style="margin-top:var(--x4)">No reviewer identity was recorded, so Aegis cannot name who reviewed this work.</p>`:''}
-      <p class="t-meta" style="margin-top:var(--x4)">This names the model assigned to review, not a qualification. Aegis has not established that the review model is independent of the worker${suitability.length?` (recorded independence field: ${esc(suitability.join(', '))})`:''}.</p>
+      <p class="t-meta" style="margin-top:var(--x4)">This names the recorded review model, not a qualification. Policy assignment is not established from available evidence, and the review model’s independence from the worker has not been established${suitability.length?` (recorded independence field: ${esc(suitability.join(', '))})`:''}.</p>
+    </section>
+
+    <section class="ctx-sec planner-identity"><span class="t-cap">Planner — recorded model identity</span>
+      <dl class="pl">${f5PlannerGroups(s && s.executionId===app.runId ? app.events : [], s && s.executionId)
+        .map(g=>`<div class="p"><dt>${f5Code('Invocation ' + g.call)}</dt><dd class="sm">${f5Lines(g.lines)}</dd></div>`).join('')}</dl>
     </section>
 
     <section class="ctx-sec">
@@ -4709,7 +5072,7 @@ function layerVerdict(l){
   const parts = [];
   if(l.fail)   parts.push(`<span class="v-bad">${l.fail} rejected</span>`);
   if(l.pass)   parts.push(`<span class="v-ok">${l.pass} passed</span>`);
-  if(l.unver)  parts.push(`<span class="v-unk">${l.unver} did not conclude</span>`);
+  if(l.unver)  parts.push(`<span class="v-unk">${l.unver} unverified</span>`);
   if(l.waive)  parts.push(`<span class="v-waive">${l.waive} not owed</span>`);
   if(l.absent) parts.push(`<span class="v-none">${l.absent} no record</span>`);
   return parts.join('<span class="q"> · </span>');
@@ -4999,7 +5362,7 @@ function depsView(s){
  *
  * Answers, in order: who owns this, why that agent, what it produced, who
  * reviewed it, and what the record says. Model identity is information, not an
- * avatar: the tier, the concrete model, the runtime, who chose it, and the
+ * avatar: the tier, the concrete model, the runtime, its recorded selection source, and the
  * plan's own stated reason.
  */
 function ctxPanel(s){
@@ -5041,24 +5404,30 @@ function ctxPanel(s){
       ${running?`<p class="t-meta">Task-level pause and resume are not available in this Public Pre-Alpha.</p>`:''}
     </div>
 
-    <section class="ctx-sec"><span class="t-cap">Who did this</span>
+    <section class="ctx-sec"><span class="t-cap">Recorded model identity</span>
       <dl class="pl">
-        <div class="p"><dt>Agent</dt><dd>${tierChip(n.model)||'<span class="q">not recorded</span>'}</dd></div>
-        <div class="p"><dt>Model</dt><dd class="mono sm">${esc(n.model||'not recorded')}</dd></div>
+        ${(()=>{ const idv = projectModelIdentity(s && s.executionId===app.runId ? app.events : [], s && s.executionId, n.nodeId);
+          return `<div class="p"><dt>Model record</dt><dd class="sm">${f5Lines(idv.model)}</dd></div>`
+            + (idv.policy.length?`<div class="p"><dt>Policy</dt><dd class="sm">${f5Lines(idv.policy)}</dd></div>`:'')
+            + idv.invocations.map(iv=>`<div class="p"><dt>${f5Code('Invocation ' + iv.call)}</dt><dd class="sm">${f5Lines(iv.lines)}</dd></div>`).join(''); })()}
         <div class="p"><dt>Runtime</dt><dd class="mono sm">${esc(n.harness||'not recorded')}</dd></div>
-        ${n.provider?`<div class="p"><dt>Provider</dt><dd class="mono sm">${esc(n.provider)}</dd></div>`:''}
-        <div class="p"><dt>Chosen by</dt><dd class="q">${esc(MODEL_SOURCE[n.modelSource]||n.modelSource||'not recorded')}</dd></div>
+        <div class="p"><dt>Provider</dt><dd class="sm">${f5Lines(f5ProviderLines(s && s.executionId===app.runId ? app.events : [], s && s.executionId, n.nodeId))}</dd></div>
+        <div class="p"><dt>Selection source</dt><dd class="q">${selectionSourceHtml(app.events, s && s.executionId, n)}</dd></div>
       </dl>
       ${rationale?record(rationale, n.modelRationale?'NODE_STARTED · model_rationale':'PlanGraph · modelRationale', ''):''}
     </section>
 
     <section class="ctx-sec"><span class="t-cap">Recorded execution boundary</span>
-      ${hasPolicy(s)?`<p class="t-meta" style="margin-bottom:12px">The exact worker tool envelope is not shown here; execution remains bounded by the recorded policy and worker authority.</p>`:`<p class="t-meta" style="margin-bottom:12px">Per-task policy was not recorded in this run's projection, so the approval requirement is not shown here.</p>`}
+      ${hasPolicy(s)?`<p class="t-meta" style="margin-bottom:12px">The exact worker tool envelope is not shown here. Aegis asked the worker CLI to stay within the recorded policy and worker authority; it records only the CLI\u2019s own transcript of the tools it called, not OS-level enforcement.</p>`:`<p class="t-meta" style="margin-bottom:12px">Per-task policy was not recorded in this run's projection, so the approval requirement is not shown here.${recordedCapabilities(s && s.executionId===app.runId ? app.events : [], n.nodeId)?' The capability flags below are read from the run\u2019s POLICY_DECISION event.':''}</p>`}
       <dl class="pl">
         ${hasPolicy(s)?`
         <div class="p"><dt>Gated</dt><dd>${isGatedTask(n.nodeId)?'<span class="chip hum">authorized only by the plan approval\'s gated-task confirmation</span>':'<span class="q">no</span>'}</dd></div>
         `:''}
         <div class="p"><dt>Risk</dt><dd>${riskMeter((hasPolicy(s)&&n.effectiveRisk)||(planned&&planned.riskLevel),{word:false})||'<span class="q">not recorded</span>'}</dd></div>
+        <div class="p"><dt>Permitted</dt><dd>${(()=>{ const pm = recordedCapabilities(s && s.executionId===app.runId ? app.events : [], n.nodeId);
+          return pm ? `<span class="q">${['file write','shell','network','git'].map((w,i)=>`${w} ${[pm.fileWrite,pm.shell,pm.network,pm.gitOps][i]?'yes':'no'}`).join(' · ')}</span> <span class="rec-p">POLICY_DECISION policy flags — file read is not among them. When a transcript was recorded, each call under Tool use is checked against the exact tool lists the CLI was given</span>`
+                    : '<span class="q">not recorded for this task</span>'; })()}</dd></div>
+        <div class="p"><dt>Tool use</dt><dd>${toolUseCell(n)}</dd></div>
         <div class="p"><dt>Started</dt><dd class="q">${n.startedAt?esc(hhmm(n.startedAt)):'—'}</dd></div>
         <div class="p"><dt>${esc(dur.label)}</dt><dd class="q">${esc(dur.value)}</dd></div>
         ${n.costUsd?`<div class="p"><dt>Cost</dt><dd>${esc(fmtUsd(n.costUsd))}</dd></div>`:''}
@@ -5081,6 +5450,7 @@ function ctxPanel(s){
 
     ${running?`<section class="ctx-sec"><span class="t-cap">Live output</span>
       <div class="out" id="node-output-stream" aria-live="polite">${esc(app.output)||'<span style="color:var(--tx3)">Waiting for output…</span>'}</div>
+      <p class="t-meta" style="margin-top:var(--x4)">The worker\u2019s own words. Any command, test or file change it describes is a claim, not execution evidence. Tool calls, where recorded, appear in the Tool use row once the task finishes.</p>
     </section>`:''}
 
     ${taskActionsSection(n, s)}
@@ -5118,7 +5488,8 @@ function recordedOutputSection(n){
     : `<p class="t-meta">${!mine || !app.outputDone ? 'Loading the recorded output…'
         : app.outputUnavailable ? 'This dashboard could not read the recorded output for this task here, so none is shown. That does not mean nothing was recorded.'
         : 'No output text was recorded for this task.'}</p>`;
-  return `<section class="ctx-sec"><span class="t-cap">Recorded output</span>${body}
+  return `<section class="ctx-sec"><span class="t-cap">Recorded output — the worker\u2019s own report</span>${body}
+    <p class="t-meta" style="margin-top:var(--x4)">What the worker said it did. Any command, test or file change it describes is a claim, not execution evidence. The Tool use row shows what the worker CLI\u2019s own transcript recorded, if anything.</p>
     <p class="t-meta" style="margin-top:var(--x4)">An excerpt from the audit log — it may be truncated (governed runs record the first 200 characters). Review the full change in the target repository.</p>
   </section>`;
 }
@@ -5156,10 +5527,7 @@ function plannedActionsSection(id, s){
 }
 
 /** How a model came to be chosen, in words rather than an enum. */
-const MODEL_SOURCE = {
-  policy:'the policy engine', learned:'a learned pattern', hint:'a plan hint',
-  plan_hint:'a plan hint', node_type:'the task type', user:'you', default:'the default for this task type',
-};
+
 
 // ═══ CREATE — Brief → Plan → Authorise ═════════════════════════════════════
 // ═══ NEW RUN ═══════════════════════════════════════════════════════════════
@@ -6326,14 +6694,14 @@ function dagMarkup(nodes, runNodes, selected){
   const cards = nodes.map(n=>{
     const p = L.pos[n.id], rn = runNodes && runNodes[n.id];
     const ts = rn ? taskState(rn) : {g:'g-plan', w:'Planned'};
-    const sel = n.id===selected, tier = rn && tierOf(rn.model);
+    const sel = n.id===selected;
     const label = `${n.name||n.id} — ${ts.w}${n.risk_level?` — risk ${n.risk_level}`:''}`;
     return `<foreignObject x="${p.x}" y="${p.y}" width="${DAG_W}" height="${DAG_H}">
       <button xmlns="http://www.w3.org/1999/xhtml" type="button" id="${esc(dagCardId(n.id))}"
         class="dag-node-card${sel?' selected':''}" data-task="${esc(n.id)}" data-tone="${DAG_TONE[ts.g]||'none'}"
         aria-label="${esc(label)}"${sel?` aria-current="true" aria-controls="${TASK_DETAIL_ID}"`:''}>
         <span class="dag-node-name">${esc(n.name||n.id)}</span>
-        <span class="dag-node-badges">${tier?`<span class="chip tier ${tier}">${tier}</span>`:''}${n.type?`<span class="chip">${esc(n.type)}</span>`:''}</span>
+        <span class="dag-node-badges">${n.type?`<span class="chip">${esc(n.type)}</span>`:''}</span>
         <span class="dag-node-foot">${st(ts.g, ts.w)}<span>${esc(n.risk_level||'')}</span></span>
       </button></foreignObject>`;
   }).join('');

@@ -68,11 +68,89 @@ and has not been released. Security boundaries are in
   tasks, the deterministic checks, cross-task consistency, and every historical
   (planVersion 2 or version-less) plan examine only the text the model
   returned.
+- **Tool use is recorded only as the worker CLI's own transcript.** Aegis
+  records each task's permission flags (file write, shell, network, git), an
+  excerpt and digest of each worker's response, and each review model's
+  parsed verdict. For worker tasks it also records the tool calls the Claude
+  Code CLI reports in its own stream-json transcript (`tool_activity`: tool
+  name, an input digest, and returned, error or no result recorded) and the exact tool envelope the
+  CLI was given. That is the CLI's account, observed by the harness adapter —
+  not an OS-level trace — and tool inputs and outputs are not kept (inputs
+  only as unsalted digests, so a short input can be guessed), so it does not
+  show what a tool did or that a test passed. A failed or unreadable
+  transcript is recorded as "transcript not available", never as zero calls.
+  Older runs, scheduler-emitted timeouts, a worker that failed before its
+  call was admitted, and the Spec, Plan and review models have no tool
+  record. A response saying it ran tests, a command or `git status` is still a
+  claim, not execution evidence. The review model runs without tools.
+- **Worker transcripts in an unexpected format fail the call.** Aegis
+  supports the Claude Code CLI's current stream-json format, and a single
+  JSON-mode result object on its own (read for its result text only, with no
+  tool record). A worker whose output is in any other shape (plain text,
+  empty output, unparseable or cut-off lines, `type` not the first key, plain
+  text mixed with JSON, a missing or repeated result, or a result with no
+  result text) fails with a generic error rather than a guessed result. When a worker call
+  fails, its error message reports only a failure class (and, for a CLI error
+  result, a known result subtype): the CLI's stdout and stderr are not
+  copied into it. Compatibility with the real CLI's
+  `--verbose` output, including what it writes to stderr, has been checked
+  only against synthetic transcripts, not a live provider.
+- **Transcripts the ledger cannot confirm keep their output.** The ledger
+  reads only the CLI's documented stream form. A transcript reads "transcript
+  not available" (and keeps the worker's output) when it lacks the CLI's init
+  line; when any line (init, other system, assistant, user or result), message
+  or content block carries a key outside that form, or a value of a shape the
+  form does not use (for example an object where a count or text belongs); when
+  a system line has a subtype the ledger does not know; when a line names a
+  parent tool call, or a denial, that the transcript does not list; when its
+  session ids do not match; or when the ledger cannot read it for any other
+  reason (for example nesting too deep to digest, or ids too long to keep).
+  Nested objects (token usage, per-model usage, citations, images, cache
+  settings, MCP servers, plugins, compaction data) are checked key by key, and
+  any non-zero web-search or web-fetch counter also reads "transcript not
+  available", since those are calls the ledger does not record. Only tool
+  inputs, tool results and the CLI's tool-result data are not shape-checked,
+  because the ledger keeps them only as digests or not at all; a denial's
+  input is compared with its call's input by digest, so a CLI that records a
+  denied call's input in a normalized form reads "transcript not available".
+  Sub-agent output is checked by context. Every assistant and user line
+  must carry `parent_tool_use_id`: an explicit `null` means the main agent,
+  and a call id means the sub-agent that call opened. A line where the field
+  is missing, or is not a string or null, has no known context, so the
+  transcript reads "transcript not available" (two missing fields are never
+  taken as the same context, and a missing field is never taken as the main
+  agent). A tool result must come from the same context as its call; a
+  message id that carries a tool block or a tool-use stop belongs to one
+  context; a sub-agent context must be opened by an `Agent` or `Task` call;
+  and an `Agent` or `Task` call that the transcript lists as permission-
+  denied never opens one, so any line naming it as its parent makes the
+  transcript "transcript not available". A denied call reported as returned
+  also reads "transcript not available". None of this restricts when
+  sub-agent output may arrive (an asynchronous sub-agent may report after
+  its launch result). A CLI version that omits `parent_tool_use_id` on any
+  assistant or user line reads "transcript not available" for every call.
+  A malformed `is_error`, `result` or `subtype` on the final result fails the
+  call instead. The accepted form follows the CLI's documented stream format
+  and synthetic tests, so a CLI version that writes other system lines (for
+  example hook or status lines) or new keys reads "transcript not available"
+  until the ledger is updated.
+- **A tool record is shown only when the signed history backs it.** A
+  recorded tool list must match the task's own signed worker-call admissions,
+  settlements and provenance for that execution, task and attempt: every
+  admitted worker call exactly once, none missing, and none naming another
+  task, attempt, run or role. That completeness is relative to the admissions
+  in the same audit log; it does not prove that the transcript lists every
+  tool call the CLI made. Otherwise it
+  reads "transcript not available" with the reason. "Recorded" means calls
+  the worker CLI's own transcript reports and that are attributable to that
+  task. It is not an OS-level trace, and a call the CLI reports as returned
+  does not mean its external effect was independently checked.
 - **`VERIFIED` means reviewed, not approved**, and never "the repository was
   verified". Inspect the complete change set yourself:
   `git status --untracked-files=all`, `git diff`, and `git diff --cached`.
-- **Independent review can fail closed.** If model constraints leave no
-  eligible independent reviewer, the task is `UNVERIFIED`, never self-reviewed.
+- **Model review can fail closed.** If model constraints leave no eligible
+  review model (one whose model id differs from the worker's), the task is
+  `UNVERIFIED`, never self-reviewed.
 
 ## Product surface
 

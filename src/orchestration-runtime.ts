@@ -1691,8 +1691,8 @@ function warnJudgeUnavailableOnce(status: number): void {
   if (judgeUnavailableWarned) return;
   judgeUnavailableWarned = true;
   process.stderr.write(
-    `[aegis] LLM Judge skipped: the configured key returned HTTP ${status} for the ` +
-    `reviewer model (no access). Audit continues without the cross-model layer; ` +
+    `[aegis] LLM Judge request refused: the configured key returned HTTP ${status} for the ` +
+    `reviewer model (no access). The model review is classified UNVERIFIED, not skipped; ` +
     `set a key with reviewer-model access to re-enable it.\n`
   );
 }

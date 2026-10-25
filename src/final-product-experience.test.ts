@@ -66,7 +66,6 @@ interface VerificationHarness {
   runEvidence: (st: unknown) => { kind: string; label: string };
   taskState: (n: unknown, view?: unknown) => { g: string; w: string };
   REASON_TEXT: Record<string, string>;
-  STANDING_MEANS: Record<string, string>;
 }
 
 function verificationHarness(): VerificationHarness {
@@ -77,7 +76,7 @@ function verificationHarness(): VerificationHarness {
     constObjSource("ARTIFACT_REASON_TEXT"),
     constLineSource("HISTORICAL_SUBJECT_LIMITATION"),
     fnSource("openSubjectMode"),
-    constObjSource("STANDING_MEANS"),
+    // F5 A0: STANDING_MEANS was removed by C-RL-STANDING.
     fnSource("standingOf"),
     constLineSource("LAYERS"),
     fnSource("evidenceOf"),
@@ -85,7 +84,7 @@ function verificationHarness(): VerificationHarness {
     fnSource("reality"),
     fnSource("runEvidence"),
     fnSource("taskState"),
-    "return { app, standingOf, evidenceOf, runEvidence, taskState, REASON_TEXT, STANDING_MEANS };",
+    "return { app, standingOf, evidenceOf, runEvidence, taskState, REASON_TEXT };",
   ].join("\n");
   return new Function(src)() as VerificationHarness;
 }
@@ -228,7 +227,7 @@ describe("FPX-VERIFY-01 — every persisted verification state is distinguishabl
     const unver = h.standingOf({ verificationState: "UNVERIFIED", reasonCode: "reviewer_credential_absent" });
     expect(skipped.label).not.toBe(unver.label);
     expect(skipped.tone).not.toBe(unver.tone);
-    expect(h.STANDING_MEANS[skipped.key]).not.toBe(h.STANDING_MEANS[unver.key]);
+    expect(HTML).not.toContain("const STANDING_MEANS"); // F5 A0 C-RL-STANDING removed the run-level standing sentence (externally accepted)
     // and neither is described as a pass
     expect(skipped.key).not.toBe("verified");
     expect(unver.key).not.toBe("verified");
@@ -246,7 +245,7 @@ describe("FPX-VERIFY-02 — no evidence is not perfect evidence", () => {
     expect(h.runEvidence(st).kind).not.toBe("ok");
     const stand = h.standingOf({ verificationState: "UNKNOWN_LEGACY", reasonCode: "legacy_no_evidence" });
     expect(stand.tone).not.toBe("ok");
-    expect(h.STANDING_MEANS[stand.key]).toMatch(/no basis/i);
+    expect(HTML).not.toContain("const STANDING_MEANS"); // F5 A0 C-RL-STANDING removed the run-level standing sentence (externally accepted)
   });
 
   it("an UNVERIFIED execution is capped and says so", () => {
@@ -614,7 +613,7 @@ describe("FPX-TRUST-01 — a run-level verdict is only claimed for a settled run
       constLineSource("CHANGE_SET_GUIDANCE_HTML"),
       fnSource("openSubjectMode"),
       fnSource("verificationSubjectBlock"),
-      constObjSource("STANDING_MEANS"),
+      // F5 A0: STANDING_MEANS was removed by C-RL-STANDING.
       fnSource("standingOf"),
       constLineSource("LAYERS"),
       fnSource("evidenceOf"),

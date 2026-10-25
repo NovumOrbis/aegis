@@ -31,6 +31,14 @@
  * role to `calls.log`, records its argv and the names of any `AEGIS_*` /
  * `ANTHROPIC_*` variables it can see, and prints `<role>.out` verbatim (exit 3
  * when no response is configured for that role).
+ *
+ * A worker can also be scripted as a tool-using agent: `respondWorkerTranscript`
+ * makes it print a stream-json transcript (the `--output-format stream-json`
+ * shape the F8 ledger reads), and `workerWrites` makes it write files relative
+ * to its working directory before answering — the target directory the run
+ * binds. Paths are refused when absolute or containing `..`; nothing else on
+ * disk is touched. The worker also records its working directory in
+ * `worker.cwd`.
  */
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -48,6 +56,17 @@ export interface NativeRoleFixture {
   respondStructured(role: Exclude<NativeFixtureRole, "worker">, value: unknown): void;
   /** Respond to a worker (task executor) call with this result text. */
   respondWorker(text: string): void;
+  /** Respond to a worker call with these stream-json lines (one JSON value per line). */
+  respondWorkerTranscript(lines: readonly unknown[]): void;
+  /**
+   * Make worker calls write these files (relative path → content) into their cwd —
+   * every worker call, or only those whose `-p` prompt contains `whenPromptContains`.
+   */
+  workerWrites(files: Readonly<Record<string, string>>, whenPromptContains?: string): void;
+  /** The `-p` prompt of every judge call so far, in spawn order. */
+  judgePrompts(): string[];
+  /** The working directory of the latest worker call, if any. */
+  lastWorkerCwd(): string | null;
   /** Stop responding for a role: the next call for it exits non-zero. */
   clear(role: NativeFixtureRole): void;
   /** Roles of every fixture process spawned so far, in spawn order. */
@@ -61,6 +80,7 @@ export interface NativeRoleFixture {
 
 const FIXTURE_SOURCE = String.raw`#include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 extern char **environ;
 
@@ -75,6 +95,52 @@ static const char *role_of(int argc, char **argv) {
     }
   }
   return "unknown";
+}
+
+static const char *prompt_of(int argc, char **argv) {
+  for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "-p") == 0) return argv[i + 1];
+  return "";
+}
+
+/* Worker writes: write.<i>.path holds a relative path, write.<i>.data its bytes;
+   write.when, if present, is a marker the worker prompt must contain. */
+static int worker_writes(const char *prompt) {
+  char path[4096], rel[4096];
+  snprintf(path, sizeof(path), "%s/write.when", FIXTURE_DIR);
+  FILE *wf = fopen(path, "rb");
+  if (wf != NULL) {
+    size_t m = fread(rel, 1, sizeof(rel) - 1, wf);
+    fclose(wf);
+    rel[m] = 0;
+    if (strstr(prompt, rel) == NULL) return 0;
+  }
+  for (int i = 0; i < 64; i++) {
+    snprintf(path, sizeof(path), "%s/write.%d.path", FIXTURE_DIR, i);
+    FILE *pf = fopen(path, "rb");
+    if (pf == NULL) return 0;
+    size_t n = fread(rel, 1, sizeof(rel) - 1, pf);
+    fclose(pf);
+    rel[n] = 0;
+    if (n == 0 || rel[0] == '/' || strstr(rel, "..") != NULL) {
+      fprintf(stderr, "aegis native role fixture: refused write path\n");
+      return 4;
+    }
+    snprintf(path, sizeof(path), "%s/write.%d.data", FIXTURE_DIR, i);
+    FILE *df = fopen(path, "rb");
+    FILE *out = fopen(rel, "wb");
+    if (df == NULL || out == NULL) {
+      if (df) fclose(df);
+      if (out) fclose(out);
+      fprintf(stderr, "aegis native role fixture: write failed\n");
+      return 4;
+    }
+    char buffer[65536];
+    size_t got;
+    while ((got = fread(buffer, 1, sizeof(buffer), df)) > 0) fwrite(buffer, 1, got, out);
+    fclose(df);
+    fclose(out);
+  }
+  return 0;
 }
 
 int main(int argc, char **argv) {
@@ -103,6 +169,19 @@ int main(int argc, char **argv) {
       }
     }
     fclose(env);
+  }
+  if (strcmp(role, "judge") == 0) {
+    snprintf(path, sizeof(path), "%s/judge.prompts", FIXTURE_DIR);
+    FILE *jp = fopen(path, "ab");
+    if (jp != NULL) { const char *p = prompt_of(argc, argv); fwrite(p, 1, strlen(p) + 1, jp); fclose(jp); }
+  }
+  if (strcmp(role, "worker") == 0) {
+    char cwd[4096];
+    snprintf(path, sizeof(path), "%s/worker.cwd", FIXTURE_DIR);
+    FILE *cf = fopen(path, "w");
+    if (cf != NULL) { if (getcwd(cwd, sizeof(cwd)) != NULL) fputs(cwd, cf); fclose(cf); }
+    int written = worker_writes(prompt_of(argc, argv));
+    if (written != 0) return written;
   }
   snprintf(path, sizeof(path), "%s/%s.out", FIXTURE_DIR, role);
   FILE *response = fopen(path, "rb");
@@ -147,6 +226,31 @@ export function createNativeRoleFixture(prefix = "aegis-native-role-fixture-"): 
     },
     respondWorker(text) {
       writeFileSync(responsePath("worker"), JSON.stringify({ result: text, usage }), "utf8");
+    },
+    respondWorkerTranscript(lines) {
+      writeFileSync(responsePath("worker"), lines.map((line) => JSON.stringify(line)).join("\n") + "\n", "utf8");
+    },
+    workerWrites(files, whenPromptContains) {
+      for (let i = 0; existsSync(join(dir, `write.${i}.path`)); i++) {
+        rmSync(join(dir, `write.${i}.path`), { force: true });
+        rmSync(join(dir, `write.${i}.data`), { force: true });
+      }
+      rmSync(join(dir, "write.when"), { force: true });
+      if (whenPromptContains !== undefined) writeFileSync(join(dir, "write.when"), whenPromptContains, "utf8");
+      Object.entries(files).forEach(([relative, content], i) => {
+        writeFileSync(join(dir, `write.${i}.path`), relative, "utf8");
+        writeFileSync(join(dir, `write.${i}.data`), content, "utf8");
+      });
+    },
+    judgePrompts() {
+      const file = join(dir, "judge.prompts");
+      if (!existsSync(file)) return [];
+      const raw = readFileSync(file, "utf8");
+      return raw.length === 0 ? [] : raw.slice(0, -1).split("\0");
+    },
+    lastWorkerCwd() {
+      const file = join(dir, "worker.cwd");
+      return existsSync(file) ? readFileSync(file, "utf8") : null;
     },
     clear(role) {
       rmSync(responsePath(role), { force: true });

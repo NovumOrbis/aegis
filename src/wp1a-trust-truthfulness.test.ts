@@ -163,7 +163,6 @@ interface Harness {
   taskState: (n: unknown, view?: unknown) => { g: string; w: string };
   LAYERS: string[][];
   REASON_TEXT: Record<string, string>;
-  STANDING_MEANS: Record<string, string>;
   plannedCompletion: (s: unknown) => { known: boolean; why?: string; planned: string[] | null; completed: string[] };
   runStanding: (s: unknown) => unknown;
   leadOutcome: (s: unknown, r: unknown) => string;
@@ -189,7 +188,7 @@ function harness(): Harness {
     constLineSource("CHANGE_SET_GUIDANCE_HTML"),
     fnSource("openSubjectMode"),
     fnSource("verificationSubjectBlock"),
-    constObjSource("STANDING_MEANS"),
+    // F5 A0: STANDING_MEANS was removed by C-RL-STANDING.
     fnSource("standingOf"),
     constLineSource("LAYERS"),
     fnSource("evidenceOf"),
@@ -214,7 +213,7 @@ function harness(): Harness {
     fnSource("leadOutcome"),
     fnSource("leadStopped"),
     fnSource("trustCaveat"),
-    "return { trustCaveat, app, standingOf, openSubjectMode, trustPanel, companionFor, standingColumn, verificationSubjectBlock, taskState, LAYERS, REASON_TEXT, STANDING_MEANS, plannedCompletion, runStanding, leadOutcome, leadStopped, reality };",
+    "return { trustCaveat, app, standingOf, openSubjectMode, trustPanel, companionFor, standingColumn, verificationSubjectBlock, taskState, LAYERS, REASON_TEXT, plannedCompletion, runStanding, leadOutcome, leadStopped, reality };",
   ].join("\n");
   return new Function(src)() as Harness;
 }
@@ -301,7 +300,7 @@ describe("WP-1A · F9 — verification scope comes from per-task evidence", () =
     // An aggregate VERIFIED that per-task evidence contradicts stays unscoped.
     const contradicted = { ...bare, verificationScope: { kind: "not_established", declaredArtifactNodeIds: [], responseOnlyNodeIds: ["n2"], unestablishedNodeIds: ["n1"] } };
     expect(h.standingOf(contradicted).key).toBe("verifiedUnscoped");
-    expect(h.STANDING_MEANS["verifiedUnscoped"]).toMatch(/No file-level or whole-run verification is claimed/);
+    expect(HTML).not.toContain("const STANDING_MEANS"); // F5 A0 C-RL-STANDING removed the run-level standing sentence (externally accepted)
   });
 
   it("historical audit records are read, not rewritten", () => {
@@ -321,16 +320,18 @@ describe("WP-1A · F10 — reviewer independence is not established", () => {
     const panel = text(html);
     expect(panel).toContain("claude-opus-4-8");
     expect(html).toContain("independence not established");
-    expect(panel).toContain("Aegis has not established that the review model is independent of the worker (recorded independence field: UNKNOWN).");
+    // F5 A0 accepted copy (Reviewer trust-panel sentence)
+    expect(panel).toContain("the review model’s independence from the worker has not been established (recorded independence field: UNKNOWN).");
     expect(panel).not.toMatch(/independent review(er)?\b(?! model)/i);
     expect(panel).not.toMatch(/independently qualified|SUITABLE/);
     expect(h.LAYERS.find(l => l[0] === "llm_judge")![1]).toBe("Model review");
     expect(h.LAYERS.find(l => l[0] === "llm_judge")![2]).toMatch(/independence from the worker has not been established/);
-    for (const t of [...Object.values(h.REASON_TEXT), ...Object.values(h.STANDING_MEANS)]) expect(t).not.toMatch(/independent/i);
+    for (const t of Object.values(h.REASON_TEXT)) expect(t).not.toMatch(/independent/i);
+    expect(HTML).not.toContain("const STANDING_MEANS"); // F5 A0 C-RL-STANDING removed the run-level standing sentence (externally accepted)
     // No record at all: still not established, and nothing recorded is invented.
     const bare = open(c1r1());
     bare.h.app.events = [];
-    expect(text(bare.h.trustPanel(bare.s))).toContain("Aegis has not established that the review model is independent of the worker.");
+    expect(text(bare.h.trustPanel(bare.s))).toContain("the review model’s independence from the worker has not been established.");
   });
 
   it("the shipped page carries no independence claim anywhere", () => {
@@ -352,8 +353,8 @@ describe("WP-1A · C1-RJ2 — completion wording follows lifecycle evidence", ()
     expect(summary.verificationState).toBe("UNVERIFIED");
     const panel = text(h.trustPanel(s));
     expect(panel).toContain("All 2 planned tasks completed.");
-    expect(panel).toContain("The model review never reached a verdict. This is not a pass and not a failure — it is an absence.");
-    expect(panel).toContain("capped below the top band");
+    expect(HTML).not.toContain("const STANDING_MEANS"); // F5 A0 C-RL-STANDING removed the run-level standing sentence (externally accepted)
+    expect(HTML).not.toContain("capped below the top band"); // F5 A0 C-RL-4777 removed the run-level cap sentence (externally accepted)
     expect(panel).not.toContain("The work completed");
   });
 
@@ -400,10 +401,9 @@ describe("WP-1A · F8 boundary — response-only claims are not execution eviden
     const block = text(h.verificationSubjectBlock());
     expect(block).toContain("Any command, check or file action its response reports is a claim, not execution evidence.");
     const panel = text(h.trustPanel(s));
-    expect(panel).toContain("anything those responses say was done or checked is a claim, not execution evidence");
+    expect(HTML).not.toContain("const STANDING_MEANS"); // F5 A0 C-RL-STANDING removed the run-level standing sentence (externally accepted)
     expect(panel).not.toMatch(/git status (was|has been) (run|executed|verified)|tool action(s)? verified|verified tool/i);
     // A wholly response-only run says the same.
-    expect(h.STANDING_MEANS["verified"]).toMatch(/anything the response says was done or checked is a claim, not execution evidence/);
   });
 });
 

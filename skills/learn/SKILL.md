@@ -121,8 +121,9 @@ no human configuration:
 - **Approval downgrade**: each node's risk level drops one step (L3→L2, L2→L1).
   **L4 is never downgraded** (deploy/secrets keep human oversight), and L1 is the
   floor.
-- **Agent preference**: each node type is assigned the model that produced the
-  Gold+ result in the learned pattern.
+- **Agent preference**: each node type is assigned the model id that Aegis
+  recorded for the node (`NODE_STARTED.model`) in the Gold+ learned pattern. This
+  is Aegis's recorded id, not evidence of which model answered.
 
 The bridge applies this before execution starts and records a `STRATEGY_ADAPTED`
 audit event. Inspect the current adaptation for a goal with:

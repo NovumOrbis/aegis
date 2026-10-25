@@ -14,9 +14,12 @@
 Aegis takes a goal, clarifies it through Socratic spec refinement,
 decomposes the confirmed spec into a DAG of right-sized sub-agent tasks, and —
 only after a human approves the plan — has the Claude Code CLI carry those
-tasks out **in your target repository**, recording every step in a
+tasks out **in your target repository**, recording each orchestration step
+(plans, decisions, model calls, task outcomes and reviews) in a
 tamper-evident, HMAC-chained audit log instead of one long, unauditable chat
-turn.
+turn. The log records an excerpt of what each worker said, each review
+model's verdict and, for workers, the tool calls the Claude Code CLI reports
+in its own transcript — not an OS-level trace of what those tools did.
 
 Two facts to hold onto from the start:
 
@@ -26,7 +29,7 @@ Two facts to hold onto from the start:
   inspect and keep or discard the result with ordinary git.
 - **Verification covers a declared, historical subject — otherwise it is
   response-only.** For an implementation task in a current (planVersion 3)
-  plan, the independent reviewer reads the exact bytes of the files the
+  plan, the review model reads the exact bytes of the files the
   approved plan declared for that task, as captured when the task completed.
   Every other check — and every historical plan — reads only the text each
   model *returned*. Nothing reviews undeclared files or the current working
@@ -93,8 +96,8 @@ evidence, real-host and deterministic modes both covered — see
   Node execution runs through the approved local `claude` binary; there is no
   supported HTTP-API or alternative-provider execution path in this preview.
 - **Authentication is the Claude Code CLI's own login.** Every model call on
-  the supported path — Spec Agent, Plan Agent, workers, and the independent
-  Audit Judge — runs through the approved `claude` binary. Aegis starts it with
+  the supported path — Spec Agent, Plan Agent, workers, and the Audit
+  Judge — runs through the approved `claude` binary. Aegis starts it with
   your environment **minus** provider/credential variables
   (`ANTHROPIC_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`), proxy variables
   (`*_PROXY`, `NO_PROXY`), and loader/runtime-injection variables (for example
@@ -354,7 +357,8 @@ a run stands.
 
 ### 11. Read "verified" correctly
 
-A `VERIFIED` node means Aegis's independent reviewer reviewed that task's
+A `VERIFIED` node means a separate review model (its model id differs from the
+worker's; further independence is not established) reviewed that task's
 subject: for an implementation task in a current (planVersion 3) plan, the
 declared files as they were captured when the task completed; for every other
 task, **the response the worker model returned**. It never means your current
@@ -378,15 +382,15 @@ again immediately before each spawn, and a mismatch fails closed. There is no
 PATH re-resolution, no substitution, and no HTTP-API or alternative-provider
 fallback on this path.
 
-## Independent review can fail closed
+## Model review can fail closed
 
-When governed Layer-2 review is owed for a node, Aegis requires a reviewer that
-is genuinely independent of the writer. If your `allowedModels` / model-tier
-constraints leave no eligible independent reviewer, Aegis does **not** fall back
-to self-review — the node is reported as `UNVERIFIED` rather than claimed as
-reviewed.
+When governed Layer-2 review is owed for a node, Aegis requires a review model
+whose model id differs from the writer's (Aegis does not establish further
+independence). If your `allowedModels` / model-tier constraints leave no
+eligible review model, Aegis does **not** fall back to self-review — the node
+is reported as `UNVERIFIED` rather than claimed as reviewed.
 
-The user-facing meaning is: *independent review is required, but the current
+The user-facing meaning is: *a model review is required, but the current
 model constraints do not leave an eligible reviewer.*
 
 ## Verification state

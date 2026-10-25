@@ -5,6 +5,8 @@
  * toSseMessages(event, prevState, nextState) — produces SSE patches from a single new event.
  */
 
+import { projectToolActivity, reconcileToolActivity, type InvocationIndex, type ToolActivityView } from "./tool-activity.js";
+export { buildInvocationIndex, type InvocationIndex } from "./tool-activity.js";
 import type { AuditEvent, CostCoverage, RiskLevel } from "./audit-log.js";
 import { computeCostCoverage } from "./cost-summary.js";
 import type { PolicyDecision, NodePolicy, ModelSource, ModelTier } from "./policy-gate.js";
@@ -83,6 +85,12 @@ export interface DashboardNodeState {
   modelTier: ModelTier;
   modelSource: DashboardModelSource;
   toolsAllowed: string[];
+  /**
+   * F8: the worker CLI's own transcript of its tool calls from the node's
+   * terminal event (NODE_COMPLETED / NODE_FAILED). `not_recorded` when the
+   * field is absent. Display only.
+   */
+  toolActivity: ToolActivityView;
   requireHumanApproval: boolean;
   provenance: NodePolicy["provenance"];
   currentLayer: CurrentLayer;
@@ -363,6 +371,7 @@ function blankNodeState(nodeId: string): DashboardNodeState {
     modelTier: "sonnet",
     modelSource: "default",
     toolsAllowed: [],
+    toolActivity: { state: "not_recorded" },
     requireHumanApproval: false,
     provenance: {},
     currentLayer: null,
@@ -681,6 +690,12 @@ function checkpointQualityScore(events: AuditEvent[]): number {
 export function buildDashboardState(
   events: AuditEvent[],
   opts: {
+    /**
+     * F8 (X2-01): the log-wide invocation index (`buildInvocationIndex` over
+     * the whole audit log). Without it a tool ledger cannot be shown as
+     * recorded — cross-execution uniqueness would be unproven.
+     */
+    invocationIndex?: InvocationIndex;
     plan?: PlanSummary;
     policy?: PolicyDecision;
     approval?: ApprovalRecord;
@@ -800,6 +815,8 @@ export function buildDashboardState(
         const node = nodes[nodeId]!;
 
         node.status = "RUNNING";
+        // F8: a new attempt has no terminal ledger yet.
+        node.toolActivity = { state: "not_recorded" };
         node.startedAt = e.ts;
         node.currentLayer = null;
         node.paused = false;
@@ -862,6 +879,12 @@ export function buildDashboardState(
 
         node.status = "COMPLETED";
         node.completedAt = e.ts;
+        node.toolActivity = reconcileToolActivity(
+          projectToolActivity(e as unknown as Record<string, unknown>),
+          e as unknown as Record<string, unknown>,
+          events.slice(0, idx) as unknown as Record<string, unknown>[],
+          opts.invocationIndex,
+        );
 
         const tokensUsed = num(e, "tokens_used");
         node.tokensUsed = tokensUsed;
@@ -916,6 +939,12 @@ export function buildDashboardState(
 
         node.status = "FAILED";
         node.error = str(e, "error");
+        node.toolActivity = reconcileToolActivity(
+          projectToolActivity(e as unknown as Record<string, unknown>),
+          e as unknown as Record<string, unknown>,
+          events.slice(0, idx) as unknown as Record<string, unknown>[],
+          opts.invocationIndex,
+        );
         // v4.5: prefer a full stack trace for the error panel; fall back to the message.
         const stack = str(e, "error_stack") || str(e, "stack") || str(e, "error");
         node.errorStack = stack || null;
@@ -1374,6 +1403,11 @@ export function toSseMessages(
         // Always include audit if changed
         if (!prevNode || JSON.stringify(prevNode.audit) !== JSON.stringify(nextNode.audit)) {
           patch.audit = nextNode.audit;
+        }
+        // F8 (L1-03): the tool ledger view rides live updates too — a new
+        // record on completion/failure, and the reset when a node restarts.
+        if (!prevNode || JSON.stringify(prevNode.toolActivity) !== JSON.stringify(nextNode.toolActivity)) {
+          patch.toolActivity = nextNode.toolActivity;
         }
 
         // v4.5: ride the per-node progress entry and any current-node change

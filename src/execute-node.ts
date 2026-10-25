@@ -25,6 +25,7 @@ import {
   SubAgentBridge,
   isExecutorAvailable,
   makeClaudeCliExecutor,
+  claudeCliToolEnvelope,
   type AgentExecutor,
   type SubAgentSpec,
   type SubAgentResult,
@@ -77,6 +78,7 @@ import {
   type ExecutorIdentityVerification,
 } from "./executor-identity.js";
 import { capabilityEnvelopeForNode, validateExecutionCapabilityFeasibility } from "./planner-feasibility.js";
+import { toolActivityRecord, unavailableReasonForFailure, type ToolActivityInvocation } from "./tool-activity.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import {
   AgentInvocationError,
@@ -1160,6 +1162,22 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
   let executorVerification: Extract<ExecutorIdentityVerification, { ok: true }> | undefined;
   /** Additive evidence for every concrete worker child call in this node. */
   let workerInvocationProvenance: Record<string, unknown>[] = [];
+  // F8: per-invocation tool ledger entries (record-and-display only; nothing
+  // here or downstream reads them for authority).
+  const workerToolActivity: ToolActivityInvocation[] = [];
+  // F8 (L4-03): every admitted governed worker call, with the envelope the
+  // adapter builds for it, so a call that never settled is recorded as such.
+  const admittedWorkerEnvelopes = new Map<string, ToolActivityInvocation["envelope"]>();
+  const toolActivityForWrite = (): ToolActivityInvocation[] => {
+    const seen = new Set(workerToolActivity.map((a) => a.invocation_call_id));
+    const missing: ToolActivityInvocation[] = [...admittedWorkerEnvelopes]
+      .filter(([id]) => !seen.has(id))
+      // X1-04: an admitted call that execute-node itself settled (it stopped
+      // the node while the call was in flight) has no transcript — it is
+      // not_observed, not not_settled.
+      .map(([id, envelope]) => ({ status: "unavailable", reason: settledInvocationIds.has(id) ? "not_observed" : "not_settled", invocation_call_id: id, envelope }));
+    return [...workerToolActivity, ...missing];
+  };
   const admittedInvocationIds = new Set<string>();
   const settledInvocationIds = new Set<string>();
   let nodeInvocationCallId = `inv_direct_${randomUUID().replace(/-/g, "")}`;
@@ -1405,6 +1423,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
           throw new CancellationAdmissionBlockedError(executionId, authority.invocation_call_id);
         }
         admittedInvocationIds.add(authority.invocation_call_id);
+        admittedWorkerEnvelopes.set(authority.invocation_call_id, claudeCliToolEnvelope(authority.tool_capability_envelope.allowed_tools));
         nodeInvocationCallId = authority.invocation_call_id;
         appendNodeStarted();
         const invocationResult = await workerRegistry.invoke(request, workerAuthority);
@@ -1420,6 +1439,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
           process_result: { kind: "adapter_returned", ok: true },
         });
         settledInvocationIds.add(authority.invocation_call_id);
+        if (invocationResult.tool_activity !== undefined) workerToolActivity.push(invocationResult.tool_activity);
         workerInvocationProvenance.push({
           ...invocationProvenanceFromResult(authority, invocationResult, "completed"),
           ...{
@@ -1458,6 +1478,24 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
         }
         if (!(error instanceof ExecutionDispatchOwnershipError)) {
           workerInvocationProvenance.push(workerErrorProvenance(authority, node.id, error));
+        }
+        // F8: an admitted invocation that failed left no readable transcript;
+        // record that explicitly (never as zero calls). The envelope is the
+        // exact argv the adapter builds for this authority.
+        if (admittedInvocationIds.has(authority.invocation_call_id) &&
+            !(error instanceof CancellationAdmissionBlockedError) &&
+            !(error instanceof ExecutionDispatchOwnershipError)) {
+          // L3-04: the adapter attaches the ledger when the transcript was read
+          // before the call failed (e.g. an is_error envelope).
+          const carried = (error as { toolActivity?: ToolActivityInvocation }).toolActivity;
+          workerToolActivity.push(carried !== undefined && carried.invocation_call_id === authority.invocation_call_id
+            ? carried
+            : {
+                status: "unavailable",
+                reason: unavailableReasonForFailure(error instanceof Error ? error.message : String(error)),
+                invocation_call_id: authority.invocation_call_id,
+                envelope: claudeCliToolEnvelope(authority.tool_capability_envelope.allowed_tools),
+              });
         }
         throw error;
       }
@@ -1658,6 +1696,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
               : workerInvocationProvenance,
           }
         : {}),
+      ...(admittedWorkerEnvelopes.size > 0 ? { tool_activity: toolActivityRecord(toolActivityForWrite()) } : {}),
     });
     throw new Error(`execute-node: node ${node.id} failed: ${error}`);
   }
@@ -1737,6 +1776,9 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
             : workerInvocationProvenance,
         }
       : {}),
+    // F8: the worker CLI's own transcript of its tool calls, per invocation
+    // (governed worker path only). Record-and-display only.
+    ...(admittedWorkerEnvelopes.size > 0 ? { tool_activity: toolActivityRecord(toolActivityForWrite()) } : {}),
   });
 
   return {

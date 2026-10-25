@@ -214,7 +214,7 @@ describe("Public Alpha readiness doctor", () => {
 
     expect(check(report, "writer-assignment")).toMatchObject({ status: "PASS" });
     expect(check(report, "reviewer-assignment")).toMatchObject({ status: "PASS" });
-    expect(formatDoctorReport(report)).toContain("Independent governed reviewer");
+    expect(formatDoctorReport(report)).toContain("Configured reviewer (configured preview, not a run record)"); // F5 A0 C-DR-604 (externally accepted copy)
   });
 
   it("A2-07 blocks L2 when policy constraints leave no independent reviewer", () => {

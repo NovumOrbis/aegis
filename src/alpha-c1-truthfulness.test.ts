@@ -353,10 +353,10 @@ describe("C1-05 README states the Claude Code CLI requirement truthfully", () =>
   });
 
   it("states that independent review can fail closed", () => {
-    expect(README).toContain("Independent review can fail closed");
+    expect(README).toContain("Model review can fail closed"); // F5 A0 C-D-README-384 (externally accepted copy)
     expect(README).toMatch(/does \*\*not\*\* fall back\s*\n?to self-review/);
     expect(README).toContain(
-      "independent review is required, but the current\nmodel constraints do not leave an eligible reviewer",
+      "a model review is required, but the current\nmodel constraints do not leave an eligible reviewer", // F5 A0 accepted README copy
     );
   });
 

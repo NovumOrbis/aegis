@@ -481,7 +481,7 @@ function roleAssignmentCheck(
     checks.push({
       id,
       status: "PASS",
-      summary: `${label} Agent assignment ready: ${decision.model_id_bound} via ${decision.harness_id_bound}, profile ${decision.invocation_profile_id}.`,
+      summary: `${label} Agent assignment ready: ${decision.model_id_bound} via ${decision.harness_id_bound}, profile ${decision.invocation_profile_id} (configured preview, not a run record).`,
     });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
@@ -534,12 +534,12 @@ function assignmentCheck(checks: DoctorCheck[], decision: PolicyDecision): Polic
   checks.push({
     id: "writer-assignment",
     status: "PASS",
-    summary: `Governed default writer: ${policy.modelId} via ${policy.harness}.`,
+    summary: `Governed default writer: ${policy.modelId} via ${policy.harness} (configured preview, not a run record).`,
   });
   checks.push({
     id: "worker-assignment",
     status: "PASS",
-    summary: `Worker assignment ready: ${policy.modelId} via ${policy.harness}.`,
+    summary: `Worker assignment ready: ${policy.modelId} via ${policy.harness} (configured preview, not a run record).`,
   });
   return policy;
 }
@@ -567,14 +567,14 @@ function reviewerCheck(
     checks.push({
       id: "reviewer-assignment",
       status: "BLOCKED",
-      summary: "Layer 2 review is owed, but no independent executable reviewer survives the current policy/catalog constraints.",
-      action: "Relax the relevant allowed-model or model-tier constraint so an independent approved Claude reviewer remains; do not enable self-review.",
+      summary: "Layer 2 review is owed, but no executable reviewer whose model id differs from the writer's survives the current policy/catalog constraints.",
+      action: "Relax the relevant allowed-model or model-tier constraint so an approved Claude reviewer with a different model id remains; do not enable self-review.",
     });
     checks.push({
       id: "audit-assignment",
       status: "BLOCKED",
-      summary: "Layer 2 review is owed, but no independent executable Audit Judge assignment survives policy/catalog constraints.",
-      action: "Adjust the existing model/tier constraints to leave an independent approved reviewer; self-review is not permitted.",
+      summary: "Layer 2 review is owed, but no executable Audit Judge assignment whose model id differs from the writer's survives policy/catalog constraints.",
+      action: "Adjust the existing model/tier constraints to leave an approved reviewer with a different model id; self-review is not permitted.",
     });
     return;
   }
@@ -586,14 +586,14 @@ function reviewerCheck(
     checks.push({
       id: "reviewer-assignment",
       status: "BLOCKED",
-      summary: "Layer 2 review is owed, but the governed reviewer is not independently executable from the writer.",
-      action: "Adjust the existing model/tier constraints to leave an independent approved reviewer; self-review is not permitted.",
+      summary: "Layer 2 review is owed, but the configured reviewer does not pass the executable-reviewer check (a model id different from the writer's, the approved runtime class, an approved catalog model).",
+      action: "Adjust the existing model/tier constraints to leave an approved reviewer with a different model id; self-review is not permitted.",
     });
     checks.push({
       id: "audit-assignment",
       status: "BLOCKED",
-      summary: "Layer 2 review is owed, but the governed Audit Judge is not independently executable from the writer.",
-      action: "Adjust the existing model/tier constraints to leave an independent approved reviewer; self-review is not permitted.",
+      summary: "Layer 2 review is owed, but the configured Audit Judge does not pass the executable-reviewer check (a model id different from the writer's, the approved runtime class, an approved catalog model).",
+      action: "Adjust the existing model/tier constraints to leave an approved reviewer with a different model id; self-review is not permitted.",
     });
     return;
   }
@@ -601,12 +601,12 @@ function reviewerCheck(
   checks.push({
     id: "reviewer-assignment",
     status: "PASS",
-    summary: `Independent governed reviewer: ${reviewer.modelId} via ${reviewer.runtimeClass}.`,
+    summary: `Configured reviewer (configured preview, not a run record): ${reviewer.modelId} via ${reviewer.runtimeClass}; its model id differs from the writer's, and further independence is not established.`,
   });
   checks.push({
     id: "audit-assignment",
     status: "PASS",
-    summary: `Audit Judge assignment ready: ${reviewer.modelId} via ${reviewer.runtimeClass}.`,
+    summary: `Audit Judge assignment ready: ${reviewer.modelId} via ${reviewer.runtimeClass} (configured preview, not a run record).`,
   });
 }
 

@@ -8,6 +8,7 @@
  * spawning real Claude processes.
  */
 
+import { StreamTranscriptCollector, resultFieldsWellTyped, type ParsedStreamTranscript, type ToolActivityObservation } from "./tool-activity.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { basename, join, resolve } from "path";
 import { OutputScope, executionScopedOutputsDir } from "./output-paths.js";
@@ -118,6 +119,12 @@ export interface ExecutorResult {
   outputTokens?: number | undefined;
   /** Concrete model id that actually ran (v4.7 — non-Claude executors report it). */
   model?: string | undefined;
+  /**
+   * F8: the worker CLI's own tool transcript, reduced to a ledger. Present only
+   * when the invocation asked for one (`toolTranscript`). Record-and-display
+   * only — nothing in the runtime reads it.
+   */
+  toolActivity?: ToolActivityObservation | undefined;
 }
 
 /** Estimate token count from character length: Math.ceil(chars / 4). */
@@ -168,6 +175,14 @@ export interface ClaudeCliInvocationOptions {
   readonly jsonSchema?: Readonly<Record<string, unknown>>;
   /** Additional role instructions that preserve Claude Code's base system context. */
   readonly appendSystemPrompt?: string;
+  /**
+   * F8: ask the CLI for its stream-json transcript (`--output-format
+   * stream-json --verbose`) so the harness can record the tool calls the CLI
+   * reports. Worker invocations only. The final `result` line is assumed to
+   * carry the same envelope fields as `--output-format json`; this is not
+   * verified against the real CLI.
+   */
+  readonly toolTranscript?: boolean;
 }
 
 export type AgentExecutor = (
@@ -443,6 +458,13 @@ function runClaudeCli(
     approvedExecutor?: LocalExecutorIdentity;
     /** The decision's approved environment, proven equal to the descriptor's. */
     expectedEnv?: ApprovedEnvBinding;
+    /**
+     * F8 transcript mode: stdout is reduced line by line as it streams. Only
+     * what `--output-format json` would have buffered (the result line, or
+     * plain text) counts against the output cap, and stdout is never copied
+     * into an error message (it would carry tool inputs and outputs).
+     */
+    transcript?: StreamTranscriptCollector;
   }
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -503,9 +525,11 @@ function runClaudeCli(
       rejectPromise(new Error(`claude CLI timed out after ${CLAUDE_CLI_TIMEOUT_MS}ms`));
     }, CLAUDE_CLI_TIMEOUT_MS);
 
+    const transcript = opts.transcript;
     const checkOverflow = (): void => {
       if (overflowed || settled) return;
-      if (stdout.length + stderr.length <= CLAUDE_CLI_MAX_BUFFER_BYTES) return;
+      const held = transcript ? transcript.retainedBytes() : stdout.length;
+      if (held + stderr.length <= CLAUDE_CLI_MAX_BUFFER_BYTES) return;
       overflowed = true;
       settled = true;
       clearTimeout(timer);
@@ -513,8 +537,12 @@ function runClaudeCli(
       rejectPromise(new Error("claude CLI output exceeded maxBuffer"));
     };
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
+    // L2-03: transcript mode decodes stdout as one UTF-8 stream, so a
+    // multi-byte character split across chunks is never corrupted.
+    if (transcript) child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (transcript) transcript.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+      else stdout += chunk.toString();
       checkOverflow();
     });
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -531,10 +559,29 @@ function runClaudeCli(
 
     child.on("close", (code) => {
       if (settled) return;
+      // F8 (L3-01): settle the last unterminated transcript line and apply the
+      // cap to it exactly as the JSON mode's buffer would have.
+      if (transcript) {
+        transcript.settle();
+        if (transcript.retainedBytes() + stderr.length > CLAUDE_CLI_MAX_BUFFER_BYTES) {
+          settled = true;
+          clearTimeout(timer);
+          rejectPromise(new Error("claude CLI output exceeded maxBuffer"));
+          return;
+        }
+      }
       settled = true;
       clearTimeout(timer);
       if (code !== 0) {
-        rejectPromise(new Error(`claude CLI exited with code ${code}: ${stderr.trim() || stdout.trim()}`));
+        // F8 stream corrective: transcript mode never copies stdout or stderr
+        // (with --verbose either may carry tool data); it reports a fixed
+        // phrase and a classification hint only.
+        const detail = transcript
+          // S2-02: no numbers in the message — a size such as 1401 would trip the
+          // classifiers' "401" test.
+          ? "output withheld" + redactedFailureHint(stderr.trim() || transcript.jsonEquivalent().trim())
+          : (stderr.trim() || stdout.trim());
+        rejectPromise(new Error(`claude CLI exited with code ${code}: ${detail}`));
         return;
       }
       resolvePromise({ stdout, stderr });
@@ -600,7 +647,9 @@ export function buildClaudeCliArgs(
     // Disable the settings and extension surfaces (U025).
     "--settings", "{}",
     "--strict-mcp-config",
-    "--output-format", "json",
+    ...(options.toolTranscript === true
+      ? ["--output-format", "stream-json", "--verbose"]
+      : ["--output-format", "json"]),
     ...(options.jsonSchema !== undefined
       ? ["--json-schema", JSON.stringify(options.jsonSchema)]
       : []),
@@ -608,6 +657,22 @@ export function buildClaudeCliArgs(
       ? ["--append-system-prompt", options.appendSystemPrompt]
       : []),
   ];
+}
+
+/**
+ * F8: the exact allow/deny tool lists `buildClaudeCliArgs` puts on the argv
+ * for a grant — what the CLI is actually given. Derived from the built argv so
+ * it can never drift from it.
+ */
+export function claudeCliToolEnvelope(allowedTools: readonly string[]): { allowed_tools: string[]; disallowed_tools: string[] } {
+  const args = buildClaudeCliArgs("", [...allowedTools], "", { toolTranscript: true });
+  const allowed: string[] = [];
+  const disallowed: string[] = [];
+  for (let i = 0; i < args.length - 1; i++) {
+    if (args[i] === "--allowedTools") allowed.push(args[i + 1]!);
+    else if (args[i] === "--disallowedTools") disallowed.push(args[i + 1]!);
+  }
+  return { allowed_tools: allowed, disallowed_tools: disallowed };
 }
 
 /**
@@ -635,11 +700,15 @@ export function makeClaudeCliExecutor(
 ): AgentExecutor {
   return async (prompt, allowedTools, model, options): Promise<ExecutorResult> => {
     const args = buildClaudeCliArgs(prompt, allowedTools, model, options);
+    const collector = options?.toolTranscript === true
+      ? new StreamTranscriptCollector(CLAUDE_CLI_MAX_BUFFER_BYTES)
+      : undefined;
     const { stdout } = await runClaudeCli(args, {
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.bin ? { bin: opts.bin } : {}),
       ...(opts.approvedExecutor ? { approvedExecutor: opts.approvedExecutor } : {}),
       ...(opts.expectedEnv ? { expectedEnv: opts.expectedEnv } : {}),
+      ...(collector ? { transcript: collector } : {}),
     });
     const expectsStructuredOutput = options?.jsonSchema !== undefined;
     let data: {
@@ -650,6 +719,10 @@ export function makeClaudeCliExecutor(
       subtype?: string;
       usage?: { input_tokens?: number; output_tokens?: number };
     };
+    // F8 stream corrective: transcript mode accepts only the supported Claude
+    // CLI stream-json form (or a lone JSON-mode envelope) and fails closed
+    // otherwise, with messages that carry codes, never stream content.
+    if (collector) return transcriptResult(collector.end(), expectsStructuredOutput);
     try {
       data = JSON.parse(stdout.trim()) as typeof data;
     } catch {
@@ -686,6 +759,91 @@ export function makeClaudeCliExecutor(
       outputTokens: data.usage?.output_tokens,
     };
   };
+}
+
+/**
+ * F8 stream corrective: the executor result for a transcript-mode call. The
+ * supported form is JSON lines with `type` first, closed by exactly one final
+ * `result` line, or a lone JSON-mode envelope. Anything else — plain text included —
+ * and any result without text — fails closed. Every thrown message is fixed
+ * text plus codes (no stream content), and carries the ledger observation
+ * (L3-04), which is never `recorded` for an unsupported stream.
+ */
+function transcriptResult(parsed: ParsedStreamTranscript, expectsStructuredOutput: boolean): ExecutorResult {
+  const toolActivity = parsed.activity;
+  const fail = (message: string): Error => Object.assign(new Error(message), { toolActivity });
+  if (parsed.overflow) throw new Error("claude CLI output exceeded maxBuffer");
+  if (parsed.unsupported !== null) {
+    throw fail(`Claude CLI stream-json transcript is in an unsupported form (${parsed.unsupported})`);
+  }
+  if (parsed.envelope !== null) {
+    // A JSON-mode envelope instead of a transcript: read its result text only.
+    return envelopeResult(parsed.envelope, expectsStructuredOutput, toolActivity, fail);
+  }
+  if (!parsed.jsonSeen) {
+    // Unreachable: the collector marks plain or empty stdout unsupported (S1-01).
+    throw fail("Claude CLI stream-json transcript is in an unsupported form (plain_text_only)");
+  }
+  if (parsed.final === null || parsed.resultNotLast) {
+    const why = toolActivity.status === "unavailable" ? toolActivity.reason : "no_result_line";
+    throw fail(`Claude CLI stream-json transcript has no single final result line (${why})`);
+  }
+  return envelopeResult(parsed.final, expectsStructuredOutput, toolActivity, fail);
+}
+
+/** Read a result envelope (the final transcript line, or a lone JSON-mode envelope). Fails closed. */
+function envelopeResult(
+  envelope: Record<string, unknown>,
+  expectsStructuredOutput: boolean,
+  toolActivity: ToolActivityObservation,
+  fail: (message: string) => Error,
+): ExecutorResult {
+  const data = envelope as {
+    result?: unknown; content?: unknown; structured_output?: unknown; is_error?: unknown; subtype?: unknown; usage?: unknown;
+  };
+  // F8-EXT-02: a result flag of the wrong type (e.g. is_error "true") is
+  // ambiguous about success, so the call fails closed rather than guess.
+  if (!resultFieldsWellTyped(envelope)) throw fail("Claude CLI stream-json transcript is in an unsupported form (malformed_result_flag)");
+  if (data.is_error === true) {
+    // S2-04: only the CLI's known result subtypes are echoed; anything else is
+    // a fixed word, so no stream text reaches the message.
+    const KNOWN_SUBTYPES = new Set(["success", "error_max_turns", "error_during_execution", "error_max_budget_usd"]);
+    const subtype = typeof data.subtype === "string" ? (KNOWN_SUBTYPES.has(data.subtype) ? ` (${data.subtype})` : " (other)") : "";
+    throw fail(`Claude CLI returned an error envelope${subtype}`);
+  }
+  // S1-03: token counts are accepted only as non-negative safe integers;
+  // anything else is treated as absent (the estimator applies).
+  const rawUsage = typeof data.usage === "object" && data.usage !== null && !Array.isArray(data.usage)
+    ? data.usage as Record<string, unknown> : {};
+  const count = (v: unknown): number | undefined => (Number.isSafeInteger(v) && (v as number) >= 0 ? v as number : undefined);
+  const usage = { input_tokens: count(rawUsage["input_tokens"]), output_tokens: count(rawUsage["output_tokens"]) };
+  if (expectsStructuredOutput) {
+    if (data.structured_output === undefined) throw fail("Claude structured-output envelope is missing structured_output");
+    const output = JSON.stringify(data.structured_output);
+    if (output === undefined) throw fail("Claude structured-output envelope contains an unserializable structured_output");
+    return { output, inputTokens: usage?.input_tokens, outputTokens: usage?.output_tokens, toolActivity };
+  }
+  const text = typeof data.result === "string" ? data.result : typeof data.content === "string" ? data.content : undefined;
+  // Never fall back to the envelope itself: it can carry tool input (e.g.
+  // permission denials).
+  if (text === undefined) throw fail("Claude CLI stream-json result line has no result text");
+  return { output: text.trim(), inputTokens: usage?.input_tokens, outputTokens: usage?.output_tokens, toolActivity };
+}
+
+/**
+ * F8 stream corrective: a redacted classification hint for a failed
+ * transcript-mode call. It names a failure class with the words the error
+ * classifiers already match, and never copies stdout or stderr text.
+ */
+export function redactedFailureHint(text: string): string {
+  // S1-05: the same order and substring tests as the adapter's transportError
+  // and harness-adapter's classifyTransportError, so the code is unchanged.
+  const t = text.toLowerCase();
+  if (t.includes("timeout") || t.includes("timed out")) return "; indicates timed out";
+  if (t.includes("401") || t.includes("403") || t.includes("unauthorized") || t.includes("forbidden")) return "; indicates unauthorized (401/403)";
+  if (t.includes("network") || t.includes("connection") || t.includes("fetch failed") || t.includes("dns") || t.includes("tls")) return "; indicates network error";
+  if (t.includes("provider") || t.includes("api")) return "; indicates provider api error";
+  return "";
 }
 
 const claudeCliExecutor: AgentExecutor = makeClaudeCliExecutor();

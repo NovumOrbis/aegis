@@ -120,7 +120,7 @@ function harness(): Harness {
     constLineSource("CHANGE_SET_GUIDANCE_HTML"),
     fnSource("openSubjectMode"),
     fnSource("verificationSubjectBlock"),
-    constObjSource("STANDING_MEANS"),
+    // F5 A0: STANDING_MEANS was removed by C-RL-STANDING.
     fnSource("standingOf"),
     constLineSource("LAYERS"),
     fnSource("evidenceOf"),

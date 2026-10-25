@@ -124,7 +124,6 @@ interface DashboardHarness {
   standingOf: (src: unknown, mode?: unknown) => { key: string; label: string; blurb: string };
   openSubjectMode: () => string | null;
   verificationSubjectBlock: () => string;
-  STANDING_MEANS: Record<string, string>;
 }
 function dashboard(governance: GovernanceView): DashboardHarness {
   const src = [
@@ -136,10 +135,10 @@ function dashboard(governance: GovernanceView): DashboardHarness {
     constLineSource("HISTORICAL_SUBJECT_LIMITATION"),
     constLineSource("CHANGE_SET_GUIDANCE_HTML"),
     fnSource("openSubjectMode"),
-    constObjSource("STANDING_MEANS"),
+    // F5 A0: STANDING_MEANS was removed by C-RL-STANDING.
     fnSource("standingOf"),
     fnSource("verificationSubjectBlock"),
-    "return { app, standingOf, openSubjectMode, verificationSubjectBlock, STANDING_MEANS };",
+    "return { app, standingOf, openSubjectMode, verificationSubjectBlock };",
   ].join("\n");
   const h = new Function(src)() as DashboardHarness;
   h.app.governance = JSON.parse(JSON.stringify(governance));
@@ -215,7 +214,7 @@ describe("PA-8 Corrective R1 — verification-subject projection truth", () => {
     expect(standing.key).toBe("verifiedMixed");
     // The run-level label never implies response-only tasks had files reviewed.
     expect(standing.label).toBe("Verified per task — declared files for n2; response only for n1");
-    expect(d.STANDING_MEANS["verifiedMixed"]).toMatch(/other tasks were reviewed on their returned response only/);
+    expect(HTML).not.toContain("const STANDING_MEANS"); // F5 A0 C-RL-STANDING removed the run-level standing sentence (externally accepted)
     const block = d.verificationSubjectBlock();
     expect(block).toContain("Reviewed 1 declared file captured at node completion.");
     expect(block).toMatch(/n1[^<]*response only/i);
