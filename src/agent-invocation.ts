@@ -40,13 +40,41 @@ export type AlphaRole =
   | "task_reviewer"
   | "audit_judge";
 
-export type AlphaHarnessId = "claude";
+/**
+ * `codex` and `deepseek` are each enabled for exactly one role, `task_executor`,
+ * in a text-only (no-tool) mode: Planner, Spec and Audit Judge stay on Claude Code.
+ */
+export type AlphaHarnessId = "claude" | "codex" | "deepseek-acp";
 export type ModelTier = "haiku" | "sonnet" | "opus";
 
 export const INVOCATION_AUTHORITY_VERSION = "aegis.invocation-authority.v1" as const;
 export const ROLE_INVOCATION_DECISION_VERSION = "aegis.role-invocation-decision.v1" as const;
-export const CLAUDE_HARNESS_ID: AlphaHarnessId = "claude";
+export const CLAUDE_HARNESS_ID = "claude" as const;
 export const CLAUDE_ADAPTER_ID = "claude-code-adapter@v1" as const;
+export const CODEX_HARNESS_ID = "codex" as const;
+export const CODEX_ADAPTER_ID = "codex-cli-adapter@v1" as const;
+/** Distinct from the legacy API-provider route named "deepseek" (provider-registry): this is the native ACP harness. */
+export const DEEPSEEK_HARNESS_ID = "deepseek-acp" as const;
+export const DEEPSEEK_ADAPTER_ID = "deepseek-acp-adapter@v1" as const;
+export type HarnessAdapterId = typeof CLAUDE_ADAPTER_ID | typeof CODEX_ADAPTER_ID | typeof DEEPSEEK_ADAPTER_ID;
+/** A Codex worker model id: not a Claude catalog entry, so only its shape is checked (F5 id bounds). */
+export const CODEX_MODEL_ID_RE = /^[A-Za-z0-9._:/@-]{1,128}$/;
+export function isCodexModelId(value: unknown): value is string {
+  return typeof value === "string" && CODEX_MODEL_ID_RE.test(value);
+}
+/** A DeepSeek worker model id: same shape bound as any non-Claude local-worker id. */
+export const isDeepseekModelId = isCodexModelId;
+/** Harnesses that run a text-only local worker: worker role, no-tool envelope, policy-named model. */
+export function adapterIdForHarness(harness: AlphaHarnessId): HarnessAdapterId {
+  switch (harness) {
+    case CLAUDE_HARNESS_ID: return CLAUDE_ADAPTER_ID;
+    case CODEX_HARNESS_ID: return CODEX_ADAPTER_ID;
+    case DEEPSEEK_HARNESS_ID: return DEEPSEEK_ADAPTER_ID;
+  }
+}
+export function isTextOnlyWorkerHarness(value: unknown): value is typeof CODEX_HARNESS_ID | typeof DEEPSEEK_HARNESS_ID {
+  return value === CODEX_HARNESS_ID || value === DEEPSEEK_HARNESS_ID;
+}
 export const DEFAULT_INVOCATION_PROFILE_ID = "aegis:invocation-profile:default@v1" as const;
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -397,7 +425,7 @@ export interface AgentInvocationResult {
   readonly role: AlphaRole;
   readonly invocation_profile_id: string;
   readonly harness_id_bound: AlphaHarnessId;
-  readonly harness_adapter_id: typeof CLAUDE_ADAPTER_ID;
+  readonly harness_adapter_id: HarnessAdapterId;
   readonly executor_identity_verified: boolean;
   readonly model_id_bound: string;
   readonly model_id_attempted: string;
@@ -1131,7 +1159,8 @@ function isCatalogIdentityBinding(value: unknown): value is CatalogIdentityBindi
 }
 
 function isAssignmentBinding(value: unknown): value is AssignmentBinding {
-  return isObject(value) && isAlphaRole(value.role) && value.harness_id === CLAUDE_HARNESS_ID &&
+  return isObject(value) && isAlphaRole(value.role) &&
+    (value.harness_id === CLAUDE_HARNESS_ID || (isTextOnlyWorkerHarness(value.harness_id) && value.role === "task_executor")) &&
     isNonEmptyString(value.model_id) && isModelTier(value.model_tier) &&
     isNonEmptyString(value.invocation_profile_id) && isCatalogIdentityBinding(value.catalog) &&
     Array.isArray(value.reason_codes) && value.reason_codes.every((code) => typeof code === "string") &&
@@ -1228,10 +1257,22 @@ export function validateInvocationAuthority(value: unknown, now = new Date()): C
   const currentCatalog = catalogBindingFromSource();
   if (canonicalJson(a.catalog_identity) !== canonicalJson(currentCatalog)) return invalid("AUTHORITY_MISMATCH", "invocation catalog identity changed since binding");
   if (!isSourceBinding(a.source_binding, a)) return invalid("AUTHORITY_MISMATCH", "source binding is incomplete or disagrees with call cardinality");
-  if (a.harness_id_bound !== CLAUDE_HARNESS_ID) return invalid("HARNESS_ID_MISMATCH", "assigned harness is not enabled in Alpha");
-  if (!isNonEmptyString(a.model_id_bound) || !isModelTier(a.model_tier_bound)) return invalid("MODEL_ID_MISMATCH", "bound model is incomplete");
-  const catalog = STATIC_CATALOG_SOURCE.models().find((model) => model.modelId === a.model_id_bound);
-  if (!catalog || !catalog.runtimeClasses.includes(CLAUDE_HARNESS_ID) || catalog.tier !== a.model_tier_bound) return invalid("MODEL_ID_MISMATCH", "bound model is not an exact approved Alpha catalog identity");
+  if (isTextOnlyWorkerHarness(a.harness_id_bound)) {
+    // Codex / DeepSeek: worker role only, text-only envelope, policy-named model id.
+    const label = a.harness_id_bound === CODEX_HARNESS_ID ? "Codex" : "DeepSeek";
+    if (a.role !== "task_executor") return invalid("HARNESS_ID_MISMATCH", `the ${label} harness is enabled for the worker role only`);
+    if (!isCodexModelId(a.model_id_bound) || !isModelTier(a.model_tier_bound)) return invalid("MODEL_ID_MISMATCH", `bound ${label} model id is incomplete or malformed`);
+    const env = a.tool_capability_envelope as Partial<ToolCapabilityEnvelope> | undefined;
+    if (!isObject(env) || !Array.isArray(env.allowed_tools) || env.allowed_tools.length !== 0 ||
+        env.network !== false || env.file_write !== false || env.shell !== false || env.git_ops !== false) {
+      return invalid("TOOL_ENVELOPE_MISMATCH", `the ${label} worker runs only with a no-tool envelope`);
+    }
+  } else {
+    if (a.harness_id_bound !== CLAUDE_HARNESS_ID) return invalid("HARNESS_ID_MISMATCH", "assigned harness is not enabled in Alpha");
+    if (!isNonEmptyString(a.model_id_bound) || !isModelTier(a.model_tier_bound)) return invalid("MODEL_ID_MISMATCH", "bound model is incomplete");
+    const catalog = STATIC_CATALOG_SOURCE.models().find((model) => model.modelId === a.model_id_bound);
+    if (!catalog || !catalog.runtimeClasses.includes(CLAUDE_HARNESS_ID) || catalog.tier !== a.model_tier_bound) return invalid("MODEL_ID_MISMATCH", "bound model is not an exact approved Alpha catalog identity");
+  }
   if (a.role === "audit_judge") {
     const reviewerProjection = {
       role: "audit_judge" as const,

@@ -45,6 +45,8 @@
  * caller to state what it does about it.
  */
 
+import { isEnforcedCodexCatalogEntry } from "./codex-model-catalog.js";
+import { deepseekTextProfileProblem, isDeepseekWorkerRecord } from "./deepseek-acp-config.js";
 import { createHash } from "crypto";
 import { isAbsolute } from "path";
 import type { ExecutableDecision, NodePolicy, PolicyDecision, PolicySource } from "./policy-gate.js";
@@ -193,9 +195,23 @@ export function isWellFormedNodePolicy(v: unknown): v is NodePolicy {
 
 /** Stable identity of a decision's authoritative content. */
 export function computeDecisionId(decision: PolicyDecision): string {
-  const record = decision as PolicyDecision & { planHash?: unknown; approvedExecutor?: unknown };
+  const record = decision as PolicyDecision & { planHash?: unknown; approvedExecutor?: unknown; approvedCodexExecutor?: unknown; approvedDeepseekExecutor?: unknown };
   const identity = validateExecutorIdentity(record.approvedExecutor);
+  const codexIdentity = record.approvedCodexExecutor === undefined ? undefined : validateExecutorIdentity(record.approvedCodexExecutor);
+  const deepseekIdentity = record.approvedDeepseekExecutor === undefined ? undefined : validateExecutorIdentity(record.approvedDeepseekExecutor);
   const material = {
+    // DeepSeek Harness: integrity-protected like the Codex record; absent from
+    // the material (so existing decision ids are unchanged) when not bound.
+    ...(deepseekIdentity !== undefined
+      ? { approvedDeepseekExecutor: deepseekIdentity.ok ? canonicalExecutorIdentityMaterial(deepseekIdentity.identity) : null }
+      : {}),
+    ...(decision.deepseekWorker !== undefined ? { deepseekWorker: decision.deepseekWorker } : {}),
+    // Codex Worker MVP: integrity-protected like approvedExecutor; absent from
+    // the material (so existing decision ids are unchanged) when not bound.
+    ...(codexIdentity !== undefined
+      ? { approvedCodexExecutor: codexIdentity.ok ? canonicalExecutorIdentityMaterial(codexIdentity.identity) : null }
+      : {}),
+    ...(decision.codexWorker !== undefined ? { codexWorker: decision.codexWorker } : {}),
     // P0-B2 / C3: the approved executor is authority, so it is integrity-protected
     // exactly like the plan, project, policy source and provider endpoints. Only
     // AUTHORITATIVE material participates — the canonical form from the C2
@@ -407,6 +423,60 @@ export function validateDecision(raw: unknown, binding: DecisionBinding): Decisi
       code: "decision_malformed",
       reason: `decision has a malformed approvedExecutor identity: ${approvedExecutor.reason}`,
     };
+  }
+  // Codex Worker MVP: a Codex identity exists exactly when a codex node does.
+  const codexNodes = isRecord(raw.nodes)
+    ? Object.values(raw.nodes).filter((n) => isRecord(n) && n["harness"] === "codex" && n["provider"] === null).length
+    : 0;
+  const rawCodex = (raw as { approvedCodexExecutor?: unknown }).approvedCodexExecutor;
+  if (codexNodes > 0 && (rawCodex === undefined || rawCodex === null)) {
+    return { ok: false, code: "decision_incomplete", reason: "decision binds a codex worker but carries no approvedCodexExecutor identity" };
+  }
+  if (codexNodes === 0 && rawCodex !== undefined) {
+    return { ok: false, code: "decision_malformed", reason: "decision carries an approvedCodexExecutor identity but binds no codex worker" };
+  }
+  if (rawCodex !== undefined) {
+    const codex = validateExecutorIdentity(rawCodex);
+    if (!codex.ok) {
+      return { ok: false, code: "decision_malformed", reason: `decision has a malformed approvedCodexExecutor identity: ${codex.reason}` };
+    }
+    const worker = (raw as { codexWorker?: { executableSha256?: unknown; catalogEntry?: unknown } }).codexWorker;
+    const models = isRecord(raw.nodes)
+      ? Object.values(raw.nodes).filter((n) => isRecord(n) && n["harness"] === "codex" && n["provider"] === null).map((n) => (n as Record<string, unknown>)["modelId"])
+      : [];
+    if (!isRecord(worker) || worker.executableSha256 !== codex.identity.contentSha256 ||
+        !models.every((m) => typeof m === "string" && isEnforcedCodexCatalogEntry(worker.catalogEntry, m))) {
+      return { ok: false, code: "decision_malformed", reason: "decision codexWorker record is absent, unverified for the approved Codex executable, or not the enforced catalog for the bound model" };
+    }
+  } else if ((raw as { codexWorker?: unknown }).codexWorker !== undefined) {
+    return { ok: false, code: "decision_malformed", reason: "decision carries a codexWorker record but binds no codex worker" };
+  }
+  // DeepSeek Harness: a DeepSeek identity and pin exist exactly when a deepseek node does.
+  const deepseekNodes = isRecord(raw.nodes)
+    ? Object.values(raw.nodes).filter((n) => isRecord(n) && n["harness"] === "deepseek-acp" && n["provider"] === null).length
+    : 0;
+  const rawDeepseek = (raw as { approvedDeepseekExecutor?: unknown }).approvedDeepseekExecutor;
+  if (deepseekNodes > 0 && (rawDeepseek === undefined || rawDeepseek === null)) {
+    return { ok: false, code: "decision_incomplete", reason: "decision binds a deepseek worker but carries no approvedDeepseekExecutor identity" };
+  }
+  if (deepseekNodes === 0 && rawDeepseek !== undefined) {
+    return { ok: false, code: "decision_malformed", reason: "decision carries an approvedDeepseekExecutor identity but binds no deepseek worker" };
+  }
+  if (rawDeepseek !== undefined) {
+    const deepseek = validateExecutorIdentity(rawDeepseek);
+    if (!deepseek.ok) {
+      return { ok: false, code: "decision_malformed", reason: `decision has a malformed approvedDeepseekExecutor identity: ${deepseek.reason}` };
+    }
+    const worker = (raw as { deepseekWorker?: unknown }).deepseekWorker;
+    if (!isDeepseekWorkerRecord(worker) || worker.executableSha256 !== deepseek.identity.contentSha256) {
+      return { ok: false, code: "decision_malformed", reason: "decision deepseekWorker record is absent, malformed, or unverified for the approved DeepSeek executable" };
+    }
+    const toolBoundary = deepseekTextProfileProblem(worker);
+    if (toolBoundary !== null) {
+      return { ok: false, code: "decision_malformed", reason: `decision deepseekWorker is not an admissible Text/Consult configuration: ${toolBoundary}` };
+    }
+  } else if ((raw as { deepseekWorker?: unknown }).deepseekWorker !== undefined) {
+    return { ok: false, code: "decision_malformed", reason: "decision carries a deepseekWorker record but binds no deepseek worker" };
   }
 
   // ── identity binding ────────────────────────────────────────────────────

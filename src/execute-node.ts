@@ -83,7 +83,7 @@ import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import {
   AgentInvocationError,
   bindInvocationAuthorityFromSource,
-  CLAUDE_ADAPTER_ID,
+  adapterIdForHarness,
   CLAUDE_SECURITY_TOOL_DENIALS,
   catalogIdentityBinding,
   computeAssignmentDigest,
@@ -252,7 +252,8 @@ export interface ExecuteNodeResult {
   provider?: string;
   input_tokens: number;
   output_tokens: number;
-  cost_usd: number;
+  /** Absent when the model has no Aegis price (the codex worker): unknown, not $0. */
+  cost_usd?: number;
   output_path: string;
   // ── provenance (additive; useful to the skill / dashboard) ──
   model_id: string;         // concrete model id actually spawned
@@ -409,7 +410,7 @@ function workerPolicySourceIdentity(source: PolicyDecision["policySource"]): Pol
 }
 
 function workerAssignmentDigest(nodePolicy: NodePolicy): string {
-  if (nodePolicy.harness !== "claude") {
+  if (nodePolicy.harness !== "claude" && nodePolicy.harness !== "codex" && nodePolicy.harness !== "deepseek-acp") {
     throw new AgentInvocationError(
       "NO_APPROVED_RUNTIME",
       `worker assignment is bound to unsupported harness "${nodePolicy.harness}"`,
@@ -418,7 +419,7 @@ function workerAssignmentDigest(nodePolicy: NodePolicy): string {
   const catalog = catalogIdentityBinding();
   return computeAssignmentDigest({
     role: "task_executor",
-    harness_id: "claude",
+    harness_id: nodePolicy.harness,
     model_id: nodePolicy.modelId,
     model_tier: nodePolicy.modelTier,
     invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
@@ -475,7 +476,7 @@ function workerErrorProvenance(
     role: authority.role,
     invocation_authority_id: authority.invocation_authority_id,
     harness_id_bound: authority.harness_id_bound,
-    harness_adapter_id: CLAUDE_ADAPTER_ID,
+    harness_adapter_id: adapterIdForHarness(authority.harness_id_bound),
     executor_identity_digest: sha256Json(canonicalExecutorIdentityMaterial(authority.approved_executor)),
     model_id_bound: authority.model_id_bound,
     model_id_attempted: invocationError?.model_id_attempted || authority.model_id_bound,
@@ -599,7 +600,14 @@ function assertExecutorIdentity(
   // A-S6: the executor CLASS is fixed at approval. A node whose approved policy
   // is not Anthropic-native cannot run under a local-CLI identity, and a local
   // identity can never be silently substituted by an API/provider executor.
-  if (executorKind !== "claude" || np.harness !== "claude") {
+  // Codex Worker MVP: a codex node runs only under the decision's own approved
+  // Codex identity (a second local CLI captured at approval).
+  const codexIdentityOk = np.harness === "codex" &&
+    validateExecutorIdentity((decision as PolicyDecision & { approvedCodexExecutor?: unknown }).approvedCodexExecutor).ok;
+  // DeepSeek Harness: likewise, under the decision's own approved DeepSeek identity.
+  const deepseekIdentityOk = np.harness === "deepseek-acp" &&
+    validateExecutorIdentity((decision as PolicyDecision & { approvedDeepseekExecutor?: unknown }).approvedDeepseekExecutor).ok;
+  if (executorKind !== "claude" || (np.harness !== "claude" && !codexIdentityOk && !deepseekIdentityOk)) {
     auditLog.append("AUDIT_FAIL", params.executionId, {
       node_id: params.nodeId,
       audit_layer: "policy_decision",
@@ -1188,9 +1196,17 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
   let appendNodeStarted: () => void = () => {};
 
   let executorOverride: AgentExecutor | undefined;
+  // Codex Worker MVP: a codex node is constructed from the approved Codex
+  // identity; every other node from the approved Claude identity.
+  const workerHarness: "claude" | "codex" | "deepseek-acp" =
+    enforcedNp?.harness === "codex" ? "codex" : enforcedNp?.harness === "deepseek-acp" ? "deepseek-acp" : "claude";
   const enforcedIdentity =
     params.enforcePolicy && enforcementDecision
-      ? (enforcementDecision as PolicyDecision & { approvedExecutor?: unknown }).approvedExecutor
+      ? workerHarness === "codex"
+        ? (enforcementDecision as PolicyDecision & { approvedCodexExecutor?: unknown }).approvedCodexExecutor
+        : workerHarness === "deepseek-acp"
+          ? (enforcementDecision as PolicyDecision & { approvedDeepseekExecutor?: unknown }).approvedDeepseekExecutor
+          : (enforcementDecision as PolicyDecision & { approvedExecutor?: unknown }).approvedExecutor
       : undefined;
   if (enforcedIdentity !== undefined) {
     // ── ENFORCED CONSTRUCTION (P0-B2 Issues 1 & 2) ──────────────────────────
@@ -1274,7 +1290,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
           `worker bridge supplied model "${model}" but NodePolicy binds "${enforcedNp!.modelId}"`,
           "",
           "task_executor",
-          "claude",
+          workerHarness,
           model,
           null,
           false,
@@ -1318,7 +1334,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
           "worker dispatch has no persisted run/PlanGraph authority source",
           "",
           "task_executor",
-          "claude",
+          workerHarness,
           enforcedNp!.modelId,
         );
       }
@@ -1332,7 +1348,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
         policy_source_identity: workerPolicySourceIdentity(boundDecision.policySource),
         catalog_identity: catalogIdentityBinding(),
         assignment_digest: workerAssignmentDigest(enforcedNp!),
-        harness_id_bound: "claude",
+        harness_id_bound: workerHarness,
         model_id_bound: enforcedNp!.modelId,
         model_tier_bound: enforcedNp!.modelTier,
         invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
@@ -1734,7 +1750,13 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
 
   // 5. Cost from the model that actually ran, then write NODE_COMPLETED.
   const providerForCost = (provider !== undefined && provider !== null) ? provider : undefined;
-  const cost = computeCost(result.inputTokens, result.outputTokens, concreteModel, providerForCost);
+  // Codex Worker MVP: a Codex model has no Aegis price. Its cost is NOT
+  // recorded (WP-2 reads the absence as cost_not_recorded, never as $0) and is
+  // never priced at a Claude fallback rate.
+  // The DeepSeek Harness is the enforced native worker only: the legacy
+  // provider-backed "deepseek" path keeps its own pricing.
+  const unpriced = harness === "codex" || workerHarness === "deepseek-acp";
+  const cost = unpriced ? undefined : computeCost(result.inputTokens, result.outputTokens, concreteModel, providerForCost);
 
   auditLog.append("NODE_COMPLETED", executionId, {
     node_id: node.id,
@@ -1748,7 +1770,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     model: concreteModel,
     model_tier: modelTier,
     harness,
-    cost_usd: cost,
+    ...(cost !== undefined ? { cost_usd: cost } : {}),
     duration_seconds: Math.round(result.durationMs / 1000),
     output_preview: result.output.slice(0, 200),
     // Artifact evidence (C16, C18). Without BOTH of these the event is
@@ -1789,7 +1811,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     ...(providerForCost !== undefined ? { provider: providerForCost } : {}),
     input_tokens: result.inputTokens,
     output_tokens: result.outputTokens,
-    cost_usd: cost,
+    ...(cost !== undefined ? { cost_usd: cost } : {}),
     output_path: result.outputPath,
     model_id: concreteModel,
     model_source: modelSource,

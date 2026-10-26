@@ -131,7 +131,9 @@ describe("planner capability feasibility", () => {
     const plan = planFor("test", []);
     const decision = decisionFor(plan);
     const envelope = capabilityEnvelopeForNode(plan.nodes[0]!, decision);
-    expect(envelope.allowedTools).toEqual(["Read"]);
+    // The declared ceiling binds Read too: no declared fileRead, no Read tool.
+    expect(envelope.allowedTools).toEqual([]);
+    expect(envelope.capabilities.fileRead).toBe(false);
     expect(envelope.capabilities.shell).toBe(false);
   });
 });

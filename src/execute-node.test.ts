@@ -457,7 +457,7 @@ describe("finalizeCost", () => {
     const summary = finalizeCost(EXEC, auditLog);
     expect(summary.total_input_tokens).toBe(12000);
     expect(summary.total_output_tokens).toBe(8000);
-    expect(summary.total_cost_usd).toBeCloseTo(r.cost_usd, 6);
+    expect(summary.total_cost_usd).toBeCloseTo(r.cost_usd!, 6);
   });
 
   it("called after multiple nodes, rolls up all of them", async () => {

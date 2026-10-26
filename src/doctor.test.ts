@@ -107,7 +107,7 @@ describe("Public Alpha readiness doctor", () => {
     expect(check(report, "plan-assignment")).toMatchObject({ status: "PASS" });
     expect(check(report, "worker-assignment")).toMatchObject({ status: "PASS" });
     expect(check(report, "audit-assignment")).toMatchObject({ status: "PASS" });
-    expect(output).toContain("Enabled Alpha adapters: claude / ClaudeCodeAdapter.");
+    expect(output).toContain("Enabled Alpha adapters: claude / ClaudeCodeAdapter (all roles); codex / CodexCliAdapter (worker only, text-only); deepseek-acp / DeepseekAcpAdapter (worker only, text-only).");
     expect(output).toContain("Spec Agent assignment ready");
     expect(output).toContain("Plan Agent assignment ready");
     expect(output).toContain("Worker assignment ready");

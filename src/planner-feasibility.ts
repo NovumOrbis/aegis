@@ -129,6 +129,9 @@ export function capabilityEnvelopeForNode(
 
   const allowedCapabilities = PLANNER_CAPABILITIES.filter(capability => capabilities[capability]);
   const allowedTools = staticTools.filter(tool => {
+    // The declared ceiling binds Read too (see `required` above): a node that
+    // declares no fileRead is offered no Read tool.
+    if (tool === "Read" && !capabilities.fileRead) return false;
     if ((tool === "Write" || tool === "Edit" || tool === "NotebookEdit") && !capabilities.fileWrite) return false;
     if (tool === "Bash" && !capabilities.shell) return false;
     if ((tool === "WebSearch" || tool === "WebFetch") && !capabilities.network) return false;

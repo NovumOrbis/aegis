@@ -203,8 +203,20 @@ describe("P3-F — provider/runtime route boundary", () => {
       decisionForNode({ provider: "openai" }),
     )).toThrow(/remote executor identity is not representable/);
 
+    // Codex Worker MVP: a local codex route needs its own captured Codex
+    // identity; with no resolvable Codex executable approval still fails closed.
+    const previous = process.env["AEGIS_CODEX_EXECUTOR"];
+    process.env["AEGIS_CODEX_EXECUTOR"] = "/nonexistent/aegis-codex-executor";
+    try {
+      expect(() => attachApprovedExecutor(
+        decisionForNode({ harness: "codex", provider: null }),
+      )).toThrow(/COMMAND_UNRESOLVABLE|cannot be resolved|not found|ENOENT/i);
+    } finally {
+      if (previous === undefined) delete process.env["AEGIS_CODEX_EXECUTOR"];
+      else process.env["AEGIS_CODEX_EXECUTOR"] = previous;
+    }
     expect(() => attachApprovedExecutor(
-      decisionForNode({ harness: "codex", provider: null }),
+      decisionForNode({ harness: "gemini", provider: null }),
     )).toThrow(/remote executor identity is not representable/);
   });
 });

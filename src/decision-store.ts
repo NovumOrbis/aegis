@@ -104,10 +104,10 @@ export const MAX_ENFORCEMENT_DECISION_AGE_MS = 24 * 60 * 60 * 1000;
  */
 export function attachApprovedExecutor(
   decision: PolicyDecision,
-  options: { command?: string; approvedEnv?: ApprovedEnvSpec; argv0?: string } = {}
+  options: { command?: string; codexCommand?: string; deepseekCommand?: string; approvedEnv?: ApprovedEnvSpec; argv0?: string } = {}
 ): ExecutableDecision {
   const remoteNode = Object.values(decision.nodes).find(
-    node => node.provider !== null || node.harness !== "claude"
+    node => node.provider !== null || (node.harness !== "claude" && node.harness !== "codex" && node.harness !== "deepseek-acp")
   );
   if (remoteNode) {
     throw new ExecutorIdentityError(
@@ -123,7 +123,60 @@ export function attachApprovedExecutor(
     ...(options.approvedEnv ? { approvedEnv: options.approvedEnv } : {}),
     ...(options.argv0 !== undefined ? { argv0: options.argv0 } : {}),
   });
-  return { ...decision, approvedExecutor };
+  // Text-only local worker harnesses: a decision with a codex (or deepseek)
+  // worker node also binds that executable, captured here at approval time
+  // exactly like the Claude one. A decision without such a node carries no
+  // identity for it at all.
+  const hasWorker = (harness: string): boolean =>
+    Object.values(decision.nodes).some(node => node.harness === harness && node.provider === null);
+  let bound: ExecutableDecision = { ...decision, approvedExecutor };
+  if (hasWorker("codex")) {
+    const approvedCodexExecutor = resolveLocalExecutorIdentity({
+      command: options.codexCommand ?? defaultCodexExecutorCommand(),
+      ...(options.approvedEnv ? { approvedEnv: options.approvedEnv } : {}),
+    });
+    // The captured binary must be the one the operator verified the catalog on.
+    if (decision.codexWorker === undefined || decision.codexWorker.executableSha256 !== approvedCodexExecutor.contentSha256) {
+      throw new ExecutorIdentityError(
+        "COMMAND_UNRESOLVABLE",
+        "the Codex executable resolved at approval is not the verified Codex executable named by policy codexVerified",
+      );
+    }
+    bound = { ...bound, approvedCodexExecutor };
+  }
+  if (hasWorker("deepseek-acp")) {
+    const approvedDeepseekExecutor = resolveLocalExecutorIdentity({
+      command: options.deepseekCommand ?? defaultDeepseekExecutorCommand(),
+      ...(options.approvedEnv ? { approvedEnv: options.approvedEnv } : {}),
+    });
+    // The captured binary must be the one the operator verified the ACP pin on.
+    if (decision.deepseekWorker === undefined || decision.deepseekWorker.executableSha256 !== approvedDeepseekExecutor.contentSha256) {
+      throw new ExecutorIdentityError(
+        "COMMAND_UNRESOLVABLE",
+        "the DeepSeek executable resolved at approval is not the verified DeepSeek executable named by policy deepseekVerified",
+      );
+    }
+    bound = { ...bound, approvedDeepseekExecutor };
+  }
+  return bound;
+}
+
+/**
+ * The DeepSeek ACP command an approval resolves. `AEGIS_DEEPSEEK_EXECUTOR` is
+ * honored only here, as selection input at capture time, like `AEGIS_EXECUTOR`.
+ */
+export function defaultDeepseekExecutorCommand(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.AEGIS_DEEPSEEK_EXECUTOR;
+  return explicit && explicit.length > 0 ? explicit : "deepseek";
+}
+
+/**
+ * The Codex command an approval resolves. `AEGIS_CODEX_EXECUTOR` is honored
+ * only here, as selection input at capture time, like `AEGIS_EXECUTOR`.
+ */
+export function defaultCodexExecutorCommand(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.AEGIS_CODEX_EXECUTOR;
+  return explicit && explicit.length > 0 ? explicit : "codex";
 }
 
 /**

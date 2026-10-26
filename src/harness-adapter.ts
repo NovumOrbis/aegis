@@ -2,13 +2,21 @@
  * The sole Public Alpha production dispatch boundary.
  *
  * The registry is intentionally closed: provider metadata and legacy harness
- * helpers cannot add entries. Alpha enables exactly the Claude Code adapter.
+ * helpers cannot add entries. It enables the Claude Code adapter for every
+ * role and the Codex CLI and DeepSeek ACP adapters for the worker role only,
+ * in text-only mode. Role and Profile support per harness is the table in
+ * execution-profile.ts; a grant a harness cannot enforce is refused, never
+ * downgraded.
  */
 
 import {
   AgentInvocationError,
   CLAUDE_ADAPTER_ID,
   CLAUDE_HARNESS_ID,
+  CODEX_ADAPTER_ID,
+  CODEX_HARNESS_ID,
+  DEEPSEEK_ADAPTER_ID,
+  DEEPSEEK_HARNESS_ID,
   reserveInvocationCall,
   validateWorkerAuthorityAgainstPlan,
   validateAgentInvocation,
@@ -18,24 +26,63 @@ import {
   type WorkerDispatchAuthority,
 } from "./agent-invocation.js";
 import { ClaudeCodeAdapter } from "./claude-code-adapter.js";
+import { CodexCliAdapter } from "./codex-cli-adapter.js";
+import { DeepseekAcpAdapter } from "./deepseek-acp-adapter.js";
+import { admitHarnessGrant, grantForEnvelope } from "./execution-profile.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 
-export interface HarnessIdentity {
-  readonly harness_id: "claude";
-  readonly display_label: "Claude Code";
-  readonly product_family: "claude-code";
-  readonly adapter_id: typeof CLAUDE_ADAPTER_ID;
-}
+export type HarnessIdentity =
+  | {
+      readonly harness_id: typeof CLAUDE_HARNESS_ID;
+      readonly display_label: "Claude Code";
+      readonly product_family: "claude-code";
+      readonly adapter_id: typeof CLAUDE_ADAPTER_ID;
+    }
+  | {
+      readonly harness_id: typeof CODEX_HARNESS_ID;
+      readonly display_label: "Codex CLI";
+      readonly product_family: "codex-cli";
+      readonly adapter_id: typeof CODEX_ADAPTER_ID;
+    }
+  | {
+      readonly harness_id: typeof DEEPSEEK_HARNESS_ID;
+      readonly display_label: "DeepSeek Harness";
+      readonly product_family: "deepseek-acp";
+      readonly adapter_id: typeof DEEPSEEK_ADAPTER_ID;
+    };
 
-export interface HarnessCapabilities {
-  readonly harness_id: "claude";
-  readonly adapter_id: typeof CLAUDE_ADAPTER_ID;
-  readonly supported_roles: readonly ["spec_agent", "plan_agent", "task_executor", "audit_judge"];
-  readonly enabled: true;
-  readonly supports_no_tool_profile: true;
-  readonly supports_worker_node_policy: true;
-  readonly supports_provider_reported_model_id: false;
-}
+export type HarnessCapabilities =
+  | {
+      readonly harness_id: typeof CLAUDE_HARNESS_ID;
+      readonly adapter_id: typeof CLAUDE_ADAPTER_ID;
+      readonly supported_roles: readonly ["spec_agent", "plan_agent", "task_executor", "audit_judge"];
+      readonly enabled: true;
+      readonly supports_no_tool_profile: true;
+      readonly supports_worker_node_policy: true;
+      readonly supports_provider_reported_model_id: false;
+    }
+  | {
+      readonly harness_id: typeof CODEX_HARNESS_ID;
+      readonly adapter_id: typeof CODEX_ADAPTER_ID;
+      /** Worker only; Planner, Spec and Audit Judge stay on Claude Code. */
+      readonly supported_roles: readonly ["task_executor"];
+      readonly enabled: true;
+      /** Text-only: the adapter refuses any envelope that grants a tool. */
+      readonly supports_no_tool_profile: true;
+      readonly supports_worker_node_policy: false;
+      readonly supports_provider_reported_model_id: false;
+    }
+  | {
+      readonly harness_id: typeof DEEPSEEK_HARNESS_ID;
+      readonly adapter_id: typeof DEEPSEEK_ADAPTER_ID;
+      /** Worker only; Planner, Spec and Audit Judge stay on Claude Code. */
+      readonly supported_roles: readonly ["task_executor"];
+      readonly enabled: true;
+      /** Text-only: the adapter refuses any envelope that grants a tool. */
+      readonly supports_no_tool_profile: true;
+      readonly supports_worker_node_policy: false;
+      readonly supports_provider_reported_model_id: false;
+    };
 
 export interface HarnessAdapter {
   readonly identity: HarnessIdentity;
@@ -43,7 +90,7 @@ export interface HarnessAdapter {
   invoke(request: AgentInvocation, workerAuthority?: WorkerDispatchAuthority): Promise<AgentInvocationResult>;
 }
 
-const CLAUDE_CAPABILITIES: HarnessCapabilities = Object.freeze({
+const CLAUDE_CAPABILITIES = Object.freeze({
   harness_id: "claude",
   adapter_id: CLAUDE_ADAPTER_ID,
   supported_roles: ["spec_agent", "plan_agent", "task_executor", "audit_judge"] as const,
@@ -51,14 +98,14 @@ const CLAUDE_CAPABILITIES: HarnessCapabilities = Object.freeze({
   supports_no_tool_profile: true,
   supports_worker_node_policy: true,
   supports_provider_reported_model_id: false,
-});
+} as const);
 
-const CLAUDE_IDENTITY: HarnessIdentity = Object.freeze({
+const CLAUDE_IDENTITY = Object.freeze({
   harness_id: "claude",
   display_label: "Claude Code",
   product_family: "claude-code",
   adapter_id: CLAUDE_ADAPTER_ID,
-});
+} as const);
 
 function adapterUnavailable(request: AgentInvocation, message: string): AgentInvocationError {
   return new AgentInvocationError(
@@ -74,14 +121,20 @@ function adapterUnavailable(request: AgentInvocation, message: string): AgentInv
 }
 
 /**
- * Exact Alpha dispatch registry. The optional constructor seam can replace the
- * Claude implementation for deterministic tests, but it cannot add a second
- * enabled harness or alter the persisted harness identity.
+ * Exact Alpha dispatch registry. The optional constructor seams can replace the
+ * Claude or Codex implementation for deterministic tests, but they cannot add a
+ * further enabled harness or alter a persisted harness identity.
  */
 export class HarnessAdapterRegistry {
   private readonly claudeAdapter: HarnessAdapter;
+  private readonly codexAdapter: HarnessAdapter;
+  private readonly deepseekAdapter: HarnessAdapter;
 
-  constructor(options: { readonly claudeAdapter?: HarnessAdapter } = {}) {
+  constructor(options: {
+    readonly claudeAdapter?: HarnessAdapter;
+    readonly codexAdapter?: HarnessAdapter;
+    readonly deepseekAdapter?: HarnessAdapter;
+  } = {}) {
     const candidate = options.claudeAdapter ?? new ClaudeCodeAdapter();
     if (candidate.identity.harness_id !== CLAUDE_HARNESS_ID ||
         candidate.identity.adapter_id !== CLAUDE_ADAPTER_ID ||
@@ -90,20 +143,45 @@ export class HarnessAdapterRegistry {
         candidate.capabilities.enabled !== true) {
       throw new Error("harness-adapter: custom adapter must be the enabled Claude Code adapter identity");
     }
+    const codex = options.codexAdapter ?? new CodexCliAdapter();
+    if (codex.identity.harness_id !== CODEX_HARNESS_ID ||
+        codex.identity.adapter_id !== CODEX_ADAPTER_ID ||
+        codex.capabilities.harness_id !== CODEX_HARNESS_ID ||
+        codex.capabilities.adapter_id !== CODEX_ADAPTER_ID ||
+        codex.capabilities.enabled !== true ||
+        codex.capabilities.supported_roles.length !== 1 ||
+        codex.capabilities.supported_roles[0] !== "task_executor") {
+      throw new Error("harness-adapter: custom adapter must be the worker-only Codex CLI adapter identity");
+    }
+    const deepseek = options.deepseekAdapter ?? new DeepseekAcpAdapter();
+    if (deepseek.identity.harness_id !== DEEPSEEK_HARNESS_ID ||
+        deepseek.identity.adapter_id !== DEEPSEEK_ADAPTER_ID ||
+        deepseek.capabilities.harness_id !== DEEPSEEK_HARNESS_ID ||
+        deepseek.capabilities.adapter_id !== DEEPSEEK_ADAPTER_ID ||
+        deepseek.capabilities.enabled !== true ||
+        deepseek.capabilities.supported_roles.length !== 1 ||
+        deepseek.capabilities.supported_roles[0] !== "task_executor") {
+      throw new Error("harness-adapter: custom adapter must be the worker-only DeepSeek ACP adapter identity");
+    }
     this.claudeAdapter = candidate;
+    this.codexAdapter = codex;
+    this.deepseekAdapter = deepseek;
   }
 
-  enabled_harness_ids(): readonly ["claude"] {
-    return ["claude"] as const;
+  enabled_harness_ids(): readonly ["claude", "codex", "deepseek-acp"] {
+    return ["claude", "codex", "deepseek-acp"] as const;
   }
 
-  /** Camel-case alias for local TypeScript callers; the serialized ID stays `claude`. */
-  enabledHarnessIds(): readonly ["claude"] {
+  /** Camel-case alias for local TypeScript callers; the serialized IDs are unchanged. */
+  enabledHarnessIds(): readonly ["claude", "codex", "deepseek-acp"] {
     return this.enabled_harness_ids();
   }
 
   get(harnessId: string): HarnessAdapter | null {
-    return harnessId === CLAUDE_HARNESS_ID ? this.claudeAdapter : null;
+    if (harnessId === CLAUDE_HARNESS_ID) return this.claudeAdapter;
+    if (harnessId === CODEX_HARNESS_ID) return this.codexAdapter;
+    if (harnessId === DEEPSEEK_HARNESS_ID) return this.deepseekAdapter;
+    return null;
   }
 
   async invoke(
@@ -174,6 +252,26 @@ export class HarnessAdapterRegistry {
     if (adapter === null) {
       throw adapterUnavailable(request, `assigned harness "${request.authority.harness_id_bound}" is not enabled in Alpha`);
     }
+    if (!(adapter.capabilities.supported_roles as readonly AlphaRole[]).includes(request.authority.role)) {
+      throw adapterUnavailable(request, `harness "${request.authority.harness_id_bound}" is not enabled for role "${request.authority.role}"`);
+    }
+    // Permission mapping: the sealed envelope must be a grant this harness can
+    // enforce. Refused before a call is reserved, so nothing is attempted.
+    const admission = admitHarnessGrant(
+      request.authority.harness_id_bound,
+      request.authority.role,
+      grantForEnvelope(request.authority.tool_capability_envelope),
+    );
+    if (!admission.ok) {
+      throw new AgentInvocationError(
+        "TOOL_ENVELOPE_MISMATCH",
+        `harness "${request.authority.harness_id_bound}" refuses the granted profile: ${admission.reason}`,
+        request.authority.invocation_call_id,
+        request.authority.role,
+        request.authority.harness_id_bound,
+        request.authority.model_id_bound,
+      );
+    }
 
     // Reserve before crossing the transport boundary. A failed call is still a
     // real attempted call and cannot be silently retried or substituted.
@@ -203,7 +301,7 @@ export class HarnessAdapterRegistry {
         result.model_id_bound !== request.authority.model_id_bound ||
         result.model_id_attempted !== request.authority.model_id_bound ||
         result.invocation_profile_id !== request.authority.invocation_profile_id ||
-        result.harness_adapter_id !== CLAUDE_ADAPTER_ID) {
+        result.harness_adapter_id !== adapter.identity.adapter_id) {
       throw new AgentInvocationError(
         "AUTHORITY_MISMATCH",
         "adapter returned provenance that does not match the bound authority",
@@ -252,7 +350,7 @@ export function getAlphaHarnessAdapterRegistry(): HarnessAdapterRegistry {
   return ALPHA_HARNESS_ADAPTER_REGISTRY;
 }
 
-export function enabledAlphaHarnessIds(): readonly ["claude"] {
+export function enabledAlphaHarnessIds(): readonly ["claude", "codex", "deepseek-acp"] {
   return ALPHA_HARNESS_ADAPTER_REGISTRY.enabled_harness_ids();
 }
 

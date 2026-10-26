@@ -382,8 +382,11 @@ describe("D1 Claude harness adapter boundary", () => {
       },
     });
     const registry = new HarnessAdapterRegistry({ claudeAdapter: adapter });
-    expect(registry.enabled_harness_ids()).toEqual(["claude"]);
-    expect(registry.get("codex")).toBeNull();
+    expect(registry.enabled_harness_ids()).toEqual(["claude", "codex", "deepseek-acp"]);
+    // Codex and DeepSeek are worker-only adapters; no other harness is enabled.
+    expect(registry.get("codex")?.capabilities.supported_roles).toEqual(["task_executor"]);
+    expect(registry.get("deepseek-acp")?.capabilities.supported_roles).toEqual(["task_executor"]);
+    expect(registry.get("gemini")).toBeNull();
     await registry.invoke(request);
     expect(observed?.cwd).toBe(request.authority.working_directory_authority.cwd);
     expect(observed?.args).toContain("--model");

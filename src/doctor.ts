@@ -341,18 +341,30 @@ function adapterRegistryCheck(checks: DoctorCheck[]): void {
   const registry = getAlphaHarnessAdapterRegistry();
   const enabled = [...enabledAlphaHarnessIds()];
   const claude = registry.get("claude");
-  const exact = enabled.length === 1 && enabled[0] === "claude" &&
+  const codex = registry.get("codex");
+  const deepseek = registry.get("deepseek-acp");
+  const exact = enabled.length === 3 && enabled[0] === "claude" && enabled[1] === "codex" && enabled[2] === "deepseek-acp" &&
     claude !== null &&
     claude.identity.harness_id === "claude" &&
     claude.identity.adapter_id === "claude-code-adapter@v1" &&
-    claude.capabilities.enabled === true;
+    claude.capabilities.enabled === true &&
+    codex !== null &&
+    codex.identity.harness_id === "codex" &&
+    codex.identity.adapter_id === "codex-cli-adapter@v1" &&
+    codex.capabilities.supported_roles.length === 1 &&
+    codex.capabilities.supported_roles[0] === "task_executor" &&
+    deepseek !== null &&
+    deepseek.identity.harness_id === "deepseek-acp" &&
+    deepseek.identity.adapter_id === "deepseek-acp-adapter@v1" &&
+    deepseek.capabilities.supported_roles.length === 1 &&
+    deepseek.capabilities.supported_roles[0] === "task_executor";
 
   if (!exact) {
     checks.push({
       id: "alpha-adapters",
       status: "BLOCKED",
       summary: `Alpha adapter registry is not the exact supported set (${enabled.join(", ") || "none"}).`,
-      action: "Enable only the supported Claude Code adapter before running Public Pre-Alpha.",
+      action: "Enable only the supported Claude Code adapter and the worker-only Codex CLI and DeepSeek ACP adapters before running Public Pre-Alpha.",
     });
     checks.push({
       id: "unsupported-adapters",
@@ -366,7 +378,7 @@ function adapterRegistryCheck(checks: DoctorCheck[]): void {
   checks.push({
     id: "alpha-adapters",
     status: "PASS",
-    summary: "Enabled Alpha adapters: claude / ClaudeCodeAdapter.",
+    summary: "Enabled Alpha adapters: claude / ClaudeCodeAdapter (all roles); codex / CodexCliAdapter (worker only, text-only); deepseek-acp / DeepseekAcpAdapter (worker only, text-only).",
   });
   checks.push({
     id: "unsupported-adapters",

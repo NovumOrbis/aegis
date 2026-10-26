@@ -44,8 +44,16 @@ import {
   type AssignmentPolicyConfig,
 } from "./assignment/index.js";
 import { bindReviewerAssignment, type ReviewerAssignment } from "./reviewer-assignment.js";
+import { enforcedCodexCatalogEntry, parseCodexVerified, type CodexVerifiedRecord } from "./codex-model-catalog.js";
+import { deepseekTextProfileProblem, deepseekWorkerFromVerified, parseDeepseekVerified, type DeepseekVerifiedRecord } from "./deepseek-acp-config.js";
+import { admitHarnessGrant, grantForRequiredCapabilities } from "./execution-profile.js";
 import {
   CLAUDE_HARNESS_ID,
+  CODEX_HARNESS_ID,
+  DEEPSEEK_HARNESS_ID,
+  isCodexModelId,
+  isDeepseekModelId,
+  isTextOnlyWorkerHarness,
   DEFAULT_INVOCATION_PROFILE_ID,
   catalogIdentityBinding,
   sealRoleInvocationDecision,
@@ -96,6 +104,30 @@ export interface PolicyConfig {
    * default). When unset, L4 nodes default to "claude" (most-trusted harness).
    */
   harness?: string;
+  /**
+   * Codex Worker MVP: the exact Codex model id a `harness: "codex"` worker is
+   * bound to (passed as `codex exec -m`). Required for the codex harness; it is
+   * not a Claude catalog identity and carries no Aegis price.
+   */
+  codexModel?: string;
+  /**
+   * Codex Worker MVP: the operator's verification record — the SHA-256 of the
+   * Codex executable whose catalog behaviour they verified, and that version's
+   * full ModelInfo for `codexModel`. Without it no codex worker is admitted.
+   */
+  codexVerified?: CodexVerifiedRecord;
+  /**
+   * DeepSeek Harness (V1 Slice 1): the exact DeepSeek model id a `deepseek`
+   * worker is bound to. Required for the deepseek harness; it is not a Claude
+   * catalog identity and carries no Aegis price.
+   */
+  deepseekModel?: string;
+  /**
+   * DeepSeek Harness: the operator's verification record — the SHA-256 of the
+   * DeepSeek ACP executable, the pinned ACP protocol version and the argv that
+   * starts it in ACP stdio mode. Without it no deepseek worker is admitted.
+   */
+  deepseekVerified?: DeepseekVerifiedRecord;
   // ── v4.2 intelligent model & harness selection (design §D.5) ──
   /**
    * How models are chosen. "intelligent" (default) respects the Plan Agent's
@@ -290,6 +322,18 @@ export interface PolicyDecision {
   policySource: PolicySource;
   /** Per-provider endpoint config captured at decision time. CS-04 §4. */
   providerEndpoints: Record<string, { baseUrl: string; apiKeyEnv: string }>;
+  /**
+   * Codex Worker MVP: present exactly when a node binds the codex worker. The
+   * executable digest the operator verified, and the enforced single-entry
+   * startup catalog (every tool-granting ModelInfo field off) for the bound model.
+   */
+  codexWorker?: { executableSha256: string; catalogEntry: Record<string, unknown> };
+  /**
+   * DeepSeek Harness (V1 Slice 1): present exactly when a node binds the
+   * deepseek worker. The operator-verified executable digest, pinned ACP
+   * protocol version and launch argv.
+   */
+  deepseekWorker?: DeepseekVerifiedRecord;
 }
 
 /**
@@ -310,6 +354,10 @@ export interface PolicyDecision {
  */
 export type ExecutableDecision = PolicyDecision & {
   approvedExecutor: LocalExecutorIdentity;
+  /** Present exactly when some node is bound to the codex worker harness. */
+  approvedCodexExecutor?: LocalExecutorIdentity;
+  /** Present exactly when some node is bound to the deepseek worker harness. */
+  approvedDeepseekExecutor?: LocalExecutorIdentity;
 };
 
 // ─── Baseline-by-risk ────────────────────────────────────────────────────────
@@ -714,6 +762,42 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
     }
   }
 
+  if ("codexVerified" in raw) {
+    const v = parseCodexVerified(raw.codexVerified);
+    if (v !== null) {
+      config.codexVerified = v;
+    } else {
+      warnInvalid("codexVerified must be { executableSha256: <sha256 hex>, modelInfo: { slug, ... } }");
+    }
+  }
+
+  if ("codexModel" in raw) {
+    const v = raw.codexModel;
+    if (isCodexModelId(v)) {
+      config.codexModel = v;
+    } else {
+      warnInvalid(`codexModel must match /^[A-Za-z0-9._:/@-]{1,128}$/ (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("deepseekVerified" in raw) {
+    const v = parseDeepseekVerified(raw.deepseekVerified);
+    if (v !== null) {
+      config.deepseekVerified = v;
+    } else {
+      warnInvalid("deepseekVerified must be { executableSha256: <sha256 hex>, acpProtocolVersion: <integer >= 1>, launchArgs: string[], textProfile?: string }");
+    }
+  }
+
+  if ("deepseekModel" in raw) {
+    const v = raw.deepseekModel;
+    if (isDeepseekModelId(v)) {
+      config.deepseekModel = v;
+    } else {
+      warnInvalid(`deepseekModel must match /^[A-Za-z0-9._:/@-]{1,128}$/ (got ${JSON.stringify(v)})`);
+    }
+  }
+
   if ("capabilities" in raw) {
     const v = raw.capabilities;
     if (isPlainObject(v)) {
@@ -1100,7 +1184,9 @@ function assignmentPolicyForRole(
 }
 
 function bindEnabledAlphaHarness(config: PolicyConfig): typeof CLAUDE_HARNESS_ID {
-  if (config.harness !== undefined && config.harness !== CLAUDE_HARNESS_ID) {
+  // `harness: "codex"` / `"deepseek-acp"` route worker NODES only; the pre-graph
+  // Spec and Plan roles always bind Claude Code.
+  if (config.harness !== undefined && config.harness !== CLAUDE_HARNESS_ID && !isTextOnlyWorkerHarness(config.harness)) {
     throw new RoleInvocationPolicyError(
       "NO_APPROVED_RUNTIME",
       `pre-graph role is pinned to unsupported harness "${config.harness}"`,
@@ -1342,6 +1428,15 @@ export function evaluatePolicyWithConfig(
     projectIdentity,
     policySource,
     providerEndpoints,
+    ...(Object.values(nodes).some((n) => n.harness === CODEX_HARNESS_ID && n.provider === null) && config.codexVerified && config.codexModel
+      ? { codexWorker: {
+          executableSha256: config.codexVerified.executableSha256,
+          catalogEntry: enforcedCodexCatalogEntry(config.codexVerified, config.codexModel),
+        } }
+      : {}),
+    ...(Object.values(nodes).some((n) => n.harness === DEEPSEEK_HARNESS_ID && n.provider === null) && config.deepseekVerified && config.deepseekModel
+      ? { deepseekWorker: deepseekWorkerFromVerified(config.deepseekVerified) }
+      : {}),
   };
 }
 
@@ -1563,7 +1658,13 @@ function evaluateNode(
     const hint =
       node.harness_hint ?? config.harnessPreferences?.[node.type] ?? config.harnessPreferences?.["default"];
     if (hint !== undefined) {
-      harness = resolveHarnessWithFallback(hint, omnigentActive).harness;
+      // A text-only local worker harness is chosen by a hint only when the
+      // operator's explicit allow-list names it: the hint selects among
+      // operator-allowed harnesses and never grants one. It does not go through
+      // the legacy registry fallback, which would silently turn it into claude.
+      harness = isTextOnlyWorkerHarness(hint) && config.allowedHarnesses?.includes(hint) === true
+        ? hint
+        : resolveHarnessWithFallback(hint, omnigentActive).harness;
     }
     // v4.7: no explicit harness and no hint resolved one — let providerStrategy
     // break the tie deterministically (P2) across currently-available
@@ -1584,10 +1685,61 @@ function evaluateNode(
   // CS-04 mandatory: ALWAYS terminate at DEFAULT_HARNESS ("claude").
   if (harness === undefined) harness = DEFAULT_HARNESS;
 
+  // Text-only local worker harnesses (Codex Worker MVP, DeepSeek Harness): admitted
+  // only where a no-tool worker is a complete grant — never for L4, never for a
+  // node whose capabilities map to a Profile the harness cannot enforce (the
+  // table in execution-profile.ts), never alongside Claude model-selection
+  // settings. Dispatch is disabled by default until the operator supplies the
+  // harness's verification record.
+  if (isTextOnlyWorkerHarness(harness)) {
+    const label = harness === CODEX_HARNESS_ID ? "codex" : "deepseek-acp";
+    if (node.risk_level === "L4") {
+      throw new Error(`policy-gate: node "${node.id}" is L4; the ${label} harness is not admitted for L4 nodes`);
+    }
+    const required = node.required_capabilities ?? [];
+    const admission = admitHarnessGrant(harness, "task_executor", grantForRequiredCapabilities(required));
+    if (!admission.ok) {
+      throw new Error(
+        `policy-gate: node "${node.id}" requires ${JSON.stringify(required)}; the ${label} worker is text-only and cannot hold a tool grant (${admission.reason})`
+      );
+    }
+    if (harness === CODEX_HARNESS_ID) {
+      if (config.codexModel === undefined) {
+        throw new Error(`policy-gate: harness "codex" requires policy codexModel — no Codex model id is assumed`);
+      }
+      // Real Codex dispatch is disabled by default: it needs the operator's
+      // verified executable digest and ModelInfo for exactly the bound model.
+      if (config.codexVerified === undefined) {
+        throw new Error(
+          `policy-gate: harness "codex" requires policy codexVerified (verified executable SHA-256 and ModelInfo) — Codex worker dispatch is disabled without it`
+        );
+      }
+      enforcedCodexCatalogEntry(config.codexVerified, config.codexModel);
+    } else {
+      if (config.deepseekModel === undefined) {
+        throw new Error(`policy-gate: harness "deepseek-acp" requires policy deepseekModel — no DeepSeek model id is assumed`);
+      }
+      if (config.deepseekVerified === undefined) {
+        throw new Error(
+          `policy-gate: harness "deepseek-acp" requires policy deepseekVerified (verified executable SHA-256, ACP protocol version and launch argv) — DeepSeek worker dispatch is disabled without it`
+        );
+      }
+      // Identity is not a tool boundary: only a configuration Aegis has verified
+      // as no-tool Text/Consult may be dispatched. No real one is verified yet.
+      const toolBoundary = deepseekTextProfileProblem(config.deepseekVerified);
+      if (toolBoundary !== null) {
+        throw new Error(`policy-gate: harness "deepseek-acp" for node "${node.id}": ${toolBoundary}`);
+      }
+    }
+    if (selectionEngaged) {
+      throw new Error(`policy-gate: node "${node.id}": Claude model-selection settings do not apply to the ${label} worker`);
+    }
+  }
+
   // CS-04: provider — null for anthropic-native, provider id otherwise.
   // Unknown harness with no provider is a decision-time rejection.
   let provider: string | null;
-  if (harness === "claude") {
+  if (harness === "claude" || isTextOnlyWorkerHarness(harness)) {
     provider = null;
   } else {
     const providerRecord = getProviderForHarness(harness);
@@ -1603,7 +1755,11 @@ function evaluateNode(
   // CS-04: modelId — concrete model id resolved at decision time, never re-derived at execution.
   // F-8/F-14: incomplete identity is a hard error, not a soft fallback.
   let modelId: string;
-  if (provider !== null) {
+  if (harness === CODEX_HARNESS_ID) {
+    modelId = config.codexModel!;
+  } else if (harness === DEEPSEEK_HARNESS_ID) {
+    modelId = config.deepseekModel!;
+  } else if (provider !== null) {
     // Provider-backed harness: resolve tier to the provider's model id
     const spec = resolveModelForProvider(modelTier as ProviderModelTier, provider);
     if (!spec) {
@@ -1643,7 +1799,7 @@ function evaluateNode(
   // catalog. A non-Claude writer route is outside this default reviewer
   // derivation path and therefore remains fail-closed without a fabricated
   // carrier.
-  const reviewerAssignmentResult = provider === null && harness === DEFAULT_HARNESS
+  const reviewerAssignmentResult = provider === null && (harness === DEFAULT_HARNESS || isTextOnlyWorkerHarness(harness))
     ? deriveIndependentReviewerAssignment(assignmentProfile, assignmentPolicy, modelId)
     : null;
   const reviewerAssignment = reviewerAssignmentResult === null
