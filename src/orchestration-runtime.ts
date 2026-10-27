@@ -46,6 +46,7 @@ import {
   type CancellationOutcome,
   type CancellationSource,
 } from "./cancellation.js";
+import { runProjectChecks } from "./project-check.js";
 import {
   checkPlanApprovalAdmission,
   readPlanApprovalRecord,
@@ -1037,6 +1038,19 @@ function appendPlanCreatedRecovery(log: AuditLog, executionId: string, run: RunR
   });
 }
 
+/**
+ * V1 Slices 2-3: the delegation grant and the authorized project checks, as the human approved
+ * them. Read-side surfaces show these as what was permitted, never as what ran.
+ */
+function policyDecisionGrantFields(decision: PolicyDecision): Record<string, unknown> {
+  return {
+    ...(decision.delegation !== undefined ? { delegation: decision.delegation } : {}),
+    ...(decision.projectChecks !== undefined
+      ? { project_checks: decision.projectChecks.map((c) => ({ id: c.id, argv: [...c.argv], timeoutMs: c.timeoutMs })) }
+      : {}),
+  };
+}
+
 function appendPolicyDecisionRecovery(log: AuditLog, executionId: string, decision: ExecutableDecision): void {
   const catalog = STATIC_CATALOG_SOURCE.identity();
   log.append("POLICY_DECISION", executionId, {
@@ -1046,6 +1060,7 @@ function appendPolicyDecisionRecovery(log: AuditLog, executionId: string, decisi
     require_execution_approval: decision.requireExecutionApproval,
     rationale: decision.rationale,
     nodes: decision.nodes,
+    ...policyDecisionGrantFields(decision),
     catalog_id: catalog.catalogId,
     catalog_version: catalog.catalogVersion,
     catalog_digest: catalog.digest,
@@ -1630,6 +1645,7 @@ async function decomposeAndPolicy(
       require_execution_approval: decision.requireExecutionApproval,
       rationale: decision.rationale,
       nodes: decision.nodes,
+      ...policyDecisionGrantFields(decision),
       // ── P3-D additive ──
       catalog_id: _catalogIdentity.catalogId,
       catalog_version: _catalogIdentity.catalogVersion,
@@ -2935,6 +2951,22 @@ async function runWaves(
       return;
     }
     throw error;
+  }
+  // V1 Slice 3: the authorized project checks run once the plan's work and its audits are done,
+  // in the run's bound workspace, and are recorded apart from every verdict. They run only for a
+  // run whose nodes all completed; they never change a node's audit result.
+  const cleanStatus = sched.getStatus();
+  if (decision.projectChecks !== undefined && decision.projectChecks.length > 0 &&
+      cleanStatus.failed.length === 0 && cleanStatus.blocked.length === 0 && cleanStatus.timedOut.length === 0 &&
+      !hasEvent(log.read(executionId), "PROJECT_CHECK_STARTED")) {
+    await runProjectChecks({
+      runId: run.id,
+      executionId,
+      auditLog: log,
+      checks: decision.projectChecks,
+      workspace: projectWorkingDirectory,
+    });
+    if (await reconcileIfRequested()) return;
   }
   const status = sched.getStatus();
   const terminalEvents = log.read(executionId);

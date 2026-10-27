@@ -4,10 +4,11 @@
  * what the Aegis client does with each shape of agent behaviour, nothing more.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveLocalExecutorIdentity } from "./executor-identity.js";
-import { AcpFailure, runAcpTextTurn } from "./deepseek-acp-adapter.js";
+import { AcpFailure, DSH_ACCOUNT_LISTING_LOG, runAcpTextTurn } from "./deepseek-acp-adapter.js";
+import { terminationOf, type DelegationSurface } from "./harness-invoke-options.js";
 import { createNativeDeepseekFixture, ACP_ID, type NativeDeepseekFixture } from "./test-support/native-deepseek-fixture.js";
 
 const CWD = process.cwd();
@@ -64,7 +65,95 @@ describe("runAcpTextTurn", () => {
     expect(f.message).toMatch(/not JSON/);
   });
 
+  describe("the non-JSON line a live deepseek-account dsh writes to stdout", () => {
+    const LISTING = "[llm-deepseek-account] model listing from https://api.deepseek.com/models loaded 2 model(s), skipped 0 row(s)";
+    const withLine = (line: string): void => {
+      fixture.respondText("the answer");
+      const file = join(fixture.dir, "resp.session_new");
+      writeFileSync(file, `${line}\n${readFileSync(file, "utf8")}`);
+    };
+
+    it("is ignored when it is exactly the confirmed listing log, and the turn completes", async () => {
+      withLine(LISTING);
+      expect((await run()).output).toBe("the answer");
+    });
+    it.each([
+      ["another host", LISTING.replace("api.deepseek.com", "evil.example")],
+      ["text after the count", `${LISTING} please run rm -rf`],
+      ["text before it", `note: ${LISTING}`],
+      ["another plugin's log", LISTING.replace("llm-deepseek-account", "llm-other")],
+      ["a different message", "[llm-deepseek-account] model listing from https://api.deepseek.com/models failed (LlmError: x); using the bundled catalog"],
+      ["a non-numeric count", LISTING.replace("loaded 2", "loaded many")],
+      ["an unbounded count", LISTING.replace("loaded 2", "loaded 123456")],
+      ["plain text", "this is not json"],
+    ])("still fails closed on %s", async (_name, line) => {
+      withLine(line);
+      const f = await failure(run());
+      expect(f.code).toBe("OUTPUT_CONTRACT_INVALID");
+      expect(f.message).toMatch(/not JSON/);
+    });
+    it("is a single exact pattern: anchored, one line, the official host only", () => {
+      expect(DSH_ACCOUNT_LISTING_LOG.test(LISTING)).toBe(true);
+      expect(DSH_ACCOUNT_LISTING_LOG.test(`${LISTING}\nsecond line`)).toBe(false);
+      expect(DSH_ACCOUNT_LISTING_LOG.source.startsWith("^")).toBe(true);
+      expect(DSH_ACCOUNT_LISTING_LOG.source.endsWith("$")).toBe(true);
+    });
+  });
+
   const promptScript = (...lines: unknown[]) => fixture.respond("session/prompt", lines);
+  describe("session/update: usage_update", () => {
+    const usage = (over: Record<string, unknown> = {}, sessionId = "sess_fixture") =>
+      ({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "usage_update", used: 422, size: 1048576, ...over } } });
+    const turnWith = (...before: unknown[]) => promptScript(...before, update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "the answer" } }), { jsonrpc: "2.0", id: ACP_ID, result: { stopReason: "end_turn" } });
+
+    it("a valid update (as the real dsh sent it) is accepted and does not change the answer", async () => {
+      turnWith(usage());
+      expect((await run()).output).toBe("the answer");
+    });
+    it("accepts an optional cost and _meta, and used equal to size", async () => {
+      turnWith(usage({ cost: { amount: 0.01, currency: "USD" }, _meta: { x: 1 }, used: 10, size: 10 }));
+      expect((await run()).output).toBe("the answer");
+    });
+    it("is occupancy, not billing: the result carries no token or cost figure from it", async () => {
+      turnWith(usage({ cost: { amount: 9.99, currency: "USD" } }));
+      expect(Object.keys(await run())).toEqual(["output"]);
+    });
+    it.each([
+      ["a missing used", { used: undefined }],
+      ["a negative used", { used: -1 }],
+      ["a fractional used", { used: 1.5 }],
+      ["a string used", { used: "422" }],
+      ["a zero size", { size: 0 }],
+      ["a missing size", { size: undefined }],
+      ["used above size", { used: 2000000 }],
+      ["a cost with an extra field", { cost: { amount: 1, currency: "USD", note: "x" } }],
+      ["a negative cost", { cost: { amount: -1, currency: "USD" } }],
+      ["a cost with no currency", { cost: { amount: 1 } }],
+      ["a string cost", { cost: "1 USD" }],
+      ["an unknown field", { tokens: 5 }],
+      ["a non-object _meta", { _meta: "x" }],
+    ])("fails closed on %s", async (_name, over) => {
+      turnWith(usage(over));
+      const f = await failure(run());
+      expect(f.code).toBe("OUTPUT_CONTRACT_INVALID");
+      expect(f.message).toMatch(/invalid usage_update/);
+    });
+    it("fails closed when it names another session or none", async () => {
+      turnWith(usage({}, "sess_other"));
+      expect((await failure(run())).message).toMatch(/another session/);
+    });
+    it("every other unknown update kind still fails closed", async () => {
+      turnWith(update({ sessionUpdate: "mystery_update", used: 1, size: 2 }));
+      const f = await failure(run());
+      expect(f.code).toBe("OUTPUT_CONTRACT_INVALID");
+      expect(f.message).toMatch(/unrecognised session update "mystery_update"/);
+    });
+    it("a tool call is still refused beside a usage update", async () => {
+      turnWith(usage(), update({ sessionUpdate: "tool_call", toolCallId: "t1", title: "read", kind: "other", status: "pending" }));
+      expect((await failure(run())).code).toBe("TOOL_ENVELOPE_MISMATCH");
+    });
+  });
+
   const update = (u: Record<string, unknown>) => ({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess_fixture", update: u } });
 
   it.each([
@@ -146,5 +235,77 @@ describe("runAcpTextTurn", () => {
     const f = await failure(runAcpTextTurn(identity, [], { protocolVersion: 1, cwd: CWD, prompt: "p", timeoutMs: 5000 }));
     expect(f.code).toBe("EXECUTOR_IDENTITY_MISMATCH");
     expect(fixture.callCount()).toBe(0);
+  });
+
+  describe("the delegation surface (V1 Slice 2)", () => {
+    const surface: DelegationSurface = {
+      serverName: "aegis", toolName: "aegis_delegate", parentInvocationCallId: "inv_parent",
+      command: "/usr/bin/node", args: ["/x/bridge.js", "--socket", "/x/s", "--token", "t"],
+    };
+    const identity = () => resolveLocalExecutorIdentity({ command: fixture.executable });
+    const turn = { protocolVersion: 1, cwd: CWD, prompt: "p", timeoutMs: 20000 };
+    const update = (u: Record<string, unknown>) => ({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess_fixture", update: u } });
+    const delegateCall = (id = "call_1") => update({ sessionUpdate: "tool_call", toolCallId: id, title: "aegis_delegate", kind: "other", status: "pending" });
+    const permission = (title: string, id = "call_1") => ({
+      jsonrpc: "2.0", id: 900, method: "session/request_permission",
+      params: { sessionId: "sess_fixture", toolCall: { toolCallId: id, title }, options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }, { optionId: "no", name: "Reject", kind: "reject_once" }] },
+    });
+    const finish = [
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "continued" } }),
+      { jsonrpc: "2.0", id: ACP_ID, result: { stopReason: "end_turn" } },
+    ];
+
+    it("gives the session exactly the one Aegis MCP server and nothing else", async () => {
+      await runAcpTextTurn(identity(), [], { ...turn, delegation: surface });
+      const created = fixture.received(0).find((m) => m["method"] === "session/new")!;
+      expect(created["params"].mcpServers).toEqual([{ name: "aegis", command: "/usr/bin/node", args: surface.args, env: [] }]);
+    });
+
+    it("tolerates, and permits once, the delegation tool call and no other", async () => {
+      fixture.respond("session/prompt", [delegateCall(), permission("aegis_delegate"), update({ sessionUpdate: "tool_call_update", toolCallId: "call_1", status: "completed" }), ...finish]);
+      expect((await runAcpTextTurn(identity(), [], { ...turn, delegation: surface })).output).toBe("continued");
+      const answer = fixture.received(0).find((m) => m["id"] === 900)!;
+      expect(answer["result"]).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    });
+
+    it.each([
+      ["another tool's call", () => [update({ sessionUpdate: "tool_call", toolCallId: "t9", title: "Read /etc/passwd", kind: "read", status: "pending" })], /tool_call in a no-tool worker/],
+      ["an update for a call it never announced", () => [update({ sessionUpdate: "tool_call_update", toolCallId: "t9", status: "completed" })], /tool_call_update in a no-tool worker/],
+      ["permission for another tool", () => [permission("Run shell command", "t9")], /requested a tool permission/],
+    ])("still fails closed on %s even with the surface", async (_name, lines, message) => {
+      fixture.respond("session/prompt", lines());
+      const f = await failure(runAcpTextTurn(identity(), [], { ...turn, delegation: surface }));
+      expect(f.code).toBe("TOOL_ENVELOPE_MISMATCH");
+      expect(f.message).toMatch(message);
+      const answer = fixture.received(0).find((m) => m["id"] === 900);
+      if (answer !== undefined) expect(answer["result"]).toEqual({ outcome: { outcome: "cancelled" } });
+    });
+
+    it("a delegation-titled tool call is still a violation when no surface was given", async () => {
+      fixture.respond("session/prompt", [delegateCall(), ...finish]);
+      const f = await failure(runAcpTextTurn(identity(), [], turn));
+      expect(f.code).toBe("TOOL_ENVELOPE_MISMATCH");
+      const created = fixture.received(0).find((m) => m["method"] === "session/new")!;
+      expect(created["params"].mcpServers).toEqual([]);
+    });
+
+    it("a host stop request terminates the process and reports a confirmed exit", async () => {
+      fixture.sleepFor(5);
+      const controller = new AbortController();
+      const pending = failure(runAcpTextTurn(identity(), [], { ...turn, signal: controller.signal }));
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      controller.abort();
+      const f = await pending;
+      expect(f.message).toMatch(/stopped by Aegis request/);
+      expect(terminationOf(f)).toBe("confirmed");
+    });
+
+    it("a stop that is already requested spawns nothing", async () => {
+      const controller = new AbortController();
+      controller.abort();
+      const f = await failure(runAcpTextTurn(identity(), [], { ...turn, signal: controller.signal }));
+      expect(terminationOf(f)).toBe("confirmed");
+      expect(fixture.callCount()).toBe(0);
+    });
   });
 });

@@ -45,8 +45,10 @@
  * caller to state what it does about it.
  */
 
-import { isEnforcedCodexCatalogEntry } from "./codex-model-catalog.js";
-import { deepseekTextProfileProblem, isDeepseekWorkerRecord } from "./deepseek-acp-config.js";
+import { isEnforcedCodexCatalogEntry, isEnforcedCodexNativeCatalogEntry } from "./codex-model-catalog.js";
+import { deepseekRecordProblem, isDeepseekWorkerRecord } from "./deepseek-acp-config.js";
+import { isDelegationGrant, delegationNeedsHarness, type DelegationGrant } from "./delegation-grant.js";
+import { isProjectCheckList, projectCheckMaterial } from "./project-check.js";
 import { createHash } from "crypto";
 import { isAbsolute } from "path";
 import type { ExecutableDecision, NodePolicy, PolicyDecision, PolicySource } from "./policy-gate.js";
@@ -206,6 +208,11 @@ export function computeDecisionId(decision: PolicyDecision): string {
       ? { approvedDeepseekExecutor: deepseekIdentity.ok ? canonicalExecutorIdentityMaterial(deepseekIdentity.identity) : null }
       : {}),
     ...(decision.deepseekWorker !== undefined ? { deepseekWorker: decision.deepseekWorker } : {}),
+    // V1 Slice 2: the delegation grant is authority, so it is integrity-protected;
+    // absent from the material (existing decision ids unchanged) when not granted.
+    ...(decision.delegation !== undefined ? { delegation: decision.delegation } : {}),
+    // V1 Slice 3: the authorized checks and their approved executables are authority.
+    ...(decision.projectChecks !== undefined ? { projectChecks: projectCheckMaterial(decision.projectChecks) } : {}),
     // Codex Worker MVP: integrity-protected like approvedExecutor; absent from
     // the material (so existing decision ids are unchanged) when not bound.
     ...(codexIdentity !== undefined
@@ -425,9 +432,22 @@ export function validateDecision(raw: unknown, binding: DecisionBinding): Decisi
     };
   }
   // Codex Worker MVP: a Codex identity exists exactly when a codex node does.
-  const codexNodes = isRecord(raw.nodes)
+  // V1 Slice 2: a delegation grant must be well formed and name only decision nodes.
+  const rawDelegation = (raw as { delegation?: unknown }).delegation;
+  if (rawDelegation !== undefined) {
+    if (!isDelegationGrant(rawDelegation) ||
+        !isRecord(raw.nodes) || !Object.keys(rawDelegation.nodes).every((id) => Object.prototype.hasOwnProperty.call(raw.nodes, id))) {
+      return { ok: false, code: "decision_malformed", reason: "decision carries a malformed delegation grant or one naming a node the decision does not have" };
+    }
+  }
+  const grant = rawDelegation as DelegationGrant | undefined;
+  const rawChecks = (raw as { projectChecks?: unknown }).projectChecks;
+  if (rawChecks !== undefined && !isProjectCheckList(rawChecks, true)) {
+    return { ok: false, code: "decision_malformed", reason: "decision carries malformed project checks, or one without its approved executable identity" };
+  }
+  const codexNodes = (isRecord(raw.nodes)
     ? Object.values(raw.nodes).filter((n) => isRecord(n) && n["harness"] === "codex" && n["provider"] === null).length
-    : 0;
+    : 0) + (delegationNeedsHarness(grant, "codex") ? 1 : 0);
   const rawCodex = (raw as { approvedCodexExecutor?: unknown }).approvedCodexExecutor;
   if (codexNodes > 0 && (rawCodex === undefined || rawCodex === null)) {
     return { ok: false, code: "decision_incomplete", reason: "decision binds a codex worker but carries no approvedCodexExecutor identity" };
@@ -440,21 +460,34 @@ export function validateDecision(raw: unknown, binding: DecisionBinding): Decisi
     if (!codex.ok) {
       return { ok: false, code: "decision_malformed", reason: `decision has a malformed approvedCodexExecutor identity: ${codex.reason}` };
     }
-    const worker = (raw as { codexWorker?: { executableSha256?: unknown; catalogEntry?: unknown } }).codexWorker;
-    const models = isRecord(raw.nodes)
-      ? Object.values(raw.nodes).filter((n) => isRecord(n) && n["harness"] === "codex" && n["provider"] === null).map((n) => (n as Record<string, unknown>)["modelId"])
-      : [];
+    const worker = (raw as { codexWorker?: { executableSha256?: unknown; catalogEntry?: unknown; nativeCatalogEntries?: unknown } }).codexWorker;
+    const models = [
+      ...(isRecord(raw.nodes)
+        ? Object.values(raw.nodes).filter((n) => isRecord(n) && n["harness"] === "codex" && n["provider"] === null).map((n) => (n as Record<string, unknown>)["modelId"])
+        : []),
+      ...(delegationNeedsHarness(grant, "codex") ? [grant!.targets["codex"]!.modelId] : []),
+    ];
     if (!isRecord(worker) || worker.executableSha256 !== codex.identity.contentSha256 ||
         !models.every((m) => typeof m === "string" && isEnforcedCodexCatalogEntry(worker.catalogEntry, m))) {
       return { ok: false, code: "decision_malformed", reason: "decision codexWorker record is absent, unverified for the approved Codex executable, or not the enforced catalog for the bound model" };
+    }
+    // Native Profile entries (wired, disabled): when present each must be exactly the enforced entry.
+    const natives = worker.nativeCatalogEntries;
+    if (natives !== undefined) {
+      const keys = isRecord(natives) ? Object.keys(natives) : [];
+      if (!isRecord(natives) || keys.length === 0 ||
+          !keys.every((k) => (k === "review" || k === "implement") &&
+            models.every((m) => typeof m === "string" && isEnforcedCodexNativeCatalogEntry(natives[k], m, k)))) {
+        return { ok: false, code: "decision_malformed", reason: "decision codexWorker carries a native catalog entry that is not the enforced entry for its Profile and the bound model" };
+      }
     }
   } else if ((raw as { codexWorker?: unknown }).codexWorker !== undefined) {
     return { ok: false, code: "decision_malformed", reason: "decision carries a codexWorker record but binds no codex worker" };
   }
   // DeepSeek Harness: a DeepSeek identity and pin exist exactly when a deepseek node does.
-  const deepseekNodes = isRecord(raw.nodes)
+  const deepseekNodes = (isRecord(raw.nodes)
     ? Object.values(raw.nodes).filter((n) => isRecord(n) && n["harness"] === "deepseek-acp" && n["provider"] === null).length
-    : 0;
+    : 0) + (delegationNeedsHarness(grant, "deepseek-acp") ? 1 : 0);
   const rawDeepseek = (raw as { approvedDeepseekExecutor?: unknown }).approvedDeepseekExecutor;
   if (deepseekNodes > 0 && (rawDeepseek === undefined || rawDeepseek === null)) {
     return { ok: false, code: "decision_incomplete", reason: "decision binds a deepseek worker but carries no approvedDeepseekExecutor identity" };
@@ -471,7 +504,7 @@ export function validateDecision(raw: unknown, binding: DecisionBinding): Decisi
     if (!isDeepseekWorkerRecord(worker) || worker.executableSha256 !== deepseek.identity.contentSha256) {
       return { ok: false, code: "decision_malformed", reason: "decision deepseekWorker record is absent, malformed, or unverified for the approved DeepSeek executable" };
     }
-    const toolBoundary = deepseekTextProfileProblem(worker);
+    const toolBoundary = deepseekRecordProblem(worker);
     if (toolBoundary !== null) {
       return { ok: false, code: "decision_malformed", reason: `decision deepseekWorker is not an admissible Text/Consult configuration: ${toolBoundary}` };
     }

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  deepseekProfileProblem,
+  deepseekRecordProblem,
   OFFLINE_FIXTURE_PROFILES_ENV,
   deepseekQualification,
   DEEPSEEK_OFFLINE_FIXTURE_PROFILE,
@@ -55,9 +57,14 @@ describe("deepseekVerified record", () => {
 describe("DeepSeek Text/Consult tool boundary", () => {
   const verifiedFixture = { ...record, textProfile: DEEPSEEK_OFFLINE_FIXTURE_PROFILE };
 
-  it("lists no real DeepSeek configuration: only the offline fixture is recognised", () => {
-    expect(Object.keys(DEEPSEEK_TEXT_PROFILES)).toEqual([DEEPSEEK_OFFLINE_FIXTURE_PROFILE]);
-    expect(DEEPSEEK_TEXT_PROFILES[DEEPSEEK_OFFLINE_FIXTURE_PROFILE]!.qualification).toBe("offline_fixture_only");
+  it("lists exactly one real DeepSeek configuration (dsh Text/Consult, by operator release): the fixture is offline-only and dsh Review/Implement are static-unverified", () => {
+    const entries = Object.entries(DEEPSEEK_TEXT_PROFILES);
+    expect(entries.map(([id]) => id).sort()).toEqual([
+      DEEPSEEK_OFFLINE_FIXTURE_PROFILE, "dsh-v0.2.1-rc.3/implement", "dsh-v0.2.1-rc.3/review", "dsh-v0.2.1-rc.3/text_consult",
+    ].sort());
+    expect(entries.filter(([, p]) => p.qualification === "offline_fixture_only").map(([id]) => id)).toEqual([DEEPSEEK_OFFLINE_FIXTURE_PROFILE]);
+    expect(entries.filter(([, p]) => p.kind === "dsh" && p.profile !== "text_consult").every(([, p]) => p.qualification === "pinned_static_unverified")).toBe(true);
+    expect(entries.filter(([, p]) => (p.qualification as string) === "real").map(([id]) => id)).toEqual(["dsh-v0.2.1-rc.3/text_consult"]);
   });
 
   it("an identity record (digest, protocol version, argv) is never enough", () => {
@@ -86,7 +93,9 @@ describe("DeepSeek Text/Consult tool boundary", () => {
     expect(deepseekQualification(record)).toBe("unqualified");
     expect(deepseekQualification({ ...record, textProfile: "deepseek-rc.3-base" })).toBe("unqualified");
     expect(deepseekQualification({ ...record, textProfile: "constructor" })).toBe("unqualified");
-    expect(Object.values(DEEPSEEK_TEXT_PROFILES).some((p) => p.qualification === "real")).toBe(false);
+    // Only the released dsh Text/Consult holds "real"; the fixture never does.
+    expect(DEEPSEEK_TEXT_PROFILES[DEEPSEEK_OFFLINE_FIXTURE_PROFILE]!.qualification).not.toBe("real");
+    expect(Object.entries(DEEPSEEK_TEXT_PROFILES).filter(([, p]) => p.qualification === "real").map(([id]) => id)).toEqual(["dsh-v0.2.1-rc.3/text_consult"]);
   });
 
   it("admits exactly the recognised fixture configuration (under the offline-test input)", () => {
@@ -121,5 +130,97 @@ describe("deepseekWorker is part of the decision identity", () => {
 
   it("leaves a decision without a DeepSeek worker unchanged", () => {
     expect(computeDecisionId(base)).toBe(computeDecisionId({ ...base }));
+  });
+});
+
+
+describe("native DeepSeek Profiles and the pinned dsh configurations", () => {
+  const ENTRY = { path: "/opt/aegis/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js", sha256: "c".repeat(64) };
+  const dsh = (profile: "text_consult" | "review" | "implement") => ({
+    ...record, launchArgs: ["--profile", `aegis-${profile.replace("_", "-")}`, "--from-default-profile", "acp", "--patch", "{overlay}"],
+    launchEntry: ENTRY,
+  });
+  const offline = { [OFFLINE_FIXTURE_PROFILES_ENV]: "1" };
+
+  it("a pinned dsh Review or Implement Profile is never admissible, with or without the offline-test input", () => {
+    for (const profile of ["review", "implement"] as const) {
+      const id = `dsh-v0.2.1-rc.3/${profile}`;
+      const named = { ...dsh(profile), nativeProfiles: { [profile]: id } };
+      for (const env of [{}, offline]) {
+        expect(deepseekProfileProblem(named, profile, env)).toMatch(/defined from the pinned dsh release but has not been verified in a real run/);
+        expect(deepseekProfileProblem(named, profile, env)).toMatch(/a static configuration or a --dump-config check is not a qualification/);
+      }
+      expect(deepseekQualification(named, profile)).toBe("pinned_static_unverified");
+    }
+  });
+  it("the released dsh Text/Consult Profile is admissible only as a complete record: matching argv, entry script and protocol", () => {
+    const id = "dsh-v0.2.1-rc.3/text_consult";
+    const named = { ...dsh("text_consult"), textProfile: id };
+    for (const env of [{}, offline]) expect(deepseekProfileProblem(named, "text_consult", env)).toBeNull();
+    expect(deepseekQualification(named, "text_consult")).toBe("real");
+    const { launchEntry: _omitted, ...withoutEntry } = named;
+    expect(deepseekProfileProblem(withoutEntry, "text_consult")).toMatch(/launches an interpreter/);
+    expect(deepseekProfileProblem({ ...named, launchArgs: ["-e", "x", ...named.launchArgs] }, "text_consult")).toMatch(/does not match the verified/);
+    expect(deepseekProfileProblem({ ...named, acpProtocolVersion: 2 }, "text_consult")).toMatch(/does not match the verified/);
+    // Released for Text/Consult only: the same record cannot serve Review or Implement.
+    expect(deepseekProfileProblem({ ...named, nativeProfiles: { review: id } }, "review")).toMatch(/is a Text\/Consult configuration, not a Review one/);
+  });
+  it("a dsh Profile launches an interpreter, so the record must name the entry script; a direct executable must not", () => {
+    const named = { ...dsh("review"), nativeProfiles: { review: "dsh-v0.2.1-rc.3/review" } };
+    const { launchEntry: _omitted, ...withoutEntry } = named;
+    expect(deepseekProfileProblem(withoutEntry, "review")).toMatch(/launches an interpreter.*entry script \(launchEntry\).*does not approve a script/s);
+    expect(deepseekProfileProblem(named, "review")).toMatch(/defined from the pinned dsh release/);
+    const fixture = { ...record, textProfile: DEEPSEEK_OFFLINE_FIXTURE_PROFILE, launchEntry: ENTRY };
+    expect(deepseekProfileProblem(fixture, "text_consult", offline)).toMatch(/runs the executable directly.*must not name an entry script/);
+  });
+  it("a launch cannot smuggle interpreter flags or another script: the argv must equal the verified one", () => {
+    const named = { ...dsh("review"), nativeProfiles: { review: "dsh-v0.2.1-rc.3/review" } };
+    for (const launchArgs of [["-e", "process.exit(0)", ...named.launchArgs], ["--require", "/tmp/x.js", ...named.launchArgs], ["/tmp/other.js", ...named.launchArgs]]) {
+      expect(deepseekProfileProblem({ ...named, launchArgs }, "review")).toMatch(/does not match the verified/);
+    }
+  });
+  it("a persistent DSH_HOME is an absolute path, belongs only to a dsh launch, and survives the decision copy", () => {
+    const named = { ...dsh("review"), nativeProfiles: { review: "dsh-v0.2.1-rc.3/review" }, dshHome: "/Users/me/aegis-dsh-account" };
+    expect(deepseekProfileProblem(named, "review")).toMatch(/defined from the pinned dsh release/);
+    const fixture = { ...record, textProfile: DEEPSEEK_OFFLINE_FIXTURE_PROFILE, dshHome: "/Users/me/aegis-dsh-account" };
+    expect(deepseekProfileProblem(fixture, "text_consult", offline)).toMatch(/must not name a DSH_HOME/);
+    const base = { executableSha256: "a".repeat(64), acpProtocolVersion: 1, launchArgs: ["x"], textProfile: "p" };
+    expect(deepseekWorkerFromVerified(parseDeepseekVerified({ ...base, dshHome: "/h" })!).dshHome).toBe("/h");
+    for (const bad of ["relative", "", 3, "/a\0b", "/" + "x".repeat(1100)]) expect(parseDeepseekVerified({ ...base, dshHome: bad })).toBeNull();
+  });
+  it("the entry script is parsed strictly and survives the decision copy", () => {
+    const base = { executableSha256: "a".repeat(64), acpProtocolVersion: 1, launchArgs: ["x"], textProfile: "p" };
+    expect(parseDeepseekVerified({ ...base, launchEntry: ENTRY })).toMatchObject({ launchEntry: ENTRY });
+    expect(deepseekWorkerFromVerified(parseDeepseekVerified({ ...base, launchEntry: ENTRY })!).launchEntry).toEqual(ENTRY);
+    for (const bad of [{ path: "relative/bin.js", sha256: ENTRY.sha256 }, { path: ENTRY.path, sha256: "xyz" }, { path: ENTRY.path }, { path: ENTRY.path, sha256: ENTRY.sha256, extra: 1 }, { path: "/a\0b", sha256: ENTRY.sha256 }, "/x", null]) {
+      expect(parseDeepseekVerified({ ...base, launchEntry: bad })).toBeNull();
+    }
+  });
+  it("a Profile id cannot serve another Profile", () => {
+    const review = { ...dsh("review"), nativeProfiles: { implement: "dsh-v0.2.1-rc.3/review" } };
+    expect(deepseekProfileProblem(review, "implement")).toMatch(/is a Review configuration, not a Implement one/);
+    expect(deepseekProfileProblem({ ...record, nativeProfiles: { review: "dsh-v0.2.1-rc.3/review" } }, "review")).toMatch(/does not match the verified/);
+    expect(deepseekProfileProblem({ ...record, nativeProfiles: { review: "made-up" } }, "review")).toMatch(/is not a configuration Aegis has verified/);
+    expect(deepseekProfileProblem(record, "implement")).toMatch(/names no recognised nativeProfiles\.implement/);
+  });
+  it("the fixture still serves only Text/Consult", () => {
+    const fixture = { ...record, textProfile: DEEPSEEK_OFFLINE_FIXTURE_PROFILE };
+    expect(deepseekProfileProblem(fixture, "text_consult", offline)).toBeNull();
+    expect(deepseekProfileProblem({ ...fixture, nativeProfiles: { review: DEEPSEEK_OFFLINE_FIXTURE_PROFILE } }, "review", offline)).toMatch(/is a Text\/Consult configuration, not a Review one/);
+  });
+  it("parses and copies nativeProfiles, and rejects a malformed one", () => {
+    const withNative = { ...record, nativeProfiles: { review: "dsh-v0.2.1-rc.3/review", implement: "dsh-v0.2.1-rc.3/implement" } };
+    expect(parseDeepseekVerified(withNative)).toEqual(withNative);
+    expect(deepseekWorkerFromVerified(parseDeepseekVerified(withNative)!)).toEqual(withNative);
+    for (const bad of [{ danger: "x" }, { review: 3 }, { review: "" }, {}, "review", ["review"]]) {
+      expect(parseDeepseekVerified({ ...record, nativeProfiles: bad })).toBeNull();
+    }
+  });
+  it("a whole record is inadmissible unless it names a profile and every profile it names is admissible", () => {
+    expect(deepseekRecordProblem(record)).toMatch(/names no recognised textProfile/);
+    const fixture = { ...record, textProfile: DEEPSEEK_OFFLINE_FIXTURE_PROFILE };
+    expect(deepseekRecordProblem(fixture, offline)).toBeNull();
+    expect(deepseekRecordProblem(fixture, {})).toMatch(/offline test fixture/);
+    expect(deepseekRecordProblem({ ...fixture, nativeProfiles: { review: "dsh-v0.2.1-rc.3/review" } }, offline)).toMatch(/does not match|not a Review/);
   });
 });

@@ -129,6 +129,14 @@ export type EventType =
   | "OPERATOR_FEEDBACK_RECORDED"
   | "OWNER_SIGNOFF_RECORDED"
   | "ACCEPTANCE_RECORDED"      // immutable evaluation evidence; never authority
+  // ── V1 Slice 2 harness-initiated delegation (parent invocation → child harness) ──
+  | "DELEGATION_REFUSED"
+  | "DELEGATION_ADMITTED"
+  | "DELEGATION_SETTLED"
+  // ── V1 Slice 3 project checks (explicitly authorized commands Aegis ran) ──
+  | "PROJECT_CHECK_STARTED"
+  | "PROJECT_CHECK_COMPLETED"
+  | "PROJECT_CHECK_SKIPPED"
   // ── S2 recursive child-link audit contract (schema-only; no producers) ──
   | "CHILD_RUN_CREATE_REQUESTED"
   | "CHILD_RUN_CREATED"

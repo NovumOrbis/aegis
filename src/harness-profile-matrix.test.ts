@@ -24,6 +24,7 @@ import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 import { PLAN_AGENT_ROLE_CONTRACT, PLAN_AGENT_SYSTEM_PROMPT_ID } from "./planner-contract.js";
 import {
   HARNESS_PROFILE_SUPPORT,
+  HARNESS_QUALIFICATION,
   admitHarnessGrant,
   grantForEnvelope,
   grantForRequiredCapabilities,
@@ -165,5 +166,39 @@ describe("registry refuses a role a harness does not serve", () => {
     const request = planAuthorityFor("claude");
     const forged = { ...request, authority: { ...request.authority, harness_id_bound: "gemini" as unknown as AlphaHarnessId } };
     await expect(new HarnessAdapterRegistry().invoke(forged)).rejects.toBeInstanceOf(AgentInvocationError);
+  });
+});
+
+
+describe("qualification state is stated, never assumed", () => {
+  it("no harness is registered as really qualified, and every unserved Profile has a reason", () => {
+    for (const harness of ["claude", "codex", "deepseek-acp"] as const) {
+      expect(HARNESS_QUALIFICATION[harness].realQualification).toBe("pending");
+      const served = HARNESS_PROFILE_SUPPORT[harness].profiles;
+      for (const profile of ["text_consult", "review", "implement", "project_check"] as const) {
+        const reason = HARNESS_QUALIFICATION[harness].blockedProfiles[profile];
+        // A Profile is either served here or carries the reason it is not — except Claude Code's
+        // offline-served Profiles, which carry none, and DeepSeek's Text/Consult, which is served
+        // only for the offline fixture and says so.
+        if (!served.includes(profile)) expect((reason ?? "").length, `${harness}/${profile}`).toBeGreaterThan(40);
+        if (served.includes(profile) && harness !== "deepseek-acp") expect(reason).toBeUndefined();
+      }
+    }
+    expect(JSON.stringify(HARNESS_QUALIFICATION)).not.toMatch(/"real"|qualified"/);
+  });
+
+  it("a refusal names the missing enforcement, not just the table", () => {
+    const codexImplement = admitHarnessGrant("codex", "task_executor", grantForRequiredCapabilities(["fileWrite"]));
+    expect(codexImplement).toMatchObject({ ok: false });
+    if (!codexImplement.ok) {
+      expect(codexImplement.reason).toMatch(/text-only and cannot hold a tool grant/);
+      expect(codexImplement.reason).toMatch(/wired but disabled until a real run verifies it/);
+      expect(codexImplement.reason).toMatch(/silently reverts Codex to the legacy sandbox/);
+    }
+    const dsReview = admitHarnessGrant("deepseek-acp", "task_executor", grantForRequiredCapabilities(["fileRead"]));
+    if (!dsReview.ok) {
+      expect(dsReview.reason).toMatch(/dsh-v0\.2\.1-rc\.3/);
+      expect(dsReview.reason).toMatch(/reads and network access are not confined by its sandbox/);
+    }
   });
 });

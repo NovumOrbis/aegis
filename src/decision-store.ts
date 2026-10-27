@@ -26,6 +26,7 @@
 import { join } from "path";
 import { createHash } from "crypto";
 import type { ExecutableDecision, PolicyDecision } from "./policy-gate.js";
+import { delegationNeedsHarness } from "./delegation-grant.js";
 import {
   ExecutorIdentityError,
   resolveLocalExecutorIdentity,
@@ -104,7 +105,7 @@ export const MAX_ENFORCEMENT_DECISION_AGE_MS = 24 * 60 * 60 * 1000;
  */
 export function attachApprovedExecutor(
   decision: PolicyDecision,
-  options: { command?: string; codexCommand?: string; deepseekCommand?: string; approvedEnv?: ApprovedEnvSpec; argv0?: string } = {}
+  options: { command?: string; codexCommand?: string; deepseekCommand?: string; approvedEnv?: ApprovedEnvSpec; codexApprovedEnv?: ApprovedEnvSpec; argv0?: string } = {}
 ): ExecutableDecision {
   const remoteNode = Object.values(decision.nodes).find(
     node => node.provider !== null || (node.harness !== "claude" && node.harness !== "codex" && node.harness !== "deepseek-acp")
@@ -128,12 +129,15 @@ export function attachApprovedExecutor(
   // exactly like the Claude one. A decision without such a node carries no
   // identity for it at all.
   const hasWorker = (harness: string): boolean =>
-    Object.values(decision.nodes).some(node => node.harness === harness && node.provider === null);
+    Object.values(decision.nodes).some(node => node.harness === harness && node.provider === null) ||
+    // A harness a granted node may delegate to is also dispatched, so it too needs an approved identity.
+    delegationNeedsHarness(decision.delegation, harness);
   let bound: ExecutableDecision = { ...decision, approvedExecutor };
   if (hasWorker("codex")) {
     const approvedCodexExecutor = resolveLocalExecutorIdentity({
       command: options.codexCommand ?? defaultCodexExecutorCommand(),
-      ...(options.approvedEnv ? { approvedEnv: options.approvedEnv } : {}),
+      // Codex alone may need its own home (an isolated login); the other executables keep the shared environment.
+      ...(options.codexApprovedEnv ?? options.approvedEnv ? { approvedEnv: (options.codexApprovedEnv ?? options.approvedEnv)! } : {}),
     });
     // The captured binary must be the one the operator verified the catalog on.
     if (decision.codexWorker === undefined || decision.codexWorker.executableSha256 !== approvedCodexExecutor.contentSha256) {
@@ -157,6 +161,20 @@ export function attachApprovedExecutor(
       );
     }
     bound = { ...bound, approvedDeepseekExecutor };
+  }
+  // V1 Slice 3: each authorized project check's executable is captured now, at approval,
+  // exactly like a harness executable; approval fails here if one cannot be resolved.
+  if (decision.projectChecks !== undefined && decision.projectChecks.length > 0) {
+    bound = {
+      ...bound,
+      projectChecks: decision.projectChecks.map((check) => ({
+        ...check,
+        executor: resolveLocalExecutorIdentity({
+          command: check.argv[0]!,
+          ...(options.approvedEnv ? { approvedEnv: options.approvedEnv } : {}),
+        }),
+      })),
+    };
   }
   return bound;
 }

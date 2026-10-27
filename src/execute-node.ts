@@ -45,7 +45,7 @@ import { computeCost } from "./pricing.js";
 import { buildNodeContext } from "./node-context.js";
 import { omnigentConfigFromEnv } from "./omnigent-executor.js";
 import { computeCostSummary } from "./cost-summary.js";
-import { type PolicyConfig, type PolicyDecision, type NodePolicy } from "./policy-gate.js";
+import { type PolicyConfig, type PolicyDecision, type NodePolicy, type ExecutableDecision } from "./policy-gate.js";
 import { APPROVED_RUNTIME_CLASS, DEFAULT_INVOCATION_PROFILE_ID } from "./assignment/index.js";
 import { gatedTaskFor, gatedTasks } from "./execution-gates.js";
 import { planApprovalConfirmsGatedTask } from "./plan-approval.js";
@@ -71,6 +71,8 @@ import type { PatternStore } from "./pattern-store.js";
 import type { ProjectContext, ProjectIdentity } from "./project-context.js";
 import { verifyPolicySource } from "./policy-source-verify.js";
 import { ExecutionDispatchOwnershipError } from "./execution-lock.js";
+import { openDelegation } from "./delegation.js";
+import { delegationTargetsFor, type DelegationGrant } from "./delegation-grant.js";
 import {
   canonicalExecutorIdentityMaterial,
   validateExecutorIdentity,
@@ -231,6 +233,8 @@ export interface ExecuteNodeParams {
   projectCtx?: ProjectContext;
   /** Persisted RunRecord identity whose graph and execution decision authorize this node. */
   authoritativeRunId?: string;
+  /** A delegating Claude parent's `--max-turns`; absent leaves the CLI default. */
+  delegationParentMaxTurns?: number;
 }
 
 /**
@@ -1442,7 +1446,37 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
         admittedWorkerEnvelopes.set(authority.invocation_call_id, claudeCliToolEnvelope(authority.tool_capability_envelope.allowed_tools));
         nodeInvocationCallId = authority.invocation_call_id;
         appendNodeStarted();
-        const invocationResult = await workerRegistry.invoke(request, workerAuthority);
+        // V1 Slice 2: when the approved decision lets this node delegate, the parent is
+        // given the one Aegis delegation tool. The host that serves it is bound here, to
+        // this invocation, and runs inside this process: it never starts another run.
+        const delegating = delegationTargetsFor((boundDecision as { delegation?: DelegationGrant }).delegation, node.id).length > 0;
+        const delegationEndpoint = delegating
+          ? await openDelegation({
+              runId: authority.run_id,
+              executionId,
+              projectIdentity: workerProjectIdentityBinding(params.projectIdentity!),
+              policySourceIdentity: workerPolicySourceIdentity(boundDecision.policySource),
+              workerAuthority,
+              plan,
+              decision: boundDecision as ExecutableDecision,
+              decisionId,
+              planHash: workerPlanHash,
+              parent: { nodeId: node.id, nodeType: node.type, harness: workerHarness, invocationCallId: authority.invocation_call_id },
+              auditLog,
+              registry: workerRegistry,
+            }, params.delegationParentMaxTurns !== undefined ? { parentMaxTurns: params.delegationParentMaxTurns } : {})
+          : undefined;
+        let invocationResult;
+        try {
+          invocationResult = await workerRegistry.invoke(
+            request,
+            workerAuthority,
+            delegationEndpoint !== undefined ? { delegation: delegationEndpoint.surface } : undefined,
+          );
+        } finally {
+          // Ends the endpoint and terminates any delegated child still running.
+          await delegationEndpoint?.close();
+        }
         appendInvocationSettlement(auditLog, {
           execution_id: executionId,
           invocation_call_id: authority.invocation_call_id,

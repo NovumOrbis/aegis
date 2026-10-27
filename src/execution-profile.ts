@@ -49,6 +49,92 @@ export const HARNESS_PROFILE_SUPPORT: Readonly<Record<AlphaHarnessId, HarnessPro
   }),
 });
 
+/**
+ * What stands between each harness and each Profile it does not serve yet, and the one
+ * qualification fact this build can honestly state: no real-harness qualification exists.
+ *
+ * "Not served" is a refusal, not a gap to paper over: the reason names the missing
+ * enforcement, so a later slice can remove an entry only by supplying it. Nothing here
+ * can be set to a real-qualified state; the type has no such value, and a test pins that
+ * no entry says otherwise.
+ */
+export type RealQualification = "pending";
+
+export interface HarnessQualification {
+  readonly realQualification: RealQualification;
+  readonly blockedProfiles: Readonly<Partial<Record<ExecutionProfile, string>>>;
+}
+
+/**
+ * How far each native Profile is wired on each harness. "wired_disabled" means the production
+ * path exists end to end — PolicyGate admission, the sealed envelope, the adapter's launch
+ * configuration and its tool policy — but the Profile is NOT in HARNESS_PROFILE_SUPPORT, so every
+ * dispatch is refused until a source change enables it after a real run has verified the items
+ * listed in `unverified`. Enabling is deliberately a compile-time edit (no runtime switch).
+ */
+export type ProfileWiring = "wired_disabled" | "not_wired";
+
+export interface ProfileWiringRecord {
+  readonly state: ProfileWiring;
+  /** What the configuration is built from. */
+  readonly basis: string;
+  /** What only a real run can establish; the Profile stays disabled until each is verified. */
+  readonly unverified: readonly string[];
+}
+
+const CODEX_BASIS =
+  "Codex official permission profiles (default_permissions + [permissions.<name>], reads confined with \":root\" = \"deny\"), " +
+  "an enforced per-profile model catalog, no --sandbox flag, and a refusal when a project .codex config could override the profile";
+const CODEX_UNVERIFIED = [
+  "that the installed Codex version honours the profile (permission profiles are documented as beta)",
+  "that reads outside the workspace are actually denied and writes outside it are actually denied",
+  "that no project, managed or system config layer sets sandbox_mode, which silently reverts Codex to the legacy sandbox",
+  "that apply_patch/shell tool availability follows the enforced model catalog entry",
+];
+const DSH_BASIS =
+  "the pinned dsh-v0.2.1-rc.3 acp profile (base + acp-app) with an Aegis overlay that disables every model-visible tool row the Profile does not allow, " +
+  "literal sandbox and approval rows, and a client-side ACP tool policy; composed with --from-default-profile and a private DSH_HOME";
+const DSH_UNVERIFIED = [
+  "that the composed tree (dsh --dump-config) matches the expected rows on a real install",
+  "that disabling each tool row boots cleanly and removes its tool from the model's catalog",
+  "that dsh routes edits and reads through ACP permission requests carrying a tool kind and workspace locations",
+  "rc.3 documents that reads and network access are not confined by its sandbox, so a Review/Implement read scope is not enforced",
+];
+
+export const NATIVE_PROFILE_WIRING: Readonly<Record<AlphaHarnessId, Readonly<Partial<Record<ExecutionProfile, ProfileWiringRecord>>>>> = Object.freeze({
+  claude: Object.freeze({}),
+  codex: Object.freeze({
+    review: Object.freeze({ state: "wired_disabled" as const, basis: CODEX_BASIS, unverified: CODEX_UNVERIFIED }),
+    implement: Object.freeze({ state: "wired_disabled" as const, basis: CODEX_BASIS, unverified: CODEX_UNVERIFIED }),
+    project_check: Object.freeze({ state: "not_wired" as const, basis: "project checks are run by Aegis from the approved plan, not by a Codex tool", unverified: [] }),
+  }),
+  "deepseek-acp": Object.freeze({
+    // text_consult is released (deepseek-acp-config.ts: qualification "real" for that one Profile) and is not listed here.
+    review: Object.freeze({ state: "wired_disabled" as const, basis: DSH_BASIS, unverified: DSH_UNVERIFIED }),
+    implement: Object.freeze({ state: "wired_disabled" as const, basis: DSH_BASIS, unverified: DSH_UNVERIFIED }),
+    project_check: Object.freeze({ state: "not_wired" as const, basis: "project checks are run by Aegis from the approved plan, not by a DeepSeek tool", unverified: [] }),
+  }),
+});
+
+function blockReason(harness: AlphaHarnessId, profile: ExecutionProfile): string | undefined {
+  const wiring = NATIVE_PROFILE_WIRING[harness][profile];
+  if (wiring === undefined) return undefined;
+  if (wiring.state === "not_wired") return wiring.basis;
+  return `wired but disabled until a real run verifies it (built from ${wiring.basis}; unverified: ${wiring.unverified.join("; ")})`;
+}
+
+const blocked = (harness: AlphaHarnessId, profiles: readonly ExecutionProfile[]): Readonly<Partial<Record<ExecutionProfile, string>>> =>
+  Object.freeze(Object.fromEntries(profiles.map((p) => [p, blockReason(harness, p)!])));
+
+export const HARNESS_QUALIFICATION: Readonly<Record<AlphaHarnessId, HarnessQualification>> = Object.freeze({
+  claude: Object.freeze({ realQualification: "pending" as const, blockedProfiles: Object.freeze({}) }),
+  codex: Object.freeze({ realQualification: "pending" as const, blockedProfiles: blocked("codex", ["review", "implement", "project_check"]) }),
+  "deepseek-acp": Object.freeze({
+    realQualification: "pending" as const,
+    blockedProfiles: blocked("deepseek-acp", ["review", "implement", "project_check"]),
+  }),
+});
+
 /** What a grant asks of a harness, independent of which harness serves it. */
 export interface RequestedGrant {
   readonly profile: ExecutionProfile;
@@ -110,7 +196,10 @@ export function admitHarnessGrant(harness: AlphaHarnessId, role: AlphaRole, gran
     return {
       ok: false,
       reason: `harness "${harness}" is text-only and cannot hold a tool grant: profile "${grant.profile}" is unavailable ` +
-        `(supported: ${support.profiles.join(", ")})`,
+        `(supported: ${support.profiles.join(", ")})` +
+        (HARNESS_QUALIFICATION[harness].blockedProfiles[grant.profile] !== undefined
+          ? `; ${HARNESS_QUALIFICATION[harness].blockedProfiles[grant.profile]}`
+          : ""),
     };
   }
   if (grant.network && !support.network) {

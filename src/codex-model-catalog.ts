@@ -88,3 +88,63 @@ export function writeCodexCatalogFile(entry: Record<string, unknown>): string {
   writeFileSync(path, JSON.stringify({ models: [entry] }), { encoding: "utf8", mode: 0o600 });
   return path;
 }
+
+// ─── Native Review / Implement catalog entries (V1 Slice 3, wired but disabled) ─────────────────
+
+export type CodexNativeProfile = "review" | "implement";
+
+/**
+ * Fields forced on every native entry: everything that is neither a file nor a command tool.
+ * What a native entry keeps from the operator's ModelInfo is exactly what the Profile needs —
+ * a command tool for both (Codex reads and edits through it) and, for Implement only, the
+ * structured edit tool — and nothing is added.
+ */
+export const CODEX_NATIVE_FORCED_FIELDS = Object.freeze({
+  experimental_supported_tools: [] as string[],
+  supports_search_tool: false,
+  tool_mode: null,
+  multi_agent_version: null,
+  node_repl_disabled: true,
+});
+
+const hasText = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+
+/** Why the operator's ModelInfo cannot back this native Profile, or null. */
+export function codexNativeCatalogProblem(record: CodexVerifiedRecord, model: string, profile: CodexNativeProfile): string | null {
+  if (record.modelInfo["slug"] !== model) {
+    return `verified ModelInfo is for "${String(record.modelInfo["slug"])}", not the bound model "${model}"`;
+  }
+  const shell = record.modelInfo["shell_type"];
+  if (!hasText(shell) || shell === "disabled") {
+    return `the verified ModelInfo has no command tool (shell_type ${JSON.stringify(shell)}), which a native ${profile} Profile needs to read the workspace`;
+  }
+  if (profile === "implement" && !hasText(record.modelInfo["apply_patch_tool_type"])) {
+    return "the verified ModelInfo has no apply_patch tool, which a native implement Profile needs for structured edits";
+  }
+  return null;
+}
+
+/** The enforced entry for `model` under a native Profile; refuses an operator record that cannot back it. */
+export function enforcedCodexNativeCatalogEntry(record: CodexVerifiedRecord, model: string, profile: CodexNativeProfile): Record<string, unknown> {
+  const problem = codexNativeCatalogProblem(record, model, profile);
+  if (problem !== null) throw new Error(`codex catalog: ${problem}`);
+  return {
+    ...record.modelInfo,
+    ...CODEX_NATIVE_FORCED_FIELDS,
+    // Review gets no structured edit tool; Implement keeps the one the operator verified.
+    apply_patch_tool_type: profile === "implement" ? record.modelInfo["apply_patch_tool_type"] : null,
+    slug: model,
+  };
+}
+
+/** Recheck a native entry read back from a persisted decision before it is used. */
+export function isEnforcedCodexNativeCatalogEntry(entry: unknown, model: string, profile: CodexNativeProfile): entry is Record<string, unknown> {
+  if (!isObject(entry) || entry["slug"] !== model) return false;
+  for (const [key, value] of Object.entries(CODEX_NATIVE_FORCED_FIELDS)) {
+    if (JSON.stringify(entry[key]) !== JSON.stringify(value)) return false;
+  }
+  const shell = entry["shell_type"];
+  if (!hasText(shell) || shell === "disabled") return false;
+  const patch = entry["apply_patch_tool_type"];
+  return profile === "implement" ? hasText(patch) : patch === null;
+}

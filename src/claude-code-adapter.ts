@@ -19,6 +19,8 @@ import {
   type WorkerDispatchAuthority,
 } from "./agent-invocation.js";
 import type { HarnessAdapter, HarnessCapabilities, HarnessIdentity } from "./harness-adapter.js";
+import { markTermination, terminationOf, type HarnessInvokeOptions } from "./harness-invoke-options.js";
+import { DELEGATION_CLAUDE_TOOL } from "./delegation-grant.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import {
   buildClaudeCliArgs,
@@ -322,6 +324,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   async invoke(
     request: AgentInvocation,
     workerAuthority?: WorkerDispatchAuthority,
+    invokeOptions?: HarnessInvokeOptions,
   ): Promise<AgentInvocationResult> {
     const validation = validateAgentInvocation(request, this.now());
     if (!validation.ok) throw errorFor(validation.code, validation.reason, request);
@@ -368,8 +371,29 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     }
 
     const prompt = promptFor(request);
-    const allowedTools = [...request.authority.tool_capability_envelope.allowed_tools];
-    const cliOptions = cliOptionsFor(request);
+    // V1 Slice 2: a delegating parent is additionally given the one Aegis MCP server and
+    // exactly its one tool (the registry has already checked it is the approved surface).
+    const delegation = invokeOptions?.delegation;
+    const allowedTools = [
+      ...request.authority.tool_capability_envelope.allowed_tools,
+      ...(delegation !== undefined ? [DELEGATION_CLAUDE_TOOL] : []),
+    ];
+    const textChild = invokeOptions?.textChild === true;
+    const cliOptions: ClaudeCliInvocationOptions | undefined =
+      delegation !== undefined || invokeOptions?.signal !== undefined
+        ? {
+            ...(cliOptionsFor(request) ?? {}),
+            ...(delegation !== undefined
+              ? { mcpConfig: JSON.stringify({ mcpServers: { [delegation.serverName]: { command: delegation.command, args: [...delegation.args] } } }) }
+              : {}),
+            ...(delegation?.parentMaxTurns !== undefined ? { maxTurns: delegation.parentMaxTurns } : {}),
+            // A delegated child answers once and holds no built-in tool.
+            ...(textChild ? { maxTurns: 1, noBuiltinTools: true } : {}),
+            // A delegating parent with no built-in grant runs with no built-in tool at all.
+            ...(delegation !== undefined && request.authority.tool_capability_envelope.allowed_tools.length === 0 ? { noBuiltinTools: true } : {}),
+            ...(invokeOptions?.signal !== undefined ? { signal: invokeOptions.signal } : {}),
+          }
+        : cliOptionsFor(request);
     const args = buildClaudeCliArgs(prompt, allowedTools, request.authority.model_id_bound, cliOptions);
     let raw: string | ExecutorResult;
     try {
@@ -390,6 +414,8 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       }
     } catch (error) {
       const failure = transportError(request, error, true);
+      const termination = terminationOf(error);
+      if (termination !== undefined) markTermination(failure, termination);
       // F8 (L3-04): a worker call that failed after its transcript was read
       // keeps that ledger — only from the adapter's own production executor.
       if (request.authority.role === "task_executor" && this.transport === undefined && this.executor === undefined &&

@@ -441,6 +441,15 @@ export class StreamTranscriptCollector {
     }
     if (this.results.length > 0) this.lineAfterResult = true;
     if (this.problem !== null) return;
+    // Claude Code 2.1.201 status lines (rate limit, thinking-token estimate, post-turn summary): metadata
+    // only. They carry no tool block and change no call, permission or end state, so a well-formed one is
+    // skipped; a malformed one, or one with tool-shaped content, is never ledger evidence.
+    const auxiliary = auxiliaryStatusLine(value);
+    if (auxiliary !== "none") {
+      if (auxiliary === "malformed") this.problem = "unsupported_message_container";
+      else if (toolTypeCount(text) > 0) this.problem = "unrecognized_tool_block";
+      return;
+    }
     // S1-02: only the CLI's known line types carry tool blocks, and only under
     // `message.content`. Anything else is never ledger evidence.
     const lineType = value["type"];
@@ -643,6 +652,39 @@ const RECORD_KEYS = new Set(["contract", "source", "observed_by", "invocations"]
 const INVOCATION_KEYS = new Set(["status", "reason", "invocation_call_id", "envelope", "call_count", "calls"]);
 const ENVELOPE_KEYS = new Set(["allowed_tools", "disallowed_tools"]);
 const CALL_KEYS = new Set(["ordinal", "tool", "input_sha256", "result"]);
+/**
+ * The three status lines the 2.1.201 CLI interleaves (seen in a real run). Closed key sets, scalar values only.
+ * "none": not one of them (the normal path decides); "ok": well formed; "malformed": one of them, but not exactly so.
+ */
+function auxiliaryStatusLine(line: Record<string, unknown>): "none" | "ok" | "malformed" {
+  const keysAre = (allowed: readonly string[]): boolean => Object.keys(line).length === allowed.length && allowed.every((k) => Object.hasOwn(line, k));
+  const type = line["type"];
+  const sub = line["subtype"];
+  if (type === "rate_limit_event") {
+    const info = line["rate_limit_info"];
+    const infoOk = isObject(info) && Object.entries(info).every(([k, v]) => {
+      switch (k) {
+        case "status": case "rateLimitType": return typeof v === "string";
+        case "resetsAt": case "utilization": case "surpassedThreshold": return typeof v === "number" && Number.isFinite(v);
+        case "isUsingOverage": return typeof v === "boolean";
+        default: return false;
+      }
+    });
+    return keysAre(["type", "rate_limit_info", "uuid", "session_id"]) && infoOk && typeof line["uuid"] === "string" && typeof line["session_id"] === "string" ? "ok" : "malformed";
+  }
+  if (type !== "system") return "none";
+  if (sub === "thinking_tokens") {
+    const count = (v: unknown): boolean => typeof v === "number" && Number.isFinite(v) && v >= 0;
+    return keysAre(["type", "subtype", "estimated_tokens", "estimated_tokens_delta", "uuid", "session_id"]) &&
+      count(line["estimated_tokens"]) && count(line["estimated_tokens_delta"]) && typeof line["uuid"] === "string" && typeof line["session_id"] === "string" ? "ok" : "malformed";
+  }
+  if (sub === "post_turn_summary") {
+    const keys = ["type", "subtype", "summarizes_uuid", "status_category", "status_detail", "needs_action", "uuid", "session_id"];
+    return keysAre(keys) && keys.every((k) => typeof line[k] === "string") ? "ok" : "malformed";
+  }
+  return "none";
+}
+const isDirectCaller = (v: unknown): boolean => isObject(v) && Object.keys(v).length === 1 && v["type"] === "direct";
 function onlyKeys(o: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
   return Object.keys(o).every((k) => allowed.has(k));
 }
@@ -671,7 +713,10 @@ function toolishKeyOutsideKnownPlaces(line: Record<string, unknown>): boolean {
     // Each content block type has a closed key set; any other key may carry
     // a call this ledger does not read.
     if (ctx === "block") {
-      const allowed = typeof bt === "string" && Object.hasOwn(BLOCK_KEYS, bt) ? BLOCK_KEYS[bt] : undefined;
+      const base = typeof bt === "string" && Object.hasOwn(BLOCK_KEYS, bt) ? BLOCK_KEYS[bt] : undefined;
+      // A real Claude Code 2.1.x tool_use block carries `caller: { type: "direct" }` (a plain call by the
+      // model itself). Only that exact value is read as a known key; any other caller stays unsupported.
+      const allowed = base !== undefined && bt === "tool_use" && isDirectCaller(v["caller"]) ? new Set([...base, "caller"]) : base;
       if (allowed === undefined || !onlyKeys(v, allowed)) return true;
     }
     for (const [k, child] of Object.entries(v)) {
@@ -680,6 +725,8 @@ function toolishKeyOutsideKnownPlaces(line: Record<string, unknown>): boolean {
       if (k === "server_tool_use" && ctx === "other" && zeroCounters(child)) continue;
       if (ctx === "line") {
         if (k === "parent_tool_use_id") continue;
+        // Display names for tool_use ids already read from the message (checked for shape in LINE_VALUE_SHAPE).
+        if (k === "tool_use_meta" && line["type"] === "assistant") continue;
         // The result line's denial list repeats tool_use blocks already read.
         if (k === "permission_denials" && line["type"] === "result") continue;
         // Tool output data, only alongside the tool_result block it belongs to.
@@ -704,11 +751,15 @@ const SUBAGENT_TOOLS: ReadonlySet<string> = new Set(["Agent", "Task"]);
 const MESSAGE_ID_MAX_LENGTH = 256;
 /** Y1-02: the keys the CLI writes on result and system lines. */
 const RESULT_LINE_KEYS = new Set(["type", "subtype", "is_error", "duration_ms", "duration_api_ms", "num_turns", "result", "session_id",
-  "total_cost_usd", "usage", "modelUsage", "permission_denials", "uuid", "errors", "api_error_status"]);
+  "total_cost_usd", "usage", "modelUsage", "permission_denials", "uuid", "errors", "api_error_status",
+  // Claude Code 2.1.201 result line, seen in a real run: timings and end reasons, plain scalars.
+  "ttft_ms", "ttft_stream_ms", "time_to_request_ms", "stop_reason", "terminal_reason", "fast_mode_state"]);
 const SYSTEM_BASE_KEYS = new Set(["type", "subtype", "session_id", "uuid"]);
 const SYSTEM_SUBTYPE_KEYS: Record<string, ReadonlySet<string>> = {
   init: new Set(["cwd", "tools", "mcp_servers", "model", "permissionMode", "slash_commands", "apiKeySource", "claude_code_version",
-    "output_style", "agents", "skills", "plugins", "betas"]),
+    "output_style", "agents", "skills", "plugins", "betas",
+    // Claude Code 2.1.201 init line, seen in a real run: plain flags/strings, no tool or call data.
+    "analytics_disabled", "product_feedback_disabled", "fast_mode_state", "memory_paths"]),
   compact_boundary: new Set(["compact_metadata"]),
 };
 const CONTAINER_KEYS = new Set(["id", "expires_at"]);
@@ -736,6 +787,12 @@ const usageShape = closed({
   cache_creation: (v) => v === null || closed({ ephemeral_5m_input_tokens: isCount, ephemeral_1h_input_tokens: isCount })(v),
   server_tool_use: (v) => v === null || closed({ web_search_requests: zero, web_fetch_requests: zero })(v),
   service_tier: strOrNull,
+  // Claude Code 2.1.201 (seen in a real run): where the request ran, its speed class, and the per-request counters.
+  inference_geo: strOrNull, speed: strOrNull,
+  iterations: (v) => v === null || arrOf(closed({
+    input_tokens: isCount, output_tokens: isCount, cache_creation_input_tokens: (x) => x === null || isCount(x), cache_read_input_tokens: (x) => x === null || isCount(x),
+    cache_creation: (x) => x === null || closed({ ephemeral_5m_input_tokens: isCount, ephemeral_1h_input_tokens: isCount })(x), type: isStr,
+  }))(v),
 });
 /** Y3-01: per-model usage as the CLI writes it; a non-zero web-search count is a call this ledger does not record. */
 const modelUsageEntry = closed({
@@ -750,17 +807,24 @@ const LINE_VALUE_SHAPE: Record<string, (v: unknown) => boolean> = {
   // system / init
   cwd: isStr, tools: arrOf(isStr), mcp_servers: arrOf(closed({ name: isStr, status: isStr })), model: isStr, permissionMode: isStr, slash_commands: arrOf(isStr),
   apiKeySource: isStr, claude_code_version: isStr, output_style: isStr, agents: arrOf(isStr), skills: arrOf(isStr), plugins: arrOf(closed({ name: isStr, path: isStr })),
+  analytics_disabled: (v) => typeof v === "boolean", product_feedback_disabled: (v) => typeof v === "boolean", fast_mode_state: isStr,
+  memory_paths: (v) => isObject(v) && Object.values(v).every(isStr),
   betas: arrOf(isStr), compact_metadata: closed({ trigger: isStr, pre_tokens: isCount }),
   // assistant / user (message and content blocks are checked separately)
   error: isStr, isSynthetic: (v) => typeof v === "boolean", isReplay: (v) => typeof v === "boolean",
   // result
   is_error: (v) => typeof v === "boolean", duration_ms: isCount, duration_api_ms: isCount, num_turns: isCount, result: isStr,
   total_cost_usd: isCount, usage: usageShape, modelUsage: (v) => isObject(v) && Object.values(v).every(modelUsageEntry),
+  ttft_ms: isCount, ttft_stream_ms: isCount, time_to_request_ms: isCount, stop_reason: strOrNull, terminal_reason: isStr,
+  request_id: isStr, timestamp: isStr,
+  tool_use_meta: arrOf(closed({ id: isStr, display_name: isStr, server_display_name: isStr })),
   errors: arrOf(isStr), api_error_status: (v) => v === null || isNum(v) || isStr(v),
 };
 const MESSAGE_VALUE_SHAPE: Record<string, (v: unknown) => boolean> = {
   id: isStr, type: isStr, role: isStr, model: isStr, stop_reason: strOrNull, stop_sequence: strOrNull, usage: usageShape,
   // Context-management edits describe cleared tool uses this ledger does not read.
+  // Always null in a supported transcript; anything else is data this ledger does not read.
+  stop_details: (v) => v === null, diagnostics: (v) => v === null,
   context_management: (v) => v === null || (isObject(v) && onlyKeys(v, new Set(["applied_edits"])) && Array.isArray(v["applied_edits"]) && v["applied_edits"].length === 0),
 };
 const BLOCK_VALUE_SHAPE: Record<string, Record<string, (v: unknown) => boolean>> = {
@@ -807,9 +871,10 @@ function allowedValuesWellShaped(line: Record<string, unknown>): boolean {
 }
 
 /** X3-04: the keys the CLI writes on assistant and user lines and their messages. */
-const ASSISTANT_LINE_KEYS = new Set(["type", "message", "session_id", "uuid", "parent_tool_use_id", "error"]);
-const USER_LINE_KEYS = new Set(["type", "message", "session_id", "uuid", "parent_tool_use_id", "tool_use_result", "isSynthetic", "isReplay"]);
-const ASSISTANT_MESSAGE_KEYS = new Set(["id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage", "container", "context_management"]);
+// 2.1.201 adds `request_id` and `tool_use_meta` (display names of the tool_use ids already in the message) on assistant lines.
+const ASSISTANT_LINE_KEYS = new Set(["type", "message", "session_id", "uuid", "parent_tool_use_id", "error", "request_id", "tool_use_meta"]);
+const USER_LINE_KEYS = new Set(["type", "message", "session_id", "uuid", "parent_tool_use_id", "tool_use_result", "isSynthetic", "isReplay", "timestamp"]);
+const ASSISTANT_MESSAGE_KEYS = new Set(["id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage", "container", "context_management", "stop_details", "diagnostics"]);
 const USER_MESSAGE_KEYS = new Set(["role", "content"]);
 
 /** X2-02: the keys each content block type carries. */

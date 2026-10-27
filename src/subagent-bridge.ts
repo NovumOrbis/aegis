@@ -9,7 +9,7 @@
  */
 
 import { StreamTranscriptCollector, resultFieldsWellTyped, type ParsedStreamTranscript, type ToolActivityObservation } from "./tool-activity.js";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { basename, join, resolve } from "path";
 import { OutputScope, executionScopedOutputsDir } from "./output-paths.js";
 import { assertValidExecutionId } from "./execution-id.js";
@@ -22,6 +22,7 @@ import {
   type ApprovedEnvBinding,
   type LocalExecutorIdentity,
 } from "./executor-identity.js";
+import { markTermination } from "./harness-invoke-options.js";
 import { createHash, randomUUID } from "crypto";
 import { promisify } from "util";
 import { AuditLog } from "./audit-log.js";
@@ -183,6 +184,21 @@ export interface ClaudeCliInvocationOptions {
    * verified against the real CLI.
    */
   readonly toolTranscript?: boolean;
+  /**
+   * V1 Slice 2: JSON for `--mcp-config`, naming the one Aegis delegation MCP
+   * server. `--strict-mcp-config` stays on, so it is the only server loaded.
+   * The tool it exposes is granted separately, through the allowed-tools list.
+   */
+  readonly mcpConfig?: string;
+  /**
+   * `--tools ""`: remove every built-in tool, leaving only MCP tools. Used for a delegating parent that has no built-in
+   * grant, so the model's tool set is the one Aegis delegation tool and nothing else (`--allowedTools` only pre-approves).
+   */
+  readonly noBuiltinTools?: boolean;
+  /** Upper bound on agent turns (`--max-turns`) for this call; absent leaves the CLI default. */
+  readonly maxTurns?: number;
+  /** V1 Slice 2: the host asks the call to stop (delegation timeout / cancellation). */
+  readonly signal?: AbortSignal;
 }
 
 export type AgentExecutor = (
@@ -465,9 +481,15 @@ function runClaudeCli(
      * into an error message (it would carry tool inputs and outputs).
      */
     transcript?: StreamTranscriptCollector;
+    /** The host asks the call to stop: kill the child and say whether it was seen to exit. */
+    signal?: AbortSignal;
   }
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolvePromise, rejectPromise) => {
+    if (opts.signal?.aborted === true) {
+      rejectPromise(markTermination(new Error("claude CLI was stopped by Aegis before it started"), "confirmed"));
+      return;
+    }
     // ── P0-B2 C4: immediate pre-spawn revalidation ─────────────────────────
     // Nothing may sit between this verification and the `spawn` below. It runs
     // per spawn (not per node), so a multi-agent node revalidates for every
@@ -525,6 +547,25 @@ function runClaudeCli(
       rejectPromise(new Error(`claude CLI timed out after ${CLAUDE_CLI_TIMEOUT_MS}ms`));
     }, CLAUDE_CLI_TIMEOUT_MS);
 
+    if (opts.signal !== undefined) {
+      opts.signal.addEventListener("abort", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.kill();
+        const escalate = setTimeout(() => child.kill("SIGKILL"), 1000);
+        const unconfirmed = setTimeout(() => {
+          clearTimeout(escalate);
+          rejectPromise(markTermination(new Error("claude CLI was stopped by Aegis request; its exit was not confirmed"), "unknown"));
+        }, 3000);
+        child.once("close", () => {
+          clearTimeout(escalate);
+          clearTimeout(unconfirmed);
+          rejectPromise(markTermination(new Error("claude CLI was stopped by Aegis request"), "confirmed"));
+        });
+      }, { once: true });
+    }
+
     const transcript = opts.transcript;
     const checkOverflow = (): void => {
       if (overflowed || settled) return;
@@ -540,7 +581,11 @@ function runClaudeCli(
     // L2-03: transcript mode decodes stdout as one UTF-8 stream, so a
     // multi-byte character split across chunks is never corrupted.
     if (transcript) child.stdout?.setEncoding("utf8");
+    // Diagnostics, off unless a file is named: the raw stream-json the CLI wrote, to learn a format the
+    // ledger parser does not read. It holds the prompt and the reply, never credentials.
+    const rawCapture = process.env["AEGIS_CLAUDE_STDOUT_TRACE_FILE"];
     child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (rawCapture !== undefined && rawCapture !== "") { try { appendFileSync(rawCapture, chunk); } catch { /* diagnostics only */ } }
       if (transcript) transcript.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
       else stdout += chunk.toString();
       checkOverflow();
@@ -642,11 +687,14 @@ export function buildClaudeCliArgs(
   return [
     "-p", prompt,
     "--model", model,
+    ...(options.noBuiltinTools === true ? ["--tools", ""] : []),
     ...allow,
     ...deny,
     // Disable the settings and extension surfaces (U025).
     "--settings", "{}",
     "--strict-mcp-config",
+    ...(options.mcpConfig !== undefined ? ["--mcp-config", options.mcpConfig] : []),
+    ...(options.maxTurns !== undefined ? ["--max-turns", String(options.maxTurns)] : []),
     ...(options.toolTranscript === true
       ? ["--output-format", "stream-json", "--verbose"]
       : ["--output-format", "json"]),
@@ -709,6 +757,7 @@ export function makeClaudeCliExecutor(
       ...(opts.approvedExecutor ? { approvedExecutor: opts.approvedExecutor } : {}),
       ...(opts.expectedEnv ? { expectedEnv: opts.expectedEnv } : {}),
       ...(collector ? { transcript: collector } : {}),
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     });
     const expectsStructuredOutput = options?.jsonSchema !== undefined;
     let data: {

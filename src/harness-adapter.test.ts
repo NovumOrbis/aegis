@@ -19,6 +19,9 @@ import type { PlannerCapability, WorkerPolicyCapabilityBinding } from "./node-ca
 import type { DAGPlan } from "./decomposer.js";
 import type { PolicyDecision } from "./policy-gate.js";
 import { cleanupTestAuthorities, persistTestAuthority } from "./test-authority-fixtures.js";
+import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
+import type { DelegationGrant } from "./delegation-grant.js";
+import type { DelegationSurface } from "./harness-invoke-options.js";
 
 function requestFor(cwd = createEmptyRoleContext()): AgentInvocation {
   const projectRoot = process.cwd();
@@ -218,6 +221,8 @@ interface WorkerRequestOptions {
   readonly shell?: false | "node_policy";
   readonly gitOps?: false | "node_policy";
   readonly policyCapabilities?: WorkerPolicyCapabilityBinding;
+  /** V1 Slice 2: the delegation grant the approved decision carries. */
+  readonly delegation?: DelegationGrant;
 }
 
 function workerRequest(
@@ -294,6 +299,7 @@ function workerRequest(
     providerEndpoints: {},
     decisionId: "unsealed",
     planHash: computePlanHash(authoritativePlan),
+    ...(options.delegation !== undefined ? { delegation: options.delegation } : {}),
   } as PolicyDecision & { decisionId: string; planHash: string };
   const persistedAuthority = persistTestAuthority(
     authoritativeDecision,
@@ -563,5 +569,121 @@ describe("D1 Claude harness adapter boundary", () => {
         allowGitOps: false,
       },
     })).toThrow(/TOOL_ENVELOPE_MISMATCH/);
+  });
+});
+
+
+describe("V1 Slice 2 — the delegation surface at the registry", () => {
+  afterEach(() => {
+    clearInvocationCallRegistryForTests();
+    cleanupTestAuthorities();
+  });
+
+  const GRANT: DelegationGrant = {
+    maxDepth: 1, maxPerInvocation: 2, maxConcurrent: 1, timeoutMs: 5000,
+    nodes: { "test-node": ["claude"] },
+    targets: { claude: { modelId: "claude-sonnet-4-6", modelTier: "sonnet" } },
+  };
+  const surfaceFor = (callId: string): DelegationSurface => ({
+    serverName: "aegis", toolName: "aegis_delegate", parentInvocationCallId: callId,
+    command: process.execPath, args: ["/nonexistent/bridge.js", "--socket", "/nonexistent/s", "--token", "t"],
+  });
+  const registryWith = (seen: string[][]) => new HarnessAdapterRegistry({
+    claudeAdapter: new ClaudeCodeAdapter({ transport: async ({ args }) => { seen.push([...args]); return { output: "worker output" }; } }),
+  });
+
+  it("offers the one MCP server and tool to a parent the approved decision lets delegate", async () => {
+    const parent = workerRequest("test", { delegation: GRANT });
+    const seen: string[][] = [];
+    await registryWith(seen).invoke(parent, parent.workerAuthority, { delegation: surfaceFor(parent.authority.invocation_call_id) });
+    const args = seen[0]!;
+    expect(args).toContain("--strict-mcp-config");
+    const config = JSON.parse(args[args.indexOf("--mcp-config") + 1]!);
+    expect(Object.keys(config.mcpServers)).toEqual(["aegis"]);
+    expect(config.mcpServers.aegis.command).toBe(process.execPath);
+    expect(args.flatMap((a, i) => (args[i - 1] === "--allowedTools" ? [a] : []))).toEqual(["Read", "mcp__aegis__aegis_delegate"]);
+    for (const tool of ["Write", "Edit", "Bash", "WebSearch", "WebFetch", "Task", "Agent"]) {
+      expect(args.flatMap((a, i) => (args[i - 1] === "--disallowedTools" ? [a] : []))).toContain(tool);
+    }
+  });
+
+  it("offers nothing when no surface is passed", async () => {
+    const parent = workerRequest("test", { delegation: GRANT });
+    const seen: string[][] = [];
+    await registryWith(seen).invoke(parent, parent.workerAuthority);
+    expect(seen[0]).not.toContain("--mcp-config");
+  });
+
+  it("refuses a surface for a parent whose approved decision grants no delegation", async () => {
+    const parent = workerRequest("test");
+    const seen: string[][] = [];
+    await expect(registryWith(seen).invoke(parent, parent.workerAuthority, { delegation: surfaceFor(parent.authority.invocation_call_id) }))
+      .rejects.toMatchObject({ code: "TOOL_ENVELOPE_MISMATCH", message: expect.stringMatching(/does not let delegate/) });
+    expect(seen).toHaveLength(0);
+  });
+
+  it("refuses a surface minted for another invocation, and a decision whose grant names a node it does not have", async () => {
+    const parent = workerRequest("test", { delegation: GRANT });
+    const seen: string[][] = [];
+    await expect(registryWith(seen).invoke(parent, parent.workerAuthority, { delegation: surfaceFor("inv_somebody_else") }))
+      .rejects.toMatchObject({ code: "TOOL_ENVELOPE_MISMATCH" });
+    const other = workerRequest("test", { delegation: { ...GRANT, nodes: { "other-node": ["claude"] } } });
+    await expect(registryWith(seen).invoke(other, other.workerAuthority, { delegation: surfaceFor(other.authority.invocation_call_id) }))
+      .rejects.toMatchObject({ code: "AUTHORITY_MISMATCH" });
+    expect(seen).toHaveLength(0);
+  });
+
+  it("refuses a surface for a non-worker role", async () => {
+    const plan = requestFor();
+    await expect(registryWith([]).invoke(plan, undefined, { delegation: surfaceFor(plan.authority.invocation_call_id) }))
+      .rejects.toMatchObject({ code: "TOOL_ENVELOPE_MISMATCH", message: expect.stringMatching(/only a worker/) });
+  });
+
+  it("never offers a surface to a delegated child, so a child cannot delegate (depth 1)", async () => {
+    const parent = workerRequest("test", { delegation: GRANT });
+    const loaded = loadAuthoritativeWorkerSource(parent.workerAuthority, parent.authority.execution_id);
+    if (!loaded.ok) throw new Error(loaded.reason);
+    const { plan, decision } = loaded.source;
+    const decisionId = (decision as { decisionId?: string }).decisionId!;
+    const cwd = createEmptyRoleContext("aegis-child-");
+    const input = {
+      kind: "worker_node_round" as const, node_id: "test-node", node_type: "test", required_capabilities: [],
+      authoritative_goal: plan.goal, node_description: "child", context_prompt: "child task", round_index: 1,
+    };
+    const projectIdentity = parent.authority.project_identity;
+    const authority = bindInvocationAuthorityFromSource({
+      run_id: parent.authority.run_id, execution_id: parent.authority.execution_id, role: "task_executor",
+      project_identity: projectIdentity, policy_source_identity: parent.authority.policy_source_identity,
+      catalog_identity: catalogIdentityBinding(), assignment_digest: sha256Json({ child: true }),
+      harness_id_bound: "claude", model_id_bound: "claude-sonnet-4-6", model_tier_bound: "sonnet",
+      invocation_profile_id: "aegis:invocation-profile:default@v1",
+      approved_executor: resolveLocalExecutorIdentity({ command: process.execPath }),
+      source_binding: {
+        kind: "delegated_child", policy_decision_id: decisionId, decision_id: decisionId,
+        plan_hash: computePlanHash(plan)!, parent_node_id: "test-node", parent_node_type: "test",
+        parent_invocation_call_id: parent.authority.invocation_call_id, delegation_index: 1, depth: 1,
+        target_harness: "claude", target_model_id: "claude-sonnet-4-6", call_index: 1, max_calls: 1,
+      },
+      input, context: createBoundedContext({ child: true }, 4096),
+      working_directory: createWorkingDirectoryAuthority({
+        kind: "empty_role_context", cwd, projectIdentityDigest: projectIdentity.identity_digest,
+        contextManifestDigest: roleContextManifestDigest(cwd), claudeMdPolicy: "reject_on_ancestry",
+      }),
+      tool_capability_envelope: createNoToolCapabilityEnvelope("aegis:delegate:test-node:1"),
+      call_index: 1, max_calls: 1, expires_at: new Date(Date.now() + 60_000).toISOString(),
+      authoritative_plan: plan, authoritative_decision: decision,
+    });
+    const child: AgentInvocation = {
+      authority, input, output_contract_id: "aegis.worker-output@existing", bounded_context: authority.bounded_context,
+      tool_capability_envelope: authority.tool_capability_envelope, working_directory_authority: authority.working_directory_authority,
+    };
+    const seen: string[][] = [];
+    await expect(registryWith(seen).invoke(child, parent.workerAuthority, { delegation: surfaceFor(parent.authority.invocation_call_id) }))
+      .rejects.toMatchObject({ code: "TOOL_ENVELOPE_MISMATCH" });
+    expect(seen).toHaveLength(0);
+    // The same child runs normally with no surface: no MCP, no tools.
+    await registryWith(seen).invoke(child, parent.workerAuthority);
+    expect(seen[0]).not.toContain("--mcp-config");
+    expect(seen[0]!.flatMap((a, i) => (seen[0]![i - 1] === "--allowedTools" ? [a] : []))).toEqual([]);
   });
 });

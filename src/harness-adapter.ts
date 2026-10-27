@@ -29,6 +29,8 @@ import { ClaudeCodeAdapter } from "./claude-code-adapter.js";
 import { CodexCliAdapter } from "./codex-cli-adapter.js";
 import { DeepseekAcpAdapter } from "./deepseek-acp-adapter.js";
 import { admitHarnessGrant, grantForEnvelope } from "./execution-profile.js";
+import { delegationTargetsFor, type DelegationGrant } from "./delegation-grant.js";
+import type { HarnessInvokeOptions } from "./harness-invoke-options.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 
 export type HarnessIdentity =
@@ -87,7 +89,7 @@ export type HarnessCapabilities =
 export interface HarnessAdapter {
   readonly identity: HarnessIdentity;
   readonly capabilities: HarnessCapabilities;
-  invoke(request: AgentInvocation, workerAuthority?: WorkerDispatchAuthority): Promise<AgentInvocationResult>;
+  invoke(request: AgentInvocation, workerAuthority?: WorkerDispatchAuthority, options?: HarnessInvokeOptions): Promise<AgentInvocationResult>;
 }
 
 const CLAUDE_CAPABILITIES = Object.freeze({
@@ -187,6 +189,7 @@ export class HarnessAdapterRegistry {
   async invoke(
     request: AgentInvocation,
     workerAuthority?: WorkerDispatchAuthority,
+    options?: HarnessInvokeOptions,
   ): Promise<AgentInvocationResult> {
     const validation = validateAgentInvocation(request);
     if (!validation.ok) {
@@ -246,6 +249,34 @@ export class HarnessAdapterRegistry {
         );
       }
       adapterWorkerAuthority = workerAuthority;
+      if (options?.delegation !== undefined) {
+        // The delegation surface is a grant: it is offered only to a graph-node parent
+        // (never to a delegated child, which makes depth > 1 unreachable) whose
+        // approved decision names this node and this invocation.
+        const binding = request.authority.source_binding;
+        const grant = (source.source.decision as { delegation?: DelegationGrant } | undefined)?.delegation;
+        if (binding.kind !== "node_policy" ||
+            delegationTargetsFor(grant, binding.node_id).length === 0 ||
+            options.delegation.parentInvocationCallId !== request.authority.invocation_call_id) {
+          throw new AgentInvocationError(
+            "TOOL_ENVELOPE_MISMATCH",
+            "a delegation surface was offered to an invocation the approved decision does not let delegate",
+            request.authority.invocation_call_id,
+            request.authority.role,
+            request.authority.harness_id_bound,
+            request.authority.model_id_bound,
+          );
+        }
+      }
+    } else if (options?.delegation !== undefined) {
+      throw new AgentInvocationError(
+        "TOOL_ENVELOPE_MISMATCH",
+        "only a worker invocation can be offered a delegation surface",
+        request.authority.invocation_call_id,
+        request.authority.role,
+        request.authority.harness_id_bound,
+        request.authority.model_id_bound,
+      );
     }
 
     const adapter = this.get(request.authority.harness_id_bound);
@@ -279,7 +310,7 @@ export class HarnessAdapterRegistry {
 
     let result: AgentInvocationResult;
     try {
-      result = await adapter.invoke(request, adapterWorkerAuthority);
+      result = await adapter.invoke(request, adapterWorkerAuthority, options);
     } catch (error) {
       if (error instanceof AgentInvocationError) throw error;
       const message = error instanceof Error ? error.message : String(error);

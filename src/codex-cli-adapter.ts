@@ -22,7 +22,7 @@
  * child receives the approved environment only.
  */
 import { spawn } from "node:child_process";
-import { realpathSync, statSync } from "node:fs";
+import { appendFileSync, realpathSync, statSync } from "node:fs";
 import {
   AgentInvocationError,
   CODEX_ADAPTER_ID,
@@ -39,38 +39,24 @@ import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import { buildApprovedChildEnv, claudeCliToolEnvelope } from "./subagent-bridge.js";
 import { verifyLocalExecutorIdentity, type LocalExecutorIdentity } from "./executor-identity.js";
 import type { ToolActivityInvocation } from "./tool-activity.js";
-import { isEnforcedCodexCatalogEntry, writeCodexCatalogFile } from "./codex-model-catalog.js";
+import {
+  isEnforcedCodexCatalogEntry,
+  isEnforcedCodexNativeCatalogEntry,
+  writeCodexCatalogFile,
+  type CodexNativeProfile,
+} from "./codex-model-catalog.js";
+import { buildCodexNativeExecArgs, codexPermissionOverrides, codexProjectConfigAncestor } from "./codex-native-profile.js";
+import { admitHarnessGrant, grantForEnvelope } from "./execution-profile.js";
 import { rmSync } from "node:fs";
 import { dirname } from "node:path";
+import { DELEGATION_SERVER_NAME, DELEGATION_TOOL_NAME } from "./delegation-grant.js";
+import { markTermination, terminationOf, type DelegationSurface, type HarnessInvokeOptions } from "./harness-invoke-options.js";
 
 const CODEX_TIMEOUT_MS = 5 * 60 * 1000;
 const CODEX_MAX_OUTPUT_BYTES = 1024 * 1024;
 
-/**
- * Codex features that expose command execution, file reads/writes, network,
- * delegation, connectors or hooks. Each is turned off with `--disable`, which
- * the CLI rejects for an unknown key — so a Codex version without one of these
- * keys fails the call rather than running with it silently enabled.
- */
-export const CODEX_DISABLED_FEATURES = Object.freeze([
-  "shell_tool",
-  "unified_exec",
-  "view_image",
-  "multi_agent",
-  "apps",
-  "plugins",
-  "browser_use",
-  "computer_use",
-  "image_generation",
-  "hooks",
-] as const);
-
-/** Config overrides (`-c key=value`, TOML values) for the no-tool worker. */
-export const CODEX_CONFIG_OVERRIDES = Object.freeze([
-  'web_search="disabled"',
-  'approval_policy="never"',
-  "mcp_servers={}",
-] as const);
+import { CODEX_CONFIG_OVERRIDES, CODEX_DISABLED_FEATURES } from "./codex-launch-constants.js";
+export { CODEX_CONFIG_OVERRIDES, CODEX_DISABLED_FEATURES };
 
 const IDENTITY: HarnessIdentity = Object.freeze({
   harness_id: CODEX_HARNESS_ID,
@@ -95,12 +81,35 @@ const CAPABILITIES: HarnessCapabilities = Object.freeze({
  * (`model_catalog_json`): it carries no apply_patch tool type and a disabled
  * shell type for exactly `model`.
  */
-export function buildCodexExecArgs(prompt: string, model: string, cwd: string, catalogPath: string): string[] {
+export function buildCodexExecArgs(
+  prompt: string,
+  model: string,
+  cwd: string,
+  catalogPath: string,
+  delegation?: DelegationSurface,
+  /** A delegated child: one text answer, confined like a delegating parent (no MCP server of its own). */
+  textChild = false,
+): string[] {
+  // V1 Slice 2: a delegating parent gets exactly one MCP server in place of the empty set. The server is
+  // required (a failed start fails the call), exposes only the delegation tool, and its calls are approved
+  // by the config rather than by a prompt nobody can answer in `exec`.
+  const overrides = delegation === undefined
+    ? CODEX_CONFIG_OVERRIDES
+    : CODEX_CONFIG_OVERRIDES.map((override) => override === "mcp_servers={}"
+        ? `mcp_servers={${delegation.serverName}={command=${JSON.stringify(delegation.command)},args=${JSON.stringify([...delegation.args])},` +
+          `required=true,enabled_tools=[${JSON.stringify(delegation.toolName)}],default_tools_approval_mode="approve",startup_timeout_sec=30}}`
+        : override);
+  // A delegating parent also runs under the read-only permission profile that confines reads to its (empty)
+  // workspace and has no network, instead of the legacy read-only sandbox, which can read the whole disk.
+  // Profiles and `--sandbox` do not compose, so exactly one of them is on the argv.
+  const confined = delegation !== undefined || textChild;
+  const confinement = confined ? [] : ["--sandbox", "read-only"];
+  const profile = confined ? codexPermissionOverrides("review").flatMap((override) => ["-c", override]) : [];
   return [
     "exec",
     "--json",
     "--color", "never",
-    "--sandbox", "read-only",
+    ...confinement,
     "--skip-git-repo-check",
     "--ephemeral",
     "--ignore-user-config",
@@ -108,8 +117,9 @@ export function buildCodexExecArgs(prompt: string, model: string, cwd: string, c
     "-C", cwd,
     "-m", model,
     ...CODEX_DISABLED_FEATURES.flatMap((feature) => ["--disable", feature]),
-    ...CODEX_CONFIG_OVERRIDES.flatMap((override) => ["-c", override]),
+    ...overrides.flatMap((override) => ["-c", override]),
     "-c", `model_catalog_json=${JSON.stringify(catalogPath)}`,
+    ...profile,
     "--",
     prompt,
   ];
@@ -140,7 +150,19 @@ const tokenCount = (v: unknown): v is number => typeof v === "number" && Number.
  * that is not a JSON object, a `turn.failed` or `error` event, any tool item
  * (the worker is text-only), no completed turn, or no agent message.
  */
-export function parseCodexTranscript(stdout: string): CodexTranscript {
+export interface CodexParseOptions {
+  /** The Aegis delegation MCP tool call is tolerated. */
+  readonly delegation?: boolean;
+  /**
+   * A native Profile: command execution is tolerated (Codex reads and edits through it), and a
+   * file change only under `implement`. Everything else that reaches outside text stays a failure.
+   */
+  readonly native?: CodexNativeProfile;
+}
+
+export function parseCodexTranscript(stdout: string, options: boolean | CodexParseOptions = false): CodexTranscript {
+  const delegationAllowed = typeof options === "boolean" ? options : options.delegation === true;
+  const native = typeof options === "boolean" ? undefined : options.native;
   let message: string | undefined;
   let usage: { input_tokens?: unknown; output_tokens?: unknown } | undefined;
   let completed = false;
@@ -162,7 +184,12 @@ export function parseCodexTranscript(stdout: string): CodexTranscript {
       if (!isObject(item) || typeof item["type"] !== "string") {
         throw new CodexTranscriptError("OUTPUT_CONTRACT_INVALID", "codex item event has no typed item");
       }
-      if (TOOL_ITEM_TYPES.has(item["type"])) {
+      // The one tool a delegating parent may use is the Aegis delegation tool, by exact server and name.
+      const isDelegateCall = delegationAllowed && item["type"] === "mcp_tool_call" &&
+        item["server"] === DELEGATION_SERVER_NAME && item["tool"] === DELEGATION_TOOL_NAME;
+      const isNativeCall = native !== undefined &&
+        (item["type"] === "command_execution" || (item["type"] === "file_change" && native === "implement"));
+      if (TOOL_ITEM_TYPES.has(item["type"]) && !isDelegateCall && !isNativeCall) {
         throw new CodexTranscriptError("TOOL_ENVELOPE_MISMATCH", `codex reported a ${item["type"]} item in a no-tool worker`);
       }
       if (type === "item.completed" && item["type"] === "agent_message") {
@@ -187,8 +214,18 @@ export function parseCodexTranscript(stdout: string): CodexTranscript {
 }
 
 /** Spawn the approved Codex executable (C4 pre-spawn revalidation) and collect stdout. */
-export function runCodexCli(identity: LocalExecutorIdentity, args: string[], cwd: string, timeoutMs: number): Promise<string> {
+export function runCodexCli(
+  identity: LocalExecutorIdentity,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string> {
   return new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted === true) {
+      rejectPromise(markTermination(new Error("codex CLI was stopped by Aegis before it started"), "confirmed"));
+      return;
+    }
     const verification = verifyLocalExecutorIdentity(identity, { expectedEnv: identity.approvedEnv });
     if (!verification.ok) {
       rejectPromise(new AgentInvocationErrorLike("EXECUTOR_IDENTITY_MISMATCH", `approved executor failed pre-spawn revalidation: ${verification.reason}`));
@@ -210,6 +247,21 @@ export function runCodexCli(identity: LocalExecutorIdentity, args: string[], cwd
     let settled = false;
     const finish = (fn: () => void): void => { if (!settled) { settled = true; clearTimeout(timer); fn(); } };
     const timer = setTimeout(() => finish(() => { child.kill(); rejectPromise(new Error(`codex CLI timed out after ${timeoutMs}ms`)); }), timeoutMs);
+    if (signal !== undefined) {
+      signal.addEventListener("abort", () => finish(() => {
+        child.kill();
+        const escalate = setTimeout(() => child.kill("SIGKILL"), 1000);
+        const unconfirmed = setTimeout(() => {
+          clearTimeout(escalate);
+          rejectPromise(markTermination(new Error("codex CLI was stopped by Aegis request; its exit was not confirmed"), "unknown"));
+        }, 3000);
+        child.once("close", () => {
+          clearTimeout(escalate);
+          clearTimeout(unconfirmed);
+          rejectPromise(markTermination(new Error("codex CLI was stopped by Aegis request"), "confirmed"));
+        });
+      }), { once: true });
+    }
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
       stdout += chunk;
@@ -282,7 +334,7 @@ export class CodexCliAdapter implements HarnessAdapter {
     this.now = options.now ?? (() => new Date());
   }
 
-  async invoke(request: AgentInvocation, workerAuthority?: WorkerDispatchAuthority): Promise<AgentInvocationResult> {
+  async invoke(request: AgentInvocation, workerAuthority?: WorkerDispatchAuthority, invokeOptions?: HarnessInvokeOptions): Promise<AgentInvocationResult> {
     const validation = validateAgentInvocation(request, this.now());
     if (!validation.ok) throw errorFor(validation.code, validation.reason, request);
     const authority = request.authority;
@@ -296,9 +348,22 @@ export class CodexCliAdapter implements HarnessAdapter {
       throw errorFor("MODEL_ID_MISMATCH", "bound Codex model id is malformed", request);
     }
     const envelope = authority.tool_capability_envelope;
-    if (envelope.allowed_tools.length !== 0 || envelope.network !== false || envelope.file_write !== false ||
-        envelope.shell !== false || envelope.git_ops !== false) {
+    // The Profile the sealed envelope asks for must be one Codex is enabled to serve. Today that is
+    // text_consult only; review and implement are wired but refused here until enabled in source.
+    const admission = admitHarnessGrant(CODEX_HARNESS_ID, "task_executor", grantForEnvelope(envelope));
+    if (!admission.ok) throw errorFor("TOOL_ENVELOPE_MISMATCH", `the Codex harness refuses the granted profile: ${admission.reason}`, request);
+    const profile = admission.profile;
+    const native: CodexNativeProfile | undefined = profile === "review" || profile === "implement" ? profile : undefined;
+    if (profile !== "text_consult" && native === undefined) {
+      throw errorFor("TOOL_ENVELOPE_MISMATCH", `the Codex adapter has no launch configuration for profile "${profile}"`, request);
+    }
+    if (native === undefined && (envelope.allowed_tools.length !== 0 || envelope.network !== false || envelope.file_write !== false ||
+        envelope.shell !== false || envelope.git_ops !== false)) {
       throw errorFor("TOOL_ENVELOPE_MISMATCH", "the Codex worker runs only with a no-tool envelope", request);
+    }
+    if (native !== undefined && (envelope.network !== false || envelope.shell !== false || envelope.git_ops !== false ||
+        (native === "review" && envelope.file_write !== false))) {
+      throw errorFor("TOOL_ENVELOPE_MISMATCH", `a native ${native} Codex call carries no network, shell-grant or git effect${native === "review" ? " and no file-write effect" : ""}`, request);
     }
     if (workerAuthority === undefined ||
         workerAuthority.runId !== authority.run_id ||
@@ -314,10 +379,13 @@ export class CodexCliAdapter implements HarnessAdapter {
     if (!workerValidation.ok) throw errorFor(workerValidation.code, workerValidation.reason, request);
     // The enforced startup catalog and the verified executable come from the
     // authoritative decision only; both are rechecked before any spawn.
-    const codexWorker = (source.source.decision as { codexWorker?: { executableSha256?: unknown; catalogEntry?: unknown } } | undefined)?.codexWorker;
-    if (codexWorker === undefined || codexWorker.executableSha256 !== authority.approved_executor.contentSha256 ||
-        !isEnforcedCodexCatalogEntry(codexWorker.catalogEntry, authority.model_id_bound)) {
-      throw errorFor("NO_APPROVED_RUNTIME", "no verified Codex executable and enforced model catalog are bound for this worker", request);
+    const codexWorker = (source.source.decision as { codexWorker?: { executableSha256?: unknown; catalogEntry?: unknown; nativeCatalogEntries?: Record<string, unknown> } } | undefined)?.codexWorker;
+    const catalogEntry = native === undefined ? codexWorker?.catalogEntry : codexWorker?.nativeCatalogEntries?.[native];
+    const entryEnforced = native === undefined
+      ? isEnforcedCodexCatalogEntry(catalogEntry, authority.model_id_bound)
+      : isEnforcedCodexNativeCatalogEntry(catalogEntry, authority.model_id_bound, native);
+    if (codexWorker === undefined || codexWorker.executableSha256 !== authority.approved_executor.contentSha256 || !entryEnforced) {
+      throw errorFor("NO_APPROVED_RUNTIME", `no verified Codex executable and enforced model catalog are bound for this ${native ?? "text"} worker`, request);
     }
 
     const cwd = authority.working_directory_authority.cwd;
@@ -330,24 +398,41 @@ export class CodexCliAdapter implements HarnessAdapter {
       throw errorFor("WORKING_DIRECTORY_MISMATCH", "bound worker cwd is unavailable", request);
     }
 
+    if (native !== undefined || invokeOptions?.delegation !== undefined || invokeOptions?.textChild === true) {
+      const projectConfig = codexProjectConfigAncestor(cwd);
+      if (projectConfig !== null) {
+        throw errorFor("WORKING_DIRECTORY_MISMATCH", `${projectConfig} is a Codex project config layer that could replace the permission profile with the legacy sandbox; a native or delegating Codex call is not dispatched beside it`, request);
+      }
+    }
     const prompt = JSON.stringify({ input: request.input, context: request.bounded_context.value });
-    const catalogPath = writeCodexCatalogFile(codexWorker.catalogEntry);
-    const args = buildCodexExecArgs(prompt, authority.model_id_bound, cwd, catalogPath);
+    const catalogPath = writeCodexCatalogFile(catalogEntry as Record<string, unknown>);
+    const args = native === undefined
+      ? buildCodexExecArgs(prompt, authority.model_id_bound, cwd, catalogPath, invokeOptions?.delegation, invokeOptions?.textChild === true)
+      : buildCodexNativeExecArgs(native, prompt, authority.model_id_bound, cwd, catalogPath, invokeOptions?.delegation);
     let stdout: string;
     try {
-      stdout = await runCodexCli(authority.approved_executor, args, cwd, this.timeoutMs);
+      stdout = await runCodexCli(authority.approved_executor, args, cwd, this.timeoutMs, invokeOptions?.signal);
     } catch (error) {
       rmSync(dirname(catalogPath), { recursive: true, force: true });
       if (error instanceof AgentInvocationErrorLike) throw errorFor(error.code, error.message, request);
       const message = error instanceof Error ? error.message : String(error);
       // A process was spawned with `-m <bound>`: that is a request assertion,
       // not evidence of the answering model.
-      throw withToolActivity(errorFor(transportCode(message), message, request, authority.model_id_bound, true), request);
+      const failure = withToolActivity(errorFor(transportCode(message), message, request, authority.model_id_bound, true), request);
+      const termination = terminationOf(error);
+      if (termination !== undefined) markTermination(failure, termination);
+      throw failure;
     }
     rmSync(dirname(catalogPath), { recursive: true, force: true });
+    // Diagnostics, off unless a file is named: the raw `--json` stream (prompt and reply, never credentials).
+    const rawCapture = process.env["AEGIS_CODEX_STDOUT_TRACE_FILE"];
+    if (rawCapture !== undefined && rawCapture !== "") { try { appendFileSync(rawCapture, stdout); } catch { /* diagnostics only */ } }
     let transcript: CodexTranscript;
     try {
-      transcript = parseCodexTranscript(stdout);
+      transcript = parseCodexTranscript(stdout, {
+        delegation: invokeOptions?.delegation !== undefined,
+        ...(native !== undefined ? { native } : {}),
+      });
     } catch (error) {
       const code = error instanceof CodexTranscriptError ? error.code : "OUTPUT_CONTRACT_INVALID";
       throw withToolActivity(errorFor(code, error instanceof Error ? error.message : String(error), request, authority.model_id_bound, true), request);

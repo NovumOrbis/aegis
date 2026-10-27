@@ -44,9 +44,20 @@ import {
   type AssignmentPolicyConfig,
 } from "./assignment/index.js";
 import { bindReviewerAssignment, type ReviewerAssignment } from "./reviewer-assignment.js";
-import { enforcedCodexCatalogEntry, parseCodexVerified, type CodexVerifiedRecord } from "./codex-model-catalog.js";
-import { deepseekTextProfileProblem, deepseekWorkerFromVerified, parseDeepseekVerified, type DeepseekVerifiedRecord } from "./deepseek-acp-config.js";
+import { enforcedCodexCatalogEntry, enforcedCodexNativeCatalogEntry, parseCodexVerified, type CodexVerifiedRecord } from "./codex-model-catalog.js";
+import { deepseekProfileProblem, deepseekTextProfileProblem, deepseekWorkerFromVerified, parseDeepseekVerified, type DeepseekProfileName, type DeepseekVerifiedRecord } from "./deepseek-acp-config.js";
 import { admitHarnessGrant, grantForRequiredCapabilities } from "./execution-profile.js";
+import {
+  DELEGATION_MAX_CONCURRENT,
+  DELEGATION_MAX_DEPTH,
+  delegationNeedsHarness,
+  parseDelegationPolicy,
+  type DelegationGrant,
+  type DelegationPolicyConfig,
+  type DelegationTargetBinding,
+} from "./delegation-grant.js";
+import { GOVERNED_NODE_TYPES } from "./node-capability-authority.js";
+import { parseProjectChecks, type ProjectCheckGrant } from "./project-check.js";
 import {
   CLAUDE_HARNESS_ID,
   CODEX_HARNESS_ID,
@@ -128,6 +139,17 @@ export interface PolicyConfig {
    * starts it in ACP stdio mode. Without it no deepseek worker is admitted.
    */
   deepseekVerified?: DeepseekVerifiedRecord;
+  /**
+   * V1 Slice 2: which worker nodes may delegate a bounded text task to another
+   * harness, and to which. Absent ⇒ no delegation exists. This is the only
+   * authority for it; it is materialised into the decision a human approves.
+   */
+  delegation?: DelegationPolicyConfig;
+  /**
+   * V1 Slice 3: explicitly authorized project checks Aegis runs itself after the
+   * plan's work finishes. Absent ⇒ none exist. Each is an exact argv (no shell).
+   */
+  projectChecks?: ProjectCheckGrant[];
   // ── v4.2 intelligent model & harness selection (design §D.5) ──
   /**
    * How models are chosen. "intelligent" (default) respects the Plan Agent's
@@ -327,13 +349,28 @@ export interface PolicyDecision {
    * executable digest the operator verified, and the enforced single-entry
    * startup catalog (every tool-granting ModelInfo field off) for the bound model.
    */
-  codexWorker?: { executableSha256: string; catalogEntry: Record<string, unknown> };
+  codexWorker?: {
+    executableSha256: string;
+    catalogEntry: Record<string, unknown>;
+    /**
+     * Wired, currently unreachable (V1 Slice 3): the enforced catalog entry per native Profile a
+     * Codex node asks for. Absent from every decision while native Profiles are disabled.
+     */
+    nativeCatalogEntries?: Record<string, Record<string, unknown>>;
+  };
   /**
    * DeepSeek Harness (V1 Slice 1): present exactly when a node binds the
    * deepseek worker. The operator-verified executable digest, pinned ACP
    * protocol version and launch argv.
    */
   deepseekWorker?: DeepseekVerifiedRecord;
+  /**
+   * V1 Slice 2: present exactly when some node may delegate. Integrity-protected
+   * in the decision id; never widened by a model or the MCP bridge.
+   */
+  delegation?: DelegationGrant;
+  /** V1 Slice 3: the approved project checks; approval adds each one's executable identity. */
+  projectChecks?: ProjectCheckGrant[];
 }
 
 /**
@@ -785,7 +822,7 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
     if (v !== null) {
       config.deepseekVerified = v;
     } else {
-      warnInvalid("deepseekVerified must be { executableSha256: <sha256 hex>, acpProtocolVersion: <integer >= 1>, launchArgs: string[], textProfile?: string }");
+      warnInvalid("deepseekVerified must be { executableSha256: <sha256 hex>, acpProtocolVersion: <integer >= 1>, launchArgs: string[], textProfile?: string, nativeProfiles?: { review?: string, implement?: string } }");
     }
   }
 
@@ -795,6 +832,24 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
       config.deepseekModel = v;
     } else {
       warnInvalid(`deepseekModel must match /^[A-Za-z0-9._:/@-]{1,128}$/ (got ${JSON.stringify(v)})`);
+    }
+  }
+
+  if ("delegation" in raw) {
+    const v = parseDelegationPolicy(raw.delegation, GOVERNED_NODE_TYPES);
+    if (v !== null) {
+      config.delegation = v;
+    } else {
+      warnInvalid("delegation must be { nodeTypes: <governed node types>, targets: <claude|codex|deepseek-acp>[], maxPerInvocation?: 1..5, timeoutMs?: 1000..600000, claudeTier?: haiku|sonnet }");
+    }
+  }
+
+  if ("projectChecks" in raw) {
+    const v = parseProjectChecks(raw.projectChecks);
+    if (v !== null) {
+      config.projectChecks = v;
+    } else {
+      warnInvalid("projectChecks must be 1..8 of { id: <a-z0-9_->, argv: [<program>, ...args] (not a shell), timeoutMs?: 1000..600000 } with unique ids");
     }
   }
 
@@ -1415,6 +1470,8 @@ export function evaluatePolicyWithConfig(
     signature: "absent",
   };
 
+  const delegation = buildDelegationGrant(nodes, config);
+
   return {
     executionId: newExecutionId(),
     riskLevel: plan.risk_level,
@@ -1428,15 +1485,93 @@ export function evaluatePolicyWithConfig(
     projectIdentity,
     policySource,
     providerEndpoints,
-    ...(Object.values(nodes).some((n) => n.harness === CODEX_HARNESS_ID && n.provider === null) && config.codexVerified && config.codexModel
+    ...(delegation !== undefined ? { delegation } : {}),
+    ...(config.projectChecks !== undefined ? { projectChecks: config.projectChecks.map((c) => ({ id: c.id, argv: [...c.argv], timeoutMs: c.timeoutMs })) } : {}),
+    ...((Object.values(nodes).some((n) => n.harness === CODEX_HARNESS_ID && n.provider === null) || delegationNeedsHarness(delegation, CODEX_HARNESS_ID)) && config.codexVerified && config.codexModel
       ? { codexWorker: {
           executableSha256: config.codexVerified.executableSha256,
           catalogEntry: enforcedCodexCatalogEntry(config.codexVerified, config.codexModel),
+          ...(codexNativeCatalogEntries(plan, nodes, config) !== undefined ? { nativeCatalogEntries: codexNativeCatalogEntries(plan, nodes, config)! } : {}),
         } }
       : {}),
-    ...(Object.values(nodes).some((n) => n.harness === DEEPSEEK_HARNESS_ID && n.provider === null) && config.deepseekVerified && config.deepseekModel
+    ...((Object.values(nodes).some((n) => n.harness === DEEPSEEK_HARNESS_ID && n.provider === null) || delegationNeedsHarness(delegation, DEEPSEEK_HARNESS_ID)) && config.deepseekVerified && config.deepseekModel
       ? { deepseekWorker: deepseekWorkerFromVerified(config.deepseekVerified) }
       : {}),
+  };
+}
+
+/** The enforced native catalog entry per Profile the plan's Codex nodes ask for (none while disabled). */
+function codexNativeCatalogEntries(
+  plan: DAGPlan,
+  nodes: Record<string, NodePolicy>,
+  config: PolicyConfig,
+): Record<string, Record<string, unknown>> | undefined {
+  if (config.codexVerified === undefined || config.codexModel === undefined) return undefined;
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const node of plan.nodes) {
+    const policy = nodes[node.id];
+    if (policy === undefined || policy.harness !== CODEX_HARNESS_ID || policy.provider !== null) continue;
+    const profile = grantForRequiredCapabilities(node.required_capabilities ?? []).profile;
+    if (profile === "review" || profile === "implement") {
+      out[profile] = enforcedCodexNativeCatalogEntry(config.codexVerified, config.codexModel, profile);
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Materialise the operator's `delegation` policy into the grant a human approves
+ * with the plan: which parent nodes may delegate, to which harnesses, and the
+ * model each target is bound to. A target the policy names but cannot dispatch
+ * (unverified Codex/DeepSeek, an unapproved Claude model) fails the decision
+ * rather than being dropped, so approval never shows a grant that cannot run.
+ */
+function buildDelegationGrant(
+  nodes: Record<string, NodePolicy>,
+  config: PolicyConfig,
+): DelegationGrant | undefined {
+  const policy = config.delegation;
+  if (policy === undefined) return undefined;
+  const parents = Object.values(nodes).filter((n) => policy.nodeTypes.includes(n.nodeType) && n.effectiveRisk !== "L4");
+  const grantedNodes: Record<string, string[]> = {};
+  for (const parent of parents) {
+    const targets = policy.targets.filter((t) => t !== parent.harness);
+    if (targets.length > 0) grantedNodes[parent.nodeId] = targets;
+  }
+  if (Object.keys(grantedNodes).length === 0) return undefined;
+
+  const targets: Record<string, DelegationTargetBinding> = {};
+  const needed = new Set(Object.values(grantedNodes).flat());
+  for (const harness of needed) {
+    if (harness === CLAUDE_HARNESS_ID) {
+      const tier: ModelTier = policy.claudeTier ?? "sonnet";
+      const modelId = config.modelTierMap?.[tier] ?? DEFAULT_MODEL_IDS[tier];
+      if (!modelId || !isApprovedCatalogModelId(modelId)) {
+        throw new Error(`policy-gate: delegation target "claude" has no approved catalog model for tier "${tier}"`);
+      }
+      targets[harness] = { modelId, modelTier: tier };
+    } else if (harness === CODEX_HARNESS_ID) {
+      if (config.codexModel === undefined || config.codexVerified === undefined) {
+        throw new Error(`policy-gate: delegation target "codex" requires policy codexModel and codexVerified — delegation to it is disabled without them`);
+      }
+      enforcedCodexCatalogEntry(config.codexVerified, config.codexModel);
+      targets[harness] = { modelId: config.codexModel, modelTier: "sonnet" };
+    } else if (harness === DEEPSEEK_HARNESS_ID) {
+      if (config.deepseekModel === undefined || config.deepseekVerified === undefined) {
+        throw new Error(`policy-gate: delegation target "deepseek-acp" requires policy deepseekModel and deepseekVerified — delegation to it is disabled without them`);
+      }
+      const toolBoundary = deepseekTextProfileProblem(config.deepseekVerified);
+      if (toolBoundary !== null) throw new Error(`policy-gate: delegation target "deepseek-acp": ${toolBoundary}`);
+      targets[harness] = { modelId: config.deepseekModel, modelTier: "sonnet" };
+    }
+  }
+  return {
+    maxDepth: DELEGATION_MAX_DEPTH,
+    maxPerInvocation: policy.maxPerInvocation,
+    maxConcurrent: DELEGATION_MAX_CONCURRENT,
+    timeoutMs: policy.timeoutMs,
+    nodes: grantedNodes,
+    targets,
   };
 }
 
@@ -1715,6 +1850,10 @@ function evaluateNode(
         );
       }
       enforcedCodexCatalogEntry(config.codexVerified, config.codexModel);
+      // A native Profile (review / implement) additionally needs the operator's ModelInfo to back it.
+      if (admission.profile === "review" || admission.profile === "implement") {
+        enforcedCodexNativeCatalogEntry(config.codexVerified, config.codexModel, admission.profile);
+      }
     } else {
       if (config.deepseekModel === undefined) {
         throw new Error(`policy-gate: harness "deepseek-acp" requires policy deepseekModel — no DeepSeek model id is assumed`);
@@ -1724,9 +1863,9 @@ function evaluateNode(
           `policy-gate: harness "deepseek-acp" requires policy deepseekVerified (verified executable SHA-256, ACP protocol version and launch argv) — DeepSeek worker dispatch is disabled without it`
         );
       }
-      // Identity is not a tool boundary: only a configuration Aegis has verified
-      // as no-tool Text/Consult may be dispatched. No real one is verified yet.
-      const toolBoundary = deepseekTextProfileProblem(config.deepseekVerified);
+      // Identity is not a tool boundary: only a configuration Aegis has verified for THIS Profile
+      // (Text/Consult, Review or Implement) may be dispatched. No real one is verified yet.
+      const toolBoundary = deepseekProfileProblem(config.deepseekVerified, admission.profile as DeepseekProfileName);
       if (toolBoundary !== null) {
         throw new Error(`policy-gate: harness "deepseek-acp" for node "${node.id}": ${toolBoundary}`);
       }

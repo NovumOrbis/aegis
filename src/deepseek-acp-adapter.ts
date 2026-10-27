@@ -31,7 +31,8 @@
  * child receives the approved environment only.
  */
 import { spawn } from "node:child_process";
-import { realpathSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, resolve as resolvePath, sep } from "node:path";
 import {
   AgentInvocationError,
   DEEPSEEK_ADAPTER_ID,
@@ -47,11 +48,16 @@ import {
 import type { HarnessAdapter, HarnessCapabilities, HarnessIdentity } from "./harness-adapter.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import { buildApprovedChildEnv, claudeCliToolEnvelope } from "./subagent-bridge.js";
+import { DELEGATION_TOOL_NAME } from "./delegation-grant.js";
+import { markTermination, terminationOf, type DelegationSurface, type HarnessInvokeOptions } from "./harness-invoke-options.js";
+import { admitHarnessGrant, grantForEnvelope } from "./execution-profile.js";
+import { DSH_ACCOUNT_PROVIDER, DSH_PROFILES, dshPreflight, prepareDshLaunch, verifyDshEntry, type DshEntry, type DshOverlayParams } from "./dsh-profile.js";
 import { verifyLocalExecutorIdentity, type LocalExecutorIdentity } from "./executor-identity.js";
 import type { ToolActivityInvocation } from "./tool-activity.js";
 import {
+  deepseekProfileEntry,
+  deepseekProfileProblem,
   deepseekRuntimeAgentName,
-  deepseekTextProfileProblem,
   isDeepseekWorkerRecord,
   launchArgsBindModel,
   resolveDeepseekLaunchArgs,
@@ -59,6 +65,7 @@ import {
 } from "./deepseek-acp-config.js";
 
 const DEEPSEEK_TIMEOUT_MS = 5 * 60 * 1000;
+/** The ACP provider route the pinned dsh Profiles pin (rc.3 base default). */
 const DEEPSEEK_MAX_OUTPUT_BYTES = 1024 * 1024;
 /** After a kill, how long to wait for the process to actually close before saying its exit is unconfirmed. */
 const EXIT_CONFIRM_MS = 3000;
@@ -110,6 +117,32 @@ const BENIGN_UPDATES: ReadonlySet<string> = new Set([
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
+/**
+ * ACP `session/update: usage_update`: `{ sessionUpdate, used, size, cost? }` for this session, where `used` and `size`
+ * are non-negative whole numbers, `used <= size`, and `cost` (optional) is `{ amount, currency }`. `_meta` is allowed.
+ * Returns why it is invalid, or null.
+ */
+export function usageUpdateProblem(params: unknown, update: Record<string, unknown>, sessionId: string | undefined): string | null {
+  const own = isObject(params) ? params["sessionId"] : undefined;
+  if (typeof own !== "string" || own.length === 0) return "no sessionId";
+  if (sessionId !== undefined && own !== sessionId) return "it names another session";
+  const unknown = Object.keys(update).filter((k) => k !== "sessionUpdate" && k !== "used" && k !== "size" && k !== "cost" && k !== "_meta");
+  if (unknown.length > 0) return `unexpected field "${unknown[0]}"`;
+  const used = update["used"];
+  const size = update["size"];
+  if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0) return "used is not a non-negative whole number";
+  if (typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0) return "size is not a positive whole number";
+  if (used > size) return "used exceeds size";
+  const cost = update["cost"];
+  if (cost !== undefined) {
+    if (!isObject(cost) || Object.keys(cost).some((k) => k !== "amount" && k !== "currency")) return "cost is not { amount, currency }";
+    if (typeof cost["amount"] !== "number" || !Number.isFinite(cost["amount"]) || cost["amount"] < 0) return "cost.amount is not a non-negative number";
+    if (typeof cost["currency"] !== "string" || cost["currency"].length === 0 || cost["currency"].length > 8) return "cost.currency is not a short string";
+  }
+  if (update["_meta"] !== undefined && !isObject(update["_meta"])) return "_meta is not an object";
+  return null;
+}
+
 export interface AcpTurnRequest {
   readonly protocolVersion: number;
   readonly cwd: string;
@@ -117,6 +150,96 @@ export interface AcpTurnRequest {
   readonly timeoutMs: number;
   /** When set, `initialize` must report this `agentInfo.name`; the call fails closed otherwise. */
   readonly expectedAgentName?: string;
+  /**
+   * V1 Slice 2: the one Aegis delegation MCP server this session is given. Its
+   * tool calls (matched by the delegation tool's name) are the only tool use
+   * tolerated; permission is granted for that call alone.
+   */
+  readonly delegation?: DelegationSurface;
+  /** The host asks the call to stop (delegation timeout / cancellation). */
+  readonly signal?: AbortSignal;
+  /**
+   * A native Profile (wired, currently inadmissible): the ACP tool kinds the client lets through
+   * and the one workspace their locations must stay inside. Without it every tool is a violation.
+   */
+  readonly toolPolicy?: AcpToolPolicy;
+  /** Environment added to the approved one (a private DSH_HOME); never anything inherited. */
+  readonly extraEnv?: Readonly<Record<string, string>>;
+  /** Re-checked immediately before spawn (an interpreter's entry script); a string is the refusal reason. */
+  readonly preSpawnCheck?: () => string | null;
+  /** Diagnostics: every ACP message in either direction. Never changes behaviour. */
+  readonly trace?: (direction: "out" | "in", message: unknown) => void;
+}
+
+/**
+ * `[llm-deepseek-account] model listing from https://api.deepseek.com/models loaded N model(s), skipped M row(s)`:
+ * dsh logs this to stdout when it fetches the account catalog. Anything else that is not JSON still fails closed.
+ */
+export const DSH_ACCOUNT_LISTING_LOG = /^\[llm-deepseek-account\] model listing from https:\/\/api\.deepseek\.com\/models loaded \d{1,4} model\(s\), skipped \d{1,4} row\(s\)$/;
+
+export interface AcpToolPolicy {
+  readonly kinds: readonly string[];
+  /**
+   * The tool names allowed when the agent announces a call the way dsh rc.3 does: `kind: "other"`,
+   * the tool's name as `title`, its arguments in `rawInput`, no `locations` and no permission request
+   * (observed in a real run). Without this a real dsh call can never match `kinds`.
+   */
+  readonly tools?: readonly string[];
+  readonly workspace: string;
+}
+
+const PATH_KEY = /path|file|dir|cwd|root/i;
+const PATTERN_KEY = /^(pattern|glob|include|exclude)$/i;
+/** Tools that must name the one file they act on. */
+const FILE_TOOLS: ReadonlySet<string> = new Set(["read", "write", "edit"]);
+
+/** A dsh-shaped call: an allowed tool name whose every path argument lands inside the workspace. */
+function dshToolAllowed(call: Record<string, unknown>, policy: AcpToolPolicy): boolean {
+  const name = call["title"];
+  const input = call["rawInput"];
+  if (typeof name !== "string" || !(policy.tools ?? []).includes(name) || !isObject(input)) return false;
+  let root: string;
+  try { root = realpathSync(policy.workspace); } catch { return false; }
+  const inside = (target: string): boolean => target === root || target.startsWith(root.endsWith(sep) ? root : root + sep);
+  if (FILE_TOOLS.has(name) && typeof input["file_path"] !== "string") return false;
+  for (const [key, value] of Object.entries(input)) {
+    if (PATTERN_KEY.test(key)) {
+      if (typeof value !== "string" || isAbsolute(value) || value.startsWith("~") || value.split(/[\\/]/).includes("..")) return false;
+    } else if (PATH_KEY.test(key)) {
+      if (typeof value !== "string" || value.length === 0 || value.includes("\0")) return false;
+      if (!inside(landing(resolvePath(root, value)))) return false;
+    }
+  }
+  return true;
+}
+
+/** Realpath of the deepest existing ancestor plus the rest, so a not-yet-created file is judged by where it would land. */
+function landing(path: string): string {
+  let existing = path;
+  const rest: string[] = [];
+  while (!existsSync(existing)) {
+    const parent = resolvePath(existing, "..");
+    if (parent === existing) break;
+    rest.unshift(existing.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
+    existing = parent;
+  }
+  try { return join(realpathSync(existing), ...rest); } catch { return path; }
+}
+
+/** Is this ACP tool call one the native policy permits: an allowed kind, every location inside the workspace? */
+export function acpToolAllowed(call: Record<string, unknown>, policy: AcpToolPolicy): boolean {
+  const kind = call["kind"];
+  if (policy.tools !== undefined && kind === "other") return dshToolAllowed(call, policy);
+  if (typeof kind !== "string" || !policy.kinds.includes(kind)) return false;
+  const locations = call["locations"];
+  if (!Array.isArray(locations) || locations.length === 0) return false;
+  let root: string;
+  try { root = realpathSync(policy.workspace); } catch { return false; }
+  return locations.every((location) => {
+    if (!isObject(location) || typeof location["path"] !== "string" || !isAbsolute(location["path"])) return false;
+    const target = landing(resolvePath(location["path"]));
+    return target === root || target.startsWith(root.endsWith(sep) ? root : root + sep);
+  });
 }
 
 export interface AcpTurnResult {
@@ -135,13 +258,22 @@ export function runAcpTextTurn(
   turn: AcpTurnRequest,
 ): Promise<AcpTurnResult> {
   return new Promise((resolvePromise, rejectPromise) => {
+    if (turn.signal?.aborted === true) {
+      rejectPromise(markTermination(new AcpFailure("HARNESS_INVOCATION_FAILED", "deepseek ACP call was stopped by Aegis before it started"), "confirmed"));
+      return;
+    }
     const verification = verifyLocalExecutorIdentity(identity, { expectedEnv: identity.approvedEnv });
     if (!verification.ok) {
       rejectPromise(new AcpFailure("EXECUTOR_IDENTITY_MISMATCH", `approved executor failed pre-spawn revalidation: ${verification.reason}`));
       return;
     }
+    const extra = turn.preSpawnCheck?.() ?? null;
+    if (extra !== null) {
+      rejectPromise(new AcpFailure("EXECUTOR_IDENTITY_MISMATCH", `approved launch failed pre-spawn revalidation: ${extra}`));
+      return;
+    }
     let env: Record<string, string>;
-    try { env = buildApprovedChildEnv(identity.approvedEnv); } catch (error) {
+    try { env = { ...buildApprovedChildEnv(identity.approvedEnv), ...(turn.extraEnv ?? {}) }; } catch (error) {
       rejectPromise(new AcpFailure("EXECUTOR_ENVIRONMENT_MISMATCH", error instanceof Error ? error.message : String(error)));
       return;
     }
@@ -162,11 +294,14 @@ export function runAcpTextTurn(
     let settled = false;
     let closed = false;
     let exitCode: number | null = null;
+    const delegateCalls = new Set<string>();
+    const isDelegateTitle = (value: unknown): boolean => turn.delegation !== undefined && typeof value === "string" && value.includes(DELEGATION_TOOL_NAME);
     const pending = new Map<number, { resolve: (value: Record<string, unknown>) => void; reject: (error: AcpFailure) => void }>();
     const closeWaiters: Array<() => void> = [];
 
     const write = (value: unknown): void => {
       if (closed || child.stdin === null || child.stdin.destroyed) return;
+      turn.trace?.("out", value);
       child.stdin.write(`${JSON.stringify(value)}\n`);
     };
     const rpc = (method: string, params: unknown): Promise<Record<string, unknown>> =>
@@ -196,19 +331,36 @@ export function runAcpTextTurn(
       pending.clear();
       void terminate().then((confirmed) => {
         if (failure.code === "HARNESS_TIMEOUT" && !confirmed) {
-          rejectPromise(new AcpFailure(failure.code, `${failure.message}; process exit not confirmed`));
+          rejectPromise(markTermination(new AcpFailure(failure.code, `${failure.message}; process exit not confirmed`), "unknown"));
         } else {
-          rejectPromise(failure);
+          rejectPromise(markTermination(failure, confirmed ? "confirmed" : "unknown"));
         }
       });
     };
+    turn.signal?.addEventListener(
+      "abort",
+      () => fail(new AcpFailure("HARNESS_INVOCATION_FAILED", "deepseek ACP call was stopped by Aegis request")),
+      { once: true },
+    );
     const timer = setTimeout(
       () => fail(new AcpFailure("HARNESS_TIMEOUT", `deepseek ACP agent timed out after ${turn.timeoutMs}ms`)),
       turn.timeoutMs,
     );
 
-    const handleAgentRequest = (method: string, id: unknown): void => {
+    const handleAgentRequest = (method: string, id: unknown, params?: unknown): void => {
       if (method === "session/request_permission") {
+        // Permission is granted for the delegation tool call and nothing else.
+        const permission = isObject(params) ? params : {};
+        const call = isObject(permission["toolCall"]) ? permission["toolCall"] : {};
+        const callId = typeof call["toolCallId"] === "string" ? call["toolCallId"] : undefined;
+        const options = Array.isArray(permission["options"]) ? permission["options"] : [];
+        const allow = options.find((option) => isObject(option) && option["kind"] === "allow_once" && typeof option["optionId"] === "string");
+        const nativeAllowed = turn.toolPolicy !== undefined && acpToolAllowed(call, turn.toolPolicy);
+        if ((isDelegateTitle(call["title"]) || nativeAllowed || (callId !== undefined && delegateCalls.has(callId))) && isObject(allow)) {
+          if (callId !== undefined) delegateCalls.add(callId);
+          write({ jsonrpc: "2.0", id, result: { outcome: { outcome: "selected", optionId: allow["optionId"] } } });
+          return;
+        }
         write({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
         fail(new AcpFailure("TOOL_ENVELOPE_MISMATCH", "deepseek requested a tool permission in a no-tool worker"));
         return;
@@ -229,8 +381,23 @@ export function runAcpTextTurn(
         fail(new AcpFailure("OUTPUT_CONTRACT_INVALID", "deepseek sent a session/update without a typed update"));
         return;
       }
+      if ((kind === "tool_call" || kind === "tool_call_update") && typeof update["toolCallId"] === "string") {
+        const callId = update["toolCallId"];
+        if (kind === "tool_call" && isDelegateTitle(update["title"])) { delegateCalls.add(callId); return; }
+        if (kind === "tool_call_update" && delegateCalls.has(callId)) return;
+        if (turn.toolPolicy !== undefined) {
+          if (kind === "tool_call" && acpToolAllowed(update, turn.toolPolicy)) { delegateCalls.add(callId); return; }
+          if (kind === "tool_call_update" && delegateCalls.has(callId)) return;
+        }
+      }
       if (kind === "tool_call" || kind === "tool_call_update") {
         fail(new AcpFailure("TOOL_ENVELOPE_MISMATCH", `deepseek reported a ${kind} in a no-tool worker`));
+        return;
+      }
+      if (kind === "usage_update") {
+        // Context-window usage (ACP): checked, then dropped. It is occupancy, never billed tokens, and is not recorded as such.
+        const problem = usageUpdateProblem(params, update, sessionId);
+        if (problem !== null) fail(new AcpFailure("OUTPUT_CONTRACT_INVALID", `deepseek sent an invalid usage_update: ${problem}`));
         return;
       }
       if (!BENIGN_UPDATES.has(kind)) {
@@ -253,16 +420,19 @@ export function runAcpTextTurn(
       if (line.trim() === "") return;
       let parsed: unknown;
       try { parsed = JSON.parse(line); } catch {
+        // The one non-JSON line a live deepseek-account dsh writes to stdout, confirmed in a real run.
+        if (DSH_ACCOUNT_LISTING_LOG.test(line)) return;
         fail(new AcpFailure("OUTPUT_CONTRACT_INVALID", "deepseek ACP stream contains a line that is not JSON"));
         return;
       }
+      turn.trace?.("in", parsed);
       if (!isObject(parsed) || parsed["jsonrpc"] !== "2.0") {
         fail(new AcpFailure("OUTPUT_CONTRACT_INVALID", "deepseek ACP stream contains a line that is not a JSON-RPC 2.0 message"));
         return;
       }
       const method = parsed["method"];
       if (typeof method === "string") {
-        if (parsed["id"] !== undefined) handleAgentRequest(method, parsed["id"]);
+        if (parsed["id"] !== undefined) handleAgentRequest(method, parsed["id"], parsed["params"]);
         else handleNotification(method, parsed["params"]);
         return;
       }
@@ -332,7 +502,12 @@ export function runAcpTextTurn(
           );
         }
       }
-      const created = await rpc("session/new", { cwd: turn.cwd, mcpServers: [] });
+      const created = await rpc("session/new", {
+        cwd: turn.cwd,
+        mcpServers: turn.delegation === undefined
+          ? []
+          : [{ name: turn.delegation.serverName, command: turn.delegation.command, args: [...turn.delegation.args], env: [] }],
+      });
       if (typeof created["sessionId"] !== "string" || created["sessionId"].length === 0) {
         throw new AcpFailure("OUTPUT_CONTRACT_INVALID", "deepseek session/new returned no sessionId");
       }
@@ -415,7 +590,7 @@ export class DeepseekAcpAdapter implements HarnessAdapter {
     this.now = options.now ?? (() => new Date());
   }
 
-  async invoke(request: AgentInvocation, workerAuthority?: WorkerDispatchAuthority): Promise<AgentInvocationResult> {
+  async invoke(request: AgentInvocation, workerAuthority?: WorkerDispatchAuthority, invokeOptions?: HarnessInvokeOptions): Promise<AgentInvocationResult> {
     const validation = validateAgentInvocation(request, this.now());
     if (!validation.ok) throw errorFor(validation.code, validation.reason, request);
     const authority = request.authority;
@@ -429,9 +604,21 @@ export class DeepseekAcpAdapter implements HarnessAdapter {
       throw errorFor("MODEL_ID_MISMATCH", "bound DeepSeek model id is malformed", request);
     }
     const envelope = authority.tool_capability_envelope;
-    if (envelope.allowed_tools.length !== 0 || envelope.network !== false || envelope.file_write !== false ||
-        envelope.shell !== false || envelope.git_ops !== false) {
+    // The Profile the sealed envelope asks for must be one DeepSeek is enabled to serve. Today
+    // that is text_consult only; review and implement are wired but refused here until enabled.
+    const admission = admitHarnessGrant(DEEPSEEK_HARNESS_ID, "task_executor", grantForEnvelope(envelope));
+    if (!admission.ok) throw errorFor("TOOL_ENVELOPE_MISMATCH", `the DeepSeek harness refuses the granted profile: ${admission.reason}`, request);
+    const profile = admission.profile;
+    if (profile !== "text_consult" && profile !== "review" && profile !== "implement") {
+      throw errorFor("TOOL_ENVELOPE_MISMATCH", `the DeepSeek adapter has no launch configuration for profile "${profile}"`, request);
+    }
+    if (profile === "text_consult" && (envelope.allowed_tools.length !== 0 || envelope.network !== false || envelope.file_write !== false ||
+        envelope.shell !== false || envelope.git_ops !== false)) {
       throw errorFor("TOOL_ENVELOPE_MISMATCH", "the DeepSeek worker runs only with a no-tool envelope", request);
+    }
+    if (profile !== "text_consult" && (envelope.network !== false || envelope.shell !== false || envelope.git_ops !== false ||
+        (profile === "review" && envelope.file_write !== false))) {
+      throw errorFor("TOOL_ENVELOPE_MISMATCH", `a native ${profile} DeepSeek call carries no network, shell or git effect${profile === "review" ? " and no file-write effect" : ""}`, request);
     }
     if (workerAuthority === undefined ||
         workerAuthority.runId !== authority.run_id ||
@@ -452,9 +639,10 @@ export class DeepseekAcpAdapter implements HarnessAdapter {
       throw errorFor("NO_APPROVED_RUNTIME", "no verified DeepSeek ACP executable and protocol pin are bound for this worker", request);
     }
     const pinned = record as DeepseekVerifiedRecord;
-    // Identity is not a tool boundary: refuse any launch Aegis has not verified as no-tool Text/Consult.
-    const toolBoundary = deepseekTextProfileProblem(pinned);
+    // Identity is not a tool boundary: refuse any launch Aegis has not verified for THIS Profile.
+    const toolBoundary = deepseekProfileProblem(pinned, profile);
     if (toolBoundary !== null) throw errorFor("NO_APPROVED_RUNTIME", toolBoundary, request);
+    const entry = deepseekProfileEntry(pinned, profile);
 
     const cwd = authority.working_directory_authority.cwd;
     try {
@@ -467,9 +655,38 @@ export class DeepseekAcpAdapter implements HarnessAdapter {
     }
 
     const prompt = JSON.stringify({ input: request.input, context: request.bounded_context.value });
-    const args = resolveDeepseekLaunchArgs(pinned, authority.model_id_bound);
-    // A process was spawned: the model is a request assertion only when the argv carried it.
-    const invokedModel = launchArgsBindModel(pinned) ? authority.model_id_bound : null;
+    // A pinned dsh Profile is launched from a freshly rendered overlay and a private DSH_HOME, and its
+    // composition is printed and checked BEFORE any session opens; the fixture launch is the pinned argv.
+    let launch: ReturnType<typeof prepareDshLaunch> | undefined;
+    let launchEntry: DshEntry | undefined;
+    let args: string[];
+    let invokedModel: string | null;
+    if (entry?.kind === "dsh") {
+      const params: DshOverlayParams = { provider: DSH_ACCOUNT_PROVIDER, model: authority.model_id_bound, workspace: cwd };
+      const spec = DSH_PROFILES[profile];
+      // Interpreter plus one hash-pinned script; the script is the first argument, then the argv Aegis builds.
+      if (pinned.launchEntry === undefined) throw errorFor("NO_APPROVED_RUNTIME", "the dsh launch names no entry script", request);
+      launchEntry = pinned.launchEntry;
+      const entryProblem = verifyDshEntry(launchEntry);
+      if (!entryProblem.ok) throw errorFor("NO_APPROVED_RUNTIME", entryProblem.reason, request);
+      try {
+        launch = prepareDshLaunch(spec, params, pinned.dshHome !== undefined ? { dshHome: pinned.dshHome } : {});
+      } catch (error) {
+        throw errorFor("NO_APPROVED_RUNTIME", error instanceof Error ? error.message : String(error), request);
+      }
+      const preflight = await dshPreflight(authority.approved_executor, launch, spec, params, undefined, cwd, launchEntry);
+      if (!preflight.ok) {
+        launch.cleanup();
+        throw errorFor("NO_APPROVED_RUNTIME", `the composed dsh configuration does not match the ${profile} Profile: ${preflight.problems.join("; ")}`, request);
+      }
+      args = [launchEntry.path, ...launch.args];
+      invokedModel = authority.model_id_bound; // pinned by the overlay's acp row
+    } else {
+      args = resolveDeepseekLaunchArgs(pinned, authority.model_id_bound);
+      // A process was spawned: the model is a request assertion only when the argv carried it.
+      invokedModel = launchArgsBindModel(pinned) ? authority.model_id_bound : null;
+    }
+    const nativeKinds = profile === "text_consult" ? undefined : DSH_PROFILES[profile].acpToolKinds;
     let turn: { output: string };
     try {
       turn = await runAcpTextTurn(authority.approved_executor, args, {
@@ -477,14 +694,27 @@ export class DeepseekAcpAdapter implements HarnessAdapter {
         cwd,
         prompt,
         timeoutMs: this.timeoutMs,
-        ...(deepseekRuntimeAgentName(pinned) !== undefined ? { expectedAgentName: deepseekRuntimeAgentName(pinned)! } : {}),
+        ...(deepseekRuntimeAgentName(pinned, profile) !== undefined ? { expectedAgentName: deepseekRuntimeAgentName(pinned, profile)! } : {}),
+        ...(invokeOptions?.delegation !== undefined ? { delegation: invokeOptions.delegation } : {}),
+        ...(invokeOptions?.signal !== undefined ? { signal: invokeOptions.signal } : {}),
+        ...(nativeKinds !== undefined ? { toolPolicy: { kinds: nativeKinds, tools: DSH_PROFILES[profile].acpToolNames, workspace: cwd } } : {}),
+        ...(launch !== undefined ? { extraEnv: launch.env } : {}),
+        ...(process.env["AEGIS_ACP_TRACE_FILE"] !== undefined && process.env["AEGIS_ACP_TRACE_FILE"] !== ""
+          ? { trace: (direction: "out" | "in", message: unknown) => { try { appendFileSync(process.env["AEGIS_ACP_TRACE_FILE"]!, `${JSON.stringify({ direction, message })}\n`); } catch { /* diagnostics only */ } } }
+          : {}),
+        ...(launchEntry !== undefined ? { preSpawnCheck: () => { const v = verifyDshEntry(launchEntry!); return v.ok ? null : v.reason; } } : {}),
       });
     } catch (error) {
       const failure = error instanceof AcpFailure ? error : new AcpFailure("HARNESS_INVOCATION_FAILED", error instanceof Error ? error.message : String(error));
       if (failure.code === "EXECUTOR_IDENTITY_MISMATCH" || failure.code === "EXECUTOR_ENVIRONMENT_MISMATCH") {
         throw errorFor(failure.code, failure.message, request);
       }
-      throw withToolActivity(errorFor(failure.code, failure.message, request, invokedModel, true), request);
+      const thrown = withToolActivity(errorFor(failure.code, failure.message, request, invokedModel, true), request);
+      const termination = terminationOf(failure);
+      if (termination !== undefined) markTermination(thrown, termination);
+      throw thrown;
+    } finally {
+      launch?.cleanup();
     }
     return {
       invocation_call_id: authority.invocation_call_id,

@@ -29,6 +29,8 @@ import {
   type WorkerPolicyCapabilityBinding,
 } from "./node-capability-authority.js";
 import type { PolicyDecision } from "./policy-gate.js";
+import { DELEGATION_MAX_DEPTH, delegationTargetsFor, type DelegationGrant } from "./delegation-grant.js";
+import { admitHarnessGrant, grantForEnvelope } from "./execution-profile.js";
 import type { ProjectContext } from "./project-context.js";
 
 // ─── Stable identity vocabulary ─────────────────────────────────────────────
@@ -234,6 +236,26 @@ export type InvocationSourceBinding =
       readonly plan_hash: string;
       readonly decision_id: string;
       readonly call_index: number;
+      readonly max_calls: 1;
+    }
+  | {
+      /**
+       * V1 Slice 2: a child call a parent invocation delegated to another
+       * harness. The parent is bound by the host, never by the model; the
+       * decision's delegation grant is the only authority for the target.
+       */
+      readonly kind: "delegated_child";
+      readonly policy_decision_id: string;
+      readonly decision_id: string;
+      readonly plan_hash: string;
+      readonly parent_node_id: string;
+      readonly parent_node_type: string;
+      readonly parent_invocation_call_id: string;
+      readonly delegation_index: number;
+      readonly depth: number;
+      readonly target_harness: AlphaHarnessId;
+      readonly target_model_id: string;
+      readonly call_index: 1;
       readonly max_calls: 1;
     }
   | {
@@ -989,6 +1011,70 @@ function expectedOutputContract(role: AlphaRole): InvocationOutputContractId | n
   }
 }
 
+function isNoToolEnvelope(envelope: Partial<ToolCapabilityEnvelope> | undefined): boolean {
+  return isObject(envelope) && Array.isArray(envelope.allowed_tools) && envelope.allowed_tools.length === 0 &&
+    envelope.network === false && envelope.file_write === false && envelope.shell === false && envelope.git_ops === false;
+}
+
+/** A delegated child is a no-tool text call whose target and parent the decision's grant names. */
+function validateDelegatedChildBinding(
+  sourceBinding: Extract<InvocationSourceBinding, { kind: "delegated_child" }>,
+  input: AgentInvocationInput | undefined,
+  envelope: ToolCapabilityEnvelope,
+  authoritativePlan: DAGPlan | undefined,
+  authoritativeDecision: PolicyDecision | undefined,
+  requireAuthoritativeBinding: boolean,
+): ContractValidation {
+  if (!isNoToolEnvelope(envelope)) {
+    return invalid("TOOL_ENVELOPE_MISMATCH", "a delegated child runs only with a no-tool text envelope");
+  }
+  if (sourceBinding.depth > DELEGATION_MAX_DEPTH) {
+    return invalid("AUTHORITY_MISMATCH", `delegation depth ${sourceBinding.depth} exceeds the limit ${DELEGATION_MAX_DEPTH}`);
+  }
+  if (requireAuthoritativeBinding && (authoritativePlan === undefined || authoritativeDecision === undefined)) {
+    return invalid("AUTHORITY_MISMATCH", "delegated child has no authoritative plan and PolicyDecision binding");
+  }
+  if (authoritativePlan !== undefined && authoritativeDecision !== undefined) {
+    const node = authoritativePlan.nodes.find(candidate => candidate.id === sourceBinding.parent_node_id);
+    if (node === undefined) {
+      return invalid("AUTHORITY_MISMATCH", `delegating node "${sourceBinding.parent_node_id}" is absent from the authoritative plan`);
+    }
+    if (node.type !== sourceBinding.parent_node_type) {
+      return invalid("AUTHORITY_MISMATCH", "delegating node type differs from the authoritative graph");
+    }
+    if (planHashForWorkerBinding(authoritativePlan) !== sourceBinding.plan_hash) {
+      return invalid("AUTHORITY_MISMATCH", "delegated child plan_hash differs from the authoritative graph");
+    }
+    const decisionRecord = authoritativeDecision as PolicyDecision & { decisionId?: unknown; planHash?: unknown; delegation?: DelegationGrant };
+    if (decisionRecord.decisionId !== sourceBinding.policy_decision_id || decisionRecord.decisionId !== sourceBinding.decision_id) {
+      return invalid("AUTHORITY_MISMATCH", "delegated child PolicyDecision identity differs from the source binding");
+    }
+    const grant = decisionRecord.delegation;
+    if (!delegationTargetsFor(grant, sourceBinding.parent_node_id).includes(sourceBinding.target_harness)) {
+      return invalid("AUTHORITY_MISMATCH", `the bound PolicyDecision does not let node "${sourceBinding.parent_node_id}" delegate to "${sourceBinding.target_harness}"`);
+    }
+    if (grant!.targets[sourceBinding.target_harness]?.modelId !== sourceBinding.target_model_id) {
+      return invalid("MODEL_ID_MISMATCH", "delegated child model differs from the model the decision binds for that target");
+    }
+    if (sourceBinding.delegation_index < 1 || sourceBinding.delegation_index > grant!.maxPerInvocation) {
+      return invalid("AUTHORITY_CALL_CARDINALITY_EXCEEDED", `delegation ${sourceBinding.delegation_index} is outside 1..${grant!.maxPerInvocation}`);
+    }
+    if (input !== undefined && input.kind === "worker_node_round" && input.authoritative_goal !== authoritativePlan.goal) {
+      return invalid("AUTHORITY_MISMATCH", "delegated child authoritative goal differs from the approved graph goal");
+    }
+  }
+  if (input !== undefined) {
+    if (input.kind !== "worker_node_round") {
+      return invalid("AUTHORITY_MISMATCH", "a delegated child requires worker-node input");
+    }
+    if (input.node_id !== sourceBinding.parent_node_id || input.node_type !== sourceBinding.parent_node_type ||
+        input.required_capabilities.length !== 0) {
+      return invalid("AUTHORITY_MISMATCH", "delegated child input must name the delegating node and require no capability");
+    }
+  }
+  return valid();
+}
+
 function validateWorkerAuthorityBinding(
   sourceBinding: InvocationSourceBinding,
   input: AgentInvocationInput | undefined,
@@ -997,6 +1083,9 @@ function validateWorkerAuthorityBinding(
   authoritativeDecision?: PolicyDecision,
   requireAuthoritativeBinding = false,
 ): ContractValidation {
+  if (sourceBinding.kind === "delegated_child") {
+    return validateDelegatedChildBinding(sourceBinding, input, envelope, authoritativePlan, authoritativeDecision, requireAuthoritativeBinding);
+  }
   if (sourceBinding.kind !== "node_policy") return valid();
 
   const envelopeValidation = validateWorkerToolCapabilityEnvelope(
@@ -1237,6 +1326,17 @@ function isSourceBindingForRole(
       isSha256(value.plan_hash) && isNonEmptyString(value.decision_id) && value.max_calls === 1 && value.call_index === 1 &&
       callIndex === 1 && maxCalls === 1;
   }
+  if (value.kind === "delegated_child") {
+    return role === "task_executor" &&
+      isNonEmptyString(value.policy_decision_id) && isNonEmptyString(value.decision_id) && isSha256(value.plan_hash) &&
+      isNonEmptyString(value.parent_node_id) && isNonEmptyString(value.parent_node_type) &&
+      isNonEmptyString(value.parent_invocation_call_id) &&
+      Number.isSafeInteger(value.delegation_index) && Number(value.delegation_index) >= 1 &&
+      Number.isSafeInteger(value.depth) && Number(value.depth) >= 1 &&
+      (value.target_harness === CLAUDE_HARNESS_ID || isTextOnlyWorkerHarness(value.target_harness)) &&
+      isNonEmptyString(value.target_model_id) &&
+      value.max_calls === 1 && value.call_index === 1 && callIndex === 1 && maxCalls === 1;
+  }
   if (value.kind === "reviewer_assignment") {
     return role === "audit_judge" &&
       isNonEmptyString(value.policy_decision_id) && isNonEmptyString(value.node_id) &&
@@ -1263,9 +1363,14 @@ export function validateInvocationAuthority(value: unknown, now = new Date()): C
     if (a.role !== "task_executor") return invalid("HARNESS_ID_MISMATCH", `the ${label} harness is enabled for the worker role only`);
     if (!isCodexModelId(a.model_id_bound) || !isModelTier(a.model_tier_bound)) return invalid("MODEL_ID_MISMATCH", `bound ${label} model id is incomplete or malformed`);
     const env = a.tool_capability_envelope as Partial<ToolCapabilityEnvelope> | undefined;
-    if (!isObject(env) || !Array.isArray(env.allowed_tools) || env.allowed_tools.length !== 0 ||
-        env.network !== false || env.file_write !== false || env.shell !== false || env.git_ops !== false) {
-      return invalid("TOOL_ENVELOPE_MISMATCH", `the ${label} worker runs only with a no-tool envelope`);
+    if (!isObject(env) || !Array.isArray(env.allowed_tools) || !env.allowed_tools.every((t) => typeof t === "string")) {
+      return invalid("TOOL_ENVELOPE_MISMATCH", `the ${label} worker's tool envelope is malformed`);
+    }
+    // The envelope must ask for a Profile this harness is enabled to serve (execution-profile.ts).
+    // While only text_consult is enabled this is exactly the no-tool envelope it always was.
+    const served = admitHarnessGrant(a.harness_id_bound, a.role, grantForEnvelope(env as ToolCapabilityEnvelope));
+    if (!served.ok) {
+      return invalid("TOOL_ENVELOPE_MISMATCH", `the ${label} worker runs only with a no-tool envelope (${served.reason})`);
     }
   } else {
     if (a.harness_id_bound !== CLAUDE_HARNESS_ID) return invalid("HARNESS_ID_MISMATCH", "assigned harness is not enabled in Alpha");
@@ -1283,6 +1388,10 @@ export function validateInvocationAuthority(value: unknown, now = new Date()): C
       catalog: a.catalog_identity,
     };
     if (sha256Json(reviewerProjection) !== a.assignment_digest) return invalid("AUTHORITY_MISMATCH", "Audit Judge assignment digest does not recompute");
+  }
+  if (a.source_binding.kind === "delegated_child" &&
+      (a.source_binding.target_harness !== a.harness_id_bound || a.source_binding.target_model_id !== a.model_id_bound)) {
+    return invalid("AUTHORITY_MISMATCH", "delegated child target differs from the harness and model the authority binds");
   }
   if (!isNonEmptyString(a.invocation_profile_id)) return invalid("INVOCATION_PROFILE_MISMATCH", "invocation profile is missing");
   const executor = validateExecutorIdentity(a.approved_executor);

@@ -2372,6 +2372,18 @@ function narrate(e, st_){
                              || e.cause === 'human_cancellation')
                              ? `An operator cancellation stopped this run` : `The run was aborted`)
                              + (e.reason?` — ${esc(e.reason)}`:'');
+    case 'DELEGATION_ADMITTED': return `<b>${esc(nm(e.parent_node_id))}</b> (${esc(harnessLabel(e.parent_harness))}) delegated a text task to <b>${esc(harnessLabel(e.target_harness))}</b>.`;
+    case 'DELEGATION_SETTLED': {
+      const o = DELEGATION_OUTCOME[e.outcome] || ['unk', String(e.outcome||'unknown')];
+      return `The delegated task from <b>${esc(nm(e.parent_node_id))}</b> to <b>${esc(harnessLabel(e.target_harness))}</b> ${esc(o[1])}${TERMINATION_TEXT[e.termination]?` — ${esc(TERMINATION_TEXT[e.termination])}`:''}.`;
+    }
+    case 'DELEGATION_REFUSED': return `Aegis refused a delegation request from <b>${esc(nm(e.parent_node_id))}</b> — ${esc(f5ValidId(e.refusal_code)?e.refusal_code:'refused')}. Nothing was run.`;
+    case 'PROJECT_CHECK_STARTED': return `Aegis started the authorized project check <b>${esc(e.check_id)}</b>.`;
+    case 'PROJECT_CHECK_COMPLETED': {
+      const o = CHECK_OUTCOME[e.outcome] || ['unk', String(e.outcome||'unknown')];
+      return `Project check <b>${esc(e.check_id)}</b> ${esc(o[1])}${e.exit_code!=null?` (exit ${esc(e.exit_code)})`:''}.`;
+    }
+    case 'PROJECT_CHECK_SKIPPED': return `Project check <b>${esc(e.check_id)}</b> was not run${e.reason?` — ${esc(e.reason)}`:''}.`;
     case 'SPEC_STARTED':   return `Aegis asked to clarify the objective before planning.`;
     case 'SPEC_QUESTION':  return `Aegis asked a clarifying question.`;
     case 'SPEC_CONFIRMED': return `<span class="hum">You</span> confirmed the refined objective.`;
@@ -2384,6 +2396,7 @@ const EVENT_TONE = (ev) => ({
   NODE_COMPLETED:'g-ok', AUDIT_PASS:'g-ok', EXECUTION_COMPLETED:'g-ok',
   NODE_PAUSED:'g-pause', NODE_RESUMED:'g-wait', POLICY_DECISION:'g-wait',
   SPEC_CONFIRMED:'g-wait', EXECUTION_RESUMED:'g-wait', SCHEDULE_DECISION:'g-wait',
+  DELEGATION_REFUSED:'g-check', PROJECT_CHECK_COMPLETED:'g-check', PROJECT_CHECK_SKIPPED:'g-none',
 }[ev] || 'g-run');
 
 /** Evidence block for one task — claim, checks, reviewer, standing. */
@@ -2781,6 +2794,189 @@ function projectModelIdentity(events, executionId, nodeId){
   return { model: f5ModelRowLines(events, executionId, nodeId), policy: policy ? [policy] : [],
            invocations: f5InvocationLines(events, executionId, nodeId),
            selection: f5SelectionSourceLines(events, executionId, nodeId) };
+}
+
+
+// ═══ V1 SLICES 2–3: PROFILE, DELEGATION AND PROJECT CHECKS ═════════════════════
+// Read-side only, from the run's own audit events. A POLICY_DECISION value is what
+// the approved plan PERMITTED, never what ran; DELEGATION_* and PROJECT_CHECK_* are
+// what the Coordinator recorded. Fixture runs are offline behaviour: nothing here
+// records or implies a real-harness qualification.
+const HARNESS_LABEL = { claude:'Claude Code', codex:'Codex', 'deepseek-acp':'DeepSeek (ACP)' };
+const harnessLabel = (h) => (typeof h==='string' && Object.prototype.hasOwnProperty.call(HARNESS_LABEL, h)) ? HARNESS_LABEL[h] : (f5ValidId(h) ? h : 'unknown');
+// (object literals close on the last property's line: some tests slice this page by "\n};")
+const DELEGATION_OUTCOME = {
+  completed:['ok','answered'], failed:['bad','failed'], timed_out:['bad','timed out'],
+  cancelled:['bad','stopped by cancellation'], parent_finished:['bad','stopped: the delegating task had already finished'] };
+const TERMINATION_TEXT = {
+  confirmed:'the child process was seen to exit',
+  unknown:'the child was told to stop, but its exit was NOT confirmed',
+  not_applicable:'' };
+const CHECK_OUTCOME = {
+  passed:['ok','passed'], failed:['bad','failed'], timed_out:['bad','timed out'], cancelled:['bad','stopped by cancellation'],
+  spawn_failed:['bad','could not be started'], identity_mismatch:['bad','refused: the approved program no longer matches'] };
+const num = (v) => (typeof v==='number' && Number.isFinite(v)) ? v : null;
+const evOf = (events, executionId) => (events||[]).filter(e => e && typeof e==='object' && (executionId==null || e.execution_id===executionId));
+
+/** The authorization the approved plan carried (latest POLICY_DECISION naming it), or null. */
+function policyGrants(events, executionId){
+  let out = { delegation:null, checks:null };
+  for(const e of evOf(events, executionId)){
+    if(e.event!=='POLICY_DECISION') continue;
+    out = { delegation: e.delegation && typeof e.delegation==='object' && !Array.isArray(e.delegation) ? e.delegation : null,
+            checks: Array.isArray(e.project_checks) ? e.project_checks : null };
+  }
+  return out;
+}
+
+/** One node's delegation story: what it was permitted, what it asked for, what came back. */
+function delegationRecords(events, executionId, nodeId){
+  const list = evOf(events, executionId);
+  const g = policyGrants(events, executionId).delegation;
+  const targets = g && g.nodes && typeof g.nodes==='object' && Array.isArray(g.nodes[nodeId]) ? g.nodes[nodeId].filter(t=>typeof t==='string') : [];
+  const grant = targets.length ? {
+    targets: targets.map(t => ({ harness:t, model: g.targets && g.targets[t] && f5ValidId(g.targets[t].modelId) ? g.targets[t].modelId : null })),
+    maxPerInvocation: num(g.maxPerInvocation), maxDepth: num(g.maxDepth), maxConcurrent: num(g.maxConcurrent), timeoutMs: num(g.timeoutMs),
+  } : null;
+  const items = [];
+  for(const e of list){
+    if(e.parent_node_id!==nodeId) continue;
+    if(e.event==='DELEGATION_REFUSED'){
+      items.push({ kind:'refused', code: f5ValidId(e.refusal_code)?e.refusal_code:'unknown', reason: typeof e.reason==='string'?e.reason.slice(0,300):'',
+        parent: e.parent_harness, target: typeof e.requested_target==='string'?e.requested_target.slice(0,64):null, seq:e.seq });
+    } else if(e.event==='DELEGATION_ADMITTED'){
+      const settled = list.filter(x => x.event==='DELEGATION_SETTLED' && x.child_invocation_call_id===e.child_invocation_call_id);
+      const st = settled.length===1 ? settled[0] : null;
+      items.push({ kind:'delegated', index:num(e.delegation_index), parent:e.parent_harness, target:e.target_harness, model:e.target_model_id,
+        child:e.child_invocation_call_id, parentCall:e.parent_invocation_call_id, depth:num(e.depth), taskBytes:num(e.task_bytes),
+        settled: st ? { outcome:st.outcome, termination:st.termination, code:st.error_code, sha:st.result_sha256, bytes:num(st.result_bytes) } : null,
+        ambiguous: settled.length>1, seq:e.seq });
+    }
+  }
+  return { grant, items };
+}
+
+function delegationSection(events, executionId, n){
+  const d = delegationRecords(events, executionId, n && n.nodeId);
+  if(!d.grant && !d.items.length) return '';
+  const auth = d.grant
+    ? `<div class="p"><dt>Authorized</dt><dd class="sm">${f5Code(`The approved plan let this task hand a text-only task to: ${d.grant.targets.map(t=>`${harnessLabel(t.harness)}${t.model?` (\`${t.model}\`)`:''}`).join(', ')}.`)}
+        <span class="rec-p" style="display:block">POLICY_DECISION · configured limits: ${d.grant.maxPerInvocation==null?'?':esc(d.grant.maxPerInvocation)} per call, depth ${d.grant.maxDepth==null?'?':esc(d.grant.maxDepth)}, ${d.grant.maxConcurrent==null?'?':esc(d.grant.maxConcurrent)} at a time, ${d.grant.timeoutMs==null?'?':esc(Math.round(d.grant.timeoutMs/1000))} s each. The delegated task gets no tools and no access to the workspace. This shows what was permitted, not what happened.</span></dd></div>`
+    : `<div class="p"><dt>Authorized</dt><dd class="sm"><span class="chip unk">not in the approved plan</span> <span class="q">This task has delegation records but the approved plan's grant is not recorded here.</span></dd></div>`;
+  const rows = d.items.length ? d.items.map(it => {
+    if(it.kind==='refused'){
+      return `<div class="p"><dt>Refused</dt><dd class="sm"><span class="chip unk">${esc(it.code)}</span> ${it.target?f5Code(`request for \`${it.target}\``):'request'} — ${esc(it.reason||'refused by the Coordinator')} <span class="rec-p" style="display:block">DELEGATION_REFUSED · nothing was run and nothing was substituted</span></dd></div>`;
+    }
+    const o = it.settled ? (DELEGATION_OUTCOME[it.settled.outcome] || ['unk', String(it.settled.outcome||'unknown')]) : ['unk','no settlement recorded'];
+    const term = it.settled && TERMINATION_TEXT[it.settled.termination];
+    return `<div class="p"><dt>${esc(`Delegation ${it.index==null?'?':it.index}`)}</dt><dd class="sm">
+      ${f5Code(`${harnessLabel(it.parent)} → ${harnessLabel(it.target)}${f5ValidId(it.model)?` (\`${it.model}\`)`:''}`)}
+      <span class="chip ${o[0]==='ok'?'dim':o[0]==='bad'?'bad':'unk'}">${esc(o[1])}</span>
+      ${term?`<span class="q"> · ${esc(term)}</span>`:''}
+      ${it.settled && it.settled.sha ? `<span class="rec-p" style="display:block">Result returned to the delegating task: ${esc(it.settled.bytes==null?'?':it.settled.bytes)} bytes, sha256 ${esc(String(it.settled.sha).slice(0,16))}… — a record of what came back, not a statement that it is correct.</span>` : ''}
+      ${it.settled && it.settled.code ? `<span class="rec-p" style="display:block">${esc(it.settled.code)}</span>` : ''}
+      ${it.ambiguous ? `<span class="rec-p" style="display:block">more than one settlement was recorded for this delegation; none is treated as authoritative</span>` : ''}
+      <span class="rec-p" style="display:block">${f5Code(`Child invocation \`${f5ValidId(it.child)?it.child:'not recorded'}\` · parent invocation \`${f5ValidId(it.parentCall)?it.parentCall:'not recorded'}\``)}</span></dd></div>`;
+  }).join('') : `<div class="p"><dt>Requests</dt><dd class="q">none recorded for this task</dd></div>`;
+  return `<section class="ctx-sec"><span class="t-cap">Delegation</span><dl class="pl">${auth}${rows}</dl></section>`;
+}
+
+/** Harness / Profile / qualification rows for one task, from recorded permissions only. */
+function profileRows(events, executionId, n){
+  const h = n && n.harness;
+  const caps = recordedCapabilities(events, n && n.nodeId);
+  let profile;
+  if(h==='codex' || h==='deepseek-acp') profile = 'Text/Consult — the only Profile Aegis serves on this harness (no native tools)';
+  else if(h==='claude') profile = !caps ? 'not recorded'
+      : caps.shell ? 'Project Check-capable (shell permitted by policy)'
+      : caps.fileWrite ? 'Implement-capable (file write permitted by policy)'
+      : 'Text/Consult or Review (no file write or shell permitted by policy)';
+  else profile = 'not recorded';
+  const qual = h==='deepseek-acp'
+    ? 'No real-harness qualification is recorded. Only an offline fixture configuration is admitted; a real DeepSeek Text/Consult configuration is unavailable.'
+    : 'No real-harness qualification is recorded for this harness, model and Profile. Offline fixture runs do not count as one.';
+  return [ ['Harness', h ? `${harnessLabel(h)} (\`${h}\`)` : 'not recorded'], ['Profile', profile], ['Qualification', qual] ];
+}
+
+/** Project checks the plan authorized and what Aegis observed, for the run. */
+function projectCheckRecords(events, executionId){
+  const list = evOf(events, executionId);
+  const authorized = policyGrants(events, executionId).checks;
+  const by = new Map();
+  const order = [];
+  const ensure = (id) => { if(!by.has(id)){ by.set(id, { id, started:null, done:null, skipped:null }); order.push(id); } return by.get(id); };
+  for(const c of authorized||[]) if(c && f5ValidId(c.id)) Object.assign(ensure(c.id), { argv: Array.isArray(c.argv)?c.argv.filter(a=>typeof a==='string'):[], timeoutMs:num(c.timeoutMs) });
+  for(const e of list){
+    if(!f5ValidId(e.check_id)) continue;
+    if(e.event==='PROJECT_CHECK_STARTED') ensure(e.check_id).started = e;
+    else if(e.event==='PROJECT_CHECK_COMPLETED') ensure(e.check_id).done = e;
+    else if(e.event==='PROJECT_CHECK_SKIPPED') ensure(e.check_id).skipped = e;
+  }
+  const finished = list.some(e => e.event==='EXECUTION_COMPLETED');
+  const ended = finished || list.some(e => e.event==='ABORTED');
+  return { authorizedKnown: authorized!==null, ended, rows: order.map(id => by.get(id)) };
+}
+
+/** What the checks ran against: the workspace and which approved-to-write tasks could have changed it. */
+function projectCheckSubject(rows){
+  for(const c of rows){
+    for(const e of [c.done, c.started, c.skipped]){
+      if(e && e.subject && typeof e.subject==='object') return e.subject;
+    }
+  }
+  return null;
+}
+
+function projectChecksSection(events, executionId){
+  const r = projectCheckRecords(events, executionId);
+  if(!r.rows.length) return '';
+  const subj = projectCheckSubject(r.rows);
+  const writers = subj && Array.isArray(subj.workspace_writers) ? subj.workspace_writers.filter(w => w && typeof w==='object') : null;
+  const subjectLine = !subj ? '' : `<p class="t-meta">Run by Aegis, not by a model. Checked workspace: <span class="mono sm">${esc(subj.workspace==null?'not recorded':subj.workspace)}</span>. ${
+    writers===null ? 'Which tasks could have written to it is not recorded.'
+    : writers.length ? `Tasks approved to write files that completed: ${writers.map(w => esc(`${w.node_id==null?'?':w.node_id} (${w.harness==null?'harness not recorded':harnessLabel(w.harness)}${w.model==null?'':', '+w.model})`)).join('; ')}. Their work is what the check ran against; the check itself did not come from them.`
+    : 'No completed task was approved to write files.'}</p>`;
+  const rows = r.rows.map(c => {
+    const done = c.done;
+    const o = done ? (CHECK_OUTCOME[done.outcome] || ['unk', String(done.outcome||'unknown')])
+      : c.skipped ? ['unk','skipped'] : c.started ? ['unk','started — no result recorded'] : ['unk', r.ended ? 'authorized, not run' : 'authorized, not yet run'];
+    const cmd = Array.isArray(c.argv) && c.argv.length ? c.argv.join(' ') : (c.started && Array.isArray(c.started.argv) ? c.started.argv.join(' ') : 'not recorded');
+    const out = done && (done.output_head || done.output_tail)
+      ? `<details class="adv"><summary>Recorded output (bounded${done.output_truncated?', truncated':''})</summary><div class="body"><div class="out">${esc(String(done.output_head||''))}${done.output_tail?`\n…\n${esc(String(done.output_tail))}`:''}</div></div></details>` : '';
+    return `<div class="p"><dt class="mono sm">${esc(c.id)}</dt><dd class="sm">
+      <span class="chip ${o[0]==='ok'?'dim':o[0]==='bad'?'bad':'unk'}">${esc(o[1])}</span>
+      ${done && done.exit_code!=null ? `<span class="q"> · exit ${esc(done.exit_code)}</span>` : ''}${done && done.signal ? `<span class="q"> · signal ${esc(done.signal)}</span>` : ''}
+      ${done && num(done.duration_ms)!=null ? `<span class="q"> · ${esc(fmtDur(done.duration_ms))}</span>` : ''}
+      ${done && done.termination==='confirmed' ? `<span class="q"> · the process was seen to exit</span>` : done && done.termination==='unknown' ? `<span class="q"> · exit NOT confirmed</span>` : ''}
+      <span class="mono sm" style="display:block">${esc(cmd)}</span>
+      ${out}
+      ${done && done.output_sha256 ? `<span class="rec-p" style="display:block">${esc(done.output_bytes==null?'?':done.output_bytes)} bytes, sha256 ${esc(String(done.output_sha256).slice(0,16))}…</span>` : ''}</dd></div>`;
+  }).join('');
+  return `<section class="sec" id="project-checks"><div class="sec-hd"><span class="t-cap">Project checks</span><span class="rule"></span></div>
+    <p class="t-meta">${r.authorizedKnown?'Authorized by the approved plan as exact programs and arguments — no shell.':'These checks have records here, but the approved plan’s authorization is not recorded.'} Aegis ran each one itself and recorded the exit status it observed. A check is evidence about that command only: it does not change any task’s review result, and a pass does not show the work is correct beyond what the command tests.</p>
+    ${subjectLine}<dl class="pl">${rows}</dl></section>`;
+}
+
+/** Run-level: what the plan authorized for collaboration and checks, and what was recorded. */
+function collaborationPanel(s){
+  const id = s && s.executionId;
+  const ev = (app.events||[]).filter(e => e && e.execution_id===id);
+  const grants = policyGrants(app.events, id);
+  const asked = ev.filter(e => /^DELEGATION_(ADMITTED|REFUSED)$/.test(e.event||''));
+  const checks = projectChecksSection(app.events, id);
+  if(!grants.delegation && !asked.length && !checks) return '';
+  const done = ev.filter(e => e.event==='DELEGATION_SETTLED');
+  const refused = ev.filter(e => e.event==='DELEGATION_REFUSED');
+  const nodes = grants.delegation && grants.delegation.nodes && typeof grants.delegation.nodes==='object' ? Object.keys(grants.delegation.nodes) : [];
+  const nm = (nodeId) => esc((s.nodes && s.nodes[nodeId] && s.nodes[nodeId].name) || nodeId);
+  const deleg = (grants.delegation || asked.length) ? `<section class="sec" id="delegation-summary"><div class="sec-hd"><span class="t-cap">Delegation between harnesses</span><span class="rule"></span></div>
+    <p class="t-meta">${grants.delegation?`The approved plan lets ${nodes.length} task${nodes.length===1?'':'s'} hand bounded text tasks to another harness${nodes.length?` (${nodes.map(nm).join(', ')})`:''}. Each request is decided by the Coordinator; the other harness gets no tools and no workspace access.`:'Delegation records exist, but the approved plan’s grant is not recorded.'}</p>
+    <dl class="pl"><div class="p"><dt>Delegated</dt><dd class="num">${esc(ev.filter(e=>e.event==='DELEGATION_ADMITTED').length)}</dd></div>
+      <div class="p"><dt>Answered</dt><dd class="num">${esc(done.filter(e=>e.outcome==='completed').length)}</dd></div>
+      <div class="p"><dt>Failed, timed out or stopped</dt><dd class="num">${esc(done.filter(e=>e.outcome!=='completed').length)}</dd></div>
+      <div class="p"><dt>Refused</dt><dd class="num">${esc(refused.length)}</dd></div></dl>
+    <p class="t-meta">Open a task for each request, its target model, the outcome, and whether a stopped child was seen to exit.</p></section>` : '';
+  return `<div class="pad" id="collaboration-panel">${deleg}${checks}</div>`;
 }
 
 /** Where a layer result came from, so a verdict is always attributable. */
@@ -3193,6 +3389,7 @@ function viewRun(){
     ${specRefinementPanel()}
     ${governanceStatusBanner()}
     ${humanGovernancePanel()}
+    ${collaborationPanel(s)}
     <div class="subnav" role="tablist">
       ${SUBS.map(([k,l])=>`<button role="tab" id="run-sub-${k}" class="${app.sub===k?'on':''}" data-sub="${k}" aria-selected="${app.sub===k}">
         ${l}${k==='lead'?'':''}${k==='activity'?`<span class="n">${acts}</span>`:''}${k==='plan'&&r.nodes.length?`<span class="n">${r.nodes.length}</span>`:''}</button>`).join('')}
@@ -5282,7 +5479,8 @@ function actorLane(e, st_){
         || e.cause === 'human_cancellation') ? 'human' : 'break';
     case 'SCHEDULE_DECISION':
       return gateActor(e, st_).who === 'operator' ? 'human' : 'policy';
-    case 'POLICY_DECISION': return 'policy';
+    case 'POLICY_DECISION': case 'DELEGATION_REFUSED': return 'policy';
+    case 'PROJECT_CHECK_STARTED': case 'PROJECT_CHECK_COMPLETED': case 'PROJECT_CHECK_SKIPPED': return 'check';
     case 'AUDIT_PASS': case 'AUDIT_FAIL': case 'AUDIT_UNVERIFIED': case 'AUDIT_SKIPPED':
       return 'check';
     case 'NODE_FAILED': case 'NODE_TIMEOUT': case 'NODE_BLOCKED':
@@ -5411,6 +5609,7 @@ function ctxPanel(s){
             + (idv.policy.length?`<div class="p"><dt>Policy</dt><dd class="sm">${f5Lines(idv.policy)}</dd></div>`:'')
             + idv.invocations.map(iv=>`<div class="p"><dt>${f5Code('Invocation ' + iv.call)}</dt><dd class="sm">${f5Lines(iv.lines)}</dd></div>`).join(''); })()}
         <div class="p"><dt>Runtime</dt><dd class="mono sm">${esc(n.harness||'not recorded')}</dd></div>
+        ${profileRows(s && s.executionId===app.runId ? app.events : [], s && s.executionId, n).map(([k,v])=>`<div class="p"><dt>${esc(k)}</dt><dd class="sm">${f5Code(v)}</dd></div>`).join('')}
         <div class="p"><dt>Provider</dt><dd class="sm">${f5Lines(f5ProviderLines(s && s.executionId===app.runId ? app.events : [], s && s.executionId, n.nodeId))}</dd></div>
         <div class="p"><dt>Selection source</dt><dd class="q">${selectionSourceHtml(app.events, s && s.executionId, n)}</dd></div>
       </dl>
@@ -5433,6 +5632,8 @@ function ctxPanel(s){
         ${n.costUsd?`<div class="p"><dt>Cost</dt><dd>${esc(fmtUsd(n.costUsd))}</dd></div>`:''}
       </dl>
     </section>
+
+    ${delegationSection(s && s.executionId===app.runId ? app.events : [], s && s.executionId, n)}
 
     ${n.status==='COMPLETED'?recordedOutputSection(n):''}
 
