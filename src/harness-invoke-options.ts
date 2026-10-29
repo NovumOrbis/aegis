@@ -46,3 +46,15 @@ export function terminationOf(error: unknown): TerminationState | undefined {
 export function stopRequested(options: HarnessInvokeOptions | undefined): boolean {
   return options?.signal?.aborted === true;
 }
+
+/**
+ * Text-node confinement. Default ON: a Claude worker that holds no tool grant runs with no built-in tool and
+ * one agent turn, and a Codex worker runs under the read-only permission profile instead of the legacy sandbox
+ * (a Codex worker is text-only by qualification). Workers that were granted tools are unaffected.
+ *
+ * `AEGIS_TEXT_NODE_CONFINEMENT=0` is the explicit compatibility opt-out. An opted-out run is NOT confined:
+ * a tool-less Claude node keeps the CLI's default built-in read tools and turn limit, and Codex uses the
+ * legacy `--sandbox read-only`, which can read the whole disk. Any other value (including unset) keeps it on.
+ */
+export const TEXT_NODE_CONFINEMENT_ENV = "AEGIS_TEXT_NODE_CONFINEMENT" as const;
+export const textNodeConfinementOn = (env: NodeJS.ProcessEnv = process.env): boolean => env[TEXT_NODE_CONFINEMENT_ENV] !== "0";

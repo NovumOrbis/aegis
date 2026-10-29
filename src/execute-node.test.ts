@@ -696,12 +696,26 @@ describe("executeNode — execution isolation (U019, U042, U043)", () => {
     const n2 = node({ id: "n2", depends_on: ["n1"] });
     const logA = new AuditLog(join(dir, "a3.jsonl"), "s");
 
-    await executeNode({
+    // Execution A has no n1 output of its own, so n2 is not started at all; B's output is never read.
+    await expect(executeNode({
       plan: plan([n1, n2]), nodeId: "n2", executionId: EXEC_A,
       auditLog: logA, outputsDir, executor: stubExecutor(calls), omnigentActive: false,
-    });
+    })).rejects.toThrow(/depends on "n1", which has no recorded output/);
+    expect(calls).toHaveLength(0);
+  });
 
-    expect(calls[0]!.prompt).not.toContain("B's SECRET RESEARCH");
+  it("a node whose dependency has an empty recorded output is not started either", async () => {
+    mkdirSync(join(outputsDir, EXEC_A, "n1"), { recursive: true });
+    writeFileSync(join(outputsDir, EXEC_A, EXECUTION_MARKER), EXEC_A, { mode: 0o600 });
+    writeFileSync(join(outputsDir, EXEC_A, "n1", "n1.txt"), "  \n", "utf8");
+    const calls: Call[] = [];
+    const n1 = node({ id: "n1", name: "Research", description: "research", type: "research" });
+    const n2 = node({ id: "n2", depends_on: ["n1"] });
+    await expect(executeNode({
+      plan: plan([n1, n2]), nodeId: "n2", executionId: EXEC_A,
+      auditLog: new AuditLog(join(dir, "a3b.jsonl"), "s"), outputsDir, executor: stubExecutor(calls), omnigentActive: false,
+    })).rejects.toThrow(/which has no recorded output/);
+    expect(calls).toHaveLength(0);
   });
 
   it("dependency context DOES read this execution's own output", async () => {

@@ -50,7 +50,7 @@ import { admitHarnessGrant, grantForEnvelope } from "./execution-profile.js";
 import { rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { DELEGATION_SERVER_NAME, DELEGATION_TOOL_NAME } from "./delegation-grant.js";
-import { markTermination, terminationOf, type DelegationSurface, type HarnessInvokeOptions } from "./harness-invoke-options.js";
+import { markTermination, terminationOf, textNodeConfinementOn, type DelegationSurface, type HarnessInvokeOptions } from "./harness-invoke-options.js";
 
 const CODEX_TIMEOUT_MS = 5 * 60 * 1000;
 const CODEX_MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -398,7 +398,7 @@ export class CodexCliAdapter implements HarnessAdapter {
       throw errorFor("WORKING_DIRECTORY_MISMATCH", "bound worker cwd is unavailable", request);
     }
 
-    if (native !== undefined || invokeOptions?.delegation !== undefined || invokeOptions?.textChild === true) {
+    if (native !== undefined || invokeOptions?.delegation !== undefined || invokeOptions?.textChild === true || textNodeConfinementOn()) {
       const projectConfig = codexProjectConfigAncestor(cwd);
       if (projectConfig !== null) {
         throw errorFor("WORKING_DIRECTORY_MISMATCH", `${projectConfig} is a Codex project config layer that could replace the permission profile with the legacy sandbox; a native or delegating Codex call is not dispatched beside it`, request);
@@ -407,7 +407,7 @@ export class CodexCliAdapter implements HarnessAdapter {
     const prompt = JSON.stringify({ input: request.input, context: request.bounded_context.value });
     const catalogPath = writeCodexCatalogFile(catalogEntry as Record<string, unknown>);
     const args = native === undefined
-      ? buildCodexExecArgs(prompt, authority.model_id_bound, cwd, catalogPath, invokeOptions?.delegation, invokeOptions?.textChild === true)
+      ? buildCodexExecArgs(prompt, authority.model_id_bound, cwd, catalogPath, invokeOptions?.delegation, invokeOptions?.textChild === true || textNodeConfinementOn())
       : buildCodexNativeExecArgs(native, prompt, authority.model_id_bound, cwd, catalogPath, invokeOptions?.delegation);
     let stdout: string;
     try {

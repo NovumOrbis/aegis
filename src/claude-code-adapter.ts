@@ -19,7 +19,7 @@ import {
   type WorkerDispatchAuthority,
 } from "./agent-invocation.js";
 import type { HarnessAdapter, HarnessCapabilities, HarnessIdentity } from "./harness-adapter.js";
-import { markTermination, terminationOf, type HarnessInvokeOptions } from "./harness-invoke-options.js";
+import { markTermination, terminationOf, textNodeConfinementOn, type HarnessInvokeOptions } from "./harness-invoke-options.js";
 import { DELEGATION_CLAUDE_TOOL } from "./delegation-grant.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import {
@@ -378,9 +378,11 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       ...request.authority.tool_capability_envelope.allowed_tools,
       ...(delegation !== undefined ? [DELEGATION_CLAUDE_TOOL] : []),
     ];
-    const textChild = invokeOptions?.textChild === true;
+    // A delegated child, or (with the explicit switch) an ordinary node that holds no tool grant, answers once with no built-in tool.
+    const textChild = invokeOptions?.textChild === true ||
+      (textNodeConfinementOn() && delegation === undefined && request.authority.role === "task_executor" && request.authority.tool_capability_envelope.allowed_tools.length === 0);
     const cliOptions: ClaudeCliInvocationOptions | undefined =
-      delegation !== undefined || invokeOptions?.signal !== undefined
+      delegation !== undefined || invokeOptions?.signal !== undefined || textChild
         ? {
             ...(cliOptionsFor(request) ?? {}),
             ...(delegation !== undefined

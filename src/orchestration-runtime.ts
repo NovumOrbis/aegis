@@ -80,7 +80,7 @@ import {
   type PreGraphRoleInput,
   type PolicySource,
 } from "./policy-gate.js";
-import { executeNode, finalizeCost, type ExecuteNodeResult } from "./execute-node.js";
+import { executeNode, finalizeCost, type ExecuteNodeResult, type OutputContract } from "./execute-node.js";
 import { computeCostCoverage } from "./cost-summary.js";
 import type { AgentExecutor, AuditJudge } from "./subagent-bridge.js";
 import { canonicalTargetWorkingDirectory, tryLoadProjectConfig } from "./project-context.js";
@@ -220,6 +220,8 @@ export interface OrchestrationRuntimeOptions {
    * cannot skip a single approved-identity check — see `ExecuteNodeParams`.
    */
   testExecutorTransport?: AgentExecutor;
+  /** R3-verification-only, default off: forwarded to every `executeNode` as `outputContract`. */
+  outputContract?: OutputContract;
   /** `false` in CI / no-TTY (mirrors `AEGIS_NO_INTERACTION` in bin/aegis.js). Default true. */
   interactive?: boolean;
   /** Override `.aegis/policy.json` resolution (test seam). */
@@ -1850,6 +1852,9 @@ function reviewerFailureStatus(error: unknown): number | undefined {
   return match === null ? undefined : Number(match[1]);
 }
 
+/** `reviewer_model` / `reviewer_transport` value for a Judge report that came from an injected test transport. */
+const INJECTED_REVIEWER_TRANSPORT = "injected_test_transport";
+
 function reviewerWasInvoked(error: unknown): boolean {
   return error instanceof AgentInvocationError && error.model_id_invoked !== null;
 }
@@ -2216,14 +2221,19 @@ async function runPostWaveAudit(
       continue;
     }
 
-    const invokedModel = reviewerAssignment.modelId;
+    // An injected Judge transport (the test-only `options.judge` / `testRoleTransport` seams) spawns no process
+    // and calls no model: the assigned reviewer model was NOT invoked, so it must not be recorded as invoked or as
+    // the reviewing model. The verification-state vocabulary has no code for "stub", so state and reason stay as
+    // the stub's report dictates; the provenance is what tells the truth.
+    const invokedModel = judgeTransportInjected ? undefined : reviewerAssignment.modelId;
+    const reviewerModelRecord = judgeTransportInjected ? INJECTED_REVIEWER_TRANSPORT : reviewerAssignment.modelId;
     const providerReportedModelId = typeof judge.provider_reported_model_id === "string" && judge.provider_reported_model_id.length > 0
       ? judge.provider_reported_model_id
       : undefined;
     const reviewerProvenance = {
       reviewer_role: reviewerAssignment.role,
       reviewer_model_id_attempted: reviewerAssignment.modelId,
-      reviewer_model_id_invoked: invokedModel,
+      ...(invokedModel !== undefined ? { reviewer_model_id_invoked: invokedModel } : { reviewer_transport: INJECTED_REVIEWER_TRANSPORT }),
       ...(providerReportedModelId !== undefined ? { provider_reported_model_id: providerReportedModelId } : {}),
       reviewer_call_id: reviewerCallId,
       reviewer_runtime_class: reviewerAssignment.runtimeClass,
@@ -2253,7 +2263,7 @@ async function runPostWaveAudit(
           node_id: nodeId,
           audit_layer: "llm_judge",
           overall_score: judge.overallScore,
-          reviewer_model: invokedModel,
+          reviewer_model: reviewerModelRecord,
           issues: judge.issues,
           remediation_action: remediation.action,
           remediation_reason: remediation.reason,
@@ -2289,7 +2299,7 @@ async function runPostWaveAudit(
         node_id: nodeId,
         audit_layer: "llm_judge",
         overall_score: judge.overallScore,
-        reviewer_model: invokedModel,
+        reviewer_model: reviewerModelRecord,
         verification_state: "VERIFIED",
         reason_code: "verified_pass",
         required_layers: [...requiredLayers],
@@ -2857,6 +2867,7 @@ async function runWaves(
           ...(options.testExecutorTransport !== undefined
             ? { testExecutorTransport: options.testExecutorTransport }
             : {}),
+          ...(options.outputContract !== undefined ? { outputContract: options.outputContract } : {}),
         })
       )
     );

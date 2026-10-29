@@ -338,14 +338,18 @@ describe("PolicyDecision identity binding and staleness (Security work B)", () =
   });
 
   it("computes a stable decision id that changes when a grant changes", () => {
-    const a = computeDecisionId(decision());
-    const b = computeDecisionId(decision());
+    // decidedAt is part of the id; pin it so two decisions built a millisecond apart cannot differ.
+    const at = { decidedAt: "2026-08-01T12:00:00.000Z" };
+    const a = computeDecisionId(decision(at));
+    const b = computeDecisionId(decision(at));
     expect(a).toBe(b);
 
     const widened = decision({
+      ...at,
       nodes: { n1: nodePolicy("n1"), n2: nodePolicy("n2", { allowShell: true, allowFileWrite: true }) },
     });
     const narrowed = decision({
+      ...at,
       nodes: { n1: nodePolicy("n1"), n2: nodePolicy("n2", { allowShell: false }) },
     });
     expect(computeDecisionId(widened)).not.toBe(computeDecisionId(narrowed));

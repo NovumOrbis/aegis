@@ -257,6 +257,10 @@ describe("ADR-007 G1 Corrective R2 — F–I crash recovery", () => {
     log.append("EXECUTION_STARTED", run.executionId as string, { goal: run.goal, graph_id: run.graphId });
     log.append("NODE_STARTED", run.executionId as string, { node_id: "r2n1" });
     log.append("NODE_COMPLETED", run.executionId as string, { node_id: "r2n1", output_preview: "done" });
+    // A completed node always has its output on disk (it is written before NODE_COMPLETED), and the next node reads it.
+    mkdirSync(join(ctx.outputsDir, run.executionId as string, "r2n1"), { recursive: true });
+    writeFileSync(join(ctx.outputsDir, run.executionId as string, ".aegis-execution"), run.executionId as string, { mode: 0o600 });
+    writeFileSync(join(ctx.outputsDir, run.executionId as string, "r2n1", "r2n1.txt"), "done", "utf8");
     await startRun(ctx, run.id, options(run.goal));
     const starts = events(ctx, run.executionId as string)
       .filter(event => event.event === "NODE_STARTED")

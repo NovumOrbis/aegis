@@ -918,9 +918,12 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     expect(judgePasses.every(e => e["reason_code"] === "verified_pass")).toBe(true);
     expect(judgePasses.every(e => {
       const provenance = e["reviewer_provenance"] as Record<string, unknown>;
-      return provenance.reviewer_model_id_attempted === provenance.reviewer_model_id_invoked &&
+      // injected test transport: the assigned model was not invoked and is not recorded as the reviewer
+      return typeof provenance.reviewer_model_id_attempted === "string" &&
+        provenance.reviewer_model_id_invoked === undefined &&
+        provenance.reviewer_transport === "injected_test_transport" &&
         provenance.reviewer_call_id !== undefined &&
-        e["reviewer_model"] === provenance.reviewer_model_id_invoked;
+        e["reviewer_model"] === "injected_test_transport";
     })).toBe(true);
     expect(events.filter(e => e["audit_layer"] !== "llm_judge").every(e =>
       e["verification_state"] === undefined && e["reason_code"] === undefined &&

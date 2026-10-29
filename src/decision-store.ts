@@ -86,6 +86,17 @@ export type PersistedPolicyDecision = ExecutableDecision & {
 export const MAX_ENFORCEMENT_DECISION_AGE_MS = 24 * 60 * 60 * 1000;
 
 /**
+ * `AEGIS_CODEX_HOME` (absolute path) names an isolated Codex home, with its own login, for the Codex executable
+ * only: it becomes that executable's CODEX_HOME and HOME. Unset, nothing changes. The other executables never get it.
+ */
+export function codexHomeFromEnvironment(env: NodeJS.ProcessEnv = process.env): ApprovedEnvSpec | undefined {
+  const home = env["AEGIS_CODEX_HOME"];
+  if (home === undefined || home === "") return undefined;
+  if (!home.startsWith("/") || home.includes("\0")) throw new ExecutorIdentityError("COMMAND_UNRESOLVABLE", "AEGIS_CODEX_HOME must be an absolute path");
+  return { values: { CODEX_HOME: home, HOME: home } };
+}
+
+/**
  * Capture the approved executor identity and bind it to a decision (PKG-C3).
  *
  * This is the ONLY way to turn an evaluation result into an `ExecutableDecision`.
@@ -134,10 +145,11 @@ export function attachApprovedExecutor(
     delegationNeedsHarness(decision.delegation, harness);
   let bound: ExecutableDecision = { ...decision, approvedExecutor };
   if (hasWorker("codex")) {
+    const codexEnv = options.codexApprovedEnv ?? options.approvedEnv ?? codexHomeFromEnvironment();
     const approvedCodexExecutor = resolveLocalExecutorIdentity({
       command: options.codexCommand ?? defaultCodexExecutorCommand(),
       // Codex alone may need its own home (an isolated login); the other executables keep the shared environment.
-      ...(options.codexApprovedEnv ?? options.approvedEnv ? { approvedEnv: (options.codexApprovedEnv ?? options.approvedEnv)! } : {}),
+      ...(codexEnv !== undefined ? { approvedEnv: codexEnv } : {}),
     });
     // The captured binary must be the one the operator verified the catalog on.
     if (decision.codexWorker === undefined || decision.codexWorker.executableSha256 !== approvedCodexExecutor.contentSha256) {

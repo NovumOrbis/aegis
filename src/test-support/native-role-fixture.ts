@@ -73,6 +73,8 @@ export interface NativeRoleFixture {
   calls(): NativeFixtureRole[];
   /** The exact argv (without argv[0]) of the latest call for `role`. */
   lastArgv(role: NativeFixtureRole): string[];
+  /** The exact argv of call `index` (0-based) among this role's calls. */
+  argvOf(role: NativeFixtureRole, index: number): string[];
   /** Names of `AEGIS_*` / `ANTHROPIC_*` variables the latest `role` process saw. */
   lastEnvNames(role: NativeFixtureRole): string[];
   cleanup(): void;
@@ -155,6 +157,27 @@ int main(int argc, char **argv) {
   if (args != NULL) {
     for (int i = 1; i < argc; i++) fwrite(argv[i], 1, strlen(argv[i]) + 1, args);
     fclose(args);
+  }
+  /* The same argv under this call's own number (the 0-based index among this role's calls). */
+  {
+    int n = -1;
+    snprintf(path, sizeof(path), "%s/calls.log", FIXTURE_DIR);
+    FILE *cl = fopen(path, "r");
+    if (cl != NULL) {
+      char line[64];
+      while (fgets(line, sizeof(line), cl) != NULL) {
+        size_t len = strlen(line);
+        if (len > 0 && line[len - 1] == '\n') line[len - 1] = 0;
+        if (strcmp(line, role) == 0) n++;
+      }
+      fclose(cl);
+    }
+    snprintf(path, sizeof(path), "%s/%s.%d.argv", FIXTURE_DIR, role, n);
+    FILE *numbered = fopen(path, "wb");
+    if (numbered != NULL) {
+      for (int i = 1; i < argc; i++) fwrite(argv[i], 1, strlen(argv[i]) + 1, numbered);
+      fclose(numbered);
+    }
   }
   /* Names of AEGIS_* / ANTHROPIC_* variables visible to this process. */
   snprintf(path, sizeof(path), "%s/%s.env", FIXTURE_DIR, role);
@@ -259,6 +282,12 @@ export function createNativeRoleFixture(prefix = "aegis-native-role-fixture-"): 
       const log = join(dir, "calls.log");
       if (!existsSync(log)) return [];
       return readFileSync(log, "utf8").split("\n").filter(Boolean) as NativeFixtureRole[];
+    },
+    argvOf(role, index) {
+      const file = join(dir, `${role}.${index}.argv`);
+      if (!existsSync(file)) return [];
+      const raw = readFileSync(file, "utf8");
+      return raw.length === 0 ? [] : raw.slice(0, -1).split("\0");
     },
     lastArgv(role) {
       const file = join(dir, `${role}.argv`);

@@ -690,8 +690,11 @@ export function buildClaudeCliArgs(
     ...(options.noBuiltinTools === true ? ["--tools", ""] : []),
     ...allow,
     ...deny,
-    // Disable the settings and extension surfaces (U025).
+    // Disable the settings and extension surfaces (U025). `--settings {}` only adds a settings layer: the target
+    // repository's own .claude/settings*.json (including hooks) would still load, and a hook runs whatever the
+    // tool grant is. Only the operator's user-level settings are read.
     "--settings", "{}",
+    "--setting-sources", "user",
     "--strict-mcp-config",
     ...(options.mcpConfig !== undefined ? ["--mcp-config", options.mcpConfig] : []),
     ...(options.maxTurns !== undefined ? ["--max-turns", String(options.maxTurns)] : []),

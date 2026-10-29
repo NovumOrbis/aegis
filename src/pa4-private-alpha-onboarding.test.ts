@@ -513,7 +513,7 @@ describe("PA-4 Dashboard copy", () => {
   it("labels verification by its subject: the returned response", () => {
     expect(HTML).toContain("label:'Verified — response only'");
     expect(HTML).toContain("w:'Done · response verified'");
-    expect(HTML).toContain("checked the returned model response and accepted it. The repository files were not inspected.");
+    expect(HTML).toContain("model review checked the returned response and accepted it. The repository files were not inspected.");
     expect(HTML).toContain("Response-only verification: every check here");
     expect(HTML).not.toContain("w:'Done · verified'");
     expect(HTML).not.toContain("label:'Verified', blurb");

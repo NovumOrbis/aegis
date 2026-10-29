@@ -585,6 +585,10 @@ describe("ADR-007 G1 Corrective R3 — F–J durable dispatch ownership", () => 
     });
     log.append("NODE_STARTED", executionId, { node_id: "r3n1" });
     log.append("NODE_COMPLETED", executionId, { node_id: "r3n1", output_preview: "already done" });
+    // A completed node always has its output on disk (it is written before NODE_COMPLETED), and the next node reads it.
+    mkdirSync(join(ctx.outputsDir, executionId, "r3n1"), { recursive: true });
+    writeFileSync(join(ctx.outputsDir, executionId, ".aegis-execution"), executionId, { mode: 0o600 });
+    writeFileSync(join(ctx.outputsDir, executionId, "r3n1", "r3n1.txt"), "already done", "utf8");
     const invocations: string[] = [];
     await startRun(ctx, run.id, {
       testExecutorTransport: (async () => {

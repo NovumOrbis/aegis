@@ -43,6 +43,11 @@ export interface NodeContextOptions {
   readOutput?: (nodeId: string) => string | null;
 }
 
+/** The recorded output of `nodeId` under an execution-scoped outputs directory, or null (absent, unreadable, or outside it). */
+export function readDependencyOutput(outputsDir: string, nodeId: string): string | null {
+  return defaultReadOutput(outputsDir, nodeId);
+}
+
 /** Read a dependency's saved output file, or null when absent / unreadable. */
 function defaultReadOutput(outputsDir: string, nodeId: string): string | null {
   // Guard against a nodeId escaping outputsDir (defense in depth; ids are

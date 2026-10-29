@@ -179,17 +179,18 @@ describe("Codex Worker MVP — Claude Planner → Codex Worker → Claude Judge 
     expect(decision!.approvedCodexExecutor.resolvedPath).toBe(realpathSync(codex.executable));
     expect(decision!.approvedExecutor.resolvedPath).toBe(realpathSync(claude.executable));
 
-    // The exact argv: text-only hardening, read-only sandbox, the bound model.
+    // The exact argv: text-only hardening, the read-only permission profile (default text-node confinement), the bound model.
     const argv = codex.argv(0);
     expect(argv.slice(0, 2)).toEqual(["exec", "--json"]);
-    expect(argv[argv.indexOf("--sandbox") + 1]).toBe("read-only");
+    expect(argv).not.toContain("--sandbox");
     expect(argv[argv.indexOf("-m") + 1]).toBe(CODEX_MODEL);
     for (const f of ["--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules"]) expect(argv).toContain(f);
     const disabled = argv.flatMap((a, i) => (a === "--disable" ? [argv[i + 1]] : []));
     for (const f of ["shell_tool", "unified_exec", "view_image", "multi_agent", "apps", "plugins", "browser_use", "computer_use", "image_generation", "hooks"]) expect(disabled).toContain(f);
     const overrides = argv.flatMap((a, i) => (a === "-c" ? [argv[i + 1]] : []));
-    expect(overrides.slice(0, 3)).toEqual(['web_search="disabled"', 'approval_policy="never"', "mcp_servers={}"]);
-    expect(overrides[3]).toMatch(/^model_catalog_json="\/.+model-catalog\.json"$/);
+    for (const o of ['web_search="disabled"', 'approval_policy="never"', "mcp_servers={}"]) expect(overrides).toContain(o);
+    expect(overrides.some((o) => o?.startsWith("default_permissions=") === true)).toBe(true);
+    expect(overrides.some((o) => /^model_catalog_json="\/.+model-catalog\.json"$/.test(o ?? ""))).toBe(true);
     // The startup catalog the process actually received: one entry, exactly the
     // bound model, every tool-granting ModelInfo field off (the synthetic
     // operator ModelInfo had them all on).

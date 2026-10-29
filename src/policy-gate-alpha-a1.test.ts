@@ -365,9 +365,13 @@ describe("Alpha-A1 downstream governed verification", () => {
       reason_code: "verified_pass",
     });
     const provenance = event?.reviewer_provenance as Record<string, unknown>;
-    expect(provenance.reviewer_model_id_attempted).toBe(provenance.reviewer_model_id_invoked);
+    // The report came from an injected test transport: no model was invoked, and the record says so
+    // instead of presenting the assigned reviewer model as the one that reviewed.
+    expect(provenance.reviewer_model_id_attempted).toEqual(expect.any(String));
+    expect(provenance.reviewer_model_id_invoked).toBeUndefined();
+    expect(provenance.reviewer_transport).toBe("injected_test_transport");
     expect(provenance.independent_review_suitable).toBe("UNKNOWN");
-    expect(event?.reviewer_model).toBe(provenance.reviewer_model_id_invoked);
+    expect(event?.reviewer_model).toBe("injected_test_transport");
   });
 
   it("A1-12: a valid reviewer FAIL report produces UNVERIFIED + verified_fail", async () => {

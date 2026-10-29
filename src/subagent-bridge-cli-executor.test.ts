@@ -169,6 +169,13 @@ describe("claude CLI argv contract (U025)", () => {
     expect(args).toContain("--strict-mcp-config");
   });
 
+  it("reads only user-level settings, so a target repository's own hooks never load (verified against Claude Code 2.1.201: a project SessionStart hook ran with --tools \"\" until --setting-sources user)", () => {
+    for (const tools of [[], ["Read"]]) {
+      const args = buildClaudeCliArgs("x", tools, "sonnet");
+      expect(args[args.indexOf("--setting-sources") + 1]).toBe("user");
+    }
+  });
+
   it("passes an unknown tool through as availability without denying it", () => {
     const args = buildClaudeCliArgs("x", ["SomeFutureTool"], "sonnet");
     expect(args[args.indexOf("SomeFutureTool") - 1]).toBe("--allowedTools");

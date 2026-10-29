@@ -42,7 +42,7 @@ import { getProviderForHarness, resolveModelForProvider, type ModelTier } from "
 import { DEFAULT_MODEL_IDS } from "./model-selection.js";
 import { resolveAnthropicKey, resolveAnthropicBaseUrl } from "./env-config.js";
 import { computeCost } from "./pricing.js";
-import { buildNodeContext } from "./node-context.js";
+import { buildNodeContext, readDependencyOutput } from "./node-context.js";
 import { omnigentConfigFromEnv } from "./omnigent-executor.js";
 import { computeCostSummary } from "./cost-summary.js";
 import { type PolicyConfig, type PolicyDecision, type NodePolicy, type ExecutableDecision } from "./policy-gate.js";
@@ -112,6 +112,10 @@ import {
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
+/** Deterministic text check; never calls a model, a Judge or an agent. */
+export type OutputContract = (input: { nodeId: string; nodeName: string; description: string; output: string }) =>
+  { ok: true } | { ok: false; reason: string };
+
 export interface ExecuteNodeParams {
   plan: DAGPlan;
   nodeId: string;
@@ -156,6 +160,14 @@ export interface ExecuteNodeParams {
    * production bypass to keep tests running.
    */
   testExecutorTransport?: AgentExecutor;
+  /**
+   * Opt-in, deterministic per-node output contract (R3 verification only).
+   * Checked synchronously on the node's actual returned text after the worker
+   * settles and BEFORE NODE_COMPLETED is appended, so a mismatch (or a checker
+   * that throws) records NODE_FAILED `output_contract_mismatch` and no
+   * dependent is released. Absent by default: production plans never set it.
+   */
+  outputContract?: OutputContract;
   /**
    * Isolated workspace directory (worktree-manager). When set, file-writing
    * nodes (implement) run with cwd = workspace so the spawned worker
@@ -1133,6 +1145,17 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
   // outputs live at <outputsDir>/<executionId>/<nodeId>/<nodeId>.txt, so two
   // executions sharing a node id can never name the same physical object.
   const executionOutputsDir = executionScopedOutputsDir(outputsDir, executionId);
+  // A node whose dependency has no recorded, non-empty output is not started: a hand-off that carries nothing
+  // must not run as if it had carried something (the context would only say "(no output recorded)").
+  const missingDependencies = (node.depends_on ?? []).filter((depId) => {
+    const text = readDependencyOutput(executionOutputsDir, depId);
+    return text === null || text.trim().length === 0;
+  });
+  if (missingDependencies.length > 0) {
+    const error = `node "${node.id}" depends on ${missingDependencies.map((d) => `"${d}"`).join(", ")}, which has no recorded output, so the node is not started`;
+    auditLog.append("NODE_FAILED", executionId, { node_id: node.id, node_name: node.name, error, reason: "dependency_output_missing", missing_dependencies: missingDependencies });
+    throw new Error(`execute-node: ${error}`);
+  }
   const contextPrompt = buildNodeContext(node, plan, { outputsDir: executionOutputsDir });
 
   // 3b. Resolve the cwd for this node. `workspaceForNode` returns the isolated
@@ -1780,6 +1803,30 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
       executionId,
       nodeId: node.id,
     });
+  }
+
+  // 4c. Opt-in output contract (R3): synchronous, fail-closed, before NODE_COMPLETED.
+  if (params.outputContract !== undefined) {
+    let mismatch: string | undefined;
+    try {
+      const verdict = params.outputContract({ nodeId: node.id, nodeName: node.name, description: node.description, output: result.output });
+      if (verdict.ok !== true) mismatch = verdict.reason;
+    } catch (err) {
+      mismatch = `output contract checker threw: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (mismatch !== undefined) {
+      const error = `output contract mismatch: ${mismatch}`;
+      auditLog.append("NODE_FAILED", executionId, {
+        node_id: node.id,
+        node_name: node.name,
+        error,
+        reason: "output_contract_mismatch",
+        invocation_call_id: nodeInvocationCallId,
+        output_sha256: createHash("sha256").update(result.output, "utf8").digest("hex"),
+        output_path: result.outputPath,
+      });
+      throw new Error(`execute-node: node ${node.id} failed: ${error}`);
+    }
   }
 
   // 5. Cost from the model that actually ran, then write NODE_COMPLETED.
