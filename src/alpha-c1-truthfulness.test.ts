@@ -449,7 +449,7 @@ describe("C1-07 no multi-provider execution claim remains in current docs", () =
         providerRe.lastIndex = 0;
         const window = claimWindow(lines, i);
         expect(
-          /not in Public Alpha|NOT AVAILABLE IN PUBLIC ALPHA|not available|Claude Code CLI only|fails closed|Planned|roadmap|OpenAI-compatible API server|OpenAI protocol|OpenAI-Compatible API Server|OpenAI Chat Completions/i.test(
+          /not in Public Alpha|NOT AVAILABLE IN PUBLIC ALPHA|not available|Claude Code CLI only|experimental|fails closed|Planned|roadmap|OpenAI-compatible API server|OpenAI protocol|OpenAI-Compatible API Server|OpenAI Chat Completions/i.test(
             window,
           ),
           `${name}:${i + 1} has an unqualified provider claim: ${line.trim()}`,
@@ -466,9 +466,9 @@ describe("C1-07 no multi-provider execution claim remains in current docs", () =
     expect(planned).toContain("Nothing below describes a capability you can use today.");
   });
 
-  it("states the single executable runtime explicitly", () => {
-    expect(README).toMatch(/this preview executes on the Claude Code CLI only/);
-    expect(ARCHITECTURE).toMatch(/this preview executes on the Claude Code CLI only/);
+  it("states the default executable runtime and the experimental exception explicitly", () => {
+    expect(README).toMatch(/\*\*Claude Code CLI\*\* on this machine by\s+default\. \*\*Experimental:\*\*/);
+    expect(ARCHITECTURE).toMatch(/this preview executes on the Claude Code CLI by\s*\n?>?\s*default, with experimental text-only Codex and DeepSeek workers/);
   });
 });
 
@@ -503,7 +503,7 @@ describe("C1-08 no current-Alpha checkpoint/MoA/resume claim remains", () => {
   it("names the disabled capabilities in the README", () => {
     const table = README.slice(README.indexOf("## Not available in this preview"));
     for (const claim of [
-      "Multi-provider execution",
+      "multi-provider execution",
       "Remote execution",
       "Checkpoint resume",
       "Automatic retry",

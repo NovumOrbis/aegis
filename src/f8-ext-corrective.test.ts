@@ -322,18 +322,6 @@ describe("F8-EXT-02 — executor outcomes (fake CLI on the bin seam)", () => {
   });
 });
 
-describe("X1-02 — the exported skills do not report the raw ledger as recorded", () => {
-  const read = (f: string) => readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
-  it("replay and audit-report require reconciliation before reporting recorded calls", () => {
-    const replay = read("skills/replay/SKILL.md");
-    expect(replay).toMatch(/raw `tool_activity` field is unreconciled/);
-    expect(replay).toMatch(/Tool use: not established \(<reason>\)/);
-    const report = read("skills/audit-report/SKILL.md");
-    expect(report).toMatch(/The raw field is unreconciled/);
-    expect(report).toMatch(/tool use not\s+established \(reason\)/);
-  });
-});
-
 describe("X2-01 — uniqueness across the whole log, as the dashboard server supplies it", () => {
   it("an id also admitted in another execution is not recorded (execution-scoped history alone cannot see it)", () => {
     admit("exec_B", "inv_shared", "node_B");

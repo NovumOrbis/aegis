@@ -1522,6 +1522,7 @@ function taskState(n, view){
     if(e.conflictN)            return {g:'g-bad',   w:'Rejected in review · record inconsistent'};
     if(e.failedN)              return {g:'g-bad',   w:'Rejected in review'};
     if(e.standing==='none')    return {g:'g-none',  w:'Done · nothing checked it'};
+    if(e.simulatedN)           return {g:'g-unk',   w:'Done · simulated review (not a model verification)'};
     if(e.unverifiedN)          return {g:'g-unk',   w:'Done · verification incomplete'};
     if(e.standing==='waived')  return {g:'g-waive', w:'Done · review not owed'};
     if(e.standing==='partial') return {g:'g-ok',    w:'Done · partly checked'};
@@ -1550,7 +1551,7 @@ function evidenceOf(n, view){
   const executionState = view && view.badge && view.badge.verificationState;
   const rows = LAYERS.map(([key,label,blurb])=>{
     const lr = n && n.audit && n.audit[key];
-    let state = 'absent', conflict = false;
+    let state = 'absent', conflict = false, simulated = false;
     if(lr){
       // SKIPPED is an explicit non-obligation, not an unconcluded review. The
       // core keeps them distinct (both carry passed:null) and so must we.
@@ -1560,11 +1561,14 @@ function evidenceOf(n, view){
       if(lr.verificationState === 'SKIPPED' && lr.passed === false){ state = 'fail'; conflict = true; }
       else if(lr.verificationState === 'SKIPPED') state = 'waived';
       else state = lr.passed === true ? 'pass' : lr.passed === false ? 'fail' : 'unverified';
+      // A report from the injected test transport is a simulated review: it never counts as a passed (or rejected)
+      // model review, whatever the raw event says.
+      if(key==='llm_judge' && lr.reasonCode==='reviewer_test_transport'){ state = 'unverified'; simulated = true; }
     }
     else if(key==='llm_judge' && n && n.status==='COMPLETED' && executionState==='UNVERIFIED') state = 'unverified';
     else if(key==='llm_judge' && n && n.status==='COMPLETED' && executionState==='SKIPPED') state = 'waived';
     else if(n && n.currentLayer===key) state = 'running';
-    return { key, label, blurb, lr: lr||null, state, conflict,
+    return { key, label, blurb, lr: lr||null, state, conflict, simulated,
              reasonCode: (lr && lr.reasonCode) || null };
   });
   const recorded = rows.filter(r=>r.lr).length;
@@ -1573,6 +1577,7 @@ function evidenceOf(n, view){
   const unverifiedN = rows.filter(r=>r.state==='unverified').length;
   const waivedN  = rows.filter(r=>r.state==='waived').length;
   const passedN  = rows.filter(r=>r.state==='pass').length;
+  const simulatedN = rows.filter(r=>r.simulated).length;
   let standing = 'full';
   // Ordered by what the operator most needs to know. An explicit
   // non-obligation outranks "partly checked": collapsing a policy SKIP into
@@ -1586,7 +1591,7 @@ function evidenceOf(n, view){
   else if(unverifiedN) standing = 'unverified';
   else if(waivedN) standing = 'waived';
   else if(recorded < LAYERS.length) standing = 'partial';
-  return { rows, recorded, failedN, conflictN, unverifiedN, waivedN, passedN, standing, total: LAYERS.length };
+  return { rows, recorded, failedN, conflictN, unverifiedN, waivedN, passedN, simulatedN, standing, total: LAYERS.length };
 }
 
 const STANDING_TEXT = {
@@ -1621,6 +1626,7 @@ const REASON_TEXT = {
   reviewer_timeout:              'Verification reason: reviewer_timeout (classified as a reviewer timeout). A completed model review is not established from available evidence.',
   reviewer_invalid_response:     'Verification reason: reviewer_invalid_response (the review record could not be read as a verdict). A completed model review is not established from available evidence.',
   reviewer_exception:            'Verification reason: reviewer_exception (classified as an internal error). A completed model review is not established from available evidence.',
+  reviewer_test_transport:       'Simulated review: this report came from an injected test transport (a deterministic stub). No model was invoked, so it does not count as a model verification.',
   reviewer_identity_divergence:  'Verification reason: reviewer_identity_divergence. The reviewer identity could not be reconciled, so no review answer was accepted.',
   policy_layer2_not_required:    'Verification reason: policy_layer2_not_required (a model review is classified as not owed for this work).',
   precondition_failed_static:    'Verification reason: precondition_failed_static (the deterministic checks are classified as failed, so no model review verdict is counted).',
@@ -2205,7 +2211,7 @@ function evSeg(n, view, opts){
   const e = evidenceOf(n, view);
   const cls = { pass:'pass', fail:'fail', unverified:'unver', waived:'waive',
                 running:'run', absent:'absent' };
-  const t = e.rows.map(r=>`${r.label}: ${SEAL_WORD[r.state]}${r.conflict?' — classification inconsistent':''}${r.reasonCode?` (${r.reasonCode})`:''}`).join(' · ');
+  const t = e.rows.map(r=>`${r.label}: ${r.simulated?'simulated review — not a model verification':SEAL_WORD[r.state]}${r.conflict?' — classification inconsistent':''}${r.reasonCode?` (${r.reasonCode})`:''}`).join(' · ');
   return `<span class="seal ${(opts&&opts.lg)?'lg':''}" title="${esc(t)}" role="img" aria-label="${esc(t)}"
     >${e.rows.map(r=>`<i class="${cls[r.state]||'absent'}"></i>`).join('')}</span>`;
 }
@@ -2291,6 +2297,12 @@ function stageList(st_, opts){
   }).join('')}</div>`;
 }
 
+/** A model-review audit event whose own record names the injected test transport (a simulated review). */
+function isSimulatedAudit(e){
+  return !!e && e.audit_layer==='llm_judge' && (e.event==='AUDIT_PASS' || e.event==='AUDIT_FAIL')
+    && ((e.reviewer_provenance && e.reviewer_provenance.reviewer_transport==='injected_test_transport') || e.reviewer_model==='injected_test_transport');
+}
+
 /** Human-readable activity line for one audit event. */
 function narrate(e, st_){
   const nm = (id)=>{
@@ -2352,8 +2364,10 @@ function narrate(e, st_){
     case 'NODE_STARTED':   return `<b>${esc(nm(e.node_id))}</b> started`;
     case 'NODE_ROUND_COMPLETED': return `<b>${esc(nm(e.node_id))}</b> completed round ${e.round||'?'} — ${fmtInt(e.tokens_used)} tokens`;
     case 'NODE_COMPLETED': return `<b>${esc(nm(e.node_id))}</b> finished — ${fmtInt(e.tokens_used)} tokens`;
-    case 'AUDIT_PASS':     return `${esc(L[e.audit_layer]||e.audit_layer)}${e.audit_layer==='static'?' (text checks on the response)':''} passed on <b>${esc(nm(e.node_id))}</b>${e.overall_score!=null?` — scored ${e.overall_score}/100`:''}`;
-    case 'AUDIT_FAIL':     return `${esc(L[e.audit_layer]||e.audit_layer)} <b>rejected</b> <b>${esc(nm(e.node_id))}</b>${e.reason?` — ${esc(e.reason)}`:''}`;
+    case 'AUDIT_PASS':     if(isSimulatedAudit(e)) return `Simulated review (test transport — no model invoked) reported a pass on <b>${esc(nm(e.node_id))}</b>${e.overall_score!=null?` — stub score ${e.overall_score}/100`:''}; not a model verification`;
+                           return `${esc(L[e.audit_layer]||e.audit_layer)}${e.audit_layer==='static'?' (text checks on the response)':''} passed on <b>${esc(nm(e.node_id))}</b>${e.overall_score!=null?` — scored ${e.overall_score}/100`:''}`;
+    case 'AUDIT_FAIL':     if(isSimulatedAudit(e)) return `Simulated review (test transport — no model invoked) reported a rejection of <b>${esc(nm(e.node_id))}</b>; not a model verdict`;
+                           return `${esc(L[e.audit_layer]||e.audit_layer)} <b>rejected</b> <b>${esc(nm(e.node_id))}</b>${e.reason?` — ${esc(e.reason)}`:''}`;
     case 'AUDIT_UNVERIFIED': return `${esc(L[e.audit_layer]||e.audit_layer)} could not produce a verified verdict for <b>${esc(nm(e.node_id))}</b>${e.reason_code?` — ${esc(e.reason_code)}`:''}`;
     case 'AUDIT_SKIPPED': return `${esc(L[e.audit_layer]||e.audit_layer)} was not required for <b>${esc(nm(e.node_id))}</b>${e.reason_code?` — ${esc(e.reason_code)}`:''}`;
     case 'NODE_FAILED':    return `<b>${esc(nm(e.node_id))}</b> failed${e.error?` — ${esc(e.error)}`:''}`;
@@ -2414,7 +2428,7 @@ function evidenceBlock(n, view){
                waived:'g-waive', partial:'g-ok' }[e.standing] || 'g-none';
   const head = `<div class="standing ${k}">
       <span class="gl ${gl}" aria-hidden="true"></span>
-      <span><b>${esc(label)}</b>${e.standing!=='none'?` · ${e.recorded} of ${e.total} layers recorded`:''}</span>
+      <span><b>${esc(label)}</b>${e.standing!=='none'?` · ${e.recorded} of ${e.total} layers recorded`:''}${e.simulatedN?' · includes a simulated model review (no model invoked)':''}</span>
       ${evSeg(n, view, {lg:true})}
     </div>`;
   const rows = e.rows.map(r=>{
@@ -2438,6 +2452,11 @@ function evidenceBlock(n, view){
       body = `<div style="color:var(--bad)">Review failure recorded — verification classification is inconsistent.</div>`
         + `<p class="t-meta" style="margin-top:var(--x3)">The audit log records this review as a rejection (AUDIT_FAIL), but the verification authority classifies this layer as SKIPPED. Aegis shows the recorded rejection; it does not treat this review as not owed or as passed.</p>`
         + verdictDetail(lr) + (lr.layer==='llm_judge' ? reviewerIdentityBlock(lr, n, view) : '') + provLine(lr, 'AUDIT_FAIL');
+    }
+    else if(r.simulated){
+      badge = `<span class="chip unk">simulated</span>`;
+      body = `<div style="color:var(--unk)">${esc(REASON_TEXT.reviewer_test_transport)}</div>`
+        + verdictDetail(lr) + reviewerIdentityBlock(lr, n, view) + provLine(lr, lr.passed?'AUDIT_PASS':'AUDIT_FAIL');
     }
     else if(lr.verificationState === 'SKIPPED'){
       badge = `<span class="chip waive">not owed</span>`;
@@ -2554,6 +2573,7 @@ function reviewerIdentityLines(r){
   if(ip && 'model_id_attempted' in ip) rows.push(['Reviewer model attempted at adapter entry', ip.model_id_attempted, ' (not evidence that a CLI process started)']);
   if(rp && 'reviewer_model_id_invoked' in rp) rows.push(['Aegis recorded a reviewer request assertion (reviewer provenance)', rp.reviewer_model_id_invoked, ' (spawn not recorded; not the answering model)']);
   if(ip && 'model_id_invoked' in ip) rows.push(['Aegis recorded a reviewer request assertion (invocation provenance)', ip.model_id_invoked, ' (spawn not recorded; not the answering model)']);
+  if((rp && rp.reviewer_transport === 'injected_test_transport') || ev.reviewer_model === 'injected_test_transport') notes.push('Simulated review: the report came from an injected test transport (a deterministic stub); no model was invoked');
   const lines = [];
   if(!rows.length) lines.push('Reviewer model not recorded');
   for(const [label, v, suffix] of rows){ const l = f5Value(label, v, f5ValidId(v) ? suffix : ''); if(!lines.includes(l)) lines.push(l); }
@@ -3161,7 +3181,7 @@ function viewOverview(){
       </div>`:''}
 
       ${(!approvals.length&&!reviews.length&&!other.length&&!live.length&&!inc.length)?`<div class="note agt" style="margin-top:8px">
-        Every run is settled. Start new work from the Claude Code CLI.</div>`:''}
+        Every run is settled. Start new work with “aegis run --goal” in a terminal.</div>`:''}
     </div></div>
     ${standingColumn(items)}
   </div>`;
@@ -3293,7 +3313,7 @@ function viewFirstRun(){
       <div class="ico">${svg('shield')}</div>
       <h3>Inspect supervised agent work</h3>
       <p>Aegis shows the plan, execution status, audit evidence, verification state, and recorded
-         decisions. Public Pre-Alpha runs execute on the Claude Code CLI.</p>
+         decisions. Claude Code is the default executor; Codex and DeepSeek workers are experimental and run only when explicitly configured.</p>
       <p style="margin-top:20px">${app.mode==='canvas'?'<button class="b b-agt b-sm" data-go="new">New run</button>':''}</p>
       <p class="t-meta" style="margin-top:20px">Start a run from its goal here (or with <code>aegis run --goal &quot;…&quot;</code>), then
          review and govern it here — answer and confirm its spec, approve or cancel its plan, and record
@@ -3341,7 +3361,7 @@ function viewRuns(){
       <span class="r c-cost">Cost</span><span class="r c-dur">Started</span></div>
     <div class="stack" id="exec-grid">${items.map(i=>runRow(i)).join('')}</div>`
     :`<div class="empty"><div class="ico">${svg('runs')}</div><h3>Nothing matches this filter</h3>
-      <p>Try “All”, or start a run from the Claude Code CLI.</p></div>`}
+      <p>Try “All”, or start a run with “aegis run --goal” in a terminal.</p></div>`}
   </div>`;
 }
 function runRow(i){
@@ -5504,7 +5524,7 @@ function activityView(s){
       return `<button class="act-row lane-${lane}" data-ev="${i}">
         <span class="ts">${esc(hhmm(e.ts))}</span>
         <span class="lane" title="${esc(LANE_LABEL[lane])}">${esc(LANE_LABEL[lane])}</span>
-        <span class="gl ${EVENT_TONE(e.event)}" aria-hidden="true"></span>
+        <span class="gl ${isSimulatedAudit(e)?'g-check':EVENT_TONE(e.event)}" aria-hidden="true"></span>
         <span class="say">${narrate(e, s)}</span>
         <span class="seq num">${e.seq!=null?`seq ${esc(String(e.seq))}`:''}</span>
         <pre class="raw">${esc(JSON.stringify(e, null, 2))}</pre>
@@ -5850,7 +5870,7 @@ async function createRunFromGoal(){
 function viewSettings(){
   return `<div class="band tight"><h1 class="t-sec">Settings</h1>
     <p class="t-meta" style="margin-top:4px">Provider configuration is not implemented as a supported product control.
-      Execution runs on the Claude Code CLI only.</p></div>`;
+      Claude Code is the default executor; experimental Codex and DeepSeek workers run only when explicitly configured in the project policy.</p></div>`;
 }
 function providerCard(p){
   const sel = p.selectedModels||{};

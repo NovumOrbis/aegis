@@ -1,5 +1,5 @@
 # G1: these launch/source surfaces remain in the repository for compatibility
-# history but are not part of the supported Public Pre-Alpha package surface.
+# history but are not part of the supported Developer Preview package surface.
 bin/aegis-serve.js
 skills/orchestrate/
 

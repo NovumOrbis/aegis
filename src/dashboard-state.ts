@@ -16,6 +16,7 @@ import {
   badgeEligibility,
   deriveExecutionVerification,
   deriveNodeVerification,
+  countAuditEvents,
   type VerificationEvidence,
   type VerificationReasonCode,
   type VerificationState,
@@ -648,8 +649,10 @@ function readCostSummary(e: Ev): {
  * checkpoint with the score "as it stood" at that point in the run.
  */
 function checkpointQualityScore(events: AuditEvent[]): number {
-  let auditPass = 0;
-  let auditFail = 0;
+  // Review-quality basis: simulated model-review events (injected test transport) count for nothing.
+  const counts = countAuditEvents(events as unknown as Record<string, unknown>[]);
+  const auditPass = counts.reviewPass;
+  const auditFail = counts.reviewFail;
   let remediationCount = 0;
   let humanInterventions = 0;
   let estimatedTokens = 0;
@@ -658,9 +661,8 @@ function checkpointQualityScore(events: AuditEvent[]): number {
   for (const event of events) {
     const e = event as Ev;
     if (e.event === "AUDIT_PASS") {
-      auditPass++;
+      // counted above
     } else if (e.event === "AUDIT_FAIL") {
-      auditFail++;
       const action = e["remediation_action"];
       if (action !== undefined) {
         remediationCount++;

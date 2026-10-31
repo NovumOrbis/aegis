@@ -1,6 +1,6 @@
 # Known limitations
 
-Applies to **Aegis `v0.6.0-prealpha.1` — Public Pre-Alpha / Restricted Research
+Applies to **Aegis `v4.0.0-preview.1` — Developer Preview / Restricted Research
 Preview.** Status as of 2026-10-01; see [`status.md`](status.md) for what has
 and has not been released. Security boundaries are in
 [`../SECURITY.md`](../SECURITY.md).
@@ -22,11 +22,46 @@ and has not been released. Security boundaries are in
 
 ## Execution
 
-- **One executor.** Every model call (Spec Agent, Plan Agent, workers, Audit
-  Judge) runs through the local Claude Code CLI binary approved for the run.
-  There is no multi-provider execution, no direct HTTP-API execution, no
-  OpenAI-compatible server (`aegis serve` fails closed), and no remote
-  execution. Provider names in the model catalog are metadata, not support.
+- **Claude Code is the default executor; Codex and DeepSeek are experimental.**
+  The Spec Agent, Plan Agent and Audit Judge run through the local Claude Code
+  CLI. Workers run there too, unless the operator has qualified a text-only
+  Codex (`gpt-6-luna`-style catalog model) or DeepSeek (dsh 0.2.1-rc.3
+  `text_consult`) worker in `policy.json` — see [`harnesses.md`](harnesses.md).
+  Those workers have no write, shell, network or git authority. There is no
+  direct HTTP-API execution, no OpenAI-compatible server (`aegis serve` fails
+  closed), and no remote execution. Other provider names in the model catalog
+  are metadata, not support.
+- **A non-Claude worker is demonstrated, not proven.** Real-run evidence: six
+  limited Harness-initiated delegation demonstrations (R2) and one seven-node
+  managed run (R3) with deterministic Planner and Judge stubs, performed on a
+  pre-commit tree. R3 directly shows the input for two hand-offs (n2→n3,
+  n6→n7); the other four are supported indirectly. Verified AI planning or
+  review with non-Claude workers is **not** demonstrated.
+- **Model identity is request-asserted.** The recorded model id for a Codex or
+  DeepSeek node is the id Aegis asked for. Codex reports no model; dsh reports
+  only an agent name. Claude's `message.model` is CLI-reported, not independently
+  verified.
+- **Cost is not billing.** Codex and DeepSeek cost is not recorded; Claude
+  figures are client estimates from a static price catalog.
+- **Tool activity of non-Claude workers is not observed.** For Codex and
+  DeepSeek nodes the ledger records `not_observed`; their text-only status
+  rests on the launch confinement, not on an observed transcript.
+- **Trusted workspaces only.** Claude workers read only user-level settings, but
+  the target repository is still a workspace the worker (and, if you opt out of
+  confinement, its built-in read tools) can see. Run Aegis only against
+  repositories you trust.
+- **Plan approval is not authenticated to a person.** File/CLI approval records
+  a source label, not an authenticated actor.
+- **The R3 evidence used a test Planner and Judge.** `aegis run --goal` uses the
+  real ones. A test-Judge report is shown as simulated (`reviewer_test_transport`),
+  never as a model verification. See [`harnesses.md`](harnesses.md) section 9.
+- **Codex refuses a workspace that has a `.codex` project config** under the default
+  confinement, and user-level Claude settings and hooks are still trusted
+  (`--setting-sources user` skips only the target repository's). See
+  [`harnesses.md`](harnesses.md) section 9.
+- **Harness re-assignment is visible, not silent.** A hint naming a disallowed
+  harness is re-assigned to `claude` in the plan shown for approval, with a
+  stderr warning.
 - **No Mixture-of-Agents (MoA), no recursive orchestration, no learned
   routing.**
 - **No resume and no retry.** Checkpoints may be listed as evidence; checkpoint
@@ -168,8 +203,8 @@ and has not been released. Security boundaries are in
   grouped separately in `aegis --help`, and are not part of the supported
   workflow. Planning-only commands (`decompose`, `spec`, `spec-advance`,
   `policy-eval`, `schedule`) never create execution authority.
-- **Copy and formats may change.** The release classification is Public
-  Pre-Alpha / Restricted Research Preview. Historical engineering references
+- **Copy and formats may change.** The release classification is Developer
+  Preview / Restricted Research Preview. Historical engineering references
   to the internal "Public Alpha" milestone do not establish release identity.
 
 ## Cost and accounting
@@ -183,7 +218,7 @@ and has not been released. Security boundaries are in
 ## Status of this preview
 
 - Nothing has been published: no public source repository, tag, or packaged
-  release exists for `v0.6.0-prealpha.1`. Private Alpha pilot current status is
+  release exists for `v4.0.0-preview.1`. Private Alpha pilot current status is
   **NOT_ESTABLISHED_FROM_REPOSITORY_EVIDENCE**; its outcome is **NOT_RECORDED**.
   PA-10 must revalidate these against final release evidence. See
   [`status.md`](status.md).

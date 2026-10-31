@@ -96,6 +96,9 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+/** These tests run `npm run build` first; a cold tsc build takes longer than vitest's 5 s default. */
+const BUILD_TIMEOUT_MS = 180_000;
+
 describe("Public Alpha readiness doctor", () => {
   it("reports the exact enabled adapter and active Alpha role readiness", () => {
     const report = baseReport();
@@ -307,7 +310,7 @@ describe("Public Alpha readiness doctor", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, BUILD_TIMEOUT_MS);
 
   it("A2-02 exercises the real CLI blocked exit", () => {
     execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "ignore" });
@@ -322,5 +325,5 @@ describe("Public Alpha readiness doctor", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, BUILD_TIMEOUT_MS);
 });

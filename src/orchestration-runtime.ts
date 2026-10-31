@@ -81,6 +81,7 @@ import {
   type PolicySource,
 } from "./policy-gate.js";
 import { executeNode, finalizeCost, type ExecuteNodeResult, type OutputContract } from "./execute-node.js";
+import { INJECTED_REVIEWER_TRANSPORT } from "./verification-state.js";
 import { computeCostCoverage } from "./cost-summary.js";
 import type { AgentExecutor, AuditJudge } from "./subagent-bridge.js";
 import { canonicalTargetWorkingDirectory, tryLoadProjectConfig } from "./project-context.js";
@@ -1852,9 +1853,6 @@ function reviewerFailureStatus(error: unknown): number | undefined {
   return match === null ? undefined : Number(match[1]);
 }
 
-/** `reviewer_model` / `reviewer_transport` value for a Judge report that came from an injected test transport. */
-const INJECTED_REVIEWER_TRANSPORT = "injected_test_transport";
-
 function reviewerWasInvoked(error: unknown): boolean {
   return error instanceof AgentInvocationError && error.model_id_invoked !== null;
 }
@@ -2221,12 +2219,15 @@ async function runPostWaveAudit(
       continue;
     }
 
-    // An injected Judge transport (the test-only `options.judge` / `testRoleTransport` seams) spawns no process
-    // and calls no model: the assigned reviewer model was NOT invoked, so it must not be recorded as invoked or as
-    // the reviewing model. The verification-state vocabulary has no code for "stub", so state and reason stay as
-    // the stub's report dictates; the provenance is what tells the truth.
-    const invokedModel = judgeTransportInjected ? undefined : reviewerAssignment.modelId;
-    const reviewerModelRecord = judgeTransportInjected ? INJECTED_REVIEWER_TRANSPORT : reviewerAssignment.modelId;
+    // An injected Judge report (the test-only `options.judge` seam) spawns no process and calls no model: the
+    // assigned reviewer model was NOT invoked, so it must not be recorded as invoked or as the reviewing model. The persisted record keeps the stub's own verdict; the read-side projection
+    // (`deriveNodeVerification`) reads this provenance and reports `reviewer_test_transport`, never a verified review.
+    // Only the explicit `options.judge` report seam is flagged: there the verdict is authored by test code and the
+    // adapter never carries the model. A `testRoleTransport` double still goes through the Claude adapter, whose
+    // invoked-model field is a request assertion in real runs too.
+    const judgeReportInjected = options.judge !== undefined;
+    const invokedModel = judgeReportInjected ? undefined : reviewerAssignment.modelId;
+    const reviewerModelRecord = judgeReportInjected ? INJECTED_REVIEWER_TRANSPORT : reviewerAssignment.modelId;
     const providerReportedModelId = typeof judge.provider_reported_model_id === "string" && judge.provider_reported_model_id.length > 0
       ? judge.provider_reported_model_id
       : undefined;

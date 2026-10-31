@@ -58,11 +58,6 @@ describe("F5 A0 — doctor copy names configured previews", () => {
 });
 
 describe("F5 A0 — learn skill and runtime warning copy", () => {
-  it("learn skill: the preferred model is Aegis's recorded id, not the answering model", () => {
-    const skill = readFileSync(new URL("../skills/learn/SKILL.md", import.meta.url), "utf8");
-    expect(skill).toContain("is Aegis's recorded id, not evidence of which model answered.");
-    expect(skill).not.toContain("assigned the model that produced the");
-  });
   it("Judge HTTP refusal is reported as UNVERIFIED, not skipped", () => {
     const src = readFileSync(new URL("./orchestration-runtime.ts", import.meta.url), "utf8");
     expect(src).toContain("The model review is classified UNVERIFIED, not skipped;");

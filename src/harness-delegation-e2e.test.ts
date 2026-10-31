@@ -452,6 +452,13 @@ describe("V1 Slice 2 — Harness-initiated delegation (spawned aegis run, fixtur
       if (Date.now() > deadline) throw new Error("the delegation was never admitted");
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
+    // DELEGATION_ADMITTED is written BEFORE the child process is started. Cancelling in that window correctly starts no child
+    // at all (verified: no later spawn, no live process, parent told child_cancelled), which is not the scenario under test
+    // ("while a child runs"). So wait until the child has actually started: the fixture logs a call when its process begins.
+    while (deepseek.callCount() < 1) {
+      if (Date.now() > deadline) throw new Error("the delegated child never started");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     // Cooperative cancellation: a request in the audit chain, as `aegis run <id> --cancel` writes it.
     runCli(["run", planned.run.id, "--cancel"]);
     await exited;

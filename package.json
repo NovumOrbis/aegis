@@ -1,6 +1,6 @@
 {
   "name": "aegis",
-  "version": "0.6.0-prealpha.1",
+  "version": "4.0.0-preview.1",
   "description": "Spec-driven multi-agent orchestration for AI coding agents",
   "private": true,
   "type": "module",

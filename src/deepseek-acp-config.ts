@@ -61,11 +61,12 @@ export interface DeepseekVerifiedRecord {
  * client capabilities Aegis advertises, nor a sandbox flag, nor the executable's
  * SHA-256 limits what it can do. Only a configuration whose tool surface has
  * been checked can be listed here, and the entry fixes the exact protocol
- * version and argv that were checked. NO REAL DeepSeek configuration is listed:
- * the official rc.3 ACP/base configuration and its restricting profile have not
- * been verified, so every real DeepSeek launch is refused as Text/Consult.
+ * version and argv that were checked. The one real configuration is
+ * `dsh-v0.2.1-rc.3/text_consult` (qualification `real`, by explicit operator
+ * authorization); the dsh review and implement profiles are pinned but
+ * unverified and are refused.
  *
- * The one entry is the offline test fixture, labelled `offline_fixture_only`.
+ * The offline test fixture is also listed, labelled `offline_fixture_only`.
  * It is admissible ONLY when the process environment carries
  * `AEGIS_OFFLINE_FIXTURE_PROFILES=1` (the explicit offline-test input); in a
  * production environment a policy naming it is refused like any unverified

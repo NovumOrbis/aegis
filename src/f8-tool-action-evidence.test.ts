@@ -7,15 +7,14 @@
  * the CLI-reported tool calls (see f8-tool-ledger.test.ts). It records no command or
  * result. These tests pin that no first-party surface presents a worker's or
  * reviewer's words, or a text-pattern check, as an observed action. They lift
- * the REAL shipped functions out of bin/dashboard.html and read the exported
- * skill files.
+ * the REAL shipped functions out of bin/dashboard.html. The wording of the
+ * Claude Code plugin skills is pinned in plugin-skills-evidence-wording.test.ts
+ * (development repository only).
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "fs";
 
 const HTML = readFileSync(new URL("../bin/dashboard.html", import.meta.url), "utf8");
-const REPLAY = readFileSync(new URL("../skills/replay/SKILL.md", import.meta.url), "utf8");
-const REPORT = readFileSync(new URL("../skills/audit-report/SKILL.md", import.meta.url), "utf8");
 
 function fnSource(name: string): string {
   const start = HTML.indexOf(`function ${name}(`);
@@ -241,62 +240,6 @@ describe("F8-R4 — absent tool-use evidence is shown as not recorded", () => {
   });
 });
 
-describe("F8-R5 — /aegis:replay reconstructs only what the log records", () => {
-  it("no invented tool list, and every node's tool use is 'not recorded'", () => {
-    expect(REPLAY).not.toMatch(/Tools: Read, WebSearch/);
-    expect(REPLAY).toContain("Tool use: not recorded");
-    expect(REPLAY).toMatch(/never fill a field from\s+what a model said it did/);
-    expect(REPLAY).toMatch(/Never print a command or test result as having run because a call is listed/);
-    expect(REPLAY).toMatch(/digest only — never describe what a tool did, its arguments or its output/);
-    expect(REPLAY).toMatch(/transcript not available\s+\(<reason>\) — not zero calls/);
-  });
-  it("capability flags are printed as recorded, never as an invented read permission", () => {
-    expect(REPLAY).not.toMatch(/file read only/);
-    expect(REPLAY).toContain("Permitted: file write no, shell no, network no, git no (POLICY_DECISION)");
-    expect(REPLAY).toMatch(/"permissions\s+not recorded" when absent/);
-  });
-  it("review-model words and remediation notes are not actions", () => {
-    expect(REPLAY).toMatch(/the review model runs\s+without tools/);
-    expect(REPLAY).toMatch(/no applied fix is recorded/);
-  });
-  it("output preview is a claim and static checks are text patterns", () => {
-    expect(REPLAY).toContain("Worker's report (claim, not execution evidence)");
-    expect(REPLAY).toMatch(/`has_result` means the response contains pass\/fail\s+wording, not\s+that tests ran/);
-  });
-  it("no approval is read from approved_by (WP-3 F1)", () => {
-    expect(REPLAY).not.toMatch(/Approved by: human/);
-    expect(REPLAY).toMatch(/`PLAN_CREATED\.approved_by` is a legacy marker/);
-    expect(REPLAY).toMatch(/whatever its value, is\s+never an approval/);
-    expect(REPLAY).toContain('`"automation"` → an\n  automated action');
-    expect(REPLAY).toContain("Approver: identity not established");
-  });
-  it("the description no longer promises a reconstruction of what happened", () => {
-    expect(REPLAY).not.toMatch(/reconstruction of what happened/);
-  });
-});
-
-describe("F8-R6 — /aegis:audit-report never reports a claimed action as having happened", () => {
-  it("states the tool-action rule and the artifact-capture boundary", () => {
-    expect(REPORT).toMatch(/the tool\s+calls the worker CLI reports in its own transcript/);
-    expect(REPORT).toMatch(/not an OS trace, and\s+with no tool output/);
-    expect(REPORT).toMatch(/never as zero calls/);
-    expect(REPORT).toMatch(/say what a task was permitted, never what it used/);
-    expect(REPORT).toMatch(/show the recorded tool calls \(or "tool use not recorded"\) and the claim\s+separately/);
-    expect(REPORT).toContain("artifact_capture");
-  });
-  it("does not invite inventing what a user said on abort", () => {
-    expect(REPORT).not.toMatch(/show what the user said/);
-    expect(REPORT).toMatch(/Do not attribute words or an action to a person unless the\s+event records them/);
-  });
-  it("reports remediation as a recorded recommendation and reasons as the layer's words", () => {
-    expect(REPORT).toMatch(/no applied fix is recorded,\s+so never report a note such as "Auto-fixed …" as a fix that happened/);
-    expect(REPORT).toMatch(/its judgment, not an observation/);
-  });
-  it("labels static checks as text checks on the response", () => {
-    expect(REPORT).toContain("Static text checks passed on the response");
-  });
-});
-
 describe("F8R2 — wording matches what each record can show", () => {
   it("no_errors names the anchored patterns it actually matches (F8R2-06)", () => {
     const t = text(verdict({ layer: "static", passed: true, checksPassed: ["no_errors"] }));
@@ -304,20 +247,6 @@ describe("F8R2 — wording matches what each record can show", () => {
   });
   it("the Permitted row says these are policy flags, not the effective tool set (F8R2-07)", () => {
     expect(fnSource("ctxPanel")).toContain("file read is not among them. When a transcript was recorded, each call under Tool use is checked against the exact tool lists the CLI was given");
-  });
-  it("artifact capture is the declared files' state, never proof the worker changed them (F8R2-02)", () => {
-    for (const doc of [REPLAY, REPORT]) {
-      expect(doc).not.toMatch(/only recorded observation of a worker's effect/);
-      expect(doc).toMatch(/no before-state is recorded, so it does\s+not\s+show that the worker or any tool changed them/);
-    }
-  });
-  it("mentions_file is a file-extension pattern in both skills (F8R2-03)", () => {
-    for (const doc of [REPLAY, REPORT]) expect(doc).not.toMatch(/names a file path/);
-    expect(REPLAY).toMatch(/file-extension pattern\s+such as `\.ts`/);
-  });
-  it("no badge tier describes an applied auto-fix (F8R2-04)", () => {
-    expect(REPORT).not.toMatch(/at most one auto-fix remediation/);
-    expect(REPORT).toContain("at most one recorded auto-fix recommendation (no applied fix is recorded)");
   });
 });
 

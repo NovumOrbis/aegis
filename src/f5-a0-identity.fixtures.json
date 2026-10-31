@@ -5070,14 +5070,14 @@
       "role": "plan_agent",
       "project_identity": {
        "name": "c1-r1-qual",
-       "canonical_root": "/private/tmp/aegis-c1-r1-ln2C6ldS/state/aegis-root/projects/c1-r1-qual",
+       "canonical_root": "/tmp/aegis-fixture/aegis-root/projects/c1-r1-qual",
        "identity_digest": "7350b57a05d2f330e784d7b4086e050778c89391173ace369b4b7808aa242f54"
       },
       "input_digest": "c57ae921e54e48fc4e56191432d9c819b814551a0f5dec8abba20be647f10914",
       "goal_digest": "0b43e810fb9d7eb4c1f454787611571b0da133dee1f28b836cbe1ebd593694c4",
       "pre_plan_risk": "L2",
       "policy_source_identity": {
-       "path": "/private/tmp/aegis-c1-r1-ln2C6ldS/state/aegis-root/projects/c1-r1-qual/policy.json",
+       "path": "/tmp/aegis-fixture/aegis-root/projects/c1-r1-qual/policy.json",
        "present": false,
        "sha256": null,
        "signature": "absent"
@@ -5546,7 +5546,7 @@
      "cost_usd": 0.013656,
      "duration_seconds": 16,
      "output_preview": "Added `clamp(n, min, max)` to `range.js` and three test cases to `test/range.test.js`. All existing exports and tests are preserved.",
-     "output_path": "/private/tmp/aegis-c1-r1-ln2C6ldS/state/aegis-root/projects/c1-r1-qual/outputs/exec_e696d2eff645/n1/n1.txt",
+     "output_path": "/tmp/aegis-fixture/aegis-root/projects/c1-r1-qual/outputs/exec_e696d2eff645/n1/n1.txt",
      "output_sha256": "50188307ca3cc61d9b712b7afea3a1eaccd2cb82c37977baf9063efdd13c6369",
      "output_bytes": 132,
      "artifact_capture": {
@@ -5682,7 +5682,7 @@
      "cost_usd": 0.007617,
      "duration_seconds": 12,
      "output_preview": "**Review result: PASS — implementation is correct and complete.**\n\nVerification checklist:\n\n| Check | Result |\n|---|---|\n| `clamp(n < min)` returns `min` | `clamp(-1, 0, 10) → 0` ✓ |\n| `clamp(n in [mi",
-     "output_path": "/private/tmp/aegis-c1-r1-ln2C6ldS/state/aegis-root/projects/c1-r1-qual/outputs/exec_e696d2eff645/n2/n2.txt",
+     "output_path": "/tmp/aegis-fixture/aegis-root/projects/c1-r1-qual/outputs/exec_e696d2eff645/n2/n2.txt",
      "output_sha256": "f58b78aa8856c33abc1d0aa5e41c2c077bec5dcfc32ab45671a5b8bd6f1bf4c7",
      "output_bytes": 865,
      "decision_id": "3a8c582920b20d75ea04890609b3518bfe6ed3ecb2d4e51822929619158d7549",
@@ -6059,14 +6059,14 @@
       "role": "plan_agent",
       "project_identity": {
        "name": "c1-r1-qual",
-       "canonical_root": "/private/tmp/aegis-c1-r1-ln2C6ldS/state/aegis-root/projects/c1-r1-qual",
+       "canonical_root": "/tmp/aegis-fixture/aegis-root/projects/c1-r1-qual",
        "identity_digest": "7350b57a05d2f330e784d7b4086e050778c89391173ace369b4b7808aa242f54"
       },
       "input_digest": "c57ae921e54e48fc4e56191432d9c819b814551a0f5dec8abba20be647f10914",
       "goal_digest": "0b43e810fb9d7eb4c1f454787611571b0da133dee1f28b836cbe1ebd593694c4",
       "pre_plan_risk": "L2",
       "policy_source_identity": {
-       "path": "/private/tmp/aegis-c1-r1-ln2C6ldS/state/aegis-root/projects/c1-r1-qual/policy.json",
+       "path": "/tmp/aegis-fixture/aegis-root/projects/c1-r1-qual/policy.json",
        "present": false,
        "sha256": null,
        "signature": "absent"
@@ -6535,7 +6535,7 @@
      "cost_usd": 0.013656,
      "duration_seconds": 16,
      "output_preview": "Added `clamp(n, min, max)` to `range.js` and three test cases to `test/range.test.js`. All existing exports and tests are preserved.",
-     "output_path": "/private/tmp/aegis-c1-r1-ln2C6ldS/state/aegis-root/projects/c1-r1-qual/outputs/exec_e696d2eff645/n1/n1.txt",
+     "output_path": "/tmp/aegis-fixture/aegis-root/projects/c1-r1-qual/outputs/exec_e696d2eff645/n1/n1.txt",
      "output_sha256": "50188307ca3cc61d9b712b7afea3a1eaccd2cb82c37977baf9063efdd13c6369",
      "output_bytes": 132,
      "artifact_capture": {
@@ -6671,7 +6671,7 @@
      "cost_usd": 0.007617,
      "duration_seconds": 12,
      "output_preview": "**Review result: PASS — implementation is correct and complete.**\n\nVerification checklist:\n\n| Check | Result |\n|---|---|\n| `clamp(n < min)` returns `min` | `clamp(-1, 0, 10) → 0` ✓ |\n| `clamp(n in [mi",
-     "output_path": "/private/tmp/aegis-c1-r1-ln2C6ldS/state/aegis-root/projects/c1-r1-qual/outputs/exec_e696d2eff645/n2/n2.txt",
+     "output_path": "/tmp/aegis-fixture/aegis-root/projects/c1-r1-qual/outputs/exec_e696d2eff645/n2/n2.txt",
      "output_sha256": "f58b78aa8856c33abc1d0aa5e41c2c077bec5dcfc32ab45671a5b8bd6f1bf4c7",
      "output_bytes": 865,
      "decision_id": "3a8c582920b20d75ea04890609b3518bfe6ed3ecb2d4e51822929619158d7549",

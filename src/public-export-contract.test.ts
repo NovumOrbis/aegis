@@ -24,9 +24,9 @@ const publicTree = tracked.filter((p) => !excluded(p));
 
 describe("PA9-B public export exclusion contract", () => {
   it("names the release identity and classification", () => {
-    expect(manifest.release).toBe("v0.6.0-prealpha.1");
+    expect(manifest.release).toBe("v4.0.0-preview.1");
     expect(manifest.packageVersion).toBe(JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version);
-    expect(manifest.classification).toBe("Public Pre-Alpha / Restricted Research Preview");
+    expect(manifest.classification).toBe("Developer Preview / Restricted Research Preview");
   });
 
   it("excludes the exact plugin, internal, and CLAUDE.md paths, each with a reason", () => {

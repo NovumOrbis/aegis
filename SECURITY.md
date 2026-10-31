@@ -1,6 +1,6 @@
 # Security
 
-Aegis `v0.6.0-prealpha.1` is a **Public Pre-Alpha / Restricted Research
+Aegis `v4.0.0-preview.1` is a **Developer Preview / Restricted Research
 Preview**. It has had no completed security review, it is not security-approved,
 and it must not be used to protect anything that needs a security boundary.
 This page states the threat model the current code is built for, what that
@@ -61,7 +61,14 @@ Every audit event is HMAC-chained to the previous one, and
 - Every model call on the supported path runs through the local **Claude Code
   CLI** binary captured when the run's policy decision was made. Aegis
   re-verifies that binary's path and content digest before the run and
-  immediately before each spawn, and fails closed on a mismatch.
+  immediately before each spawn, and fails closed on a mismatch. An operator may
+  additionally qualify experimental text-only Codex and DeepSeek workers
+  ([`docs/harnesses.md`](docs/harnesses.md)); each has its own hash-pinned
+  identity, and text produced for one node is sent to the next node's provider.
+- Tool-less text nodes are confined by default (Claude: no built-in tool, one
+  turn, user-level settings only; Codex: read-only permission profile).
+  `AEGIS_TEXT_NODE_CONFINEMENT=0` removes that confinement. Run Aegis only
+  against repositories you trust: it is a same-user, cooperative boundary.
 - Executor children receive your environment **minus** the variables the
   implemented filtering rules remove: provider and credential variables
   (`ANTHROPIC_*`, `OPENAI_*`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, …), proxy

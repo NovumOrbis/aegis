@@ -3408,6 +3408,8 @@ async function runDetailMode(engine) {
           badge: qualityScore.badge,
           score: qualityScore.score,
           auditPassRate: qualityScore.auditPassRate,
+          rawAuditPassRate: qualityScore.rawAuditPassRate,
+          simulatedAuditEvents: qualityScore.simulatedAuditEvents,
           remediationCount: qualityScore.remediationCount,
           humanInterventions: qualityScore.humanInterventions,
           costVariance: qualityScore.costVariance,

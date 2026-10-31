@@ -491,9 +491,9 @@ describe("L1-03 — live SSE patches carry the ledger view", () => {
 });
 
 describe("historical C1-R1 (read-only) has no tool record", () => {
-  // The original volatile copy may be cleaned from /tmp; the sealed byte-identical copy can be named instead.
-  const L = process.env.AEGIS_C1R1_LOG ?? "/private/tmp/aegis-c1-r1-ln2C6ldS/state/aegis-root/projects/c1-r1-qual/audit-log.jsonl";
-  it.skipIf(!existsSync(L))("every terminal node event projects not_recorded; the projection stays not_recorded", () => {
+  // Opt-in: names a historical C1-R1 audit log kept outside this repository. Without AEGIS_C1R1_LOG this test is skipped.
+  const L = process.env.AEGIS_C1R1_LOG ?? "";
+  it.skipIf(L === "" || !existsSync(L))("every terminal node event projects not_recorded; the projection stays not_recorded", () => {
     const events = readFileSync(L, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
     const terminal = events.filter((e) => e["event"] === "NODE_COMPLETED" || e["event"] === "NODE_FAILED");
     expect(terminal.length).toBeGreaterThan(0);

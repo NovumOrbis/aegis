@@ -284,14 +284,18 @@ async function cmdQualityScore(engine, args, ctx) {
     badge: result.badge,
     score: result.score,
     icon,
+    // Review-quality basis (feeds the score): simulated test-Judge reviews are excluded. The raw event rate keeps them.
     audit_pass_rate: Math.round(result.auditPassRate * 100) + "%",
+    raw_audit_event_pass_rate: Math.round(result.rawAuditPassRate * 100) + "%",
+    simulated_review_events_excluded: result.simulatedAuditEvents,
     remediation_count: result.remediationCount,
     human_interventions: result.humanInterventions,
     cost_variance: Math.round(result.costVariance * 100) + "%",
     verification_state: result.verificationState,
     reason_code: result.reasonCode,
     verification_scope: scope,
-    summary: `${icon} ${result.badge} — ${result.score}/100 · ${scope.label}`,
+    summary: `${icon} ${result.badge} — ${result.score}/100 · ${scope.label}` +
+      (result.reasonCode === "reviewer_test_transport" ? " · SIMULATED REVIEW (no model was invoked)" : ""),
   });
 }
 
@@ -2011,7 +2015,7 @@ function packageVersion() {
 const USAGE = `aegis <command> [args] [--project <name>]
 aegis --version
 
-Aegis ${packageVersion()} — Public Pre-Alpha / Restricted Research Preview.
+Aegis ${packageVersion()} — Developer Preview / Restricted Research Preview.
 
 Supported workflow:
   project init <name>             create a new project (--working-dir <existing target repo>, --description); a run needs a registered target

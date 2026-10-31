@@ -1,9 +1,10 @@
 # Aegis Architecture
 
-> **Preview scope (`v0.6.0-prealpha.1`, Public Pre-Alpha).** This document
+> **Preview scope (`v4.0.0-preview.1`, Developer Preview).** This document
 > describes the architecture, which is deliberately runtime-neutral. Product
-> support is narrower: **this preview executes on the Claude Code CLI only**,
-> and does not offer multi-provider execution, HTTP-API execution, remote
+> support is narrower: **this preview executes on the Claude Code CLI by
+> default, with experimental text-only Codex and DeepSeek workers**, and does
+> not offer general multi-provider execution, HTTP-API execution, remote
 > execution, checkpoint resume, automatic retry, or MoA. Rows below marked
 > *(not available in this preview)* exist in the tree but are not available to users.
 > Security boundaries: [`../SECURITY.md`](../SECURITY.md).
@@ -167,13 +168,16 @@ accept an autonomy override.
 **AgentExecutor interface**
 All execution goes through one interface, so orchestration logic is
 independent of the runtime behind it. This is an architectural property, not a
-product capability: in this preview the only executable runtime is the Claude
-Code CLI. An approved policy decision cannot carry a non-Claude executor —
-`attachApprovedExecutor` refuses it at approval time, and `execute-node`
-fails closed with `executor_mismatch` at execution time.
+product capability. Claude Code is the default runtime; text-only Codex and
+DeepSeek workers are experimental and are admitted only through operator-written,
+hash-verified records (`docs/harnesses.md`). An approved policy decision binds
+one verified identity per harness it uses (`attachApprovedExecutor`); a node
+whose harness has no such identity fails closed at approval and again at
+execution.
 
 **Executor identity is authority**
-The `claude` binary is resolved and hashed once, at approval. The enforced
+The `claude` binary (and, for the experimental workers, the Codex executable and
+the DeepSeek interpreter plus pinned `dsh` entry, where configured) is resolved and hashed once, at approval. The enforced
 execution path constructs the executor from that captured identity and
 revalidates it before the run and again immediately before each spawn. On that
 path there is no PATH re-resolution, no `AEGIS_EXECUTOR` lookup, and no API
@@ -187,7 +191,7 @@ delimiters. The supported `aegis run` path does not read memory.
 ## Version History (historical labels)
 
 These are historical work-package labels, not package versions or current
-capabilities. The current package version is `0.6.0-prealpha.1`.
+capabilities. The current package version is `4.0.0-preview.1`.
 
 | Label | Historical feature |
 |---------|---------|

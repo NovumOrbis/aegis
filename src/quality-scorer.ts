@@ -18,6 +18,8 @@ import {
   badgeEligibility,
   deriveExecutionVerification,
   deriveNodeVerification,
+  countAuditEvents,
+  isSimulatedReviewEvent,
 } from "./verification-state.js";
 import { BADGE_THRESHOLDS } from "./quality-thresholds.js";
 export { BADGE_THRESHOLDS } from "./quality-thresholds.js";
@@ -32,8 +34,15 @@ export type QualityBadge = "Platinum" | "Gold" | "Silver" | "Bronze";
  */
 export interface QualityScore {
   executionId: string;
-  /** AUDIT_PASS / (AUDIT_PASS + AUDIT_FAIL) across all audit events (0–1). */
+  /**
+   * Review-quality pass rate: AUDIT_PASS / (AUDIT_PASS + AUDIT_FAIL) across the audit events, EXCLUDING simulated
+   * model-review events (injected test transport) from numerator and denominator (0–1). Feeds `score`.
+   */
   auditPassRate: number;
+  /** The same ratio over every raw audit event, simulated ones included (compatibility; never feeds `score`). */
+  rawAuditPassRate: number;
+  /** Simulated model-review events excluded from `auditPassRate`. */
+  simulatedAuditEvents: number;
   /** Number of AUDIT_FAIL events that carried a remediation_action. */
   remediationCount: number;
   /** Number of AUDIT_FAIL events with remediation_action === "human_required". */
@@ -128,8 +137,9 @@ export function scoreExecution(executionId: string, log: AuditLog): QualityScore
   const events = log.read(executionId);
   const verification = authorityForEvents(events);
 
-  let auditPass = 0;
-  let auditFail = 0;
+  const counts = countAuditEvents(events);
+  const auditPass = counts.reviewPass;
+  const auditFail = counts.reviewFail;
   let remediationCount = 0;
   let humanInterventions = 0;
   let estimatedTokens = 0;
@@ -140,9 +150,8 @@ export function scoreExecution(executionId: string, log: AuditLog): QualityScore
 
   for (const event of events) {
     if (event.event === "AUDIT_PASS") {
-      auditPass++;
+      // counted above (simulated model reviews excluded)
     } else if (event.event === "AUDIT_FAIL") {
-      auditFail++;
       const action = (event as typeof event & { remediation_action?: string }).remediation_action;
       if (action !== undefined) {
         remediationCount++;
@@ -163,6 +172,8 @@ export function scoreExecution(executionId: string, log: AuditLog): QualityScore
   }
 
   const totalAuditEvents = auditPass + auditFail;
+  const rawTotal = counts.rawPass + counts.rawFail;
+  const rawAuditPassRate = rawTotal > 0 ? counts.rawPass / rawTotal : 0;
   // No audit evidence at all is not the same as a perfect pass rate (P1:
   // trust nothing, verify everything) — an unaudited node hasn't earned a
   // perfect score, so default pessimistic rather than optimistic.
@@ -192,6 +203,8 @@ export function scoreExecution(executionId: string, log: AuditLog): QualityScore
   return {
     executionId,
     auditPassRate,
+    rawAuditPassRate,
+    simulatedAuditEvents: counts.simulated,
     remediationCount,
     humanInterventions,
     costVariance,
@@ -279,12 +292,12 @@ export class QualityScorer {
           outcome.durationMs = (nc.duration_seconds ?? 0) * 1000;
           actualTotalTokens += outcome.tokensUsed;
         }
-      } else if (event.event === "AUDIT_PASS") {
+      } else if (event.event === "AUDIT_PASS" && !isSimulatedReviewEvent(event as never)) {
         const ap = event as typeof event & { node_id?: string };
         const nodeId = ap.node_id ?? "";
         const outcome = nodeOutcomes.get(nodeId);
         if (outcome) outcome.passed = true;
-      } else if (event.event === "AUDIT_FAIL") {
+      } else if (event.event === "AUDIT_FAIL" && !isSimulatedReviewEvent(event as never)) {
         const af = event as typeof event & { node_id?: string };
         const nodeId = af.node_id ?? "";
         const outcome = nodeOutcomes.get(nodeId);

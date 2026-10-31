@@ -57,17 +57,17 @@ describe("PA9-B version identity", () => {
   const pkg = JSON.parse(read("package.json"));
   const lock = JSON.parse(read("package-lock.json"));
   it("package, lockfile root, engines, and CLI agree", () => {
-    expect(pkg.version).toBe("0.6.0-prealpha.1");
+    expect(pkg.version).toBe("4.0.0-preview.1");
     expect(pkg.engines.node).toBe(">=20");
     expect(lock.version).toBe(pkg.version);
     expect(lock.packages[""].version).toBe(pkg.version);
     expect(lock.packages[""].engines.node).toBe(">=20");
     expect(execFileSync(process.execPath, [BIN, "--version"], { encoding: "utf8" }).trim()).toBe(pkg.version);
-    expect(help).toContain(`Aegis ${pkg.version} — Public Pre-Alpha / Restricted Research Preview.`);
+    expect(help).toContain(`Aegis ${pkg.version} — Developer Preview / Restricted Research Preview.`);
   });
 
   it("the CLI has no second product version constant", () => {
-    expect(read("bin/aegis.js")).not.toMatch(/0\.6\.0-prealpha\.1|"0\.5\.0"/);
+    expect(read("bin/aegis.js")).not.toMatch(/4\.0\.0-preview\.1|"0\.5\.0"/);
   });
 
   it("works without project state or a built engine", () => {
@@ -79,7 +79,7 @@ describe("PA9-B version identity", () => {
 describe("PA9-B public documents", () => {
   it("state the exact external classification and do not present Public Alpha as it", () => {
     for (const f of ["README.md", "SECURITY.md", "docs/status.md", "docs/known-limitations.md", "CHANGELOG.md"]) {
-      expect(read(f), f).toMatch(/Public Pre-Alpha \/ Restricted Research\s*\n?>?\s*Preview/);
+      expect(read(f), f).toMatch(/Developer Preview \/ Restricted Research\s*\n?>?\s*Preview/);
     }
     for (const f of ["README.md", "SECURITY.md", "docs/ARCHITECTURE.md", "docs/ROADMAP.md", "docs/known-limitations.md", "docs/demo.md", "docs/RELEASE_CHECKLIST.md"]) {
       // The internal milestone name may appear only where it is labelled as such.
@@ -116,7 +116,7 @@ describe("PA9-B public documents", () => {
   it("the unsupported-feature table matches the product contract", () => {
     const readme = read("README.md");
     const table = readme.slice(readme.indexOf("## Not available in this preview"), readme.indexOf("## Publication status"));
-    for (const row of ["Multi-provider execution", "Claude Code plugin", "Runs without a registered target", "Remote execution",
+    for (const row of ["General multi-provider execution", "Claude Code plugin", "Runs without a registered target", "Remote execution",
       "Checkpoint resume", "Automatic retry", "MoA", "Recursive orchestration", "Whole-repository verification", "Plan/DAG editing", "Provider configuration"]) {
       expect(table, row).toContain(row);
     }
@@ -139,7 +139,7 @@ describe("PA9-B public documents", () => {
     expect(status).toMatch(/Packaged release \| \*\*Not performed\.\*\*/);
     expect(status).toMatch(/it is \*\*not\*\* Phase 0 closure, S1 landing, a security\s+certification, a published release, or production readiness/);
     const limits = read("docs/known-limitations.md");
-    for (const re of [/no\s+operating-system\s+sandbox/i, /One executor/, /No resume and no retry/, /Cancellation is cooperative/,
+    for (const re of [/no\s+operating-system\s+sandbox/i, /Claude Code is the default executor/, /No resume and no retry/, /Cancellation is cooperative/,
       /Clean Git is recommended, not enforced/, /NOT_PROVABLE/, /plugin is not part of this preview/i, /response-only/,
       /declared, historical snapshot/, /Nothing has been published/]) expect(limits).toMatch(re);
     expect(read("docs/RELEASE_CHECKLIST.md")).not.toContain("CLAUDE.md");
@@ -179,7 +179,7 @@ describe("PA-9 Corrective R1 shipped classification and disclosure", () => {
       visit(source);
       expect(read(file), file).toContain("Public Pre-Alpha");
     }
-    expect(read(".npmignore")).toContain("supported Public Pre-Alpha package");
+    expect(read(".npmignore")).toContain("supported Developer Preview package");
   });
 
   it("current dashboard copy is pre-alpha; its unreferenced historical template stays inert", () => {
@@ -188,7 +188,12 @@ describe("PA-9 Corrective R1 shipped classification and disclosure", () => {
     expect(dashboard.match(template)?.[0]).toContain("Read-only in Public Alpha");
     expect(dashboard.match(/public-alpha-read-only-contract/g)).toHaveLength(1);
     expect(dashboard.replace(template, "")).not.toContain("Public Alpha");
-    for (const copy of ["Public Pre-Alpha runs execute", "Resume is not available in Public Pre-Alpha",
+    // Executor wording: Claude Code is the default; Codex/DeepSeek are experimental, explicitly configured workers.
+    for (const copy of ["Claude Code is the default executor; Codex and DeepSeek workers are experimental and run only when explicitly configured.",
+      "Claude Code is the default executor; experimental Codex and DeepSeek workers run only when explicitly configured in the project policy."]) expect(dashboard).toContain(copy);
+    expect(dashboard).not.toMatch(/Execution runs on the Claude Code CLI only/);
+    expect(dashboard).not.toMatch(/runs execute on the Claude Code CLI/);
+    for (const copy of ["Resume is not available in Public Pre-Alpha",
       "this Public Pre-Alpha build", "Task-level pause and resume are not available in this Public Pre-Alpha"]) expect(dashboard).toContain(copy);
     // No surface — CLI included — offers task-level controls, so none may be implied.
     expect(dashboard).not.toContain("CLI-only in Public Pre-Alpha");

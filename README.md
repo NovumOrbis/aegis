@@ -2,10 +2,11 @@
 
 > Spec-driven multi-agent orchestration for AI coding agents
 
-> **Aegis `v0.6.0-prealpha.1` — Public Pre-Alpha / Restricted Research
+> **Aegis `v4.0.0-preview.1` — Developer Preview / Restricted Research
 > Preview.** Actively developed, restricted pre-alpha software for one operator
 > evaluating it on their own machine with Node.js 20+ and the Claude Code CLI.
-> It is not production-ready, not security-approved, and has no stable API or
+> Optional, experimental text-only Codex and DeepSeek workers are described in
+> [`docs/harnesses.md`](docs/harnesses.md). It is not production-ready, not security-approved, and has no stable API or
 > persisted format; Phase 0 is open. Nothing has been published yet: no public
 > repository, tag, or packaged release exists. Status:
 > [`docs/status.md`](docs/status.md) · Security model: [`SECURITY.md`](SECURITY.md)
@@ -49,8 +50,12 @@ primary operator surface and the CLI as a supported, parallel path:
   run's configuration; `aegis run --goal` accepts `--skip-spec` and
   `--spec-max-rounds`, while `--autonomy` and `--strategy` are refused because
   they have no effect on governed execution;
-- node execution runs through the **Claude Code CLI** on this machine — that is
-  the only executable runtime in this preview;
+- node execution runs through the **Claude Code CLI** on this machine by
+  default. **Experimental:** an operator can additionally qualify text-only
+  Codex and DeepSeek (dsh) workers and an optional single-tool delegation
+  (`aegis_delegate`); see [`docs/harnesses.md`](docs/harnesses.md) for the exact
+  scope and evidence. Planning, spec refinement and the Audit Judge remain on
+  Claude Code;
 - a run edits the project's **target working directory** — the repository you
   name with `aegis project init <name> --working-dir <path>` — in place. A
   project without a registered target cannot run: the run is refused before
@@ -72,7 +77,7 @@ approval → bound Claude Code execution. The Claude Code plugin (`/aegis:*`
 skills and hooks) is **not part of this preview** and is excluded from its
 distribution; it is not a supported entrypoint.
 
-Not available in this preview: multi-provider execution (OpenAI / DeepSeek /
+Not available in this preview: general multi-provider execution (OpenAI API /
 Ollama / any OpenAI-compatible API, including `aegis serve`), remote execution,
 checkpoint resume, automatic retry, MoA (Mixture-of-Agents), recursive
 orchestration, plan editing, and provider settings. See
@@ -376,11 +381,23 @@ guide's [known limitations](docs/private-alpha.md#c-known-limitations), and
 ## Execution runtime
 
 Node execution is performed by the **Claude Code CLI** binary that was captured
-and approved when the run's policy decision was made. The approved executor
-identity is authority: the binary is re-verified before the run starts and
-again immediately before each spawn, and a mismatch fails closed. There is no
-PATH re-resolution, no substitution, and no HTTP-API or alternative-provider
-fallback on this path.
+and approved when the run's policy decision was made, unless the operator has
+qualified an experimental Codex or DeepSeek worker for a node (see
+[`docs/harnesses.md`](docs/harnesses.md)). Each approved executor identity is
+authority: the binary is re-verified before the run starts and again
+immediately before each spawn, and a mismatch fails closed. There is no PATH
+re-resolution, no substitution, and no HTTP-API or alternative-provider
+fallback on this path. A node whose harness hint names a harness that policy
+does not allow is re-assigned to `claude` in the plan shown for approval, with a
+stderr warning; it is not silently swapped at run time.
+
+Tool-less text nodes are confined by default: a Claude worker with no tool grant
+runs with no built-in tool and one turn, reads only user-level Claude settings
+(the target repository's own `.claude` settings and hooks are not loaded), and
+a Codex worker runs under a read-only permission profile. Set
+`AEGIS_TEXT_NODE_CONFINEMENT=0` to opt out; an opted-out run is **not**
+confined. The experimental DeepSeek worker always runs under the dsh text
+overlay.
 
 ## Model review can fail closed
 
@@ -458,8 +475,9 @@ repository.
 An optional project policy file (`.aegis/projects/<name>/policy.json`) can
 constrain model, tier, harness, and allow-list selection for PolicyGate;
 `aegis doctor` reports whether it is trusted. Policy authoring is not a
-documented product surface in this preview — run with the built-in defaults
-unless you have been asked otherwise. Autonomy levels do not affect governed
+documented product surface for the Claude-only flow — run with the built-in
+defaults. The optional experimental Codex / DeepSeek / delegation fields are
+documented in [`docs/harnesses.md`](docs/harnesses.md). Autonomy levels do not affect governed
 execution (`aegis run --goal` refuses `--autonomy`), and there is no supported
 way to add environment variables, proxies, or credentials to executor
 children.
@@ -493,10 +511,11 @@ is not part of this preview and is excluded from its distribution.
   task's returned response, except that the judge reviews an implementation
   task's declared files as captured at task completion (planVersion 3). None
   reviews undeclared files or the current repository.
-- **Runtime-Neutral Architecture** — orchestration is written against one
-  `AgentExecutor` interface, and the model catalog carries metadata for
-  providers beyond Anthropic. Knowing about a provider is not the same as
-  executing on one: **this preview executes on the Claude Code CLI only.**
+- **Runtime-Neutral Architecture** — orchestration is written against harness
+  adapters. Claude Code is the default executor; text-only Codex and DeepSeek
+  workers are **experimental** and need operator-written verified records
+  ([`docs/harnesses.md`](docs/harnesses.md)). Provider names in the model
+  catalog beyond these are metadata, not support.
 - **Dashboard Governance** — live token progress, streaming output, DAG view,
   audit layers, verification state, cost breakdown, plus the ADR-007 human
   governance control plane: spec-refinement answers and spec confirmation
@@ -523,7 +542,8 @@ supported `aegis run` path does not use them.
 |---|---|
 | Goal → spec refinement → plan → human plan approval → execution | Dashboard (`aegis dashboard --canvas`) or CLI (`aegis run`, `spec-reply`, `spec-confirm`, `await-approval`). |
 | Registered target repository, edited in place | `aegis project init <name> --working-dir <dir>` is required before a run. |
-| Local Claude Code CLI execution | The only executor; identity captured at approval and re-verified before each spawn. |
+| Local Claude Code CLI execution | The default executor; identity captured at approval and re-verified before each spawn. |
+| Experimental text-only Codex / DeepSeek workers; optional `aegis_delegate` | Operator-configured; `task_executor` + `text_consult` only; no write, shell, network or git grant. See [`docs/harnesses.md`](docs/harnesses.md). |
 | Gated-task confirmation, cancellation, evaluator accept/reject, operator feedback, owner acknowledgement | Through the same governance writers from the dashboard or the CLI. |
 | Artifact-bound review of implementation tasks (planVersion 3) | A declared, historical file snapshot — not current working-tree equality or whole-repository correctness. |
 | Inspection | `governance-status`, `run <id> --status`, `spec-status`, `cost-summary`, `quality-score`, `verify-chain`, `replay`, dashboard views. |
@@ -535,7 +555,7 @@ substrate. None of them is available to you in this preview:
 
 | Not available | Why |
 |---|---|
-| Multi-provider execution (OpenAI, DeepSeek, Ollama, OpenAI-compatible APIs) | An approved policy decision cannot carry a non-Claude executor; it fails closed at approval and again at execution. |
+| General multi-provider execution (OpenAI API, Ollama, OpenAI-compatible APIs) | Only the Claude Code CLI plus the experimental text-only Codex CLI and DeepSeek dsh workers can execute. A decision whose node names any other executor fails closed. |
 | Direct HTTP-API execution / "no CLI required" | The enforced execution path constructs the executor from the approved local Claude Code CLI identity. There is no API fallback on that path. |
 | OpenAI-compatible `aegis serve` / `bin/aegis-serve.js` | Not a supported entrypoint; both launchers fail closed before opening a listener. |
 | Claude Code plugin (`/aegis:*` skills, hooks) and the legacy `/aegis:orchestrate` Skill | Excluded from the preview distribution and unsupported. Use the governed `aegis run` path. |
@@ -554,7 +574,7 @@ substrate. None of them is available to you in this preview:
 
 ## Publication status
 
-Aegis `v0.6.0-prealpha.1` has **not been published**: there is no public
+Aegis `v4.0.0-preview.1` has **not been published**: there is no public
 source repository, no tag, and no packaged release (see
 [`docs/status.md`](docs/status.md)). Development happens in a **private development repository**, which is not the public distribution surface and is
 not published. A public distribution, if separately authorized, will be a

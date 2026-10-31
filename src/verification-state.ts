@@ -46,6 +46,9 @@ export const VERIFICATION_REASON_CODES = [
   // PA-8: a known v3 implement node's captured artifact subject is missing,
   // unauthenticated, or unsupported — never a quality verdict.
   ...ARTIFACT_REASON_CODES,
+  // Read-side only: the Layer-2 report came from an injected test transport (a deterministic stub, no model invoked).
+  // Never persisted by a real review; derived from explicit reviewer provenance.
+  "reviewer_test_transport",
 ] as const;
 
 export type VerificationReasonCode = (typeof VERIFICATION_REASON_CODES)[number];
@@ -125,10 +128,55 @@ const OPERATIONAL_UNVERIFIED_CODES = new Set<VerificationReasonCode>([
   "reviewer_invalid_response",
   "reviewer_exception",
   "reviewer_identity_divergence",
+  "reviewer_test_transport",
   "planned_task_not_completed",
   "planned_task_binding_invalid",
   ...ARTIFACT_REASON_CODES,
 ]);
+
+/** `reviewer_model` / `reviewer_provenance.reviewer_transport` value recorded when a Judge report came from an injected test transport. */
+export const INJECTED_REVIEWER_TRANSPORT = "injected_test_transport";
+
+/** True only when the record EXPLICITLY names the injected test transport; legacy/absent provenance never matches. */
+function isInjectedTestTransport(event: VerificationEvidence): boolean {
+  const provenance = (event as Record<string, unknown>)["reviewer_provenance"];
+  const transport = isRecord(provenance) ? provenance["reviewer_transport"] : undefined;
+  return transport === INJECTED_REVIEWER_TRANSPORT || (event as Record<string, unknown>)["reviewer_model"] === INJECTED_REVIEWER_TRANSPORT;
+}
+
+/**
+ * A model-review (llm_judge) AUDIT_PASS / AUDIT_FAIL whose own record names the injected test transport: a simulated
+ * review, not a model verdict. Nothing is inferred: a record without that explicit marker (every legacy record) is not
+ * simulated.
+ */
+export function isSimulatedReviewEvent(event: { readonly event?: unknown; readonly [key: string]: unknown }): boolean {
+  return (event.event === "AUDIT_PASS" || event.event === "AUDIT_FAIL") &&
+    event["audit_layer"] === "llm_judge" &&
+    isInjectedTestTransport(event as VerificationEvidence);
+}
+
+export interface AuditEventCounts {
+  /** Every AUDIT_PASS / AUDIT_FAIL, simulated or not (the historical raw event rate). */
+  readonly rawPass: number;
+  readonly rawFail: number;
+  /** The same counts without simulated model reviews: the review-quality basis. */
+  readonly reviewPass: number;
+  readonly reviewFail: number;
+  /** Simulated model-review events left out of the review-quality counts. */
+  readonly simulated: number;
+}
+
+export function countAuditEvents(events: readonly { readonly event?: unknown; readonly [key: string]: unknown }[]): AuditEventCounts {
+  let rawPass = 0; let rawFail = 0; let reviewPass = 0; let reviewFail = 0; let simulated = 0;
+  for (const e of events) {
+    if (e.event !== "AUDIT_PASS" && e.event !== "AUDIT_FAIL") continue;
+    const pass = e.event === "AUDIT_PASS";
+    if (pass) rawPass++; else rawFail++;
+    if (isSimulatedReviewEvent(e)) { simulated++; continue; }
+    if (pass) reviewPass++; else reviewFail++;
+  }
+  return { rawPass, rawFail, reviewPass, reviewFail, simulated };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -535,6 +583,18 @@ function deriveNodeVerificationFromEvidence(
   const terminal = latest(layer2Events)!;
   const state = stateFromEvent(terminal);
   const reason = reasonFromEvent(terminal);
+  // A deterministic stub is not a model review: the historical record is untouched, but the projection (and so every
+  // dashboard, score and badge built on it) never reads it as a real-model verdict.
+  if (isInjectedTestTransport(terminal) && (reason === "verified_pass" || reason === "verified_fail")) {
+    return {
+      state: "UNVERIFIED",
+      reasonCode: "reviewer_test_transport",
+      requiredLayers,
+      layersRun,
+      ...(nodeId === undefined ? {} : { nodeId }),
+      complete: false,
+    };
+  }
   if (state !== undefined && reason !== undefined && compatible(state, reason)) {
     // A completed review can produce a substantive negative verdict. Keep the
     // reason code, but normalize the persisted success-shaped state before it
