@@ -421,54 +421,45 @@ describe("PA-4 Dashboard project listing", () => {
 
 // ─── Phases 7–13: onboarding copy ────────────────────────────────────────────
 
-describe("PA-4 onboarding documents are truthful and consistent", () => {
+// Stage 2.2 migration: the original six documentation tests and their
+// retired flow assertions are traced in HISTORY.md, "PA-4 archive migration".
+// Runtime, fail-closed, credential-redaction and Dashboard assertions above/below
+// are unchanged. Private Alpha launch instructions are not archive capabilities.
+describe("PA-4 archive documents are truthful and consistent", () => {
   const README = read("README.md");
-  const GUIDE = read("docs/private-alpha.md");
-  const DEMO = read("docs/demo.md");
-  const quickStart = README.slice(README.indexOf("## Quick Start"), README.indexOf("## Execution runtime"));
+  const ARCHITECTURE = read("ARCHITECTURE.md");
+  const SECURITY = read("SECURITY.md");
+  const LIMITS = read("KNOWN_LIMITATIONS.md");
+  const HISTORY = read("HISTORY.md");
 
-  it("the README Quick Start covers the supported onboarding path in order", () => {
-    const order = [
-      "### Requirements",
-      "### 1. Install and build",
-      "### 2. Choose the target repository",
-      "### 3. Initialize a project",
-      "### 4. Check what Aegis will operate on",
-      "### 5. Open the Dashboard",
-      "### 6. Start a run",
-      "### 8. Approve the plan (required)",
-      "### 10. Inspect the changes in your repository",
-      "### 11. Read \"verified\" correctly",
-      "### 12. Know the limits",
-    ];
-    const positions = order.map((heading) => quickStart.indexOf(heading));
-    expect(positions.every((p) => p >= 0)).toBe(true);
+  it("the archive documents build-only reproduction instead of the retired live Quick Start", () => {
+    const build = README.slice(README.indexOf("## Build and inspect"), README.indexOf("## Known limitations"));
+    const positions = ["npm ci --ignore-scripts", "npm run typecheck", "npm run build"].map(command => build.indexOf(command));
+    expect(positions.every(p => p >= 0)).toBe(true);
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
-    expect(quickStart).toContain("aegis project init myapp --working-dir /absolute/path/to/your-repo");
-    expect(quickStart).toContain("git status");
-    expect(quickStart).toContain("git diff");
-    expect(quickStart).toMatch(/clean/);
-    expect(quickStart).toContain("docs/private-alpha.md");
+    expect(build).toContain("Live execution is outside this minimal reproduction path");
+    expect(build).not.toMatch(/aegis run --goal|### 6\. Start a run/);
+    expect(README).toContain("Development paused");
+    expect(README).toContain("Independent review and ownership confirmation remain pending");
+    expect(HISTORY).toContain("Quick Start heading order");
+    expect(HISTORY).toContain("retired");
   });
 
   it("states in-place editing and removes the false workspace deliverable claim", () => {
     expect(README).toMatch(/Aegis edits your repository in place/);
     expect(README).not.toContain("Deliverable code in `workspaces/`");
-    // Every surviving "isolated workspace" mention must be a negation.
-    for (const line of README.split("\n").filter((l) => /isolated workspace/i.test(l))) {
+    for (const line of README.split("\n").filter(l => /isolated workspace/i.test(l))) {
       expect(line).toMatch(/\bno isolated workspace|Isolated workspaces \/ repository copies/);
     }
     expect(README).not.toContain("production-quality code");
     expect(README).not.toContain('"autonomy": { "level": "guarded" }');
-    expect(GUIDE).toMatch(/edits your target\s+repository in place/);
-    expect(DEMO).toMatch(/edits the project's\s+target directory in place/);
+    expect(ARCHITECTURE).toMatch(/edits your target\s+repository in place/);
+    expect(ARCHITECTURE).toMatch(/edits the project's\s+target directory in place/);
+    expect(LIMITS).toMatch(/no isolated workspace/i);
   });
 
-  it("labels every verification subject truthfully everywhere onboarding describes it", () => {
-    // PA-8 landed: implementation tasks of planVersion 3 plans are reviewed
-    // over a declared, historical artifact snapshot; everything else remains
-    // response-only. No surface may claim current/whole-repository verification.
-    for (const [name, text] of [["README.md", README], ["docs/private-alpha.md", GUIDE], ["docs/demo.md", DEMO]] as const) {
+  it("labels every verification subject truthfully in current archive documents", () => {
+    for (const [name, text] of [["README.md", README], ["ARCHITECTURE.md", ARCHITECTURE], ["KNOWN_LIMITATIONS.md", LIMITS]] as const) {
       expect(text, name).toMatch(/response-only/i);
       expect(text, name).toMatch(/declared files/i);
       expect(text, name).toMatch(/captured\s+when\s+the\s+task\s+completed/i);
@@ -476,32 +467,43 @@ describe("PA-4 onboarding documents are truthful and consistent", () => {
         expect(text, name).not.toMatch(forbidden);
       }
     }
-    expect(README).toContain("This verifies a historical captured subject. It does not establish current\nworking-tree equality.");
-    expect(GUIDE).toMatch(/Verification is bound to a declared, historical subject \(PA-8\)/);
-    expect(GUIDE).toContain("git diff --cached");
-    expect(GUIDE).toContain("git status --untracked-files=all");
+    expect(README).toMatch(/This verifies a historical captured subject\. It does not establish current\s+working-tree equality\./);
+    expect(ARCHITECTURE).toMatch(/Verification is bound to a declared, historical subject \(PA-8\)/);
+    for (const command of ["git diff", "git diff --cached", "git status --untracked-files=all"]) expect(LIMITS).toContain(command);
   });
 
   it("states the environment and credential truth without inviting an API-key workaround", () => {
-    expect(README).toMatch(/Exporting `ANTHROPIC_API_KEY` therefore does \*\*not\*\*\s+authenticate a governed run/);
-    expect(README).not.toContain("export ANTHROPIC_API_KEY=sk-ant-");
-    expect(DEMO).not.toMatch(/Also\s+supported: `ANTHROPIC_API_KEY`/);
-    expect(GUIDE).toMatch(/No extra variables can be approved in this Alpha/);
-    expect(GUIDE).toMatch(/proxy/i);
+    expect(README).toMatch(/Exporting `ANTHROPIC_API_KEY` does \*\*not\*\*\s+authenticate a governed run/);
+    for (const doc of [README, ARCHITECTURE, SECURITY, LIMITS]) {
+      expect(doc).not.toContain("export ANTHROPIC_API_KEY=sk-ant-");
+      expect(doc).not.toMatch(/Also\s+supported: `ANTHROPIC_API_KEY`/);
+    }
+    expect(SECURITY).toContain("Exported variables are not a permission override");
+    expect(SECURITY).toMatch(/unapproved provider\/endpoint, credential, proxy, and loader\/runtime-injection variables are removed/);
+    expect(HISTORY).toContain("No extra variables can be approved in this Alpha");
+    expect(HISTORY).toContain("approved-environment binding");
   });
 
-  it("the Private Alpha guide carries its four required parts", () => {
-    for (const heading of ["## A. Supported flow", "## B. Current safety boundaries", "## C. Known limitations", "## D. What not to do"]) {
-      expect(GUIDE).toContain(heading);
+  it("retains historical guide provenance and maps its safety topics to actual public files", () => {
+    for (const heading of ["A. Supported flow", "B. Current safety boundaries", "C. Known limitations", "D. What not to do"]) expect(HISTORY).toContain(heading);
+    for (const path of ["README.md", "ARCHITECTURE.md", "SECURITY.md", "KNOWN_LIMITATIONS.md"]) {
+      expect(HISTORY).toContain(path);
+      expect(existsSync(join(REPO, path))).toBe(true);
     }
-    for (const topic of [/gated tasks/i, /operator identity/i, /resume/i, /MoA/, /recursive agents/i, /learned routing/i, /Feedback and reporting/]) {
-      expect(GUIDE).toMatch(topic);
-    }
+    for (const topic of [/gated tasks/i, /operator identity/i, /resume/i, /MoA/, /recursive agents/i, /learned routing/i]) expect(LIMITS).toMatch(topic);
+    expect(SECURITY).toMatch(/Feedback and reporting/);
+    expect(SECURITY).toMatch(/Do not publish credentials, personal information, or private logs/);
+    expect(existsSync(join(REPO, "docs/private-alpha.md"))).toBe(false);
+    expect(existsSync(join(REPO, "docs/demo.md"))).toBe(false);
   });
 
-  it("the demo no longer contradicts the README about Dashboard run creation or the target", () => {
-    expect(DEMO).not.toContain("dashboard run creation, and");
-    expect(DEMO).toContain("node bin/aegis.js project init demo --working-dir /absolute/path/to/demo-repo");
+  it("replaces the retired demo with a target-binding example and truthful Dashboard scope", () => {
+    expect(ARCHITECTURE).toContain("node bin/aegis.js project init demo --working-dir /absolute/path/to/demo-repo");
+    expect(ARCHITECTURE).toContain("POST /api/runs");
+    expect(ARCHITECTURE).toContain("not a live execution qualification");
+    expect(ARCHITECTURE).not.toContain("dashboard run creation, and");
+    expect(HISTORY).toContain("Private Alpha demo sequence");
+    expect(HISTORY).toContain("retired");
   });
 });
 

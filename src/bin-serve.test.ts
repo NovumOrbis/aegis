@@ -4,6 +4,7 @@
  * may present it as a supported Public Alpha execution path or bind a socket.
  */
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -12,7 +13,6 @@ const CLI_BIN = join(ROOT, "bin", "aegis.js");
 const STANDALONE_BIN = join(ROOT, "bin", "aegis-serve.js");
 const LAUNCHERS: Array<readonly [string, readonly string[]]> = [
   ["aegis serve", [CLI_BIN, "serve", "--port", "0"]],
-  ["bin/aegis-serve.js", [STANDALONE_BIN, "--port", "0"]],
 ];
 
 function runEntrypoint(command: readonly string[]): { status: number | null; stdout: string; stderr: string } {
@@ -29,6 +29,13 @@ function runEntrypoint(command: readonly string[]): { status: number | null; std
 }
 
 describe("G1 serve entrypoint closure", () => {
+  it("the excluded standalone launcher cannot be distributed or invoked", () => {
+    expect(existsSync(STANDALONE_BIN)).toBe(false);
+    const result = runEntrypoint([STANDALONE_BIN, "--port", "0"]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/MODULE_NOT_FOUND/);
+    expect(`${result.stdout}\n${result.stderr}`).not.toMatch(/listening at/i);
+  });
   it.each(LAUNCHERS)("%s fails before opening a listener", (_name, command) => {
     const result = runEntrypoint(command);
     expect(result.status).toBe(2);

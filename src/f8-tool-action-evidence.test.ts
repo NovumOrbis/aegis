@@ -77,11 +77,15 @@ describe("F8-R1 — static checks read as text patterns, never as observed execu
 });
 
 describe("F8-R3 — review-model findings are its judgment, not an observation", () => {
-  it("a judge finding that claims execution is framed as the tool-less model's judgment", () => {
+  it("a judge finding that claims execution is framed as the review model's judgment with qualified tool limits", () => {
     const t = text(verdict({ layer: "llm_judge", passed: false, reason: CLAIM, reviewerModel: "m" }));
     expect(t).toContain(CLAIM.replace(/✓/, "✓"));
     expect(t).toContain("About this finding");
-    expect(t).toContain("runs without tools");
+    expect(t).toContain("restricted tool configuration");
+    expect(t).toContain("CLI tool surface has not been confirmed to be empty");
+    expect(t).toContain("no-tools envelope label is not a security guarantee");
+    expect(t).toContain("P0 #3 remains unresolved");
+    expect(t).not.toContain("runs without tools");
     expect(t).toContain("not an observation of any command or test being run");
   });
   it("judge issues alone also carry the framing", () => {
@@ -253,7 +257,7 @@ describe("F8R2 — wording matches what each record can show", () => {
 describe("F8R2-01 — released docs do not say model actions are recorded", () => {
   const read = (f: string) => readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
   it("private-alpha evidence limits", () => {
-    const d = read("docs/private-alpha.md");
+    const d = read("KNOWN_LIMITATIONS.md");
     expect(d).not.toMatch(/records what Aegis and the models did and\s+said/);
     expect(d).toMatch(/records what Aegis did, an excerpt of\s+what each worker said and each review model's verdict/);
     expect(d).toMatch(/Tool calls are recorded only for workers/);
@@ -265,7 +269,7 @@ describe("F8R2-01 — released docs do not say model actions are recorded", () =
     expect(d).toMatch(/the tool calls the Claude Code CLI reports\s+in its own transcript — not an OS-level trace of what those tools did\./);
   });
   it("known limitations bounds what the tool ledger shows", () => {
-    const d = read("docs/known-limitations.md");
+    const d = read("KNOWN_LIMITATIONS.md");
     expect(d).toContain("**Tool use is recorded only as the worker CLI's own transcript.**");
     expect(d).toMatch(/not an OS-level trace/);
     expect(d).toMatch(/recorded as "transcript not available", never as zero calls/);
@@ -285,7 +289,7 @@ describe("F8R3 — review-model words are attributed wherever they are surfaced"
     expect(HTML).toContain("it records only the CLI\\u2019s own transcript of the tools it called, not OS-level enforcement.");
   });
   it("known limitations names what is recorded of model text", () => {
-    expect(readFileSync(new URL("../docs/known-limitations.md", import.meta.url), "utf8"))
+    expect(readFileSync(new URL("../KNOWN_LIMITATIONS.md", import.meta.url), "utf8"))
       .toMatch(/an\s+excerpt and digest of each worker's response, and each review model's\s+parsed verdict/);
   });
 });

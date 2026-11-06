@@ -2500,10 +2500,11 @@ function verdictDetail(lr){
   if(lr.checksFailed&&lr.checksFailed.length) kv.push(['Failed', gloss(lr.checksFailed)]);
   if(hasChecks) kv.push(['What these checks read', 'Text patterns in the returned response only. A pass means the wording is present — not that any file, command or test it mentions was observed.']);
   if(lr.reason) kv.push(['Finding', lr.reason]);
-  // F8: the review model runs without tools; its words are its judgment of what
-  // it was shown, not an observation of anything being run.
+  // F8: Audit Judge has a restricted tool configuration, not a confirmed empty
+  // CLI tool surface. The no-tools envelope is not a safety guarantee; P0 #3
+  // remains unresolved. Model words are not an observation of execution.
   if(lr.layer==='llm_judge' && (lr.reason || (Array.isArray(lr.issues)&&lr.issues.length)))
-    kv.push(['About this finding', 'Written by the review model, which runs without tools. It is the model\u2019s judgment of what it was shown, not an observation of any command or test being run.']);
+    kv.push(['About this finding', 'Written by the review model with a restricted tool configuration. Its actual CLI tool surface has not been confirmed to be empty. The no-tools envelope label is not a security guarantee of tool-free execution; historical P0 #3 remains unresolved. It is the model\u2019s judgment of what it was shown, not an observation of any command or test being run.']);
   // F8: a remediation is a recorded recommendation. No applied fix is recorded,
   // so a stored note such as "Auto-fixed …" is shown as that note, not as an action.
   if(lr.remediationAction) kv.push(['Recommended remediation', lr.remediationAction.replace(/_/g,' ')

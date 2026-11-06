@@ -1,0 +1,22 @@
+# History
+
+Independently developed over several months in 2026, Aegis originally envisioned multi-agent, multi-model and multi-harness work with human decisions and independent evidence. The Claude Code-only 0.6 pre-alpha was a stage-specific single-harness MVP. The v4 preview continued the broader multi-harness direction with limited experimental workers. Development is paused as model autonomy and native harness capabilities improve, architectures converge, and maintenance and verification costs remain high. See the README for related independent projects.
+
+## PA-4 archive migration
+
+The source for this compatibility migration is the retained `src/pa4-private-alpha-onboarding.test.ts` from Stage 2.1, SHA-256 `10c9aa1dfedd0e2d5d6752fbaf9e1c456a8d3d9a1243cc4ddbbd9d88d47af035`. It is a test-source reference, not a republication of excluded private documents. Its six documentation cases are mapped below; runtime, CLI, doctor, governance and Dashboard checks remain active without weakened assertions.
+
+| Historical assertion group | Archive disposition |
+|---|---|
+| Quick Start heading order, installation through live run/approval and inspection | The Private Alpha launch sequence is retired. README.md instead checks build-only reproduction, paused status and pending independent review; live execution is not presented as qualified. |
+| In-place target editing and absence of a workspace deliverable | Retained in README.md, ARCHITECTURE.md and KNOWN_LIMITATIONS.md. |
+| Response-only versus historical declared-file verification; independent Git inspection | Retained in README.md, ARCHITECTURE.md and KNOWN_LIMITATIONS.md, without current/whole-workspace assurance. |
+| API-key workaround prohibition and “No extra variables can be approved in this Alpha” | The API-key prohibition and child-environment safety boundary remain in README.md and SECURITY.md. The blanket Alpha wording is retired: the retained executor identity supports an explicit approved-environment binding, not arbitrary exported-variable authority. |
+| A. Supported flow; B. Current safety boundaries; C. Known limitations; D. What not to do | The old four-part Private Alpha guide layout is retired. Topics map to README.md / ARCHITECTURE.md, SECURITY.md, KNOWN_LIMITATIONS.md and SECURITY.md / CONTRIBUTING.md respectively. No private guide is reintroduced. |
+| Private Alpha demo sequence and Dashboard target/run-creation consistency | The demo sequence is retired. ARCHITECTURE.md retains a non-executing project-init example, in-place editing and local POST /api/runs scope; no demo success is claimed. |
+
+The exact original test and its failure evidence are retained in the private Stage 2.1 delivery. The old `docs/private-alpha.md` and `docs/demo.md` remain excluded. Removing the obsolete launch layout from the current contract does not remove the safety topics or turn historical plans into delivered features.
+
+## Stage 2.3 launcher-contract migration
+
+The Stage 2.2 `src/executor-authority-binding.test.ts` source SHA-256 was `bdbb06f3aad49d4372e0b1aa6c5ab86080eb7ba6bd384ea67efd87c3e815cc24`. Its C3-T3 production-transport check read a deliberately excluded standalone `bin/aegis-serve.js`, causing ENOENT. The archive version scans all retained JavaScript launchers (including local provisioning), verifies package entrypoint coverage and the removed launcher's absence, and keeps the runtime forwarding guard and every other injection/identity assertion. The old launcher remains excluded; this migration grants no new execution authority. See ARCHIVE_TEST_MATRIX.md for the bounded fixture results and remaining gaps.

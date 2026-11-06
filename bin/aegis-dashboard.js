@@ -4283,11 +4283,11 @@ async function runCanvasMode(engine) {
   const canvasClients = new Set();
   /** @type {Map<string, Set<http.ServerResponse>>} clients on the detail channel, keyed by execution_id. */
   const detailClients = new Map();
-  // v4.5: per-node output subscribers, keyed by `${execId} ${nodeId}`.
+  // v4.5: per-node output subscribers, keyed by `${execId}\0${nodeId}`.
   /** @type {Map<string, Set<http.ServerResponse>>} */
   const nodeOutputClients = new Map();
 
-  const outKey = (execId, nodeId) => `${execId} ${nodeId}`;
+  const outKey = (execId, nodeId) => `${execId}\0${nodeId}`;
 
   function collectNodeOutput(execId, nodeId) {
     const chunks = [];

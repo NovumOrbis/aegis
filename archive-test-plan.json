@@ -1,0 +1,3919 @@
+{
+  "format": 1,
+  "groups": {
+    "core": [
+      "src/approval-gate.test.ts",
+      "src/approval-ledger.test.ts",
+      "src/audit-child-contracts.test.ts",
+      "src/audit-log-concurrent-append.test.ts",
+      "src/audit-log.test.ts",
+      "src/execute-node-enforcement.test.ts",
+      "src/executor-authority-binding.test.ts",
+      "src/executor-format-env-authority.test.ts",
+      "src/executor-identity.test.ts",
+      "src/executor-prespawn-revalidation.test.ts",
+      "src/g1-corrective-r3.test.ts",
+      "src/gated-task-approval.test.ts",
+      "src/judge-provenance-presentation.test.ts",
+      "src/llm-judge.test.ts",
+      "src/orchestration-runtime.test.ts",
+      "src/pa8-artifact-verification.test.ts",
+      "src/pa9-runtime-surface.test.ts",
+      "src/plan-approval-gate.test.ts",
+      "src/plan-approval-parity.test.ts",
+      "src/plan-approval.test.ts",
+      "src/policy-decision-guard.test.ts",
+      "src/policy-gate-security.test.ts",
+      "src/policy-source-binding.test.ts",
+      "src/pregraph-policy-authority.test.ts",
+      "src/run-lifecycle-integration.test.ts",
+      "src/spec-confirm-binding.test.ts",
+      "src/spec-reply.test.ts",
+      "src/verification-state.test.ts",
+      "src/workspace-approval-binding.test.ts",
+      "src/workspace-authority.test.ts",
+      "src/wp2-cost-truthfulness.test.ts"
+    ],
+    "boundaries": [
+      "src/approval-gate.test.ts",
+      "src/approval-ledger.test.ts",
+      "src/audit-child-contracts.test.ts",
+      "src/audit-log-concurrent-append.test.ts",
+      "src/audit-log.test.ts",
+      "src/execute-node-enforcement.test.ts",
+      "src/executor-format-env-authority.test.ts",
+      "src/executor-identity.test.ts",
+      "src/executor-prespawn-revalidation.test.ts",
+      "src/judge-provenance-presentation.test.ts",
+      "src/llm-judge.test.ts",
+      "src/pa8-artifact-verification.test.ts",
+      "src/plan-approval-gate.test.ts",
+      "src/plan-approval-parity.test.ts",
+      "src/plan-approval.test.ts",
+      "src/policy-decision-guard.test.ts",
+      "src/policy-gate-security.test.ts",
+      "src/policy-source-binding.test.ts",
+      "src/pregraph-policy-authority.test.ts",
+      "src/spec-confirm-binding.test.ts",
+      "src/verification-state.test.ts",
+      "src/workspace-authority.test.ts"
+    ],
+    "failure-context": [
+      "src/executor-authority-binding.test.ts",
+      "src/g1-corrective-r3.test.ts",
+      "src/gated-task-approval.test.ts",
+      "src/pa9-runtime-surface.test.ts",
+      "src/run-lifecycle-integration.test.ts",
+      "src/serve-handler.test.ts",
+      "src/spec-reply.test.ts",
+      "src/workspace-approval-binding.test.ts"
+    ],
+    "historical-serve": [
+      "src/serve-handler.test.ts"
+    ],
+    "entry": [
+      "src/executor-authority-binding.test.ts"
+    ],
+    "pending-dashboard": [
+      "src/bin-dashboard-run-api.test.ts"
+    ],
+    "pending-transcript": [
+      "src/f8-stream-leak-matrix.test.ts"
+    ],
+    "counterfactual": [
+      "src/g1-corrective-r3.test.ts",
+      "src/gated-task-approval.test.ts",
+      "src/pa9-runtime-surface.test.ts",
+      "src/run-lifecycle-integration.test.ts",
+      "src/serve-handler.test.ts",
+      "src/spec-reply.test.ts",
+      "src/workspace-approval-binding.test.ts"
+    ]
+  },
+  "patterns": {
+    "pending-dashboard": "1\\. POST /api/runs|1b\\. the legacy POST|16d\\.|16e\\.",
+    "pending-transcript": "variant 3 \\(missing init line\\) exit 0",
+    "counterfactual": "derives hard-floor|run that was approved against A|R3-F:|rebuildRun and getRunState agree|4\\. an injected library|freshly engaged|model \"aegis\" maps"
+  },
+  "files": [
+    {
+      "file": "src/absence-collapse.test.ts",
+      "cases": 13,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "bb406807f56fc37d0de163ea0584418415be7d855b584362ed0641f386f05987",
+      "stage2_2_attempt": {
+        "not_started": 13
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/acceptance-record.test.ts",
+      "cases": 52,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "f8cacfda45a593d1150a4aad48890e4237db64ba683ed42f5fc3ce1f8cef31f9",
+      "stage2_2_attempt": {
+        "passed": 52
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/adr-007-governance-surface.test.ts",
+      "cases": 7,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "static allowlist of actual governance writers; current UI authority boundary",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "6c25cb8987e9db8083decec1d2d15ead3a62b663fab24c4da0d1b569cb451666",
+      "stage2_2_attempt": {
+        "not_started": 7
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/agent-invocation.test.ts",
+      "cases": 2,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "invocation authority and no-tool envelopes used by retained workflow",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "f3b8f22318159c0c66f1fdb36f99d10437fd01a484cf010e7de51dd04c50aebc",
+      "stage2_2_attempt": {
+        "not_started": 2
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/alignment-scorer.test.ts",
+      "cases": 11,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "merge/MoA experiment, not completed general multi-agent capability",
+      "scope_evidence": "reviewed test header/imports; README unsupported-feature and evidence limits",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "80474b575e96f6893d8f091bd88b46954740e0d3fa25f91da0c41c96d0365138",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/anchor-alias-policy.test.ts",
+      "cases": 27,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d4fb17fbe00b694cb50a3f451b4d21c79ed13c970bc29dfa01f0f420e1f56c33",
+      "stage2_2_attempt": {
+        "not_started": 27
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/anchor-chain-retention.test.ts",
+      "cases": 5,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d39440f948653294416f5d8a0c5c397f79c3fb36934dad429ad4367acb757896",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/approval-gate.test.ts",
+      "cases": 19,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "9edf17fdf95ecb8e02d5c50e981fabc08fc645764a02386b434b36b802c705f4",
+      "stage2_2_attempt": {
+        "not_started": 19
+      },
+      "stage2_3_fresh": {
+        "passed": 19
+      }
+    },
+    {
+      "file": "src/approval-ledger.test.ts",
+      "cases": 15,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "49c4909629df6c56a5d801aa434ddec75ea152c10b864fbf5c35685883f7e408",
+      "stage2_2_attempt": {
+        "not_started": 15
+      },
+      "stage2_3_fresh": {
+        "passed": 15
+      }
+    },
+    {
+      "file": "src/assignment/boundary.test.ts",
+      "cases": 5,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "locks existing runtime routes without adding model authority",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "23e4140b861e6efff2b0b9356d56d7dde3bdc8617bbb7104c29d9e952ace7575",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/assignment/engine.test.ts",
+      "cases": 33,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "1ddb4513bfcbe5815aafc35f4647a6054fb1644d90946597d35a5fd6f80f6258",
+      "stage2_2_attempt": {
+        "passed": 33
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/assignment/evidence.test.ts",
+      "cases": 41,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "pins catalog/assignment identity recorded in current audit projection",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "90b9cd55a2c21e3a30a56030ae9745e16fc3a6051a042a542ea8d92a7c94a9bd",
+      "stage2_2_attempt": {
+        "passed": 41
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/assignment/policy-integration.test.ts",
+      "cases": 22,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "selection cannot bypass existing PolicyGate authority",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "f087eb2eb589988426c3b5ea6a5f62e7edaa80c491dc2f3f9f9cf9a480b693a7",
+      "stage2_2_attempt": {
+        "not_started": 22
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/assignment/types.test.ts",
+      "cases": 9,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d94edf5fe0e8bbab7fe86d69a5892d6d1aba6e79a5c33996651d24e6af50a8de",
+      "stage2_2_attempt": {
+        "not_started": 9
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/audit-canon-compat.test.ts",
+      "cases": 54,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "8fca1007c96df595f2468cf1e663c04b432e6edbe31fe983e2c87c3efaac958c",
+      "stage2_2_attempt": {
+        "passed": 54
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/audit-child-contracts.test.ts",
+      "cases": 7,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "8c590263ac3d28df4a6a22d466f906999b530b22bc29b469750393a0502029a6",
+      "stage2_2_attempt": {
+        "not_started": 7
+      },
+      "stage2_3_fresh": {
+        "passed": 7
+      }
+    },
+    {
+      "file": "src/audit-log-concurrent-append.test.ts",
+      "cases": 18,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "60c8514837634aa7e46a8808792b2348772df24d1e1d0a766b6bd789b3c9a670",
+      "stage2_2_attempt": {
+        "not_started": 18
+      },
+      "stage2_3_fresh": {
+        "passed": 18
+      }
+    },
+    {
+      "file": "src/audit-log-keyfile-warning.test.ts",
+      "cases": 5,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d34a8d3475b3cef6307e4a2af1cf88abf988184615b9ce629d4c6bde2e3873f4",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/audit-log.test.ts",
+      "cases": 58,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d3f7e2a69378c3900d1816711b9c774aa49d5910e55b9595b04ea43d610d1a07",
+      "stage2_2_attempt": {
+        "passed": 58
+      },
+      "stage2_3_fresh": {
+        "passed": 58
+      }
+    },
+    {
+      "file": "src/audit-repair-faults.test.ts",
+      "cases": 1,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "315450108feee4662f1decb1908a9eaba7f64aed280293639eae9cfee8e398cb",
+      "stage2_2_attempt": {
+        "not_started": 1
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/audit-repair.test.ts",
+      "cases": 2,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d4950fd2fe63c19cff939bdecf398e9adb5376f6a207b927f8b6f4b1e4989322",
+      "stage2_2_attempt": {
+        "not_started": 2
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/autonomy-config.test.ts",
+      "cases": 13,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "5ae2b7d32d2dc2b52dfea4e9ccd9a03c7ed77d43dc4f3930e4f1998ba0843441",
+      "stage2_2_attempt": {
+        "not_started": 13
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/autonomy.test.ts",
+      "cases": 53,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "b67799b60f9be88bf36855b058d8007d5bd3ed82ed07e9877d7c28f517547ca5",
+      "stage2_2_attempt": {
+        "not_started": 53
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/batch-approval.test.ts",
+      "cases": 12,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "efe0043821d0f1d5a90617a6dd795011b31c0b1d9675263ac631555fb8c472b5",
+      "stage2_2_attempt": {
+        "not_started": 12
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-autonomy.test.ts",
+      "cases": 7,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "01c9f8637b67b169b2eb7710a4f560339eb595deca0ab4debd21aadca918614a",
+      "stage2_2_attempt": {
+        "not_started": 7
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-canvas.test.ts",
+      "cases": 20,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "local Dashboard canvas HTTP/SSE projection",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "e80e304b543746cf3ba50f84c3358138b0906d1905377060bf9c2f941d506ed9",
+      "stage2_2_attempt": {
+        "passed": 20
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-cli.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "6683fd51ad2291c7a5f18ed46648d42b263cc31ec9c72e2c3c7d1e456d08b86c",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-cost-summary.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "330c9ae4e58ef29a52a8ebbda8fd0bc210cf8a4da0e77b8ac93c4896a7dadc9e",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-acceptance-api.test.ts",
+      "cases": 6,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "30b39277006ef2c0f62317ac0f7b1663257f19ee21e0b9f476c6b06c9bce477e",
+      "stage2_2_attempt": {
+        "passed": 6
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-body-limit.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "09181c91e784ba13df2cea2452dfbd4f9122210ea023f0dc3c29d43cf096d685",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-canvas-plan-api.test.ts",
+      "cases": 1,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "ddbaf071f1b319a6ab9fc1d4b1b5f6423249aeec703dc3a03079c6b9c7647e47",
+      "stage2_2_attempt": {
+        "not_started": 1
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-checkpoints.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "7919714e8ed3c43e7258fb4ed7d6d4245a7386b7c892c13c1af730cc6c5e844c",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-cli.test.ts",
+      "cases": 3,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "c5873f3ae38e06b4da1386aa4a25eb160434a46f093b5ebe2c29efe245099e19",
+      "stage2_2_attempt": {
+        "not_started": 3
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-cs05-corrective.test.ts",
+      "cases": 13,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "1bbf2097d20739d20f77521c6a26043a980fa361abdb60a15cea01d59f526cf6",
+      "stage2_2_attempt": {
+        "not_started": 13
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-cs05-cs07-cs08.test.ts",
+      "cases": 20,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d1e9d9be716a2f44f3265a4a7e7ac6c959aae0c67331f804f3f0ad410e449e45",
+      "stage2_2_attempt": {
+        "passed": 20
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-cs07-corrective.test.ts",
+      "cases": 14,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "54ec5a653c4a83f3c6b26e8c33fa4c48766ec2915f1a9c3a2a7c0837ce4a47af",
+      "stage2_2_attempt": {
+        "passed": 14
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-cs07-detail-final.test.ts",
+      "cases": 14,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "44de81b7a21decef2711993f44280f0d8eb9ca43fd1089d0a93daad1122e37e2",
+      "stage2_2_attempt": {
+        "passed": 14
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-detail-run-binding.test.ts",
+      "cases": 2,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "1a30734c1166e85ffa9c77e6d4db50e730c3095d3af311ec9469a75bb1c5716d",
+      "stage2_2_attempt": {
+        "not_started": 2
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-execution-id.test.ts",
+      "cases": 43,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "7f0cac760925a917ac4a3536da6dad63395fe529361335e91f25e59b5ffbe877",
+      "stage2_2_attempt": {
+        "not_started": 43
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-graph-api.test.ts",
+      "cases": 30,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "3737dad91f16c0242738cce873a15f65405ce2c29604bbcb1a69cce524267116",
+      "stage2_2_attempt": {
+        "passed": 30
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-human-governance.test.ts",
+      "cases": 8,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "93258bcb01d607ac8cd3f89f9ff2512523be6614afd09c18c481d5a6fa832a5b",
+      "stage2_2_attempt": {
+        "passed": 8
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-idle-shutdown.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "e1647a39013c67b6110b718db5df36edff81b5cc7b271211544f55bfe2f9c8e3",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-p4h.test.ts",
+      "cases": 2,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d7b87f839ec62507e1993101fd1ecdff90162642b0a78bf1e4c1fe8d5ab82663",
+      "stage2_2_attempt": {
+        "not_started": 2
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-plan-api.test.ts",
+      "cases": 3,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "9e637c1570ecd53fd1966ee22d17f514ca2efe9ca0826e0fdf59c589bf1b0c6b",
+      "stage2_2_attempt": {
+        "not_started": 3
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-project-resolution.test.ts",
+      "cases": 6,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "f35b1d5e3a50af2a9b5bf12f15fb09b206112457f7cdadf9b39eebf860240399",
+      "stage2_2_attempt": {
+        "not_started": 6
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-provider-settings.test.ts",
+      "cases": 1,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "12f83a05edcbc4eb7e4c27572d51672f440c0d343476f0b7b71d160d2c5c7ce5",
+      "stage2_2_attempt": {
+        "not_started": 1
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-realtime.test.ts",
+      "cases": 9,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "3d473170f1edace31cdad1c157d17b5eb7d8c03ebd9d113d190dfaf7f8438de6",
+      "stage2_2_attempt": {
+        "not_started": 9
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-run-api.test.ts",
+      "cases": 29,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "c4f5cdb8228ed22f620092cf703f84cd6636fc884fb7a9c998f7843c325addae",
+      "stage2_2_attempt": {
+        "interrupted": 4,
+        "passed": 25
+      },
+      "stage2_3_fresh": {
+        "passed": 4
+      }
+    },
+    {
+      "file": "src/bin-dashboard-run-create.test.ts",
+      "cases": 14,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "2ae1eee3ba9f936c034562a482c354dfdec6ffcd81db9a13b7ba6d7da8954e1b",
+      "stage2_2_attempt": {
+        "passed": 14
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-security.test.ts",
+      "cases": 5,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "69a72715f6b549a4df99ea13a0ef05cfb06ccf0cafaba7ab45966de4dd0e3629",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-spec-confirm.test.ts",
+      "cases": 9,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "e8116ba6f50be82bab4bf90933405ca9030502b22de7b255932fbb6528926ac5",
+      "stage2_2_attempt": {
+        "passed": 9
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-spec-reply.test.ts",
+      "cases": 10,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "35f1106a72a0713da1e61d4d33f51d990ce8a2dccdd5f81ee1a2b5f158411855",
+      "stage2_2_attempt": {
+        "passed": 10
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard-stay-open.test.ts",
+      "cases": 9,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "2f721d44d2585c1682293dfdb5f9ebc8c0921ae3cb2239b562d8a797259f7879",
+      "stage2_2_attempt": {
+        "not_started": 9
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-dashboard.test.ts",
+      "cases": 22,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "6c8d857dc492b2cddf8efeffb8e8f777103569a63a48061ff5f2695c5dadf46f",
+      "stage2_2_attempt": {
+        "passed": 22
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-decompose.test.ts",
+      "cases": 5,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "09f89fbadf53e85bef61f351bad536e12c27968c185f7323a218884f00242b9c",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-governance-status.test.ts",
+      "cases": 7,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "fb3b5e9cc19bf779542960f96508be42db3aead45a941f8ac3a1ef17dd021ea5",
+      "stage2_2_attempt": {
+        "not_started": 7
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-memory.test.ts",
+      "cases": 6,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "a77dd934f8302510686cc5f81a81b863445fec54ff1a6252351d48381aabaa57",
+      "stage2_2_attempt": {
+        "not_started": 6
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-pattern-lookup-split.test.ts",
+      "cases": 3,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "2a83d5ea5ea17b745a8b8f9fd312cf4e6455619013c8dd474898537340369d82",
+      "stage2_2_attempt": {
+        "not_started": 3
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-policy-sign.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "3f8605bcfb5f6c7fdfe17b761ff0711f9c203f7facfd4fed42874e961964782b",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-resume.test.ts",
+      "cases": 4,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "b99fc28003bad6ad0b86076e04c898734a91f21e19ce62ec158d15f1b6ab3e81",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-serve.test.ts",
+      "cases": 2,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "da749e00335944e28fbb233b80e9b85dc03eb42e5fa3faacb36b43b948cc8070",
+      "stage2_2_attempt": {
+        "not_started": 2
+      },
+      "stage2_3_fresh": {
+        "passed": 2
+      }
+    },
+    {
+      "file": "src/bin-spec-reply.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "c97d090c233c284e4e5003e3abc7c869f3da71793a5d6121d0ce3fd678308308",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-spec.test.ts",
+      "cases": 12,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "a0eec529a3dd56337b230387e2775eacb662e6c1e1b3416e4d86b0434044d0e5",
+      "stage2_2_attempt": {
+        "not_started": 12
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-verify-chain-repair.test.ts",
+      "cases": 5,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "0604513044c177e8213ab7bc4d5f06bf7805b25a9060006e3e6a975e772dbbb5",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/bin-workspace.test.ts",
+      "cases": 18,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "6fe45b8a4cdae86e9d6f620a9a66206b4fae2d51dd52d0ffa5520df11d50115d",
+      "stage2_2_attempt": {
+        "not_started": 18
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/browser-checkpoint-freshness.test.ts",
+      "cases": 5,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "a0972e75f5e79af14eef397b7ffe0071174e39bf773bb56de863190835ea1196",
+      "stage2_2_attempt": {
+        "failed": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/browser-live-convergence.test.ts",
+      "cases": 7,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "99eb413964d327f97837bc233ed084171f152c55a62df3d617bbaa749f60ff28",
+      "stage2_2_attempt": {
+        "failed": 7
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/cancellation-parity.test.ts",
+      "cases": 2,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "4eba5a04260eae3a858356e8d3e2a2b84b2834e1b592e2501c26601d9e6d36b2",
+      "stage2_2_attempt": {
+        "not_started": 2
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/cancellation.test.ts",
+      "cases": 14,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "4584c74afb63953f6ec724555e8e33f486c43e1e6455518ac6fc6a0c8ae3b54b",
+      "stage2_2_attempt": {
+        "passed": 14
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/canvas-state.test.ts",
+      "cases": 31,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "3aaf22cd7894bb841a43ae0cf2f0103a824a25de86b375d5fca4d35e5ba887c4",
+      "stage2_2_attempt": {
+        "passed": 31
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/capability-profile.test.ts",
+      "cases": 6,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "e15e5f92b45433290fd2361f89ffe1161ee9741f68832226bd4600ae54359ad8",
+      "stage2_2_attempt": {
+        "not_started": 6
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/checkpoint-resume.test.ts",
+      "cases": 6,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "18e370bb3c1da5b2883daf5de0966304dda93013ee2075a35033fd4917ad6e8d",
+      "stage2_2_attempt": {
+        "not_started": 6
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/checkpoint-store.test.ts",
+      "cases": 13,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained checkpoint storage/diagnostic data, not resume authorization",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "692d9054614ed6d61def0bd6064ee7f0d111689482842a8007c391bc71eb7d9e",
+      "stage2_2_attempt": {
+        "not_started": 13
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/claude-api-executor.test.ts",
+      "cases": 19,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "legacy direct-API experiment with mocked HTTP, not governed-run authentication",
+      "scope_evidence": "reviewed test header/imports; README unsupported-feature and evidence limits",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "8b5498fbfbe78d95f900a3cef3999abb9c3542146ca1ab8a54e9858746168c4c",
+      "stage2_2_attempt": {
+        "not_started": 19
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/cleanup-ordering.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "e17330bc8a29b9d9b5e93e9e632d7726411a83116ab0f0bf6faf41e6c4415e8c",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/codex-cli-adapter.test.ts",
+      "cases": 21,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "native fake-process timeout fixture and offline protocol; not real Codex",
+      "scope_evidence": "reviewed test header; fixture/toolchain/environment requirement",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "1656b3cf003ade5246cc2556b19a4ae711f1e7966542d315eec4df49d2dd754b",
+      "stage2_2_attempt": {
+        "not_started": 21
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/codex-native-profile.test.ts",
+      "cases": 23,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "a8cc9c16a3f2cb67dd4e294fa533071e87baf7d82108f1ecc1a5e913892c0d4c",
+      "stage2_2_attempt": {
+        "passed": 23
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/codex-worker-e2e.test.ts",
+      "cases": 12,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "029ac861a05cb78f74d75b7de72c8dec6fea396b4584941437ea763fcdabb816",
+      "stage2_2_attempt": {
+        "passed": 12
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/consistency-checker.test.ts",
+      "cases": 13,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "ee24dbbd7ff3c2753b406cc618062dcbc2dfa7bac5077a904fe909ffdead3e3b",
+      "stage2_2_attempt": {
+        "not_started": 13
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/corrective-security.test.ts",
+      "cases": 35,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "906ec9d1da965985ca76c93735f59608feba518400a5202513af800d895dc4d2",
+      "stage2_2_attempt": {
+        "passed": 35
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/cost-ledger.test.ts",
+      "cases": 9,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "4306bc22adcc15f21cea998c6c30d857760b3345d21b98a84158a595c1bd08ee",
+      "stage2_2_attempt": {
+        "not_started": 9
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/cost-summary.test.ts",
+      "cases": 13,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "6ef11379c37741630d1c397d088b6dc512039a2d8a2b790a21bda406c3fdb611",
+      "stage2_2_attempt": {
+        "not_started": 13
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/cvc1-planned-task-verification.test.ts",
+      "cases": 21,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "current verification coverage must owe all planned tasks",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "f52f94f88674f3465e42dab2c5d38953c07836588fdcc5968856db31e36dbbce",
+      "stage2_2_attempt": {
+        "passed": 21
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/dashboard-approval-layout.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "7a067858e40805a640a77fc8cec4cb079ac3c6fb758ce8b7814d1a7f502e4b0f",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/dashboard-collaboration-ui.test.ts",
+      "cases": 20,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "1eb3dd8bfa7563fc744d83c5b15732ce87a13a99664ebe65a1032598b8f3465d",
+      "stage2_2_attempt": {
+        "not_started": 20
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/dashboard-dag-interaction.test.ts",
+      "cases": 57,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "10ae1087a2fc8a443ddd9e53fef86a7b69af11a237a35a8736f205f9d108d0ff",
+      "stage2_2_attempt": {
+        "passed": 57
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/dashboard-new-run-ui.test.ts",
+      "cases": 19,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "12e6208561375691107ffd077406aabae0f038a3f875c4311c43b4c49cd9dedf",
+      "stage2_2_attempt": {
+        "not_started": 19
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/dashboard-operator-identity-ui.test.ts",
+      "cases": 59,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "c4e618d3d19d33fac5cf29ea4e9a6e5f9ae5e2c30f6b89df66f231363de736c9",
+      "stage2_2_attempt": {
+        "passed": 59
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/dashboard-provider-settings.test.ts",
+      "cases": 16,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "93abbeb254db6c1343a407c2ece314bf36a296ff5048d20065cb4a74c53e7bc0",
+      "stage2_2_attempt": {
+        "not_started": 16
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/dashboard-rejection-truthfulness.test.ts",
+      "cases": 42,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "37a1cda91d4f1ef1bf795f3b006e50622b51ef1caec6163ccb66c9ead7f4cfd8",
+      "stage2_2_attempt": {
+        "passed": 42
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/dashboard-spec-reply-ui.test.ts",
+      "cases": 30,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "ec3ddccf3e33de9766aed109180031694e3f3462476adf8e7493296690de2115",
+      "stage2_2_attempt": {
+        "passed": 30
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/dashboard-state.test.ts",
+      "cases": 68,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "26ac69bbf50fcc06460c908d7748f23eb1c2f0e09b82cc39e33c814209afa021",
+      "stage2_2_attempt": {
+        "passed": 68
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/dashboard-unsupported-surface.test.ts",
+      "cases": 8,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "952d31f6d033d709132b145824d604804708eaae09a76d7492b05f3a2c4b2c23",
+      "stage2_2_attempt": {
+        "not_started": 8
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/decision-store.test.ts",
+      "cases": 7,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "0e50bd42cceda04efc3cc14bbeb03adcd41d7055f85ee8525f4c7ae2207ed614",
+      "stage2_2_attempt": {
+        "not_started": 7
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/decomposer-parse-validation.test.ts",
+      "cases": 28,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "6849ce72891c017189c95cf239d40f53b2df5e720af6d62f69ed94e69682ac3c",
+      "stage2_2_attempt": {
+        "not_started": 28
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/decomposer-selection.test.ts",
+      "cases": 18,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "5bc812f86ae01d5a96eb72bc8d4c11e6c5be6e869208cdeabe9e3a68cdfdd212",
+      "stage2_2_attempt": {
+        "not_started": 18
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/decomposer.test.ts",
+      "cases": 46,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "724ae90120dc3d1583ab223f6b7a6a7333248f228586ea722c14d084c8853fbc",
+      "stage2_2_attempt": {
+        "passed": 46
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/deepseek-acp-adapter.test.ts",
+      "cases": 60,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "native ACP fixture protocol; not DeepSeek vendor binary",
+      "scope_evidence": "reviewed test header; fixture/toolchain/environment requirement",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "def190b32e9cffea2a862c6fc5c0a30325ae5df4bbc91ddbe38a0fec2842076e",
+      "stage2_2_attempt": {
+        "passed": 60
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/deepseek-acp-config.test.ts",
+      "cases": 37,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "offline experimental-worker configuration validation; no live vendor claim",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "565c8874d5061f4cd974ca484b1f64d7f91a5ae217f2d574339301a69f35ca5a",
+      "stage2_2_attempt": {
+        "not_started": 37
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/deepseek-native-profile.test.ts",
+      "cases": 58,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "a1a6d9e126e816590cddb48f85f1b5999e86e92df5663043f3e7b9ea73cabf57",
+      "stage2_2_attempt": {
+        "passed": 58
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/delegation-claude-surface.test.ts",
+      "cases": 6,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "boundary of experimental bounded delegation, not general recursion",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "37ed9a5e5124f610c93af7bb4faabbceb2996c7669a3520fc1d22d68a57466d4",
+      "stage2_2_attempt": {
+        "not_started": 6
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/delegation-claude-tier.test.ts",
+      "cases": 26,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "default-off delegation policy validation and no implicit authority",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "21a15eedfac3d8dd1e48aabded775586a6a9c3bcd89f1d7294db4b7158fda680",
+      "stage2_2_attempt": {
+        "not_started": 26
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/delegation-grant.test.ts",
+      "cases": 23,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "bounded delegation grant validation remains a current safety contract",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "da65deae82109ee77d1437d9cbb36d1c143944d12009deecf90940c6dcca56ef",
+      "stage2_2_attempt": {
+        "not_started": 23
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/delegation.test.ts",
+      "cases": 64,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "bounded delegation lifetime and cancellation contracts",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "aaf2a35bd245edcedfdcc25f3532d8d03e9d35ddc3989ab3730a28965cbcbe9c",
+      "stage2_2_attempt": {
+        "passed": 64
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/deliverable-authority.test.ts",
+      "cases": 27,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "2c8763b1243f426f54a01410c97af07ac82f811aed1fd7ffb853f1099095f698",
+      "stage2_2_attempt": {
+        "not_started": 27
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/delivery-adapters.test.ts",
+      "cases": 52,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "independent static entrypoint review: deliver() has no public CLI/Dashboard caller; retained experimental library code",
+      "scope_evidence": "Stage 3 independent review; KNOWN_LIMITATIONS.md",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "affde28498d2cdca66aedff07f9f4155a4a966f868b3d0ac1b0341bec5c19518",
+      "stage2_2_attempt": {
+        "passed": 52
+      },
+      "stage2_3_fresh": {},
+      "stage2_3_scope": "UNRESOLVED_SCOPE"
+    },
+    {
+      "file": "src/doctor.test.ts",
+      "cases": 16,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "69bb0712aaccc51adc05e3bd65e10aff746fd6047d97f280feb67373ff7b23fe",
+      "stage2_2_attempt": {
+        "not_started": 16
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/dsh-profile.test.ts",
+      "cases": 71,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "273bd97110563a8c92ef95d99984170a7ea1c94762e7477d99cf055afc06c126",
+      "stage2_2_attempt": {
+        "passed": 71
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/e2e.test.ts",
+      "cases": 31,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "historical v1 Ship label; source itself uses injected I/O and cannot qualify current live release",
+      "scope_evidence": "reviewed test header/imports; README unsupported-feature and evidence limits",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "27361fde02e4f5cd26d3a64e7381a38532812b25bc0c2c44de8799566b8c1cfa",
+      "stage2_2_attempt": {
+        "passed": 31
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/env-config.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "deterministic environment helper behavior, not credential qualification",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "fdef70ea6e559da899a8a29a18feb3f70ca85c625855f4ab06d7db378e08713a",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/execute-node-enforcement.test.ts",
+      "cases": 40,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "2690b70b62d4853505342b75eaef5b253171c727a70db8c95db04896692579b8",
+      "stage2_2_attempt": {
+        "passed": 40
+      },
+      "stage2_3_fresh": {
+        "passed": 40
+      }
+    },
+    {
+      "file": "src/execute-node-model-source.test.ts",
+      "cases": 12,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "763f6b89609af8a99198b079dc8b859a9235bbfddd424f65262ec6f3d54e538e",
+      "stage2_2_attempt": {
+        "not_started": 12
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/execute-node.test.ts",
+      "cases": 45,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d2ffd93c63b91418969227082d486b2cacd246ccb19ef459dd5f6a918a676f7b",
+      "stage2_2_attempt": {
+        "passed": 45
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/execution-id.test.ts",
+      "cases": 62,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "cfcd2450d8f19714713c8e9eee88f766df8460028c257a8b260c6b8a50198461",
+      "stage2_2_attempt": {
+        "not_started": 62
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/execution-resumed-events.test.ts",
+      "cases": 5,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "c9476d5c8995c77d1734fad115368feea783073b50e8234c2259b978a9efcd01",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/executor-authority-binding.test.ts",
+      "cases": 28,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "0c7cc819bcc88a54c35e2bf426577a60d5e3ba1a895cde0863f9d914c0e03030",
+      "stage2_2_attempt": {
+        "passed": 27,
+        "failed": 1
+      },
+      "stage2_3_fresh": {
+        "passed": 28
+      }
+    },
+    {
+      "file": "src/executor-format-env-authority.test.ts",
+      "cases": 22,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "67d12cf8548bc131cace52a678b9a1e6e756bf2482425913d1671dba52ede403",
+      "stage2_2_attempt": {
+        "passed": 22
+      },
+      "stage2_3_fresh": {
+        "passed": 22
+      }
+    },
+    {
+      "file": "src/executor-identity.test.ts",
+      "cases": 47,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "6040871d337f431cc2ed5c23f36bd932ffae37a07a3e40af953e91fce05d9a5d",
+      "stage2_2_attempt": {
+        "passed": 47
+      },
+      "stage2_3_fresh": {
+        "passed": 47
+      }
+    },
+    {
+      "file": "src/executor-prespawn-revalidation.test.ts",
+      "cases": 26,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "73eba7f78b1e9e6b261a04967b0921aaf41226ee5ac95f18bf482a33c361d166",
+      "stage2_2_attempt": {
+        "passed": 26
+      },
+      "stage2_3_fresh": {
+        "passed": 26
+      }
+    },
+    {
+      "file": "src/f5-a0-cli-copy.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "9a05f752d92f2a68528d3675c72eee17a39465d066ed964615afd38faef3acad",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/f5-a0-identity.test.ts",
+      "cases": 183,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "34f5ae7f72b160d62929fe4ff1640b9978e8a454aabd0648beea9df04a9f769a",
+      "stage2_2_attempt": {
+        "passed": 183
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/f8-claude-2-1-201.test.ts",
+      "cases": 18,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "224b3fed022c711d1d4cc7d490255e27cf15dafea0f1aafd7182228b8bba2ea8",
+      "stage2_2_attempt": {
+        "not_started": 18
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/f8-claude-caller.test.ts",
+      "cases": 16,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "aad0fb13e88bdd71cfe11a0ee79e0ee3afc345bc470984acae576619301da305",
+      "stage2_2_attempt": {
+        "not_started": 16
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/f8-ext-corrective.test.ts",
+      "cases": 210,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "5cd473322ad9406e098f125c3a2c8df0562868496741e9d887fade81ecac2413",
+      "stage2_2_attempt": {
+        "passed": 210
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/f8-rendered-task-panel.test.ts",
+      "cases": 10,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "93b5e42301b607a5322622cc68839a2383f0f604d72d034bcce5831f010b43c7",
+      "stage2_2_attempt": {
+        "failed": 9,
+        "passed": 1
+      },
+      "stage2_3_fresh": {},
+      "pre_stage3_1_sha256": "6c3ad16ff3b5af60c618675cf1de8c13e571e2297d651c60ee101d4131efa631",
+      "stage3_1_note": "copy/wording assertion correction only; inherited Stage 2.x observations are not new validation of this changed file"
+    },
+    {
+      "file": "src/f8-stream-leak-matrix.test.ts",
+      "cases": 50,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "aebadeb1ec679637b69232216b9baacc56a30a304caa3cb53802fdf8306ab83f",
+      "stage2_2_attempt": {
+        "passed": 4,
+        "interrupted": 1,
+        "not_started": 45
+      },
+      "stage2_3_fresh": {
+        "passed": 1
+      }
+    },
+    {
+      "file": "src/f8-tool-action-evidence.test.ts",
+      "cases": 44,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "4612570839136731853658c806c367d7adafefa6f1f8ad43569b20617a1aa336",
+      "stage2_2_attempt": {
+        "passed": 44
+      },
+      "stage2_3_fresh": {
+        "passed": 44
+      },
+      "pre_stage3_1_sha256": "05659c19e4744f495ab06ae795864d8881c5987bc3457028712ef0740137fc2d",
+      "stage3_1_note": "copy/wording assertion correction only; inherited Stage 2.x observations are not new validation of this changed file"
+    },
+    {
+      "file": "src/f8-tool-ledger.test.ts",
+      "cases": 123,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "5f6fb04a7965789d03afa4062353a8d2b5491a5f7d8e8b9d6799ef31623142d4",
+      "stage2_2_attempt": {
+        "passed": 122,
+        "skipped": 1
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/final-product-experience.test.ts",
+      "cases": 36,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "90795f13c57a18a69d270f39d89af1054f57ebfe00ca453aa815fae8fb69fb6c",
+      "stage2_2_attempt": {
+        "passed": 36
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/final-truth-live.test.ts",
+      "cases": 7,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "3fff68c97e5f8ffddbb16720570a171f8ef5e2ed8c295fb6c1595e1d2c35bee4",
+      "stage2_2_attempt": {
+        "passed": 7
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/final-truth-state.test.ts",
+      "cases": 28,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "da90411f2f99ee9c0ad0ce95537487394df33beafc729c7769f98af8aaff1a3b",
+      "stage2_2_attempt": {
+        "passed": 28
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/g1-corrective-r2.test.ts",
+      "cases": 20,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "9de03116a41fe3a5948deebe3298829090caf3157405916214bba0b08c81efc4",
+      "stage2_2_attempt": {
+        "not_started": 20
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/g1-corrective-r3.test.ts",
+      "cases": 13,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "8d35bd0a2445a03c7562cd7bfa7e104ad98f0be4bca8e30ad3703c53f91d348c",
+      "stage2_2_attempt": {
+        "passed": 8,
+        "failed": 5
+      },
+      "stage2_3_fresh": {
+        "passed": 13
+      }
+    },
+    {
+      "file": "src/g3-dashboard-governance.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "0530999105b061ae6eee2b8f684a5eb59b75a6b34ef8ab2a4611e3258effcaa3",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/g3-dashboard-ui.test.ts",
+      "cases": 14,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "ccfe05ad444971753ea171c08e90c5826cedc9f3b32a2c6952ac536e24b044ba",
+      "stage2_2_attempt": {
+        "passed": 14
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/g4-attribution-integrity.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "652e852fc778878b27f445d65d6e01a7d44c68d4de6f15e4df9902e739edf111",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/g7-dashboard-ui.test.ts",
+      "cases": 3,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "731e9e1fb81ff58bbd3014dd0be92d0e5b076ff366f2082e693d78c235c097d3",
+      "stage2_2_attempt": {
+        "not_started": 3
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/gated-task-approval.test.ts",
+      "cases": 28,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "c731d3eb3c70541aee0616a7afec368a5924ba4216f9af45098ad202ea7f6aee",
+      "stage2_2_attempt": {
+        "failed": 28
+      },
+      "stage2_3_fresh": {
+        "passed": 28
+      }
+    },
+    {
+      "file": "src/governance-approval-resume.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "f6f580e964ae819bae107554273a120b178cab057880d44926267617ae14df7c",
+      "stage2_2_attempt": {
+        "passed": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/governance-contract-corrective.test.ts",
+      "cases": 15,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "1ef432221e5179f021f393be0b404099fe156fb94d07aaa0f651e8747ce988eb",
+      "stage2_2_attempt": {
+        "not_started": 15
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/governance-plan-visibility.test.ts",
+      "cases": 15,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "429f7d744f8e0786d9710465d2da30d6389f5a39bcdf96f80ff3ade658ed4034",
+      "stage2_2_attempt": {
+        "not_started": 15
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/governance-view.test.ts",
+      "cases": 7,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "315d2f586c8ed1d4594a1b48f227b2dc1ed07c816be8c2c7ad84cf2e26664f63",
+      "stage2_2_attempt": {
+        "not_started": 7
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/harness-adapter.test.ts",
+      "cases": 24,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "current invocation/worker-dispatch authority with injected adapters",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "fc34bdad599b174d3e3298872da38b33a230dfe8d839920ec49e88b9da5e6803",
+      "stage2_2_attempt": {
+        "passed": 24
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/harness-delegation-e2e.test.ts",
+      "cases": 25,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d0b598871efc670fd4305a79f9e65d0e3cff199776ea7a591c98996e43a520f5",
+      "stage2_2_attempt": {
+        "passed": 25
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/harness-handoff-e2e.test.ts",
+      "cases": 32,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "8af6df6c3e3af328bce4e32bb4431c1a93fd71f0e6f273d6857cc449585e11dc",
+      "stage2_2_attempt": {
+        "passed": 32
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/harness-profile-matrix.test.ts",
+      "cases": 18,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "617a13da27d383da544cdd8c11c6497198e01d84d78e0449d94fd38694911b29",
+      "stage2_2_attempt": {
+        "not_started": 18
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/harness-registry.test.ts",
+      "cases": 23,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained harness selection must respect supported routes",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "470b1b1627c7ec3bf349c9afb1506ae6355abada91ac0baaf8ca90522f784ff2",
+      "stage2_2_attempt": {
+        "not_started": 23
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/human-governance.test.ts",
+      "cases": 29,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "a6701b2f23e68ea05b932dba7d64aee6db2fc5f47102af2282341b34cd14f84a",
+      "stage2_2_attempt": {
+        "not_started": 29
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/identity-predicate.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "07a2b41c603f25b4ed13c1c58a4b3fc58969438a74f383b0ea8ea28219e1071f",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/invocation-provenance.test.ts",
+      "cases": 2,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "8c0140285ea45ddf8304897ff334d83172c291ad77c92edd9ee72f42670d2983",
+      "stage2_2_attempt": {
+        "not_started": 2
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/judge-provenance-presentation.test.ts",
+      "cases": 17,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "18dbacc273cc79e1333880c154d059a459fd78587a915a15d8df2e01e8340923",
+      "stage2_2_attempt": {
+        "not_started": 17
+      },
+      "stage2_3_fresh": {
+        "passed": 17
+      }
+    },
+    {
+      "file": "src/keyed-mutex.test.ts",
+      "cases": 6,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "651302c9e4be1b3787d7620d737e401d527d3ed8447e73d22b2dc1741879a5ac",
+      "stage2_2_attempt": {
+        "not_started": 6
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/llm-judge.test.ts",
+      "cases": 28,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "85c9fe3f001f475824a8e7a8655f593cd4012fb516cb3c836160bdc832861e46",
+      "stage2_2_attempt": {
+        "not_started": 28
+      },
+      "stage2_3_fresh": {
+        "passed": 28
+      }
+    },
+    {
+      "file": "src/memory-agent.test.ts",
+      "cases": 46,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "a8e0f0dcbfa617f694f1ad4b2fc24845bc56c3a89f680c7b028cffd411543423",
+      "stage2_2_attempt": {
+        "passed": 46
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/memory-context.test.ts",
+      "cases": 6,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "4bf13790aeee937bd19a758ed2877574800c47dac73199dee83d2d00f9bab34f",
+      "stage2_2_attempt": {
+        "not_started": 6
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/memory-store.test.ts",
+      "cases": 14,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "cbada660cf50a7fb506a45d716bc8cb2683521a7b893d2e6c0b3af8d0e3a540f",
+      "stage2_2_attempt": {
+        "not_started": 14
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/merge-agent.test.ts",
+      "cases": 16,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "02d8af5bcaa823bebec9a4332d9c8049beee038842da6db96c3b0ceb5cc4575e",
+      "stage2_2_attempt": {
+        "not_started": 16
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/moa-node.test.ts",
+      "cases": 6,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "777d93c6328e41930bc95cb8ead1c70067ddd231e1c5b780f759ea9c74256d40",
+      "stage2_2_attempt": {
+        "not_started": 6
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/model-intelligence/catalog.test.ts",
+      "cases": 87,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "ea1318d55a6598b2e5d2db0b1252cc313fcd2916040d569fd3a49ce056d8741a",
+      "stage2_2_attempt": {
+        "passed": 87
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/model-selection.test.ts",
+      "cases": 8,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "8184a8dad29402617cb4aa1b55407ec66f078d99b3f5705667f099d0c9fc6cf1",
+      "stage2_2_attempt": {
+        "not_started": 8
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/model-tiering.test.ts",
+      "cases": 28,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "3e96e6d9d1be9a1c76166c76351287f2f9d82f96b8c0f831786070992f487e97",
+      "stage2_2_attempt": {
+        "not_started": 28
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/node-capability-authority.test.ts",
+      "cases": 9,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "a39585190ecd92106593a216ad260c9cb2310dc92a7975771d6440f6c9b66e4e",
+      "stage2_2_attempt": {
+        "not_started": 9
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/node-context.test.ts",
+      "cases": 10,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "7bdf5bce2f640865a8eab208fdbe88bfee2b57e6281851bd424ac0907d862f0a",
+      "stage2_2_attempt": {
+        "not_started": 10
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/node-control-events.test.ts",
+      "cases": 5,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "fe04cbc8ef7365f704d592c455fe3e5b3780e66c2e7f2f05e9e0c6ba47f64357",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/node-execution-plan.test.ts",
+      "cases": 28,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "b42cd7722d2f68fea32b98ea56fce275ff3708d3e5de9e8442efa8fe7efe5eaa",
+      "stage2_2_attempt": {
+        "not_started": 28
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/omnigent-executor.test.ts",
+      "cases": 19,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "1763264b355bad6e7ffebe39a3c2fb5b11ba0266b13de52f471011710ef85509",
+      "stage2_2_attempt": {
+        "not_started": 19
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/openai-executor.test.ts",
+      "cases": 12,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "legacy general multi-provider HTTP experiment with mocked streams",
+      "scope_evidence": "reviewed test header/imports; README unsupported-feature and evidence limits",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "faa6b9d4a2a3a109c852aa4b2e1a6276e733caf492b17d593a2729b2b141368c",
+      "stage2_2_attempt": {
+        "not_started": 12
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/operator-attribution.test.ts",
+      "cases": 12,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "recorded attribution is not authenticated enterprise identity",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "a56ff1b8f964eddd0a86c7bcf3c89dad8ba90bcc2c795069b418b4035cd509cc",
+      "stage2_2_attempt": {
+        "not_started": 12
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/orchestration-runtime.test.ts",
+      "cases": 43,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "8c6c52324ade5b6f10b63d9ee452ef8c3984549dc1efecc5caf19531e7d659c1",
+      "stage2_2_attempt": {
+        "failed": 28,
+        "passed": 15
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/output-containment.test.ts",
+      "cases": 56,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "84cf805a38ab81d3baf34ba60d4e787b8e33b22f34b41cb77e1252d5859b5dca",
+      "stage2_2_attempt": {
+        "passed": 56
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/output-read-binding.test.ts",
+      "cases": 7,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "e1435c202c1a3e0137a945f3a10eb39372f8fd5ec20f12b38b0d4b6ae191f175",
+      "stage2_2_attempt": {
+        "not_started": 7
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/p4-authority-closure.test.ts",
+      "cases": 3,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "700edaefa0e543208a1599e6ea253faea298be1fafaf0af2ed6c4bc9e5296049",
+      "stage2_2_attempt": {
+        "not_started": 3
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/p4-decision-integrity.test.ts",
+      "cases": 12,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "4b504dedf467b6bad6178fb79da68154518bb8b71e03858f107dfb18c10d244b",
+      "stage2_2_attempt": {
+        "not_started": 12
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/p4-historical-compat.test.ts",
+      "cases": 17,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "current read-side must not upgrade old evidence into authority",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "fecaa8b96e2cb5de6cde372a6c122c4ef6945175e29a55b73aac0c01682cad54",
+      "stage2_2_attempt": {
+        "passed": 17
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/p4-learning-eligibility.test.ts",
+      "cases": 22,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "learning/eligibility experiment; eligibility safety assertions remain binding",
+      "scope_evidence": "reviewed test header/imports; README unsupported-feature and evidence limits",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d1b635e7d74447026351eb78c760af16ce856c5ba6b9e6f0eb18d49c3e1a46a7",
+      "stage2_2_attempt": {
+        "not_started": 22
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/p4-truthfulness.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "453bb0e723598a0ba2cc28b64f4ffcec5d88c1093568652f41f1b4fdd84aabf5",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/pa1-cli-authority-surface.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "578df6ecc0241dde16fc3c3ff9496ba64c5180aa137bbc71d478aa59c796a459",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/pa4-private-alpha-onboarding.test.ts",
+      "cases": 32,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "206534e694802b64ed25bed47b7a2cdffdc0ac859d49f862f041d12b92354bfe",
+      "stage2_2_attempt": {
+        "passed": 32
+      },
+      "stage2_3_fresh": {
+        "passed": 32
+      },
+      "pre_stage3_1_sha256": "61485a6f3decf867a227e33ca9228e51315afd355f4002c6cfedcfdb9003e569",
+      "stage3_1_note": "copy/wording assertion correction only; inherited Stage 2.x observations are not new validation of this changed file"
+    },
+    {
+      "file": "src/pa8-artifact-verification.test.ts",
+      "cases": 23,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "2600c691e90cb38bf196b3f081facac48b0e6910372765e739c0cef9aec9b707",
+      "stage2_2_attempt": {
+        "passed": 23
+      },
+      "stage2_3_fresh": {
+        "passed": 23
+      }
+    },
+    {
+      "file": "src/pa8-corrective-subject-projection.test.ts",
+      "cases": 3,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "57c0165f76b86d3be43e8533c5a8c6daf7ea5aa636d5e18ed349fcb30298603f",
+      "stage2_2_attempt": {
+        "not_started": 3
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/pa9-release-surface.test.ts",
+      "cases": 20,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "046f61c6e83b54b59e3dffc9003273d23b333b2231bbeaa0886db45488c962a8",
+      "stage2_2_attempt": {
+        "not_started": 20
+      },
+      "stage2_3_fresh": {
+        "passed": 20
+      }
+    },
+    {
+      "file": "src/pa9-runtime-surface.test.ts",
+      "cases": 15,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "3d340b7af7e513b26302f9a110dc99c3970ce0498f94136c6acaaf6a2baa4f87",
+      "stage2_2_attempt": {
+        "passed": 13,
+        "failed": 2
+      },
+      "stage2_3_fresh": {
+        "passed": 15
+      }
+    },
+    {
+      "file": "src/pattern-extractor.test.ts",
+      "cases": 22,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "e57cf31690920cf62f59aaa75d0a2c8f9aba0b06b6c0a8c85712a943d8e0a6a1",
+      "stage2_2_attempt": {
+        "not_started": 22
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/pattern-store-resilience.test.ts",
+      "cases": 3,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "02c483d1b2a37936c67cfa29c12d920c850d214decb2e2d63e375362184cc71c",
+      "stage2_2_attempt": {
+        "not_started": 3
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/pattern-store-sharing.test.ts",
+      "cases": 9,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "aa84a3e9528136c4f157daff392d1e2bda4603ad2530140db5dd2bc855439e69",
+      "stage2_2_attempt": {
+        "not_started": 9
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/pattern-store-split.test.ts",
+      "cases": 11,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "636578ae9512e5271ad8d0537e527963c66a3bad9db7c1c03d13609e5f08f082",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/pattern-store.test.ts",
+      "cases": 17,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "e6681c01bdd2c1b26750a73dc9f901c48611c107bb494fddffa6dde8be79bdad",
+      "stage2_2_attempt": {
+        "not_started": 17
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/persisted-state-atomicity.test.ts",
+      "cases": 32,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "302ccee2f997a4f9e2ef006fd0d694d050571584813523e95c37d5cb964a1272",
+      "stage2_2_attempt": {
+        "not_started": 32
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/plan-approval-gate.test.ts",
+      "cases": 11,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "64195aa7df16ad86aab4588eb8aff0ec37a73dc98ad12085651b06fead107634",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {
+        "passed": 11
+      }
+    },
+    {
+      "file": "src/plan-approval-parity.test.ts",
+      "cases": 7,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "c946d987de2cbb9bdc5ba8e4644b9ab038ca769b1006a6cbe6aee6640ce103cc",
+      "stage2_2_attempt": {
+        "passed": 7
+      },
+      "stage2_3_fresh": {
+        "passed": 7
+      }
+    },
+    {
+      "file": "src/plan-approval.test.ts",
+      "cases": 36,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "45a875093755ac7815d39c28c85bd2a8d18db363bdb388e897b018cfb35aa94c",
+      "stage2_2_attempt": {
+        "not_started": 36
+      },
+      "stage2_3_fresh": {
+        "passed": 36
+      }
+    },
+    {
+      "file": "src/plan-graph.test.ts",
+      "cases": 48,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "bbaef1f9425aff2d118846d56ac70aa463e23cbdabab456ebeeab583ce2d4497",
+      "stage2_2_attempt": {
+        "passed": 48
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/plan-run-scoping.test.ts",
+      "cases": 3,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "3d18a5294978266bedf7ff1739cda224d9e487f2458d1a584ea3bed3babc0238",
+      "stage2_2_attempt": {
+        "not_started": 3
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/planner-contract.test.ts",
+      "cases": 7,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d4a62355e00c902e42893c659528f3bc06569942ff90562b0d375397cd4c7f6c",
+      "stage2_2_attempt": {
+        "not_started": 7
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/planner-feasibility.test.ts",
+      "cases": 16,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "2210e91f002ace9aecf72da2db85fad6aa4c2bcf3ffa16d999df1e7c60298cfe",
+      "stage2_2_attempt": {
+        "not_started": 16
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/platform-capabilities-faults.test.ts",
+      "cases": 5,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "111748102d105ed9accb98f8a6241625bced1673222914c6efcee4c6b0beaa89",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/platform-capabilities-production.test.ts",
+      "cases": 22,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "b935fabf48f94e9ac871be96f4aa32cf886bc3df9d2c858a25dc156705fbd092",
+      "stage2_2_attempt": {
+        "not_started": 22
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/platform-capabilities.test.ts",
+      "cases": 24,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "501835647aeca650f99ddabc7aec645d0b8aab1caa34eacb9f18e705d97b08eb",
+      "stage2_2_attempt": {
+        "not_started": 24
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/policy-decision-guard.test.ts",
+      "cases": 81,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "2cdf8e628f2c3616f3c13cc92204ed0354a2693aaff23da7a1bb67a4b8fd68e5",
+      "stage2_2_attempt": {
+        "passed": 81
+      },
+      "stage2_3_fresh": {
+        "passed": 81
+      }
+    },
+    {
+      "file": "src/policy-gate-alpha-a1.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "708c10847963477ab14052bc4ff07a5a694796f0c7cc06314fe711f46ca74969",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/policy-gate-security.test.ts",
+      "cases": 26,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "2d8cf982d35477249b9f20681e6e66ce7ca33a9cceb8fb84d29ebfe64dc6d22a",
+      "stage2_2_attempt": {
+        "not_started": 26
+      },
+      "stage2_3_fresh": {
+        "passed": 26
+      }
+    },
+    {
+      "file": "src/policy-gate-selection.test.ts",
+      "cases": 12,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "4aae5bb70a770a407525bf85e12077adc743a4b2d9fe49eaddebf2fae8e16356",
+      "stage2_2_attempt": {
+        "not_started": 12
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/policy-gate.test.ts",
+      "cases": 61,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "9daee773e0e722fd08a03d3bf458c0718996250aec1fade62c0658484cd74b46",
+      "stage2_2_attempt": {
+        "passed": 61
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/policy-source-binding.test.ts",
+      "cases": 29,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "98e6d4bf63a2b18e9f8f03e46ab57fcade2c395daa51a47ed8f8975170d0cb53",
+      "stage2_2_attempt": {
+        "passed": 29
+      },
+      "stage2_3_fresh": {
+        "passed": 29
+      }
+    },
+    {
+      "file": "src/policy-source-verify.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d4c0b3ef22d39b9a9da555b8c6b147097f3997910cda612d2fa2a1cd07fd279f",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/pre-authority-mutation.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d0545286053026f9b1364a5bd8e01c5079a270867f8ad1241ecaddc068465350",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/pregraph-policy-authority.test.ts",
+      "cases": 5,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "ab90c85d35bddf85b9fbf1c701c92c1b08c4e0812e10ecd7918126f8b71f98b4",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {
+        "passed": 5
+      }
+    },
+    {
+      "file": "src/pricing.test.ts",
+      "cases": 16,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "recorded/static cost-table matching, not current vendor price or billing evidence",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "946eba4d9cf9055343d46786b1dbe21c16ab561848e70fffa633081179c72c96",
+      "stage2_2_attempt": {
+        "not_started": 16
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/project-check-e2e.test.ts",
+      "cases": 8,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "dcfcc2083c81aa4a4b092ba501550de2e7c9d05b036ac940c702a8e4bfcdbe83",
+      "stage2_2_attempt": {
+        "not_started": 8
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/project-check.test.ts",
+      "cases": 37,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "9c85452b988de6bfb84949d175abb172eb7ac96a4cd983e94eccb4aeb31dbe19",
+      "stage2_2_attempt": {
+        "not_started": 37
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/project-commands.test.ts",
+      "cases": 25,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "cbdc93f8a3c9d6889146cfa3b68c572f63d3c1396c086102f35a4c3e7354cd87",
+      "stage2_2_attempt": {
+        "not_started": 25
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/project-context.test.ts",
+      "cases": 27,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "053f3806cf7ff0b6474782f5de3f4f678e4bc4bc13849971ddcd0a01b4cb2796",
+      "stage2_2_attempt": {
+        "not_started": 27
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/protected-cleanup.test.ts",
+      "cases": 27,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "38f57da88f71e37766ac17a9f161c3e59fca8c25fe253ee95f15598c96b23f74",
+      "stage2_2_attempt": {
+        "not_started": 27
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/provider-registry.test.ts",
+      "cases": 24,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "registry lookup contract, not general provider execution qualification",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "9d778d5c03fba59603976755c53a6c514cc396f0274cadd76401bd0ede31a9cf",
+      "stage2_2_attempt": {
+        "not_started": 24
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/quality-score.test.ts",
+      "cases": 16,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "4c114f90b87307efdae05f4004f4f267706c664a10fbc132e4fe2225977bfb8f",
+      "stage2_2_attempt": {
+        "not_started": 16
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/quality-scorer.test.ts",
+      "cases": 31,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "54db10d900718dbab86fb8d50804ffcbd3cb36586c46b304ded6a43378457922",
+      "stage2_2_attempt": {
+        "passed": 31
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/r3-managed-chain.test.ts",
+      "cases": 14,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "5e07b7f441f6b0ffecd1670e8cf6874d61023270fe0f5ee86e876785401799c3",
+      "stage2_2_attempt": {
+        "passed": 14
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/r3-output-contract.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "8a2331b842772b3ce2ea242500306180b78d8d3b07cd04ffb97880253e0e2e04",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/recursive-orchestration.test.ts",
+      "cases": 33,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "a104ef88330522034a168f96d31a2dbb1056ea2602ad1cc73231e6d8fa457744",
+      "stage2_2_attempt": {
+        "passed": 33
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/remediation.test.ts",
+      "cases": 15,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "recorded recommendations, not proof of a safety fix",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "24ca33e177a839d41224ba84eaadbcfc47b3bd8d5c95af7adc896cc5945f91ed",
+      "stage2_2_attempt": {
+        "not_started": 15
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/replay-engine.test.ts",
+      "cases": 33,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "7adb7a974737cc5e6b14d083cc12c4beb73fa4fb6df152ef64221092e34b2d09",
+      "stage2_2_attempt": {
+        "passed": 33
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/required-capability-ceiling.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "4c4c6a7e97900d1d2f324ab4e4012f3029a1dbbb0a03a0ec60ed9966f6db88f5",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/reviewer-assignment.test.ts",
+      "cases": 5,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "e773ae3bfd06de56cd8c23534a6dcdad65d4c34ec4db03db448b6fb499176c1f",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/run-admission-cross-process.test.ts",
+      "cases": 1,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "73ba350dce02f2b47f33a0cf1e18f554c61079618ab7aa2af936531dbc71b643",
+      "stage2_2_attempt": {
+        "not_started": 1
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/run-admission.test.ts",
+      "cases": 15,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "ef7292b2ec9e9cd56b893853c861f3faf7afc4ad78fb5e9662cad6d7e598c34f",
+      "stage2_2_attempt": {
+        "not_started": 15
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/run-goal.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "0749919208bf8f5325048a7aeaa9e911f46ad28a3ece74c90bcbaeb6522cdd1e",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/run-graph-goal-binding.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "89dd577404e23439fa7f8691b38cce9052d816a94f3059d68f239aab7176524b",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/run-lifecycle-integration.test.ts",
+      "cases": 12,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "7de928d80fb586dcb8014d8c6b31737a6567b517c2fda01cc6505e70df8a4937",
+      "stage2_2_attempt": {
+        "passed": 9,
+        "failed": 3
+      },
+      "stage2_3_fresh": {
+        "passed": 12
+      }
+    },
+    {
+      "file": "src/run-store-security.test.ts",
+      "cases": 18,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "6ce09ea2b1f4fd9327d45efeac0f02d8995466a7ec55ed1a592aacd073309481",
+      "stage2_2_attempt": {
+        "not_started": 18
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/run-store.test.ts",
+      "cases": 34,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "158c84fed0327c87ef81858348599408ca1615a0440046f9b3280341e69b5099",
+      "stage2_2_attempt": {
+        "not_started": 34
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/scheduler.test.ts",
+      "cases": 45,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "821c0e925cf11827819bea349f1ad3d3d18866948903256ec3baa13abca97a1d",
+      "stage2_2_attempt": {
+        "not_started": 45
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/scope-validator.test.ts",
+      "cases": 12,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "7f6f0b49f6d918613595c18cac65f6de5c197d88565f8700eda557be47024eec",
+      "stage2_2_attempt": {
+        "not_started": 12
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/semantic-integrity-round2.test.ts",
+      "cases": 8,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "1f3bc728b199f9b7294e5c85f487553a4adc0488294b011c65780a7b89035a95",
+      "stage2_2_attempt": {
+        "not_started": 8
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/serve-handler-cs01.test.ts",
+      "cases": 15,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "ef231bb62de79915adb653f8dc89aeb54e631fb1522e30a84747f96b48fe5421",
+      "stage2_2_attempt": {
+        "not_started": 15
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/serve-handler.test.ts",
+      "cases": 38,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "9f558d9d946e40f645b7c9df3f7b18d06b2db73baba0584356681b704b4115ef",
+      "stage2_2_attempt": {
+        "failed": 14,
+        "passed": 24
+      },
+      "stage2_3_fresh": {
+        "passed": 38
+      }
+    },
+    {
+      "file": "src/spec-agent.test.ts",
+      "cases": 15,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "0d33a87285f189ad422913350be9ae0ad049bdb128843488701c845938b17e35",
+      "stage2_2_attempt": {
+        "not_started": 15
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/spec-audit-events.test.ts",
+      "cases": 6,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "1af190a4040c8e7453ac1ffddc596ca083de2f6ea9750fcc2b22a517153479fb",
+      "stage2_2_attempt": {
+        "not_started": 6
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/spec-confirm-binding.test.ts",
+      "cases": 9,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "7112176a47751fd9100139108d99831bbbcce2fd4255df0d7446e98a867e8ca5",
+      "stage2_2_attempt": {
+        "not_started": 9
+      },
+      "stage2_3_fresh": {
+        "passed": 9
+      }
+    },
+    {
+      "file": "src/spec-confirm.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "cdc5d18f5f9ceb768152870765cd905e6bfb7a3306be2749f9ac3d909903de21",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/spec-reply.test.ts",
+      "cases": 15,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d844e47e2440c26a0da50f8c47735e69a26b15cbc6d41126f87587683525440b",
+      "stage2_2_attempt": {
+        "failed": 14,
+        "passed": 1
+      },
+      "stage2_3_fresh": {
+        "passed": 15
+      }
+    },
+    {
+      "file": "src/spec-state.test.ts",
+      "cases": 31,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "552c3804525d202d08f1e0b1cf5a64259bfc34b03c5ad39f673a63becfc9dacd",
+      "stage2_2_attempt": {
+        "not_started": 31
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/spec-trigger.test.ts",
+      "cases": 21,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "18996f0e0af177fc837b7477da90e6fc5c2bb405de8a858f12f85f8607a883fd",
+      "stage2_2_attempt": {
+        "not_started": 21
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/static-audit-corrective.test.ts",
+      "cases": 13,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "4183b02bccf105d04392495034ec2c7b3f3adbf7f148803cc0aaee317bbb6b25",
+      "stage2_2_attempt": {
+        "not_started": 13
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/strategy-adapter-p4.test.ts",
+      "cases": 3,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "bf2a69a9dd9beeb1d7f6618fb82d814ec3ce65c49889439928292ca72c013458",
+      "stage2_2_attempt": {
+        "not_started": 3
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/strategy-adapter.test.ts",
+      "cases": 17,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "1fc213c20df348646b2b07129c1cb91da4215214c460e44b5bd03ca1f4339e6c",
+      "stage2_2_attempt": {
+        "not_started": 17
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/subagent-bridge-cli-executor.test.ts",
+      "cases": 25,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "offline child/stdin/lifecycle behavior with fake local CLI; no provider credentials",
+      "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "ab60966672e7f67fc564eb6ec834f1c0aba0a20c479ac581c73c4dd140a2a3ec",
+      "stage2_2_attempt": {
+        "not_started": 25
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/subagent-bridge-learning.test.ts",
+      "cases": 6,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "f48b899969d2f547fb866b719f7169ba99ae9262f216101ca10ed8c7a947e8c6",
+      "stage2_2_attempt": {
+        "not_started": 6
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/subagent-bridge-multiagent.test.ts",
+      "cases": 15,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "55b6c8741b41adff4918b4b5ac0cc676742ba09c0bf7ac77fcbfa19de16de51b",
+      "stage2_2_attempt": {
+        "passed": 15
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/subagent-bridge-omnigent.test.ts",
+      "cases": 7,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "fcb89c59cac318859903ccebc5a0f3fa9434d3d1cdb559ab8b180c159286dcdf",
+      "stage2_2_attempt": {
+        "not_started": 7
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/subagent-bridge-pipeline.test.ts",
+      "cases": 15,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "2ac786eb590217b0efae9067f7ec391b18a85c2e6e3441606ebc3596b457fab3",
+      "stage2_2_attempt": {
+        "passed": 15
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/subagent-bridge-policy.test.ts",
+      "cases": 13,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "56515fd2707e6e3389182063a6d60d335127db00a03a8725bf17af28894337e8",
+      "stage2_2_attempt": {
+        "not_started": 13
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/subagent-bridge-split-pattern.test.ts",
+      "cases": 5,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "527cba4a53f858e7e87b98b673058d9c429c1d313c5156ec2fdfe5f5bcb6b82e",
+      "stage2_2_attempt": {
+        "not_started": 5
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/subagent-bridge-strategy.test.ts",
+      "cases": 4,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "5a1fc54b4b2ac0d58464192c0b0dc6251982203abe5b3f13174831e74976f8e9",
+      "stage2_2_attempt": {
+        "not_started": 4
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/subagent-bridge-token-tracking.test.ts",
+      "cases": 11,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d2040bd67d302105ce80ae0c1b399cd1d2c6b53232d52196f6707aca749ecd4b",
+      "stage2_2_attempt": {
+        "not_started": 11
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/subagent-bridge-unknown-type.test.ts",
+      "cases": 1,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "4354149df752e63b2f831d75d486578108a1a6f64f8716ebd903b1dd1844c004",
+      "stage2_2_attempt": {
+        "not_started": 1
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/subagent-bridge.test.ts",
+      "cases": 17,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "b588ab3bcadf72d0738c1e40b8bed53ba3aab79b95a9aff6fc284b24814f00a2",
+      "stage2_2_attempt": {
+        "not_started": 17
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/tool-action-e2e.test.ts",
+      "cases": 1,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "compiled native role fixture for every Planner/Worker/Judge role; OS/compiler fixture required",
+      "scope_evidence": "reviewed test header; fixture/toolchain/environment requirement",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "42f48d89c7833915ba786f5ff44e10ef347adfe6825ca07ffd27b37b7dc8b438",
+      "stage2_2_attempt": {
+        "not_started": 1
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/verification-state.test.ts",
+      "cases": 29,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "fff6ce8967ac4e5318988068090107574423e2b42a063cfcde3b924e9107c501",
+      "stage2_2_attempt": {
+        "not_started": 29
+      },
+      "stage2_3_fresh": {
+        "passed": 29
+      }
+    },
+    {
+      "file": "src/workspace-approval-binding.test.ts",
+      "cases": 21,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "3f4fa7c3c6ac22ab851b252efbaa5615d874191bf3b906fc38f7a549c793e977",
+      "stage2_2_attempt": {
+        "passed": 11,
+        "failed": 10
+      },
+      "stage2_3_fresh": {
+        "passed": 21
+      }
+    },
+    {
+      "file": "src/workspace-authority.test.ts",
+      "cases": 22,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "d63f415370c115cce9d5be792f78ce73e30e6355ae1b44d5dc748b1fc588b3de",
+      "stage2_2_attempt": {
+        "not_started": 22
+      },
+      "stage2_3_fresh": {
+        "passed": 22
+      }
+    },
+    {
+      "file": "src/worktree-manager.test.ts",
+      "cases": 23,
+      "scope": "HISTORICAL_EXPERIMENT",
+      "scope_rule": "retired interface or unqualified research feature",
+      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "a546f6c68365e77e8a32973655dd79cc04bc56f9ec14669e2616f393b7e2b889",
+      "stage2_2_attempt": {
+        "not_started": 23
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/wp1a-trust-truthfulness.test.ts",
+      "cases": 36,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "313f65533c776d61f93df21f9adc1662116d800686d92aecbd790df241d522a5",
+      "stage2_2_attempt": {
+        "passed": 35,
+        "skipped": 1
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/wp2-cost-truthfulness.test.ts",
+      "cases": 52,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "dc19af0198394f1660de7ccd2017bc729770081b88bee0b1bc61deaea98d1f66",
+      "stage2_2_attempt": {
+        "passed": 50,
+        "failed": 2
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/wp3-continuation-residuals.test.ts",
+      "cases": 133,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "092436b9acd6634e0a6c5b7682b09b890317ff5910df7008a08a46d5de189e47",
+      "stage2_2_attempt": {
+        "passed": 133
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/wp3-lifecycle-approval-truthfulness.test.ts",
+      "cases": 44,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "5414ba663c5bacdff7b0bb5c9ab66baaae2078b7b016292a0429383018a2c2fc",
+      "stage2_2_attempt": {
+        "passed": 44
+      },
+      "stage2_3_fresh": {}
+    },
+    {
+      "file": "src/wp3-r5-rendered-header.test.ts",
+      "cases": 17,
+      "scope": "SPECIAL_ENV",
+      "scope_rule": "browser/native backend/OS environment required",
+      "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "6274cb068c76358415ff5aee7c4277910164442bfebaf1946c75a758df680aa7",
+      "stage2_2_attempt": {
+        "not_started": 17
+      },
+      "stage2_3_fresh": {}
+    }
+  ],
+  "stage3_1_note": "Execution counts retain their named historical provenance; changed hashes/scope do not create new passes."
+}

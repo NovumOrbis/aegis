@@ -15,8 +15,7 @@ const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "aegis.js");
 const read = (rel: string): string => readFileSync(join(ROOT, rel), "utf8");
 const help = execFileSync(process.execPath, [BIN, "--help"], { encoding: "utf8" });
-const PUBLIC_DOCS = ["README.md", "CHANGELOG.md", "SECURITY.md", "docs/ARCHITECTURE.md", "docs/ROADMAP.md",
-  "docs/RELEASE_CHECKLIST.md", "docs/status.md", "docs/known-limitations.md", "docs/private-alpha.md", "docs/demo.md"];
+const PUBLIC_DOCS = ["README.md", "SECURITY.md", "ARCHITECTURE.md", "HISTORY.md", "KNOWN_LIMITATIONS.md", "BUILD.md", "CONTRIBUTING.md", "THIRD_PARTY_NOTICES.md"];
 
 function section(title: string): string {
   const start = help.indexOf(`${title}`);
@@ -78,10 +77,10 @@ describe("PA9-B version identity", () => {
 
 describe("PA9-B public documents", () => {
   it("state the exact external classification and do not present Public Alpha as it", () => {
-    for (const f of ["README.md", "SECURITY.md", "docs/status.md", "docs/known-limitations.md", "CHANGELOG.md"]) {
+    for (const f of ["README.md", "SECURITY.md", "KNOWN_LIMITATIONS.md"]) {
       expect(read(f), f).toMatch(/Developer Preview \/ Restricted Research\s*\n?>?\s*Preview/);
     }
-    for (const f of ["README.md", "SECURITY.md", "docs/ARCHITECTURE.md", "docs/ROADMAP.md", "docs/known-limitations.md", "docs/demo.md", "docs/RELEASE_CHECKLIST.md"]) {
+    for (const f of PUBLIC_DOCS) {
       // The internal milestone name may appear only where it is labelled as such.
       for (const line of read(f).split("\n").filter((l) => /Public Alpha/.test(l))) expect(line, f).toMatch(/internal/);
     }
@@ -133,20 +132,19 @@ describe("PA9-B public documents", () => {
   });
 
   it("status and known limitations are consistent and do not over-read slice closure", () => {
-    const status = read("docs/status.md");
-    expect(status).toMatch(/\| Phase 0 \| \*\*OPEN\.\*\*/);
-    expect(status).toMatch(/Source publication \| \*\*Not performed\.\*\*/);
-    expect(status).toMatch(/Packaged release \| \*\*Not performed\.\*\*/);
-    expect(status).toMatch(/it is \*\*not\*\* Phase 0 closure, S1 landing, a security\s+certification, a published release, or production readiness/);
-    const limits = read("docs/known-limitations.md");
+    const status = read("README.md");
+    expect(status).toContain("Development paused");
+    expect(status).toContain("Independent review and ownership confirmation remain pending");
+    expect(status).toContain("not a publication approval");
+    const limits = read("KNOWN_LIMITATIONS.md");
     for (const re of [/no\s+operating-system\s+sandbox/i, /Claude Code is the default executor/, /No resume and no retry/, /Cancellation is cooperative/,
       /Clean Git is recommended, not enforced/, /NOT_PROVABLE/, /plugin is not part of this preview/i, /response-only/,
       /declared, historical snapshot/, /Nothing has been published/]) expect(limits).toMatch(re);
-    expect(read("docs/RELEASE_CHECKLIST.md")).not.toContain("CLAUDE.md");
+
   });
 
   it("ARCHITECTURE describes disabled routes, POST /api/runs, and internal diagnostics truthfully", () => {
-    const a = read("docs/ARCHITECTURE.md");
+    const a = read("ARCHITECTURE.md");
     expect(a).toMatch(/POST \/api\/runs/);
     expect(a).toMatch(/answers HTTP 410/);
     for (const r of ["`/api/run`", "`/api/graphs`", "`/api/graphs/:graphId`", "`/api/plan`", "`/api/plan/validate`", "`/api/settings/providers/:providerId/probe`"]) expect(a, r).toContain(r);
@@ -164,7 +162,7 @@ describe("PA-9 Corrective R1 shipped classification and disclosure", () => {
       '"Public Alpha first-run readiness"',
       '"Public Alpha readiness writer"',
     ]);
-    for (const file of ["bin/aegis.js", "bin/aegis-serve.js", "src/doctor.ts", "src/node-capability-authority.ts"]) {
+    for (const file of ["bin/aegis.js", "src/doctor.ts", "src/node-capability-authority.ts"]) {
       const source = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true);
       function visit(node: ts.Node): void {
         if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateExpression(node)) {
@@ -179,7 +177,7 @@ describe("PA-9 Corrective R1 shipped classification and disclosure", () => {
       visit(source);
       expect(read(file), file).toContain("Public Pre-Alpha");
     }
-    expect(read(".npmignore")).toContain("supported Developer Preview package");
+    expect(JSON.parse(read("package.json")).files).not.toContain("bin/aegis-serve.js");
   });
 
   it("current dashboard copy is pre-alpha; its unreferenced historical template stays inert", () => {
@@ -206,15 +204,11 @@ describe("PA-9 Corrective R1 shipped classification and disclosure", () => {
   });
 
   it("pilot status and outcome remain explicitly unestablished pending PA-10", () => {
-    for (const file of ["docs/status.md", "docs/known-limitations.md"]) {
-      const doc = read(file);
-      expect(doc, file).toContain("NOT_ESTABLISHED_FROM_REPOSITORY_EVIDENCE");
-      expect(doc, file).toContain("NOT_RECORDED");
-      expect(doc, file).toMatch(/PA-10 must revalidate/);
-      expect(doc, file).not.toMatch(/pilot[^\n|]*(in progress|active|completed|successful)/i);
-    }
-    expect(read("docs/status.md")).toContain("not landed");
-    expect(read("docs/status.md")).toMatch(/ratification state depends on a human ratification record/);
+    const doc = read("KNOWN_LIMITATIONS.md");
+    expect(doc).toContain("NOT_ESTABLISHED_FROM_REPOSITORY_EVIDENCE");
+    expect(doc).toContain("NOT_RECORDED");
+    expect(doc).toContain("Historical slice closure is not publication approval");
+    expect(doc).not.toMatch(/pilot[^\n|]*(in progress|active|completed|successful)/i);
   });
 
   it("README distinguishes the local interactive workflow from remote execution and stable diagnostics", () => {

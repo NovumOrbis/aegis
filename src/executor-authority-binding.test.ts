@@ -521,8 +521,25 @@ describe("C3-T — the test transport seam sits below the authority boundary", (
   });
 
   it("C3-T3 no production entrypoint sets the transport seam", () => {
-    const { readFileSync } = require("fs") as typeof import("fs");
-    for (const file of ["bin/aegis.js", "bin/aegis-dashboard.js", "bin/aegis-serve.js"]) {
+    const { readFileSync, readdirSync, existsSync } = require("fs") as typeof import("fs");
+    // Archive migration: discover every retained launcher rather than reading
+    // the deliberately excluded standalone Serve launcher. Include provisioning
+    // launchers too; package.json's advertised entrypoints must be covered.
+    const root = process.cwd();
+    function launchers(directory: string): string[] {
+      return readdirSync(join(root, directory), { withFileTypes: true }).flatMap(entry => {
+        const path = join(directory, entry.name);
+        return entry.isDirectory() ? launchers(path) : /\.[cm]?js$/.test(entry.name) ? [path] : [];
+      });
+    }
+    const files = launchers("bin");
+    expect(files).toEqual(expect.arrayContaining(["bin/aegis.js", "bin/aegis-dashboard.js", "bin/aegis-principal.js"]));
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    for (const entry of Object.values(pkg.bin)) expect(files).toContain(entry);
+    expect(existsSync(join(root, "bin/aegis-serve.js"))).toBe(false);
+    expect(files).not.toContain("bin/aegis-serve.js");
+    expect(pkg.files).not.toContain("bin/aegis-serve.js");
+    for (const file of files) {
       expect(readFileSync(join(process.cwd(), file), "utf8")).not.toContain("testExecutorTransport");
     }
     // The runtime forwards it only when a caller supplied it; it never

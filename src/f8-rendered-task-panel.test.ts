@@ -292,7 +292,11 @@ describe.skipIf(!CAN_RUN)("F8 — rendered task panel keeps claims, checks and t
       expect(t).toContain("Text patterns in the returned response only");
       expect(t).toContain(JUDGE_CLAIM);
       expect(t).not.toContain("execution remains bounded by the recorded policy");
-      expect(t).toContain("runs without tools");
+      expect(t).toContain("restricted tool configuration");
+    expect(t).toContain("CLI tool surface has not been confirmed to be empty");
+    expect(t).toContain("no-tools envelope label is not a security guarantee");
+    expect(t).toContain("P0 #3 remains unresolved");
+    expect(t).not.toContain("runs without tools");
     }, T);
   }
   it("auto_fix remediation @1440x900 is a recorded recommendation, not an applied fix", async () => {

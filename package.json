@@ -4,17 +4,24 @@
   "description": "Spec-driven multi-agent orchestration for AI coding agents",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=20" },
-  "keywords": ["orchestration","multi-agent","spec-refinement","claude","autonomous","cost-aware","llm"],
-  "repository": { "type": "git", "url": "https://github.com/NovumOrbis/aegis" },
-  "homepage": "https://github.com/NovumOrbis/aegis",
-  "bugs": { "url": "https://github.com/NovumOrbis/aegis/issues" },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "orchestration",
+    "multi-agent",
+    "spec-refinement",
+    "claude",
+    "autonomous",
+    "cost-aware",
+    "llm"
+  ],
   "license": "MIT",
   "bin": {
     "aegis": "bin/aegis.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "node scripts/build.mjs",
     "test": "vitest run --no-file-parallelism",
     "test:watch": "vitest",
     "lint": "eslint .",
@@ -35,5 +42,23 @@
     "eslint": "^9.0.0",
     "@typescript-eslint/parser": "^7.0.0",
     "@typescript-eslint/eslint-plugin": "^7.0.0"
-  }
+  },
+  "files": [
+    "bin/aegis.js",
+    "dist",
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md",
+    "BUILD.md",
+    "ARCHITECTURE.md",
+    "HISTORY.md",
+    "KNOWN_LIMITATIONS.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "bin/aegis-dashboard.js",
+    "bin/dashboard.html",
+    "bin/aegis-principal.js",
+    "ARCHIVE_TEST_MATRIX.md"
+  ]
 }
