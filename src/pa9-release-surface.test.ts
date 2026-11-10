@@ -17,6 +17,40 @@ const read = (rel: string): string => readFileSync(join(ROOT, rel), "utf8");
 const help = execFileSync(process.execPath, [BIN, "--help"], { encoding: "utf8" });
 const PUBLIC_DOCS = ["README.md", "SECURITY.md", "ARCHITECTURE.md", "HISTORY.md", "KNOWN_LIMITATIONS.md", "BUILD.md", "CONTRIBUTING.md", "THIRD_PARTY_NOTICES.md"];
 
+/** Q-03: "not a release", but not "not a release candidate". */
+const NOT_A_RELEASE = /not a release\b(?! candidate)/i;
+
+/**
+ * Q-03: sentences that present a review, audit, approval, endorsement or ownership confirmation as established.
+ * A sentence is a claim when one of the patterns matches and no negation or "pending" precedes the end of the
+ * match inside that same sentence. ("Independent review passed with no findings" is a claim: its negation comes
+ * after the predicate. "No independent audit was completed" is not.) Table rows are scanned as one sentence.
+ */
+const ENDORSEMENT_PATTERNS: readonly RegExp[] = [
+  // subject ... predicate: "independent review ... completed", "third-party audit was performed", "security audit passed"
+  /\b(independent(ly)?|third[- ]party|external(ly)?|security)[- ]+(?:[\w-]+[- ]+){0,3}?(review|audit|assessment|verification|certification)\w*[^.\n]*?\b(approved|passed|confirmed|certified|endorsed|cleared|completed?|done|performed|conducted|successful)\b/i,
+  // "has been independently reviewed / audited / verified / approved"
+  /\b(has|have|had|was|were|been|is|are)\s+(?:been\s+)?(independently|externally)\s+(review|audit|verif|certif|approv|assess)\w*/i,
+  // "approved / cleared / certified / endorsed for publication | release | production | public use"
+  /\b(approved|cleared|certified|endorsed)\s+for\s+(publication|release|production|public)\b/i,
+  // ownership confirmed, in either order
+  /\bownership\b[^.\n]*?\b(confirmed|established|verified|settled)\b|\b(confirmed|established|verified)\b[^.\n]{0,30}\bownership\b/i,
+];
+const ENDORSEMENT_NEGATION = /\b(not|no|never|nor|without|none|neither|cannot|pending|unconfirmed)\b|n't\b/i;
+
+function endorsementClaims(text: string): string[] {
+  const claims: string[] = [];
+  for (const sentence of text.split(/(?<=[.!?])\s+|\n+/)) {
+    for (const pattern of ENDORSEMENT_PATTERNS) {
+      const match = pattern.exec(sentence);
+      if (match === null) continue;
+      if (!ENDORSEMENT_NEGATION.test(sentence.slice(0, match.index + match[0].length))) claims.push(sentence.trim());
+      break;
+    }
+  }
+  return claims;
+}
+
 function section(title: string): string {
   const start = help.indexOf(`${title}`);
   expect(start, title).toBeGreaterThan(-1);
@@ -137,11 +171,13 @@ describe("PA9-B public documents", () => {
     // the software: they become false the day the status changes, and every honest status update then failed the
     // repository's own tests. What is asserted now holds under any truthful wording, before or after publication:
     //   1. the README says development has stopped, and that the CLI classification is not a publication approval;
-    //   2. its "Publication status" section says the snapshot is not a release and carries no roadmap or
-    //      maintenance commitment;
-    //   3. KNOWN_LIMITATIONS says the same thing about release status;
-    //   4. no public document presents a review, audit, approval, endorsement or ownership confirmation as an
-    //      established fact (the same negation rule as the prohibited-claim sweep above).
+    //   2. its "Publication status" section says the snapshot is not a release (and not merely "not a release
+    //      candidate") and carries no roadmap or maintenance commitment;
+    //   3. the README states its review status positively: whatever review took place, it is not a third-party
+    //      security audit (the durable counterpart of the old "independent review ... pending" sentence);
+    //   4. KNOWN_LIMITATIONS says the same thing about release status;
+    //   5. no public document presents a review, audit, approval, endorsement or ownership confirmation as an
+    //      established fact (see `endorsementClaims`).
     const status = read("README.md");
     expect(status).toMatch(/Development (paused|stopped)/);
     expect(status).toContain("not a publication approval");
@@ -150,22 +186,43 @@ describe("PA9-B public documents", () => {
     const publicationRest = status.slice(publicationStart + "## Publication status".length);
     const publicationEnd = publicationRest.search(/\n## /);
     const publication = publicationEnd < 0 ? publicationRest : publicationRest.slice(0, publicationEnd);
-    expect(publication).toMatch(/not a release/i);
+    expect(publication).toMatch(NOT_A_RELEASE);
     expect(publication).toMatch(/\bno (roadmap|maintenance commitment)/i);
+    expect(status).toMatch(/not a third-party security audit/i);
     const limits = read("KNOWN_LIMITATIONS.md");
     for (const re of [/no\s+operating-system\s+sandbox/i, /Claude Code is the default executor/, /No resume and no retry/, /Cancellation is cooperative/,
       /Clean Git is recommended, not enforced/, /NOT_PROVABLE/, /plugin is not part of this preview/i, /response-only/,
-      /declared, historical snapshot/, /not a release/i]) expect(limits).toMatch(re);
-    const endorsement = /\b(independent(ly)?[- ](review(ed)?|audit(ed)?|verif(ied|ication))|security[- ](review(ed)?|audit(ed)?)|ownership|publication)\b[^.|\n]*\b(approved|passed|confirmed|certified|endorsed|cleared)\b/i;
-    for (const f of PUBLIC_DOCS) {
-      const lines = read(f).split("\n");
-      lines.forEach((line, i) => {
-        if (!endorsement.test(line)) return;
-        const window = `${lines[i - 1] ?? ""}\n${line}`;
-        expect(/\b(not|no|never|nor|without|none|pending|unconfirmed)\b/i.test(window), `${f}:${i + 1}: ${line.trim()}`).toBe(true);
-      });
-    }
+      /declared, historical snapshot/, NOT_A_RELEASE]) expect(limits).toMatch(re);
+    for (const f of PUBLIC_DOCS) expect(endorsementClaims(read(f)).map((claim) => `${f}: ${claim}`)).toEqual([]);
+  });
 
+  it("the endorsement scan flags affirmative review/approval claims and accepts negated ones", () => {
+    const flagged = [
+      "Aegis has been independently reviewed and audited.",
+      "| Independent review | Confirmed |",
+      "Independent review: completed.",
+      "The owner confirmed ownership.",
+      "Approved for publication.",
+      "An independent security audit was completed in November.",
+      "Independent review passed with no findings.",
+      "Ownership has been confirmed by the maintainer.",
+      "This snapshot was certified for production use.",
+      "A third-party audit was performed and passed.",
+    ];
+    for (const sentence of flagged) expect(endorsementClaims(sentence), sentence).toHaveLength(1);
+    const accepted = [
+      "No independent security audit was completed.",
+      "It has not been independently reviewed.",
+      "These were maintainer-directed reviews, not a third-party security audit.",
+      "Independent review and ownership confirmation remain pending.",
+      "That label is not a publication approval, a release or a support commitment.",
+      "It was never approved for publication.",
+      "A failing review verdict never stops EXECUTION_COMPLETED.",
+      "The reviewer sees the declared files as captured when the task completed.",
+    ];
+    for (const sentence of accepted) expect(endorsementClaims(sentence), sentence).toEqual([]);
+    expect("It is not a release.").toMatch(NOT_A_RELEASE);
+    expect("It is not a release candidate.").not.toMatch(NOT_A_RELEASE);
   });
 
   it("ARCHITECTURE describes disabled routes, POST /api/runs, and internal diagnostics truthfully", () => {
