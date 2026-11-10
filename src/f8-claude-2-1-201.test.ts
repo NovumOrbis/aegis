@@ -1,7 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- the fixture lines are loosely typed JSON that the tests edit in place */
 /**
  * A regression built on a real trace: the stream Claude Code 2.1.201 wrote for a parent that called the Aegis
- * delegation tool over MCP (sanitized: paths, long lists and reasoning text trimmed; structure unchanged).
+ * delegation tool over MCP (sanitized: paths, long lists and reasoning text trimmed; every session, line, message,
+ * request and tool-call identifier replaced by a synthetic placeholder; rate-limit status values neutralized;
+ * structure and cross-references unchanged).
  * The ledger used to report `unsupported_message_container` for it. Now the tool call and its result are
  * recorded and associated, and the new status lines are metadata that changes nothing.
  */
@@ -83,5 +85,47 @@ describe("the real 2.1.201 stream of a Claude parent calling mcp__aegis__aegis_d
       const t = edited((l) => l.type === "rate_limit_event", (l) => { l.session_id = "another-session"; });
       expect(parseClaudeStreamTranscript(text(t)).activity.status).toBe("unavailable");
     });
+  });
+});
+
+/**
+ * S-01 — the fixture keeps the structure of the recorded stream but none of its provider-side identifiers or
+ * account status: every session / line / message / request / tool-call id is a synthetic placeholder, and the
+ * rate-limit status carries neutral values. The cross-references the ledger relies on (one session id on every
+ * line, the tool result naming the tool call, the summary naming the line it summarizes) are preserved.
+ */
+describe("the 2.1.201 fixture carries no provider-side identifiers (S-01)", () => {
+  const SYNTHETIC_UUID = /^00000000-0000-4000-8000-[0-9]{12}$/;
+  const SYNTHETIC_ID = /^(msg|req|toolu)_synthetic[0-9]+$/;
+  const idLike = (value: string): boolean =>
+    /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(value) || /\b(msg|req|toolu|srvtoolu)_[A-Za-z0-9]{8,}/.test(value);
+  const strings = (value: unknown, out: string[] = []): string[] => {
+    if (typeof value === "string") out.push(value);
+    else if (Array.isArray(value)) for (const item of value) strings(item, out);
+    else if (value !== null && typeof value === "object") for (const item of Object.values(value)) strings(item, out);
+    return out;
+  };
+
+  it("every id-shaped value is a synthetic placeholder", () => {
+    const found = lines().flatMap((l) => strings(l)).filter(idLike);
+    expect(found.length).toBeGreaterThan(20);
+    for (const value of found) expect(SYNTHETIC_UUID.test(value) || SYNTHETIC_ID.test(value), `non-synthetic identifier of length ${value.length}`).toBe(true);
+  });
+
+  it("the rate-limit status line keeps its keys and carries neutral values", () => {
+    const info = lines().find((l) => l.type === "rate_limit_event")!.rate_limit_info;
+    expect(Object.keys(info).sort()).toEqual(["isUsingOverage", "rateLimitType", "resetsAt", "status", "surpassedThreshold", "utilization"]);
+    expect(info).toMatchObject({ resetsAt: 0, utilization: 0, isUsingOverage: false, surpassedThreshold: 0 });
+  });
+
+  it("the cross-references between lines survive", () => {
+    const ls = lines();
+    expect(new Set(ls.map((l) => l.session_id)).size).toBe(1);
+    expect(new Set(ls.map((l) => l.uuid)).size).toBe(ls.length);
+    const call = ls.flatMap((l) => (l.type === "assistant" ? l.message.content : [])).find((b: any) => b.type === "tool_use");
+    const result = ls.flatMap((l) => (l.type === "user" ? l.message.content : [])).find((b: any) => b.type === "tool_result");
+    expect(result.tool_use_id).toBe(call.id);
+    const summary = ls.find((l) => l.subtype === "post_turn_summary")!;
+    expect(ls.map((l) => l.uuid)).toContain(summary.summarizes_uuid);
   });
 });
