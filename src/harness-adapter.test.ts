@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import {
@@ -726,6 +726,11 @@ describe("I-03 no-tool roles: explicit denial of built-in read tools", () => {
     return observed ?? [];
   }
 
+  beforeEach(() => {
+    // The default-off cases must not inherit the switch from the surrounding environment.
+    delete process.env.AEGIS_ROLE_NO_BUILTIN_TOOLS;
+  });
+
   afterEach(() => {
     delete process.env.AEGIS_ROLE_NO_BUILTIN_TOOLS;
     clearInvocationCallRegistryForTests();
@@ -755,6 +760,17 @@ describe("I-03 no-tool roles: explicit denial of built-in read tools", () => {
     process.env.AEGIS_ROLE_NO_BUILTIN_TOOLS = value;
     const args = await argvFor(roles[0]![1], roles[0]![2]);
     expect(args).not.toContain("--tools");
+  });
+
+  it("a no-tool role request with an unrecognised output contract never reaches the CLI", async () => {
+    // The read-tool denials are attached in the contract-specific branches (with a defensive fallback for the role).
+    // A request of a no-tool role that matches none of those contracts is refused before any argv is built.
+    let transportCalls = 0;
+    const adapter = new ClaudeCodeAdapter({ transport: async () => { transportCalls += 1; return "unexpected"; } });
+    // Deliberately outside the InvocationOutputContractId union: the adapter must refuse it at run time.
+    const request = { ...specRequestFor(), output_contract_id: "aegis.unrecognised-contract@v0" } as unknown as AgentInvocation;
+    await expect(new HarnessAdapterRegistry({ claudeAdapter: adapter }).invoke(request)).rejects.toMatchObject({ code: "OUTPUT_CONTRACT_INVALID" });
+    expect(transportCalls).toBe(0);
   });
 
   it("the low-level argv builder denies read tools only when asked, and never a tool that was granted", () => {

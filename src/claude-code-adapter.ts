@@ -246,6 +246,8 @@ function cliOptionsFor(request: AgentInvocation): ClaudeCliInvocationOptions | u
   // F8: workers run in transcript mode so the CLI-reported tool calls can be
   // recorded (record-and-display only). No-tool roles keep the JSON envelope.
   if (request.authority.role === "task_executor") return { toolTranscript: true };
+  // I-03: a no-tool role keeps its tool surface even when none of the contract-specific branches above matched.
+  if (NO_TOOL_ROLES.has(request.authority.role)) return noToolRoleSurface();
   return undefined;
 }
 
