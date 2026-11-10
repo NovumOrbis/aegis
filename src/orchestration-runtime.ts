@@ -3200,9 +3200,21 @@ export async function reconcileCancellation(
   const log = new AuditLog(ctx.auditLogPath);
   let executionId = run.executionId;
   if (executionId === undefined) {
-    executionId = newExecutionId();
-    patchRun(ctx, runId, { executionId });
+    // Mint the id only under the lifecycle lock, re-checked there, exactly as
+    // startRun does; otherwise a concurrent startRun can overwrite it (or be
+    // overwritten) and the request lands under an id the run no longer names.
+    try {
+      await withExecutionLock(lifecycleLockPath(ctx.runsDir, runId), async () => {
+        if (requireRun(ctx, runId).executionId === undefined) {
+          patchRun(ctx, runId, { executionId: newExecutionId() });
+        }
+      });
+    } catch (error) {
+      // A lifecycle owner holding the lock assigned the id when it took it.
+      if (requireRun(ctx, runId).executionId === undefined) throw error;
+    }
     run = requireRun(ctx, runId);
+    executionId = run.executionId as string;
   }
 
   let events = log.read(executionId);
