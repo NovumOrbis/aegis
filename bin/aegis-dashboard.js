@@ -900,7 +900,11 @@ function projectQueryValue(parsedUrl) {
 }
 
 /** Serve bin/dashboard.html, the single SPA hosting both canvas and detail views. */
-function serveHtml(res) {
+function serveHtml(req, res) {
+  // N-DASH-01: this response carries the session cookie. Under DNS rebinding the
+  // browser sends a foreign Host and would store (and later replay) the cookie
+  // for the attacker's host, so the loopback Host/Origin check applies here too.
+  if (denyIfCrossOrigin(req, res)) return;
   const htmlPath = path.join(__dirname, "dashboard.html");
   if (!fs.existsSync(htmlPath)) {
     res.writeHead(404, { "Content-Type": "text/plain" });
@@ -3738,7 +3742,7 @@ async function runDetailMode(engine) {
 
     // ── GET / → serve dashboard.html ──
     if (method === "GET" && pathname === "/") {
-      serveHtml(res);
+      serveHtml(req, res);
       return;
     }
 
@@ -4697,7 +4701,7 @@ async function runCanvasMode(engine) {
 
     // ── GET / → serve dashboard.html ──
     if (method === "GET" && pathname === "/") {
-      serveHtml(res);
+      serveHtml(req, res);
       return;
     }
 

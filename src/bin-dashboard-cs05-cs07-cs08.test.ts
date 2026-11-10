@@ -424,6 +424,27 @@ describe("CS-05: dashboard mutation boundary (items 16-24)", () => {
     expect(status).not.toBe(401);
   });
 
+  // ── Item 22b (N-DASH-01) ─────────────────────────────────────────────────────
+  // DNS rebinding: a page on http://evil.example:<port> whose name re-resolves to
+  // 127.0.0.1 makes the browser send GET / with a foreign Host. The session cookie
+  // must not be issued to that host — the browser would later replay it to the
+  // attacker's real server once the name resolves back.
+  for (const mode of ["detail", "canvas"] as const) {
+    it(`22b: GET / with a non-loopback Host (DNS rebinding) issues no session cookie (${mode})`, async () => {
+      server = mode === "detail" ? await spawnDetail(TEST_EXEC_ID) : await spawnCanvas();
+      const port = new URL(server.url).port;
+      const { status, headers } = await httpRequest(server.url + "/", {
+        headers: { Host: `evil.example:${port}` },
+      });
+      expect(headers["set-cookie"]).toBeUndefined();
+      expect(status).toBe(403);
+      // Loopback Host still gets the dashboard and its cookie.
+      const ok = await httpRequest(server.url + "/", { headersOnly: true });
+      expect(ok.status).toBe(200);
+      expect(String(ok.headers["set-cookie"] ?? "")).toContain("aegis_session=");
+    });
+  }
+
   // ── Item 24 ──────────────────────────────────────────────────────────────────
 
   it("24: POST /api/node/:id/pause is not a route (ADR-007 G0) → 404", async () => {
