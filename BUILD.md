@@ -8,7 +8,7 @@ npm run typecheck
 npm run build
 ```
 
-Tests use `npm test`; the suite includes integration-style tests and may need a controlled environment. No all-suite passing claim is made. `npm run demo:smoke` uses test substitutes and is not a real-model or end-to-end security verification. Never supply real provider credentials to unreviewed tests.
+Tests: the recommended entry is the isolated harness, `node scripts/archive-tests.mjs <group>` (named groups only; `--list` prints a selection without running it). It puts inert stand-ins for `claude`, `codex`, `dsh`, `deepseek` and `aider` first on `PATH` and uses a private `HOME` and `TMPDIR`. Plain `npm test` runs the whole suite but inherits the host `PATH`, `HOME` and environment; use it only where no real agent CLI is installed and logged in, or wrap it as shown under "November 2026 complete offline run" below. `npm run demo:smoke` uses test substitutes and is not a real-model or end-to-end security verification. Never supply real provider credentials to unreviewed tests.
 
 Stage 2.1 passed type checking, a clean runtime build, 141 selected offline tests, and 66 curation-compatibility tests. Build first: CLI checks load the compiled engine. Source tests remain in the candidate and are type-checked; the runtime build excludes `*.test.ts` and clears stale output. No full-suite passing claim is made.
 
@@ -32,6 +32,28 @@ The test environment used a private HOME/TMPDIR and blocked real provider CLIs. 
 
 ## Stage 2.3 directed acceptance
 
-Use [ARCHIVE_TEST_MATRIX.md](ARCHIVE_TEST_MATRIX.md) and `archive-test-plan.json` from the full source candidate for exact selections, hashes, prerequisites and evidence provenance. `node scripts/archive-tests.mjs core` runs the 802-case selected core set in an isolated offline fixture environment; `--list` lists without running. The npm runtime tar carries the matrix for context but intentionally omits the source test harness and source tests.
+Use [ARCHIVE_TEST_MATRIX.md](ARCHIVE_TEST_MATRIX.md) and `archive-test-plan.json` from the full source candidate for exact selections, hashes, prerequisites and evidence provenance. `node scripts/archive-tests.mjs core` runs the selected core set (802 cases at that time; 803 after the November 2026 fixes) in an isolated offline fixture environment; `--list` lists without running. The npm runtime tar carries the matrix for context but intentionally omits the source test harness and source tests.
 
 Stage 2.3 freshly passed 848 unique directed cases (809 core, 38 historical Serve, 1 transcript case). Another 95 core observations are carried unchanged from Stage 2.2, not new runs. Negative environment controls and restricted `ps` observations remain recorded failures in their own contexts. Browser and broader core coverage remain incomplete. Do not interpret the selected set as all core tests or full-suite success.
+
+## November 2026 complete offline run
+
+The whole suite was run to completion, in isolation, twice: once on the unmodified candidate and once after the November 2026 fixes. The command (from the repository root, after `npm run build`):
+
+```sh
+umask 077
+T="$(mktemp -d /tmp/aa.XXXXXX)"; mkdir "$T/bin" "$T/home" "$T/tmp"
+for n in claude codex deepseek dsh aider; do ln -s /usr/bin/true "$T/bin/$n"; done
+env -i PATH="$T/bin:$(dirname "$(command -v node)"):/usr/bin:/bin:/usr/sbin:/sbin" HOME="$T/home" TMPDIR="$T/tmp" CI=1 NO_COLOR=1 \
+  node node_modules/vitest/vitest.mjs run --no-file-parallelism \
+  --exclude 'src/browser-*.test.ts' --exclude src/f8-rendered-task-panel.test.ts --exclude src/wp3-r5-rendered-header.test.ts
+```
+
+| Tree | Files | Cases | Passed | Failed | Skipped |
+|---|---:|---:|---:|---:|---:|
+| Candidate before the fixes | 262 | 5,643 | 5,641 | 0 | 2 |
+| After the November 2026 fixes | 266 | 5,673 | 5,671 | 0 | 2 |
+
+The two skipped cases are the opt-in historical audit-log cases described in ARCHIVE_TEST_MATRIX.md. The four excluded files (39 cases) start a real Chrome browser and were not run; browser behaviour remains unqualified. Several tests are timing-sensitive and can time out when the machine is under other load; run the suite on an otherwise idle machine. Per-file results of the final run are recorded in `archive-test-plan.json` (`remediation_full_run`).
+
+Every case runs against stand-ins for the harnesses, planner and reviewer. A complete pass shows that Aegis's own control logic behaves as its tests expect; it shows nothing about model or harness behaviour, and it is not a provider, browser, production or security qualification. The earlier sections of this file and ARCHIVE_TEST_MATRIX.md are kept as the record of the preparation rounds that preceded this run.

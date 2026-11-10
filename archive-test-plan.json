@@ -108,7 +108,12 @@
       "stage2_2_attempt": {
         "not_started": 13
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/acceptance-record.test.ts",
@@ -122,7 +127,12 @@
       "stage2_2_attempt": {
         "passed": 52
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 52,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/adr-007-governance-surface.test.ts",
@@ -136,7 +146,12 @@
       "stage2_2_attempt": {
         "not_started": 7
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/agent-invocation.test.ts",
@@ -150,7 +165,12 @@
       "stage2_2_attempt": {
         "not_started": 2
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/alignment-scorer.test.ts",
@@ -164,7 +184,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/anchor-alias-policy.test.ts",
@@ -178,7 +203,12 @@
       "stage2_2_attempt": {
         "not_started": 27
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 27,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/anchor-chain-retention.test.ts",
@@ -192,7 +222,12 @@
       "stage2_2_attempt": {
         "not_started": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/approval-gate.test.ts",
@@ -208,6 +243,11 @@
       },
       "stage2_3_fresh": {
         "passed": 19
+      },
+      "remediation_full_run": {
+        "passed": 19,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -224,6 +264,11 @@
       },
       "stage2_3_fresh": {
         "passed": 15
+      },
+      "remediation_full_run": {
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -238,7 +283,12 @@
       "stage2_2_attempt": {
         "not_started": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/assignment/engine.test.ts",
@@ -252,7 +302,12 @@
       "stage2_2_attempt": {
         "passed": 33
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 33,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/assignment/evidence.test.ts",
@@ -266,7 +321,12 @@
       "stage2_2_attempt": {
         "passed": 41
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 41,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/assignment/policy-integration.test.ts",
@@ -280,7 +340,12 @@
       "stage2_2_attempt": {
         "not_started": 22
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 22,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/assignment/types.test.ts",
@@ -294,7 +359,12 @@
       "stage2_2_attempt": {
         "not_started": 9
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/audit-canon-compat.test.ts",
@@ -308,7 +378,12 @@
       "stage2_2_attempt": {
         "passed": 54
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 54,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/audit-child-contracts.test.ts",
@@ -324,6 +399,11 @@
       },
       "stage2_3_fresh": {
         "passed": 7
+      },
+      "remediation_full_run": {
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -340,6 +420,11 @@
       },
       "stage2_3_fresh": {
         "passed": 18
+      },
+      "remediation_full_run": {
+        "passed": 18,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -354,7 +439,29 @@
       "stage2_2_attempt": {
         "not_started": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      }
+    },
+    {
+      "file": "src/audit-log-stolen-lock.test.ts",
+      "cases": 1,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "regression test added by the November 2026 remediation",
+      "scope_evidence": "test source; KNOWN_LIMITATIONS.md",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions pin a fixed defect; no risk waiver",
+      "sha256": "a21f28342ac0bb4493a0036f393a93b20fdae38a4bd4be17c26c8e497623f426",
+      "stage2_2_attempt": {},
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/audit-log.test.ts",
@@ -370,6 +477,11 @@
       },
       "stage2_3_fresh": {
         "passed": 58
+      },
+      "remediation_full_run": {
+        "passed": 58,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -384,7 +496,12 @@
       "stage2_2_attempt": {
         "not_started": 1
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/audit-repair.test.ts",
@@ -398,7 +515,12 @@
       "stage2_2_attempt": {
         "not_started": 2
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/autonomy-config.test.ts",
@@ -412,7 +534,12 @@
       "stage2_2_attempt": {
         "not_started": 13
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/autonomy.test.ts",
@@ -426,7 +553,12 @@
       "stage2_2_attempt": {
         "not_started": 53
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 53,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/batch-approval.test.ts",
@@ -440,7 +572,12 @@
       "stage2_2_attempt": {
         "not_started": 12
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-autonomy.test.ts",
@@ -454,7 +591,12 @@
       "stage2_2_attempt": {
         "not_started": 7
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-canvas.test.ts",
@@ -468,7 +610,12 @@
       "stage2_2_attempt": {
         "passed": 20
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 20,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-cli.test.ts",
@@ -482,7 +629,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-cost-summary.test.ts",
@@ -496,7 +648,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-acceptance-api.test.ts",
@@ -510,7 +667,12 @@
       "stage2_2_attempt": {
         "passed": 6
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-body-limit.test.ts",
@@ -524,7 +686,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-canvas-plan-api.test.ts",
@@ -538,7 +705,12 @@
       "stage2_2_attempt": {
         "not_started": 1
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-checkpoints.test.ts",
@@ -552,7 +724,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-cli.test.ts",
@@ -566,7 +743,12 @@
       "stage2_2_attempt": {
         "not_started": 3
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-cs05-corrective.test.ts",
@@ -580,21 +762,33 @@
       "stage2_2_attempt": {
         "not_started": 13
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-cs05-cs07-cs08.test.ts",
-      "cases": 20,
+      "cases": 24,
       "scope": "CORE_COMPONENT",
       "scope_rule": "retained local workflow/inspection/evidence/component regression",
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "d1e9d9be716a2f44f3265a4a7e7ac6c959aae0c67331f804f3f0ad410e449e45",
+      "sha256": "00ae15f57e103623c506226da683045ef70b1cdfc9e493d0e8ece1711ed6b775",
       "stage2_2_attempt": {
         "passed": 20
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "pre_remediation_sha256": "d1e9d9be716a2f44f3265a4a7e7ac6c959aae0c67331f804f3f0ad410e449e45",
+      "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
+      "remediation_full_run": {
+        "passed": 24,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-cs07-corrective.test.ts",
@@ -608,7 +802,12 @@
       "stage2_2_attempt": {
         "passed": 14
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 14,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-cs07-detail-final.test.ts",
@@ -622,7 +821,12 @@
       "stage2_2_attempt": {
         "passed": 14
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 14,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-detail-run-binding.test.ts",
@@ -636,7 +840,12 @@
       "stage2_2_attempt": {
         "not_started": 2
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-execution-id.test.ts",
@@ -650,7 +859,12 @@
       "stage2_2_attempt": {
         "not_started": 43
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 43,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-graph-api.test.ts",
@@ -664,7 +878,12 @@
       "stage2_2_attempt": {
         "passed": 30
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 30,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-human-governance.test.ts",
@@ -678,7 +897,12 @@
       "stage2_2_attempt": {
         "passed": 8
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-idle-shutdown.test.ts",
@@ -692,7 +916,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-p4h.test.ts",
@@ -706,7 +935,12 @@
       "stage2_2_attempt": {
         "not_started": 2
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-plan-api.test.ts",
@@ -720,7 +954,12 @@
       "stage2_2_attempt": {
         "not_started": 3
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-project-resolution.test.ts",
@@ -734,7 +973,12 @@
       "stage2_2_attempt": {
         "not_started": 6
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-provider-settings.test.ts",
@@ -748,7 +992,12 @@
       "stage2_2_attempt": {
         "not_started": 1
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-realtime.test.ts",
@@ -762,7 +1011,12 @@
       "stage2_2_attempt": {
         "not_started": 9
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-run-api.test.ts",
@@ -779,6 +1033,11 @@
       },
       "stage2_3_fresh": {
         "passed": 4
+      },
+      "remediation_full_run": {
+        "passed": 29,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -793,7 +1052,12 @@
       "stage2_2_attempt": {
         "passed": 14
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 14,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-security.test.ts",
@@ -807,7 +1071,12 @@
       "stage2_2_attempt": {
         "not_started": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-spec-confirm.test.ts",
@@ -821,7 +1090,12 @@
       "stage2_2_attempt": {
         "passed": 9
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-spec-reply.test.ts",
@@ -835,7 +1109,12 @@
       "stage2_2_attempt": {
         "passed": 10
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 10,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard-stay-open.test.ts",
@@ -849,7 +1128,12 @@
       "stage2_2_attempt": {
         "not_started": 9
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-dashboard.test.ts",
@@ -863,7 +1147,12 @@
       "stage2_2_attempt": {
         "passed": 22
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 22,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-decompose.test.ts",
@@ -877,7 +1166,12 @@
       "stage2_2_attempt": {
         "not_started": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-governance-status.test.ts",
@@ -891,7 +1185,12 @@
       "stage2_2_attempt": {
         "not_started": 7
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-memory.test.ts",
@@ -905,7 +1204,12 @@
       "stage2_2_attempt": {
         "not_started": 6
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-pattern-lookup-split.test.ts",
@@ -919,7 +1223,12 @@
       "stage2_2_attempt": {
         "not_started": 3
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-policy-sign.test.ts",
@@ -933,7 +1242,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-resume.test.ts",
@@ -947,7 +1261,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-serve.test.ts",
@@ -963,6 +1282,11 @@
       },
       "stage2_3_fresh": {
         "passed": 2
+      },
+      "remediation_full_run": {
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -977,7 +1301,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-spec.test.ts",
@@ -991,7 +1320,12 @@
       "stage2_2_attempt": {
         "not_started": 12
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-verify-chain-repair.test.ts",
@@ -1005,7 +1339,12 @@
       "stage2_2_attempt": {
         "not_started": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/bin-workspace.test.ts",
@@ -1019,7 +1358,12 @@
       "stage2_2_attempt": {
         "not_started": 18
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 18,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/browser-checkpoint-freshness.test.ts",
@@ -1033,7 +1377,10 @@
       "stage2_2_attempt": {
         "failed": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "not_run": "browser environment (starts a real Chrome); outside the isolated offline run"
+      }
     },
     {
       "file": "src/browser-live-convergence.test.ts",
@@ -1047,7 +1394,27 @@
       "stage2_2_attempt": {
         "failed": 7
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "not_run": "browser environment (starts a real Chrome); outside the isolated offline run"
+      }
+    },
+    {
+      "file": "src/cancellation-execution-id-race.test.ts",
+      "cases": 1,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "regression test added by the November 2026 remediation",
+      "scope_evidence": "test source; KNOWN_LIMITATIONS.md",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions pin a fixed defect; no risk waiver",
+      "sha256": "91d6d689bc0e94ae52c174f69efc7a55e8df577032fcbcf6e1584cbcb63ee90d",
+      "stage2_2_attempt": {},
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/cancellation-parity.test.ts",
@@ -1061,7 +1428,12 @@
       "stage2_2_attempt": {
         "not_started": 2
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/cancellation.test.ts",
@@ -1075,7 +1447,12 @@
       "stage2_2_attempt": {
         "passed": 14
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 14,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/canvas-state.test.ts",
@@ -1089,7 +1466,12 @@
       "stage2_2_attempt": {
         "passed": 31
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 31,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/capability-profile.test.ts",
@@ -1103,7 +1485,12 @@
       "stage2_2_attempt": {
         "not_started": 6
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/checkpoint-resume.test.ts",
@@ -1117,7 +1504,12 @@
       "stage2_2_attempt": {
         "not_started": 6
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/checkpoint-store.test.ts",
@@ -1131,7 +1523,12 @@
       "stage2_2_attempt": {
         "not_started": 13
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/claude-api-executor.test.ts",
@@ -1145,7 +1542,12 @@
       "stage2_2_attempt": {
         "not_started": 19
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 19,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/cleanup-ordering.test.ts",
@@ -1159,7 +1561,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/codex-cli-adapter.test.ts",
@@ -1173,7 +1580,12 @@
       "stage2_2_attempt": {
         "not_started": 21
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 21,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/codex-native-profile.test.ts",
@@ -1187,7 +1599,12 @@
       "stage2_2_attempt": {
         "passed": 23
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 23,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/codex-worker-e2e.test.ts",
@@ -1201,7 +1618,12 @@
       "stage2_2_attempt": {
         "passed": 12
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/consistency-checker.test.ts",
@@ -1215,7 +1637,12 @@
       "stage2_2_attempt": {
         "not_started": 13
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/corrective-security.test.ts",
@@ -1229,7 +1656,12 @@
       "stage2_2_attempt": {
         "passed": 35
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 35,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/cost-ledger.test.ts",
@@ -1243,7 +1675,12 @@
       "stage2_2_attempt": {
         "not_started": 9
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/cost-summary.test.ts",
@@ -1257,7 +1694,12 @@
       "stage2_2_attempt": {
         "not_started": 13
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/cvc1-planned-task-verification.test.ts",
@@ -1271,7 +1713,12 @@
       "stage2_2_attempt": {
         "passed": 21
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 21,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/dashboard-approval-layout.test.ts",
@@ -1285,7 +1732,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/dashboard-collaboration-ui.test.ts",
@@ -1299,7 +1751,12 @@
       "stage2_2_attempt": {
         "not_started": 20
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 20,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/dashboard-dag-interaction.test.ts",
@@ -1313,7 +1770,12 @@
       "stage2_2_attempt": {
         "passed": 57
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 57,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/dashboard-new-run-ui.test.ts",
@@ -1327,7 +1789,12 @@
       "stage2_2_attempt": {
         "not_started": 19
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 19,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/dashboard-operator-identity-ui.test.ts",
@@ -1341,7 +1808,12 @@
       "stage2_2_attempt": {
         "passed": 59
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 59,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/dashboard-provider-settings.test.ts",
@@ -1355,7 +1827,12 @@
       "stage2_2_attempt": {
         "not_started": 16
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 16,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/dashboard-rejection-truthfulness.test.ts",
@@ -1369,7 +1846,12 @@
       "stage2_2_attempt": {
         "passed": 42
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 42,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/dashboard-spec-reply-ui.test.ts",
@@ -1383,7 +1865,12 @@
       "stage2_2_attempt": {
         "passed": 30
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 30,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/dashboard-state.test.ts",
@@ -1397,7 +1884,12 @@
       "stage2_2_attempt": {
         "passed": 68
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 68,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/dashboard-unsupported-surface.test.ts",
@@ -1411,7 +1903,12 @@
       "stage2_2_attempt": {
         "not_started": 8
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/decision-store.test.ts",
@@ -1425,7 +1922,12 @@
       "stage2_2_attempt": {
         "not_started": 7
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/decomposer-parse-validation.test.ts",
@@ -1439,7 +1941,12 @@
       "stage2_2_attempt": {
         "not_started": 28
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 28,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/decomposer-selection.test.ts",
@@ -1453,7 +1960,12 @@
       "stage2_2_attempt": {
         "not_started": 18
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 18,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/decomposer.test.ts",
@@ -1467,21 +1979,33 @@
       "stage2_2_attempt": {
         "passed": 46
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 46,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/deepseek-acp-adapter.test.ts",
-      "cases": 60,
+      "cases": 63,
       "scope": "SPECIAL_ENV",
       "scope_rule": "native ACP fixture protocol; not DeepSeek vendor binary",
       "scope_evidence": "reviewed test header; fixture/toolchain/environment requirement",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "def190b32e9cffea2a862c6fc5c0a30325ae5df4bbc91ddbe38a0fec2842076e",
+      "sha256": "703f123029a27c7a2f8d599664d64af3678a70c4773d83d9a9dcc4d2209eb14a",
       "stage2_2_attempt": {
         "passed": 60
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "pre_remediation_sha256": "def190b32e9cffea2a862c6fc5c0a30325ae5df4bbc91ddbe38a0fec2842076e",
+      "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
+      "remediation_full_run": {
+        "passed": 63,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/deepseek-acp-config.test.ts",
@@ -1495,7 +2019,12 @@
       "stage2_2_attempt": {
         "not_started": 37
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 37,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/deepseek-native-profile.test.ts",
@@ -1509,7 +2038,12 @@
       "stage2_2_attempt": {
         "passed": 58
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 58,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/delegation-claude-surface.test.ts",
@@ -1523,7 +2057,12 @@
       "stage2_2_attempt": {
         "not_started": 6
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/delegation-claude-tier.test.ts",
@@ -1537,7 +2076,12 @@
       "stage2_2_attempt": {
         "not_started": 26
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 26,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/delegation-grant.test.ts",
@@ -1551,7 +2095,12 @@
       "stage2_2_attempt": {
         "not_started": 23
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 23,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/delegation.test.ts",
@@ -1565,7 +2114,12 @@
       "stage2_2_attempt": {
         "passed": 64
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 64,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/deliverable-authority.test.ts",
@@ -1579,7 +2133,12 @@
       "stage2_2_attempt": {
         "not_started": 27
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 27,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/delivery-adapters.test.ts",
@@ -1594,7 +2153,12 @@
         "passed": 52
       },
       "stage2_3_fresh": {},
-      "stage2_3_scope": "UNRESOLVED_SCOPE"
+      "stage2_3_scope": "UNRESOLVED_SCOPE",
+      "remediation_full_run": {
+        "passed": 52,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/doctor.test.ts",
@@ -1608,7 +2172,12 @@
       "stage2_2_attempt": {
         "not_started": 16
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 16,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/dsh-profile.test.ts",
@@ -1622,7 +2191,12 @@
       "stage2_2_attempt": {
         "passed": 71
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 71,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/e2e.test.ts",
@@ -1636,7 +2210,12 @@
       "stage2_2_attempt": {
         "passed": 31
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 31,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/env-config.test.ts",
@@ -1650,7 +2229,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/execute-node-enforcement.test.ts",
@@ -1666,6 +2250,11 @@
       },
       "stage2_3_fresh": {
         "passed": 40
+      },
+      "remediation_full_run": {
+        "passed": 40,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -1680,7 +2269,12 @@
       "stage2_2_attempt": {
         "not_started": 12
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/execute-node.test.ts",
@@ -1694,7 +2288,12 @@
       "stage2_2_attempt": {
         "passed": 45
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 45,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/execution-id.test.ts",
@@ -1708,7 +2307,12 @@
       "stage2_2_attempt": {
         "not_started": 62
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 62,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/execution-resumed-events.test.ts",
@@ -1722,7 +2326,12 @@
       "stage2_2_attempt": {
         "not_started": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/executor-authority-binding.test.ts",
@@ -1739,6 +2348,11 @@
       },
       "stage2_3_fresh": {
         "passed": 28
+      },
+      "remediation_full_run": {
+        "passed": 28,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -1755,6 +2369,11 @@
       },
       "stage2_3_fresh": {
         "passed": 22
+      },
+      "remediation_full_run": {
+        "passed": 22,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -1771,6 +2390,11 @@
       },
       "stage2_3_fresh": {
         "passed": 47
+      },
+      "remediation_full_run": {
+        "passed": 47,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -1787,6 +2411,11 @@
       },
       "stage2_3_fresh": {
         "passed": 26
+      },
+      "remediation_full_run": {
+        "passed": 26,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -1801,7 +2430,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/f5-a0-identity.test.ts",
@@ -1815,21 +2449,33 @@
       "stage2_2_attempt": {
         "passed": 183
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 183,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/f8-claude-2-1-201.test.ts",
-      "cases": 18,
+      "cases": 21,
       "scope": "SPECIAL_ENV",
       "scope_rule": "browser/native backend/OS environment required",
       "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "224b3fed022c711d1d4cc7d490255e27cf15dafea0f1aafd7182228b8bba2ea8",
+      "sha256": "4f1a4ccda7ab42abef85f4ae6c1a4617eb0075671ad0fa0298b0325b412fd08d",
       "stage2_2_attempt": {
         "not_started": 18
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "pre_remediation_sha256": "224b3fed022c711d1d4cc7d490255e27cf15dafea0f1aafd7182228b8bba2ea8",
+      "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
+      "remediation_full_run": {
+        "passed": 21,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/f8-claude-caller.test.ts",
@@ -1843,7 +2489,12 @@
       "stage2_2_attempt": {
         "not_started": 16
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 16,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/f8-ext-corrective.test.ts",
@@ -1857,7 +2508,12 @@
       "stage2_2_attempt": {
         "passed": 210
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 210,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/f8-rendered-task-panel.test.ts",
@@ -1874,7 +2530,10 @@
       },
       "stage2_3_fresh": {},
       "pre_stage3_1_sha256": "6c3ad16ff3b5af60c618675cf1de8c13e571e2297d651c60ee101d4131efa631",
-      "stage3_1_note": "copy/wording assertion correction only; inherited Stage 2.x observations are not new validation of this changed file"
+      "stage3_1_note": "copy/wording assertion correction only; inherited Stage 2.x observations are not new validation of this changed file",
+      "remediation_full_run": {
+        "not_run": "browser environment (starts a real Chrome); outside the isolated offline run"
+      }
     },
     {
       "file": "src/f8-stream-leak-matrix.test.ts",
@@ -1892,6 +2551,11 @@
       },
       "stage2_3_fresh": {
         "passed": 1
+      },
+      "remediation_full_run": {
+        "passed": 50,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -1910,7 +2574,12 @@
         "passed": 44
       },
       "pre_stage3_1_sha256": "05659c19e4744f495ab06ae795864d8881c5987bc3457028712ef0740137fc2d",
-      "stage3_1_note": "copy/wording assertion correction only; inherited Stage 2.x observations are not new validation of this changed file"
+      "stage3_1_note": "copy/wording assertion correction only; inherited Stage 2.x observations are not new validation of this changed file",
+      "remediation_full_run": {
+        "passed": 44,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/f8-tool-ledger.test.ts",
@@ -1925,7 +2594,12 @@
         "passed": 122,
         "skipped": 1
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 122,
+        "failed": 0,
+        "skipped": 1
+      }
     },
     {
       "file": "src/final-product-experience.test.ts",
@@ -1939,7 +2613,12 @@
       "stage2_2_attempt": {
         "passed": 36
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 36,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/final-truth-live.test.ts",
@@ -1953,7 +2632,12 @@
       "stage2_2_attempt": {
         "passed": 7
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/final-truth-state.test.ts",
@@ -1967,7 +2651,12 @@
       "stage2_2_attempt": {
         "passed": 28
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 28,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/g1-corrective-r2.test.ts",
@@ -1981,7 +2670,12 @@
       "stage2_2_attempt": {
         "not_started": 20
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 20,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/g1-corrective-r3.test.ts",
@@ -1998,6 +2692,11 @@
       },
       "stage2_3_fresh": {
         "passed": 13
+      },
+      "remediation_full_run": {
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2012,7 +2711,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/g3-dashboard-ui.test.ts",
@@ -2026,7 +2730,12 @@
       "stage2_2_attempt": {
         "passed": 14
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 14,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/g4-attribution-integrity.test.ts",
@@ -2040,7 +2749,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/g7-dashboard-ui.test.ts",
@@ -2054,7 +2768,12 @@
       "stage2_2_attempt": {
         "not_started": 3
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/gated-task-approval.test.ts",
@@ -2070,6 +2789,11 @@
       },
       "stage2_3_fresh": {
         "passed": 28
+      },
+      "remediation_full_run": {
+        "passed": 28,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2084,7 +2808,12 @@
       "stage2_2_attempt": {
         "passed": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/governance-contract-corrective.test.ts",
@@ -2098,7 +2827,12 @@
       "stage2_2_attempt": {
         "not_started": 15
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/governance-plan-visibility.test.ts",
@@ -2112,7 +2846,12 @@
       "stage2_2_attempt": {
         "not_started": 15
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/governance-view.test.ts",
@@ -2126,21 +2865,33 @@
       "stage2_2_attempt": {
         "not_started": 7
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/harness-adapter.test.ts",
-      "cases": 24,
+      "cases": 35,
       "scope": "CORE_COMPONENT",
       "scope_rule": "current invocation/worker-dispatch authority with injected adapters",
       "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "fc34bdad599b174d3e3298872da38b33a230dfe8d839920ec49e88b9da5e6803",
+      "sha256": "a9c99c0c203d6fa8461bdab3547ae4760ea68e9e701aa955135289d52fc34aeb",
       "stage2_2_attempt": {
         "passed": 24
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "pre_remediation_sha256": "fc34bdad599b174d3e3298872da38b33a230dfe8d839920ec49e88b9da5e6803",
+      "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
+      "remediation_full_run": {
+        "passed": 35,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/harness-delegation-e2e.test.ts",
@@ -2154,7 +2905,12 @@
       "stage2_2_attempt": {
         "passed": 25
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 25,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/harness-handoff-e2e.test.ts",
@@ -2168,7 +2924,12 @@
       "stage2_2_attempt": {
         "passed": 32
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 32,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/harness-profile-matrix.test.ts",
@@ -2182,7 +2943,12 @@
       "stage2_2_attempt": {
         "not_started": 18
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 18,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/harness-registry.test.ts",
@@ -2196,7 +2962,12 @@
       "stage2_2_attempt": {
         "not_started": 23
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 23,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/human-governance.test.ts",
@@ -2210,7 +2981,29 @@
       "stage2_2_attempt": {
         "not_started": 29
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 29,
+        "failed": 0,
+        "skipped": 0
+      }
+    },
+    {
+      "file": "src/i01-reentry-audit.test.ts",
+      "cases": 4,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "regression test added by the November 2026 remediation",
+      "scope_evidence": "test source; KNOWN_LIMITATIONS.md",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions pin a fixed defect; no risk waiver",
+      "sha256": "fbb198d8f4dd3c42355bbc3572657c5238761c92baa384806dd390a552482665",
+      "stage2_2_attempt": {},
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/identity-predicate.test.ts",
@@ -2224,7 +3017,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/invocation-provenance.test.ts",
@@ -2238,7 +3036,12 @@
       "stage2_2_attempt": {
         "not_started": 2
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/judge-provenance-presentation.test.ts",
@@ -2254,6 +3057,11 @@
       },
       "stage2_3_fresh": {
         "passed": 17
+      },
+      "remediation_full_run": {
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2268,7 +3076,12 @@
       "stage2_2_attempt": {
         "not_started": 6
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/llm-judge.test.ts",
@@ -2284,6 +3097,11 @@
       },
       "stage2_3_fresh": {
         "passed": 28
+      },
+      "remediation_full_run": {
+        "passed": 28,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2298,7 +3116,12 @@
       "stage2_2_attempt": {
         "passed": 46
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 46,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/memory-context.test.ts",
@@ -2312,7 +3135,12 @@
       "stage2_2_attempt": {
         "not_started": 6
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/memory-store.test.ts",
@@ -2326,7 +3154,12 @@
       "stage2_2_attempt": {
         "not_started": 14
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 14,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/merge-agent.test.ts",
@@ -2340,7 +3173,12 @@
       "stage2_2_attempt": {
         "not_started": 16
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 16,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/moa-node.test.ts",
@@ -2354,7 +3192,12 @@
       "stage2_2_attempt": {
         "not_started": 6
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/model-intelligence/catalog.test.ts",
@@ -2368,7 +3211,12 @@
       "stage2_2_attempt": {
         "passed": 87
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 87,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/model-selection.test.ts",
@@ -2382,7 +3230,12 @@
       "stage2_2_attempt": {
         "not_started": 8
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/model-tiering.test.ts",
@@ -2396,7 +3249,12 @@
       "stage2_2_attempt": {
         "not_started": 28
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 28,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/node-capability-authority.test.ts",
@@ -2410,7 +3268,12 @@
       "stage2_2_attempt": {
         "not_started": 9
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/node-context.test.ts",
@@ -2424,7 +3287,12 @@
       "stage2_2_attempt": {
         "not_started": 10
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 10,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/node-control-events.test.ts",
@@ -2438,7 +3306,12 @@
       "stage2_2_attempt": {
         "not_started": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/node-execution-plan.test.ts",
@@ -2452,7 +3325,12 @@
       "stage2_2_attempt": {
         "not_started": 28
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 28,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/omnigent-executor.test.ts",
@@ -2466,7 +3344,12 @@
       "stage2_2_attempt": {
         "not_started": 19
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 19,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/openai-executor.test.ts",
@@ -2480,7 +3363,12 @@
       "stage2_2_attempt": {
         "not_started": 12
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/operator-attribution.test.ts",
@@ -2494,7 +3382,12 @@
       "stage2_2_attempt": {
         "not_started": 12
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/orchestration-runtime.test.ts",
@@ -2509,7 +3402,12 @@
         "failed": 28,
         "passed": 15
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 43,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/output-containment.test.ts",
@@ -2523,7 +3421,12 @@
       "stage2_2_attempt": {
         "passed": 56
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 56,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/output-read-binding.test.ts",
@@ -2537,7 +3440,12 @@
       "stage2_2_attempt": {
         "not_started": 7
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/p4-authority-closure.test.ts",
@@ -2551,7 +3459,12 @@
       "stage2_2_attempt": {
         "not_started": 3
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/p4-decision-integrity.test.ts",
@@ -2565,7 +3478,12 @@
       "stage2_2_attempt": {
         "not_started": 12
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/p4-historical-compat.test.ts",
@@ -2579,7 +3497,12 @@
       "stage2_2_attempt": {
         "passed": 17
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/p4-learning-eligibility.test.ts",
@@ -2593,7 +3516,12 @@
       "stage2_2_attempt": {
         "not_started": 22
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 22,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/p4-truthfulness.test.ts",
@@ -2607,7 +3535,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/pa1-cli-authority-surface.test.ts",
@@ -2621,7 +3554,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/pa4-private-alpha-onboarding.test.ts",
@@ -2631,7 +3569,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "206534e694802b64ed25bed47b7a2cdffdc0ac859d49f862f041d12b92354bfe",
+      "sha256": "7f997ab7617d78ddf3e4ca0c8dc1b92e7d8fcc292d5fbf975212a7c193d03e26",
       "stage2_2_attempt": {
         "passed": 32
       },
@@ -2639,7 +3577,14 @@
         "passed": 32
       },
       "pre_stage3_1_sha256": "61485a6f3decf867a227e33ca9228e51315afd355f4002c6cfedcfdb9003e569",
-      "stage3_1_note": "copy/wording assertion correction only; inherited Stage 2.x observations are not new validation of this changed file"
+      "stage3_1_note": "copy/wording assertion correction only; inherited Stage 2.x observations are not new validation of this changed file",
+      "pre_remediation_sha256": "206534e694802b64ed25bed47b7a2cdffdc0ac859d49f862f041d12b92354bfe",
+      "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
+      "remediation_full_run": {
+        "passed": 32,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/pa8-artifact-verification.test.ts",
@@ -2655,6 +3600,11 @@
       },
       "stage2_3_fresh": {
         "passed": 23
+      },
+      "remediation_full_run": {
+        "passed": 23,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2669,7 +3619,12 @@
       "stage2_2_attempt": {
         "not_started": 3
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/pa9-release-surface.test.ts",
@@ -2679,12 +3634,19 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "046f61c6e83b54b59e3dffc9003273d23b333b2231bbeaa0886db45488c962a8",
+      "sha256": "4341534b819191dfda7af7426250742524481495487cdc3ec850399d9fee682a",
       "stage2_2_attempt": {
         "not_started": 20
       },
       "stage2_3_fresh": {
         "passed": 20
+      },
+      "pre_remediation_sha256": "046f61c6e83b54b59e3dffc9003273d23b333b2231bbeaa0886db45488c962a8",
+      "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
+      "remediation_full_run": {
+        "passed": 20,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2695,13 +3657,20 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "3d340b7af7e513b26302f9a110dc99c3970ce0498f94136c6acaaf6a2baa4f87",
+      "sha256": "c601d107a0ac8646808d5c5bdfd6e6d83618da64555f956c83d2033e07e23f4e",
       "stage2_2_attempt": {
         "passed": 13,
         "failed": 2
       },
       "stage2_3_fresh": {
         "passed": 15
+      },
+      "pre_remediation_sha256": "3d340b7af7e513b26302f9a110dc99c3970ce0498f94136c6acaaf6a2baa4f87",
+      "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
+      "remediation_full_run": {
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2716,7 +3685,12 @@
       "stage2_2_attempt": {
         "not_started": 22
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 22,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/pattern-store-resilience.test.ts",
@@ -2730,7 +3704,12 @@
       "stage2_2_attempt": {
         "not_started": 3
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/pattern-store-sharing.test.ts",
@@ -2744,7 +3723,12 @@
       "stage2_2_attempt": {
         "not_started": 9
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/pattern-store-split.test.ts",
@@ -2758,7 +3742,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/pattern-store.test.ts",
@@ -2772,7 +3761,29 @@
       "stage2_2_attempt": {
         "not_started": 17
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
+      }
+    },
+    {
+      "file": "src/persisted-short-write.test.ts",
+      "cases": 2,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "regression test added by the November 2026 remediation",
+      "scope_evidence": "test source; KNOWN_LIMITATIONS.md",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions pin a fixed defect; no risk waiver",
+      "sha256": "83cb0506a1ac7f2789f9cd097e74714b13e65cdfcc516e63c8b9fe819808ae96",
+      "stage2_2_attempt": {},
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/persisted-state-atomicity.test.ts",
@@ -2786,7 +3797,12 @@
       "stage2_2_attempt": {
         "not_started": 32
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 32,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/plan-approval-gate.test.ts",
@@ -2802,6 +3818,11 @@
       },
       "stage2_3_fresh": {
         "passed": 11
+      },
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2818,6 +3839,11 @@
       },
       "stage2_3_fresh": {
         "passed": 7
+      },
+      "remediation_full_run": {
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2834,6 +3860,11 @@
       },
       "stage2_3_fresh": {
         "passed": 36
+      },
+      "remediation_full_run": {
+        "passed": 36,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2848,7 +3879,12 @@
       "stage2_2_attempt": {
         "passed": 48
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 48,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/plan-run-scoping.test.ts",
@@ -2862,7 +3898,12 @@
       "stage2_2_attempt": {
         "not_started": 3
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/planner-contract.test.ts",
@@ -2876,7 +3917,12 @@
       "stage2_2_attempt": {
         "not_started": 7
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/planner-feasibility.test.ts",
@@ -2890,7 +3936,12 @@
       "stage2_2_attempt": {
         "not_started": 16
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 16,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/platform-capabilities-faults.test.ts",
@@ -2904,7 +3955,12 @@
       "stage2_2_attempt": {
         "not_started": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/platform-capabilities-production.test.ts",
@@ -2918,7 +3974,12 @@
       "stage2_2_attempt": {
         "not_started": 22
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 22,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/platform-capabilities.test.ts",
@@ -2932,7 +3993,12 @@
       "stage2_2_attempt": {
         "not_started": 24
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 24,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/policy-decision-guard.test.ts",
@@ -2948,6 +4014,11 @@
       },
       "stage2_3_fresh": {
         "passed": 81
+      },
+      "remediation_full_run": {
+        "passed": 81,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2962,22 +4033,34 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/policy-gate-security.test.ts",
-      "cases": 26,
+      "cases": 27,
       "scope": "CORE_SELECTED",
       "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "2d8cf982d35477249b9f20681e6e66ce7ca33a9cceb8fb84d29ebfe64dc6d22a",
+      "sha256": "5d458b6244bc7c1ef42f8bbd6367251977d705c02ac82d5584fe5e90f898396b",
       "stage2_2_attempt": {
         "not_started": 26
       },
       "stage2_3_fresh": {
         "passed": 26
+      },
+      "pre_remediation_sha256": "2d8cf982d35477249b9f20681e6e66ce7ca33a9cceb8fb84d29ebfe64dc6d22a",
+      "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
+      "remediation_full_run": {
+        "passed": 27,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -2992,7 +4075,12 @@
       "stage2_2_attempt": {
         "not_started": 12
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/policy-gate.test.ts",
@@ -3006,7 +4094,12 @@
       "stage2_2_attempt": {
         "passed": 61
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 61,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/policy-source-binding.test.ts",
@@ -3022,6 +4115,11 @@
       },
       "stage2_3_fresh": {
         "passed": 29
+      },
+      "remediation_full_run": {
+        "passed": 29,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -3036,7 +4134,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/pre-authority-mutation.test.ts",
@@ -3050,7 +4153,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/pregraph-policy-authority.test.ts",
@@ -3066,6 +4174,11 @@
       },
       "stage2_3_fresh": {
         "passed": 5
+      },
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -3080,7 +4193,12 @@
       "stage2_2_attempt": {
         "not_started": 16
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 16,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/project-check-e2e.test.ts",
@@ -3094,7 +4212,12 @@
       "stage2_2_attempt": {
         "not_started": 8
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/project-check.test.ts",
@@ -3108,7 +4231,12 @@
       "stage2_2_attempt": {
         "not_started": 37
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 37,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/project-commands.test.ts",
@@ -3122,7 +4250,12 @@
       "stage2_2_attempt": {
         "not_started": 25
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 25,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/project-context.test.ts",
@@ -3136,7 +4269,12 @@
       "stage2_2_attempt": {
         "not_started": 27
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 27,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/protected-cleanup.test.ts",
@@ -3150,7 +4288,12 @@
       "stage2_2_attempt": {
         "not_started": 27
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 27,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/provider-registry.test.ts",
@@ -3164,7 +4307,12 @@
       "stage2_2_attempt": {
         "not_started": 24
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 24,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/quality-score.test.ts",
@@ -3178,7 +4326,12 @@
       "stage2_2_attempt": {
         "not_started": 16
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 16,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/quality-scorer.test.ts",
@@ -3192,7 +4345,12 @@
       "stage2_2_attempt": {
         "passed": 31
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 31,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/r3-managed-chain.test.ts",
@@ -3206,7 +4364,12 @@
       "stage2_2_attempt": {
         "passed": 14
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 14,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/r3-output-contract.test.ts",
@@ -3220,7 +4383,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/recursive-orchestration.test.ts",
@@ -3234,7 +4402,12 @@
       "stage2_2_attempt": {
         "passed": 33
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 33,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/remediation.test.ts",
@@ -3248,7 +4421,12 @@
       "stage2_2_attempt": {
         "not_started": 15
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/replay-engine.test.ts",
@@ -3262,7 +4440,12 @@
       "stage2_2_attempt": {
         "passed": 33
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 33,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/required-capability-ceiling.test.ts",
@@ -3276,7 +4459,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/reviewer-assignment.test.ts",
@@ -3290,7 +4478,12 @@
       "stage2_2_attempt": {
         "not_started": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/run-admission-cross-process.test.ts",
@@ -3304,7 +4497,12 @@
       "stage2_2_attempt": {
         "not_started": 1
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/run-admission.test.ts",
@@ -3318,7 +4516,12 @@
       "stage2_2_attempt": {
         "not_started": 15
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/run-goal.test.ts",
@@ -3332,7 +4535,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/run-graph-goal-binding.test.ts",
@@ -3346,7 +4554,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/run-lifecycle-integration.test.ts",
@@ -3363,6 +4576,11 @@
       },
       "stage2_3_fresh": {
         "passed": 12
+      },
+      "remediation_full_run": {
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -3377,7 +4595,12 @@
       "stage2_2_attempt": {
         "not_started": 18
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 18,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/run-store.test.ts",
@@ -3391,7 +4614,12 @@
       "stage2_2_attempt": {
         "not_started": 34
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 34,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/scheduler.test.ts",
@@ -3405,7 +4633,12 @@
       "stage2_2_attempt": {
         "not_started": 45
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 45,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/scope-validator.test.ts",
@@ -3419,7 +4652,12 @@
       "stage2_2_attempt": {
         "not_started": 12
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/semantic-integrity-round2.test.ts",
@@ -3433,7 +4671,12 @@
       "stage2_2_attempt": {
         "not_started": 8
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/serve-handler-cs01.test.ts",
@@ -3447,7 +4690,12 @@
       "stage2_2_attempt": {
         "not_started": 15
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/serve-handler.test.ts",
@@ -3464,6 +4712,11 @@
       },
       "stage2_3_fresh": {
         "passed": 38
+      },
+      "remediation_full_run": {
+        "passed": 38,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -3478,7 +4731,12 @@
       "stage2_2_attempt": {
         "not_started": 15
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/spec-audit-events.test.ts",
@@ -3492,7 +4750,12 @@
       "stage2_2_attempt": {
         "not_started": 6
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/spec-confirm-binding.test.ts",
@@ -3508,6 +4771,11 @@
       },
       "stage2_3_fresh": {
         "passed": 9
+      },
+      "remediation_full_run": {
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -3522,7 +4790,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/spec-reply.test.ts",
@@ -3539,6 +4812,11 @@
       },
       "stage2_3_fresh": {
         "passed": 15
+      },
+      "remediation_full_run": {
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -3553,7 +4831,12 @@
       "stage2_2_attempt": {
         "not_started": 31
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 31,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/spec-trigger.test.ts",
@@ -3567,7 +4850,12 @@
       "stage2_2_attempt": {
         "not_started": 21
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 21,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/static-audit-corrective.test.ts",
@@ -3581,7 +4869,12 @@
       "stage2_2_attempt": {
         "not_started": 13
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/strategy-adapter-p4.test.ts",
@@ -3595,7 +4888,12 @@
       "stage2_2_attempt": {
         "not_started": 3
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/strategy-adapter.test.ts",
@@ -3609,7 +4907,12 @@
       "stage2_2_attempt": {
         "not_started": 17
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/subagent-bridge-cli-executor.test.ts",
@@ -3623,7 +4926,12 @@
       "stage2_2_attempt": {
         "not_started": 25
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 25,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/subagent-bridge-learning.test.ts",
@@ -3637,7 +4945,12 @@
       "stage2_2_attempt": {
         "not_started": 6
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/subagent-bridge-multiagent.test.ts",
@@ -3651,7 +4964,12 @@
       "stage2_2_attempt": {
         "passed": 15
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/subagent-bridge-omnigent.test.ts",
@@ -3665,7 +4983,12 @@
       "stage2_2_attempt": {
         "not_started": 7
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/subagent-bridge-pipeline.test.ts",
@@ -3679,7 +5002,12 @@
       "stage2_2_attempt": {
         "passed": 15
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 15,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/subagent-bridge-policy.test.ts",
@@ -3693,7 +5021,12 @@
       "stage2_2_attempt": {
         "not_started": 13
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 13,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/subagent-bridge-split-pattern.test.ts",
@@ -3707,7 +5040,12 @@
       "stage2_2_attempt": {
         "not_started": 5
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/subagent-bridge-strategy.test.ts",
@@ -3721,7 +5059,12 @@
       "stage2_2_attempt": {
         "not_started": 4
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/subagent-bridge-token-tracking.test.ts",
@@ -3735,7 +5078,12 @@
       "stage2_2_attempt": {
         "not_started": 11
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 11,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/subagent-bridge-unknown-type.test.ts",
@@ -3749,7 +5097,12 @@
       "stage2_2_attempt": {
         "not_started": 1
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/subagent-bridge.test.ts",
@@ -3763,7 +5116,12 @@
       "stage2_2_attempt": {
         "not_started": 17
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/tool-action-e2e.test.ts",
@@ -3777,7 +5135,12 @@
       "stage2_2_attempt": {
         "not_started": 1
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/verification-state.test.ts",
@@ -3787,12 +5150,19 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "fff6ce8967ac4e5318988068090107574423e2b42a063cfcde3b924e9107c501",
+      "sha256": "f522d6e44fd0f16816ad9d83fc4a4cecbf65011288bd0f922291ddf43b01db18",
       "stage2_2_attempt": {
         "not_started": 29
       },
       "stage2_3_fresh": {
         "passed": 29
+      },
+      "pre_remediation_sha256": "fff6ce8967ac4e5318988068090107574423e2b42a063cfcde3b924e9107c501",
+      "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
+      "remediation_full_run": {
+        "passed": 29,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -3810,6 +5180,11 @@
       },
       "stage2_3_fresh": {
         "passed": 21
+      },
+      "remediation_full_run": {
+        "passed": 21,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -3826,6 +5201,11 @@
       },
       "stage2_3_fresh": {
         "passed": 22
+      },
+      "remediation_full_run": {
+        "passed": 22,
+        "failed": 0,
+        "skipped": 0
       }
     },
     {
@@ -3840,7 +5220,12 @@
       "stage2_2_attempt": {
         "not_started": 23
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 23,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/wp1a-trust-truthfulness.test.ts",
@@ -3855,7 +5240,12 @@
         "passed": 35,
         "skipped": 1
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 35,
+        "failed": 0,
+        "skipped": 1
+      }
     },
     {
       "file": "src/wp2-cost-truthfulness.test.ts",
@@ -3870,7 +5260,12 @@
         "passed": 50,
         "failed": 2
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 52,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/wp3-continuation-residuals.test.ts",
@@ -3884,7 +5279,12 @@
       "stage2_2_attempt": {
         "passed": 133
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 133,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/wp3-lifecycle-approval-truthfulness.test.ts",
@@ -3898,7 +5298,12 @@
       "stage2_2_attempt": {
         "passed": 44
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "passed": 44,
+        "failed": 0,
+        "skipped": 0
+      }
     },
     {
       "file": "src/wp3-r5-rendered-header.test.ts",
@@ -3912,8 +5317,12 @@
       "stage2_2_attempt": {
         "not_started": 17
       },
-      "stage2_3_fresh": {}
+      "stage2_3_fresh": {},
+      "remediation_full_run": {
+        "not_run": "browser environment (starts a real Chrome); outside the isolated offline run"
+      }
     }
   ],
-  "stage3_1_note": "Execution counts retain their named historical provenance; changed hashes/scope do not create new passes."
+  "stage3_1_note": "Execution counts retain their named historical provenance; changed hashes/scope do not create new passes.",
+  "remediation_note": "remediation_full_run records, per file, the complete isolated offline run of November 2026 on the remediated tree (stand-ins for every harness, planner and reviewer). stage2_* fields are unchanged historical provenance."
 }
