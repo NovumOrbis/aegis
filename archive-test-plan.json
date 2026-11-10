@@ -2458,13 +2458,13 @@
     },
     {
       "file": "src/f8-claude-2-1-201.test.ts",
-      "cases": 21,
+      "cases": 22,
       "scope": "SPECIAL_ENV",
       "scope_rule": "browser/native backend/OS environment required",
       "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "4f1a4ccda7ab42abef85f4ae6c1a4617eb0075671ad0fa0298b0325b412fd08d",
+      "sha256": "0c556b7a25c2f219ad7dafdc8132e62ba089a31febf87793d0cf2709e39be6c9",
       "stage2_2_attempt": {
         "not_started": 18
       },
@@ -2472,7 +2472,7 @@
       "pre_remediation_sha256": "224b3fed022c711d1d4cc7d490255e27cf15dafea0f1aafd7182228b8bba2ea8",
       "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
       "remediation_full_run": {
-        "passed": 21,
+        "passed": 22,
         "failed": 0,
         "skipped": 0
       }
@@ -2874,13 +2874,13 @@
     },
     {
       "file": "src/harness-adapter.test.ts",
-      "cases": 35,
+      "cases": 36,
       "scope": "CORE_COMPONENT",
       "scope_rule": "current invocation/worker-dispatch authority with injected adapters",
       "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "a9c99c0c203d6fa8461bdab3547ae4760ea68e9e701aa955135289d52fc34aeb",
+      "sha256": "503bd081c362d70ba1473e985ad0d9974578e7c21aaf25f73e0289ce70d9c7bb",
       "stage2_2_attempt": {
         "passed": 24
       },
@@ -2888,7 +2888,7 @@
       "pre_remediation_sha256": "fc34bdad599b174d3e3298872da38b33a230dfe8d839920ec49e88b9da5e6803",
       "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
       "remediation_full_run": {
-        "passed": 35,
+        "passed": 36,
         "failed": 0,
         "skipped": 0
       }
@@ -2990,17 +2990,17 @@
     },
     {
       "file": "src/i01-reentry-audit.test.ts",
-      "cases": 4,
+      "cases": 6,
       "scope": "CORE_COMPONENT",
       "scope_rule": "regression test added by the November 2026 remediation",
       "scope_evidence": "test source; KNOWN_LIMITATIONS.md",
       "safety_sensitive": true,
       "safety_disposition": "assertions pin a fixed defect; no risk waiver",
-      "sha256": "fbb198d8f4dd3c42355bbc3572657c5238761c92baa384806dd390a552482665",
+      "sha256": "542d112a7ebe5a0edc48df1e4c5e31ddc3a2a10ceabad8076875ee693171f0e2",
       "stage2_2_attempt": {},
       "stage2_3_fresh": {},
       "remediation_full_run": {
-        "passed": 4,
+        "passed": 6,
         "failed": 0,
         "skipped": 0
       }
@@ -3569,7 +3569,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "7f997ab7617d78ddf3e4ca0c8dc1b92e7d8fcc292d5fbf975212a7c193d03e26",
+      "sha256": "f97337ff971818b165a0daa53e64944129c22c9c0e257aba67d8c3d7b602673f",
       "stage2_2_attempt": {
         "passed": 32
       },
@@ -3628,13 +3628,13 @@
     },
     {
       "file": "src/pa9-release-surface.test.ts",
-      "cases": 20,
+      "cases": 21,
       "scope": "CORE_COMPONENT",
       "scope_rule": "retained local workflow/inspection/evidence/component regression",
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "4341534b819191dfda7af7426250742524481495487cdc3ec850399d9fee682a",
+      "sha256": "4e795328d4c08599c0bac99e38bd4215654322a3d7f67f1c9eeeeb252a39a7e1",
       "stage2_2_attempt": {
         "not_started": 20
       },
@@ -3644,7 +3644,7 @@
       "pre_remediation_sha256": "046f61c6e83b54b59e3dffc9003273d23b333b2231bbeaa0886db45488c962a8",
       "remediation_note": "November 2026 remediation: test source changed; see HISTORY.md and the commit that changed it.",
       "remediation_full_run": {
-        "passed": 20,
+        "passed": 21,
         "failed": 0,
         "skipped": 0
       }

@@ -52,7 +52,7 @@ env -i PATH="$T/bin:$(dirname "$(command -v node)"):/usr/bin:/bin:/usr/sbin:/sbi
 | Tree | Files | Cases | Passed | Failed | Skipped |
 |---|---:|---:|---:|---:|---:|
 | Candidate before the fixes | 262 | 5,643 | 5,641 | 0 | 2 |
-| After the November 2026 fixes | 266 | 5,673 | 5,671 | 0 | 2 |
+| After the November 2026 fixes | 266 | 5,678 | 5,676 | 0 | 2 |
 
 The two skipped cases are the opt-in historical audit-log cases described in ARCHIVE_TEST_MATRIX.md. The four excluded files (39 cases) start a real Chrome browser and were not run; browser behaviour remains unqualified. Several tests are timing-sensitive and can time out when the machine is under other load; run the suite on an otherwise idle machine. Per-file results of the final run are recorded in `archive-test-plan.json` (`remediation_full_run`).
 

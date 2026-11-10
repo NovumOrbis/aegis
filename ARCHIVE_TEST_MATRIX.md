@@ -9,9 +9,9 @@ The sections after this one are the record of the earlier preparation rounds (St
 | Tree | Files | Cases | Passed | Failed | Skipped |
 |---|---:|---:|---:|---:|---:|
 | Candidate before the fixes | 262 | 5,643 | 5,641 | 0 | 2 |
-| After the November 2026 fixes | 266 | 5,673 | 5,671 | 0 | 2 |
+| After the November 2026 fixes | 266 | 5,678 | 5,676 | 0 | 2 |
 
-- The suite now has 270 test files and 5,712 registered cases (previously 266 and 5,682): four regression files and 26 further cases were added; none was removed, skipped or weakened.
+- The suite now has 270 test files and 5,717 registered cases (previously 266 and 5,682): four regression files (10 cases) and 25 further cases in existing files were added; none was removed or skipped. Four existing assertions were changed because the contract they pinned was changed on purpose; HISTORY.md and the commits explain each.
 - The four browser files (39 cases) are not part of the isolated run. In one unplanned run during the November work they executed against a local Chrome: 33 cases passed and 6 timed out (the first three cases of `browser-live-convergence` and of `f8-rendered-task-panel`). That observation was not repeated and has no before-the-fixes comparison, so browser behaviour remains unqualified.
 - The selected core group of `scripts/archive-tests.mjs` now holds 803 cases (previously 802) because one regression case was added to a file in that group.
 - Test files changed in November 2026 carry `pre_remediation_sha256` in the plan next to their current hash.
