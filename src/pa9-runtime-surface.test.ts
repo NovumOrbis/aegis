@@ -245,7 +245,14 @@ describe("PA9-A: injected adapter vs native fixture vs production executor", () 
     expect(argv).toEqual(buildClaudeCliArgs(prompt, [], decision.model_id_bound, {
       jsonSchema: PLAN_AGENT_ROLE_CONTRACT.json_schema,
       appendSystemPrompt: PLAN_AGENT_ROLE_CONTRACT.instructions,
+      // I-03: the no-tool roles also name the built-in read tools as explicit denials.
+      denyReadOnlyBuiltins: true,
     }));
+    // I-03: stated literally as well, so the pin does not depend on the builder it is compared with.
+    const denied = argv.flatMap((arg, index) => (argv[index - 1] === "--disallowedTools" ? [arg] : []));
+    expect(denied).toEqual(["Write", "Edit", "NotebookEdit", "Bash", "WebSearch", "WebFetch", "Task", "Agent", "ToolSearch",
+      "Read", "Grep", "Glob", "LS", "NotebookRead"]);
+    expect(argv).not.toContain("--tools");
     // Aegis state, test variables, and provider credentials are not inherited.
     expect(root.fixture.lastEnvNames("plan")).toEqual([]);
   });
