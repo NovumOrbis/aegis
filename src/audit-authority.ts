@@ -6,7 +6,6 @@ import {
   fsyncSync,
   openSync,
   readFileSync,
-  writeSync,
 } from "fs";
 import { basename, dirname, join, resolve } from "path";
 import {
@@ -18,6 +17,7 @@ import {
   type IdentitySnapshot,
 } from "./output-paths.js";
 import { requireFilesystemCapabilities } from "./platform-capability-enforcement.js";
+import { writeFully } from "./atomic-file.js";
 
 export class AuditAuthorityError extends Error {
   constructor(message: string, readonly path: string) {
@@ -184,7 +184,7 @@ export function secureAuditAppend(
     }
     assertAuditLeaf(domain, leaf, opened, "audit log");
     assertDescriptorIdentity(fd, leaf, opened);
-    writeSync(fd, Buffer.from(data, "utf8"));
+    writeFully(fd, data);
     fsyncSync(fd);
   } finally {
     closeSync(fd);

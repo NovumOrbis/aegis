@@ -238,6 +238,21 @@ function assertLeaf(path: string, expected: IdentitySnapshot | null, label: stri
 }
 
 /**
+ * Write every byte of `data` or throw. `writeSync` may return a short count on
+ * a regular file (disk full, quota) without throwing; ignoring it would let a
+ * caller fsync, publish, or report a truncated record as complete.
+ */
+export function writeFully(fd: number, data: string | Buffer): void {
+  const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+  let offset = 0;
+  while (offset < bytes.length) {
+    const written = writeSync(fd, bytes, offset, bytes.length - offset);
+    if (!(written > 0)) throw new Error(`short write: ${offset} of ${bytes.length} bytes written`);
+    offset += written;
+  }
+}
+
+/**
  * Write `data` to `path` atomically: a fresh same-directory temp file, fsync'd
  * for durability, then renamed over the destination (C10).
  *
@@ -279,7 +294,7 @@ export function atomicWriteFile(
     revalidateParent(parent);
     assertLeaf(tmp, tempIdentity, "persisted-state temporary");
     assertLeaf(leaf, initial, "persisted-state destination");
-    writeSync(fd, typeof data === "string" ? Buffer.from(data, "utf8") : data);
+    writeFully(fd, data);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
@@ -330,7 +345,7 @@ export function exclusiveCreateFile(path: string, data: string | Buffer, mode = 
   try {
     revalidateParent(parent);
     assertLeaf(leaf, created, "exclusive persisted-state destination");
-    writeSync(fd, typeof data === "string" ? Buffer.from(data, "utf8") : data);
+    writeFully(fd, data);
     fsyncSync(fd);
   } finally {
     closeSync(fd);

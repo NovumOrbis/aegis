@@ -6,7 +6,6 @@ import {
   fsyncSync,
   openSync,
   readFileSync,
-  writeSync,
 } from "fs";
 import { basename, dirname, join, resolve } from "path";
 import {
@@ -18,7 +17,7 @@ import {
   type IdentitySnapshot,
 } from "./output-paths.js";
 import { requireFilesystemCapabilities } from "./platform-capability-enforcement.js";
-import { ensureProtectedParent } from "./atomic-file.js";
+import { ensureProtectedParent, writeFully } from "./atomic-file.js";
 
 export class PersistedAppendError extends Error {
   constructor(message: string, readonly path: string) {
@@ -203,7 +202,7 @@ export function securePersistedAppend(
       throw new PersistedAppendError(`persisted append descriptor/path identity differs at ${leaf}`, leaf);
     }
     revalidateParent(parent);
-    writeSync(fd, typeof data === "string" ? Buffer.from(data, "utf8") : data);
+    writeFully(fd, data);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
