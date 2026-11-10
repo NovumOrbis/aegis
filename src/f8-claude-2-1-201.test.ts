@@ -2,7 +2,8 @@
 /**
  * A regression built on a real trace: the stream Claude Code 2.1.201 wrote for a parent that called the Aegis
  * delegation tool over MCP (sanitized: paths, long lists and reasoning text trimmed; every session, line, message,
- * request and tool-call identifier replaced by a synthetic placeholder; rate-limit status values neutralized;
+ * request and tool-call identifier replaced by a synthetic placeholder; rate-limit status, session time, cost and
+ * timing values neutralized;
  * structure and cross-references unchanged).
  * The ledger used to report `unsupported_message_container` for it. Now the tool call and its result are
  * recorded and associated, and the new status lines are metadata that changes nothing.
@@ -115,7 +116,24 @@ describe("the 2.1.201 fixture carries no provider-side identifiers (S-01)", () =
   it("the rate-limit status line keeps its keys and carries neutral values", () => {
     const info = lines().find((l) => l.type === "rate_limit_event")!.rate_limit_info;
     expect(Object.keys(info).sort()).toEqual(["isUsingOverage", "rateLimitType", "resetsAt", "status", "surpassedThreshold", "utilization"]);
-    expect(info).toMatchObject({ resetsAt: 0, utilization: 0, isUsingOverage: false, surpassedThreshold: 0 });
+    expect(info).toMatchObject({ resetsAt: 0, utilization: 0, isUsingOverage: false, surpassedThreshold: 0, status: "allowed", rateLimitType: "synthetic" });
+  });
+
+  it("carries no session time, cost or timing of the recorded session", () => {
+    const iso = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g;
+    const stamps = lines().flatMap((l) => strings(l)).flatMap((value) => value.match(iso) ?? []);
+    expect(stamps.length).toBeGreaterThan(0);
+    expect(new Set(stamps)).toEqual(new Set(["2026-01-01T00:00:00.000Z"]));
+    const numbers = (value: unknown, key: string, out: Array<[string, number]> = []): Array<[string, number]> => {
+      if (typeof value === "number") out.push([key, value]);
+      else if (Array.isArray(value)) for (const item of value) numbers(item, key, out);
+      else if (value !== null && typeof value === "object") for (const [k, item] of Object.entries(value)) numbers(item, k, out);
+      return out;
+    };
+    const sessionSpecific = new Set(["total_cost_usd", "costUSD", "duration_ms", "duration_api_ms", "ttft_ms", "ttft_stream_ms", "time_to_request_ms"]);
+    const found = lines().flatMap((l) => numbers(l, "")).filter(([key]) => sessionSpecific.has(key));
+    expect(found.length).toBeGreaterThan(0);
+    for (const [key, value] of found) expect(value, key).toBe(0);
   });
 
   it("the cross-references between lines survive", () => {
