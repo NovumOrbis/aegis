@@ -28,7 +28,7 @@ Development used AI coding tools throughout. Design decisions and implementation
 | Plan Agent and requirements | A strong planner discusses the full requirement and product shape with the user, then plans in detail | **Partly implemented.** A bounded clarification dialogue (Spec Agent) and one structured planning call (Plan Agent), both through Claude Code |
 | Plan loop | Worker output, review findings and check results return to the planner for repair, re-planning or further discussion | **Not implemented.** The plan is produced once. Suggested remediation is recorded in the audit log and used only for scoring and display; nothing acts on it |
 | Small tasks | Focused tasks with explicit scope, dependencies and acceptance, to limit drift and context load | **Implemented** as a dependency graph of typed tasks; implementation tasks must declare the files they touch. The intended effect on model behaviour was not measured |
-| Models by difficulty | Match model and harness to task difficulty; consult or escalate when needed | **Partly.** A fixed rule maps task type and risk to a Claude model tier. No consultation, escalation or outcome-based reassignment |
+| Models by difficulty | Match model and harness to task difficulty; consult or escalate when needed | **Partly.** A rule-based assignment picks a Claude model tier from task type, risk, the planner's per-task hint and optional policy-file settings; a risk floor always applies. No consultation, escalation or outcome-based reassignment |
 | Native harnesses | Workers run in real agent harnesses, not only behind HTTP APIs | Claude Code for every role. **Experimental:** Codex and DeepSeek (`dsh`) as text-only workers, each needing an operator-written verification record. See [Harnesses](#harnesses) |
 | Parallelism and integration | Parallel workers with isolation and an integration step | Dependency-ordered waves, three workers at once by default. **No isolation and no merge step:** workers edit the same target directory in place |
 | Review | Whole-result audit, review by a different model, repair loop | Static checks, a Claude review model and a cross-task consistency check run after execution. **Results are recorded, not enforced.** The reviewer is always a Claude model. No repair |
@@ -36,7 +36,7 @@ Development used AI coding tools throughout. Design decisions and implementation
 | Canvas | Watch many projects; re-wire nodes, insert reviews and feedback loops by hand | Local dashboard: multi-project view, run creation, plan approval, cancellation, clarification replies, acceptance records. **The graph is read-only**; editing routes answer HTTP 410 |
 | Autonomy | Auto, Review Plan and Manual modes; required approvals can never be bypassed | **Only human plan approval is reachable.** Every governed run stops for approval; `--autonomy` is rejected by `aegis run` |
 | Experience and AMI | Project memory and cross-project experience; AMI supplies outside model information | Memory and pattern-store code exists and is reachable only through manual commands. **It is not fed into planning.** No interface to AMI exists in this repository; the model catalogue here is a static table |
-| Pause and resume | Continue across sessions | **Checkpoint resume is disabled** at compile time. `aegis run <run_id>` can continue an interrupted run from its audit log; it never re-runs a task that had started |
+| Pause and resume | Continue across sessions | **Checkpoint resume is disabled** at compile time. `aegis run <run_id>` can continue an interrupted run from its audit log only when no task was in flight; if a task had started and has no recorded outcome, the run is aborted rather than the task re-run |
 | Beyond code | The same loop for other work, such as multi-modal production | **Not implemented.** Task types are fixed to software work |
 
 "Not implemented" rows are part of the original design. They are kept here as unfinished research, not as a roadmap.
@@ -57,6 +57,8 @@ aegis run --goal "TEXT"
   8. project checks, if the policy file declares any                  (recorded)
   9. EXECUTION_COMPLETED is written
 ```
+
+Steps 7 to 9 happen only when every task completed. If a task fails or times out, the tasks already running in that wave finish, and the run then stops with status `failed`: no review, no project checks and no `EXECUTION_COMPLETED`.
 
 "Completed" means the run finished. It does not mean a review or a check passed. Lifecycle, plan approval, verification state, acceptance and cost are reported separately; use `governance-status` and `quality-score` to read verification, not the exit code of `aegis run`.
 
@@ -84,11 +86,11 @@ A model API returns text. A harness (Claude Code, Codex CLI, DeepSeek `dsh`) is 
 | | Claude Code | Codex CLI | DeepSeek `dsh` |
 |---|---|---|---|
 | Roles | Spec, Plan, worker, reviewer | Worker only | Worker only |
-| Usable profiles | text, read-only review, implement (Read/Write/Edit) | **text only** | **text only** (pinned `dsh` 0.2.1-rc.3) |
+| Usable profiles | text; read-only file access for research, review and test tasks (research and review may also be granted web search, subject to policy); implement (Read/Write/Edit) | **text only** | **text only** (pinned `dsh` 0.2.1-rc.3) |
 | Shell for workers | None. No worker type is granted Bash | Disabled | Disabled |
 | How it is enabled | Default. Uses your local Claude Code login | Operator record in `policy.json` (executable hash and model descriptor) | Operator record in `policy.json` (entry-script hash, dedicated home) |
-| Model identity recorded | The id that was requested | The id that was requested | The id that was requested |
-| Cost recorded | Token usage the CLI reports, with coverage; not billing | Not recorded | Not recorded |
+| Model identity recorded | The id that was requested | The id that was requested | The id that was requested, when the pinned launch arguments carry it |
+| Cost recorded | Token usage the CLI reports, with coverage; not billing | Token counts when the CLI reports them; no cost figure | Not recorded |
 | Tool activity recorded | The worker CLI's own transcript | Not observed | Not observed |
 
 Read/write profiles for Codex and DeepSeek are wired in source and switched off; they were never qualified on real harnesses. A task of type `test` can only read files; commands are run only by project checks.
@@ -130,13 +132,13 @@ Live execution is outside this minimal reproduction path.
 
 - **Research code.** No production use, no multi-user host, no untrusted repositories. There is no operating-system sandbox. The boundary assumed everywhere is one trusted local user. No stable API or persisted format.
 - **It edits your repository in place.** Aegis edits your repository in place; there is no isolated workspace or repository copy for `aegis run`, and parallel workers share that one directory. Use a clean branch or a throwaway clone and inspect `git status --untracked-files=all`, `git diff` and `git diff --cached` yourself.
-- **Review is recorded, not enforced.** A failed static check, a failing review verdict or a failing project check never stops `EXECUTION_COMPLETED`. `aegis run` exits 0 whether tasks failed or reviews failed. A failing project check is recorded and shown, but it does not change the verification state derived from the reviews.
+- **Review is recorded, not enforced.** Once every task has completed, a failed static check, a failing review verdict or a failing project check never stops `EXECUTION_COMPLETED`. `aegis run` exits 0 whether tasks failed or reviews failed. A failing project check is recorded and shown, but it does not change the verification state derived from the reviews.
 - **Review covers a captured subject.** For implementation tasks the reviewer sees the declared files as captured when the task completed; other tasks are response-only. This verifies a historical captured subject. It does not establish current working-tree equality. Files a worker changed without declaring them are not reviewed.
-- **Continuing an interrupted run does not review earlier tasks.** If the process stops after some tasks finished, `aegis run <run_id>` finishes the run without reviewing the tasks completed before the interruption. Each of them gets an explicit unverified record (`audit_not_run_after_recovery`). They are never shown as verified, and they are not reviewed later.
+- **Continuing an interrupted run does not review earlier tasks.** If the process stops between tasks, `aegis run <run_id>` finishes the run without reviewing the tasks completed before the interruption (if a task was in flight, the run is aborted instead). Each earlier task that has no review record of its own gets an explicit unverified record (`audit_not_run_after_recovery`). Such tasks are never shown as verified, and they are not reviewed later.
 - **Tool removal for the planner and reviewer is requested, not proven.** Spec, Plan and review calls run in an empty temporary directory, are granted no tool, and are passed explicit denials for write, shell, network, delegation and the built-in read tools (Read, Grep, Glob, LS, NotebookRead). A deny list covers only the names it lists, and what the Claude Code CLI enforces was not checked on a real CLI. `AEGIS_ROLE_NO_BUILTIN_TOOLS=1` asks the CLI to remove every built-in tool for these calls instead; that mode has never been run against a real CLI and may break their structured output. The `no-tools` label on those records names the intended envelope.
 - **The audit log has limits.** `verify-chain` detects edits, reordering and removal from the middle by someone without the key. It does not detect removal of the newest entries or of the whole file, and by default the key is stored next to the log.
 - **The policy file is trusted as found.** An unsigned `policy.json` is accepted. It cannot widen a task's tool capabilities, but it can add project checks (commands Aegis will run), delegation grants and autonomy settings. `policy-sign` detects edits only while the signature file is present; removing the signature, or restoring an older signed pair, is not detected.
-- **Approval does not carry the target directory.** The target is bound to the run before approval and is shown to the approver, but it is stored in the run record, not in the approval evidence.
+- **Approval does not carry the target directory.** The target is bound to the run before approval and the dashboard shows it, but it is stored in the run record, not in the approval evidence.
 - **Approver identity is not verified.** An approval records a source label. The dashboard gives its session cookie to a browser that loads its page from the loopback address; it cannot tell other local processes or users apart.
 - **Your Claude Code user settings apply.** Calls read user-level settings, including hooks. Settings inside the target repository are not read.
 - **No real end-to-end acceptance.** See [Evidence](#evidence).
@@ -167,7 +169,7 @@ node bin/aegis.js dashboard                         # local dashboard on 127.0.0
 
 A run for a project with no registered target fails with `target_working_directory_required`.
 
-To have Aegis run real commands after the work, declare them in the project's `policy.json` (under the Aegis state directory, `.aegis/projects/NAME/policy.json`). They are bound into the decision you approve:
+To have Aegis run real commands after the work, declare them in the project's `policy.json` (by default under the Aegis state directory, `.aegis/projects/NAME/policy.json`). They are bound into the decision you approve:
 
 ```json
 { "projectChecks": [ { "id": "unit", "argv": ["node", "--test"], "timeoutMs": 120000 } ] }
