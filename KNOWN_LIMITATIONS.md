@@ -1,12 +1,12 @@
 # Known limitations
 
-Do not use this research preview in production or as a security control. The following five critical concerns were reported for the v4 source line and remain unresolved for this candidate; this preparation did not rerun security experiments or establish a fix:
+Do not use this research preview in production or as a security control. Five critical concerns were reported for the v4 source line. Two source audits in November 2026 re-checked each of them against the code and with offline tests; none was exercised against a real harness. Their state in this snapshot:
 
-1. Recovery may bypass the audit path.
-2. Judge conclusions do not necessarily gate completion.
-3. The judge has read-tool permissions, affecting reviewer isolation.
-4. Tail truncation of the HMAC audit log may go undetected.
-5. Approval is not bound to the target workspace.
+1. **Recovery bypassing the audit path: narrowed and recorded, not closed.** Checkpoint resume is disabled at compile time. Continuing an interrupted run with `aegis run <run_id>` still does not review the tasks that finished before the interruption. Each such task now gets an explicit `AUDIT_UNVERIFIED` record with the reason `audit_not_run_after_recovery`, so the gap is stated instead of silent; the task is never shown as verified and is not reviewed later. On such a run the cross-task consistency check covers only the tasks executed after the interruption.
+2. **Judge conclusions do not gate completion: unchanged, by design.** `EXECUTION_COMPLETED` is written whatever the static audit, the review model or a project check reported, and `aegis run` exits 0 either way. Review failures are projected as unverified, never as verified. A failed project check is recorded and displayed but does not change the verification state.
+3. **Judge tool permissions: reduced, not proven.** Spec, Plan and review calls run in an empty temporary directory with no tool granted, and with explicit denials for write, shell, network, delegation and the built-in read tools (Read, Grep, Glob, LS, NotebookRead). Whether the Claude Code CLI enforces those denials, and whether a given CLI version has further tools outside the list, was not checked on a real CLI. `AEGIS_ROLE_NO_BUILTIN_TOOLS=1` requests removal of every built-in tool instead; it has never been run against a real CLI and may break structured output.
+4. **Tail truncation of the HMAC audit log is undetected: unchanged.** `verify-chain` checks the chain from its first entry and has no external anchor, so removing the newest entries, or the whole file, leaves a chain that verifies. By default the key file sits in the same directory as the log.
+5. **Approval is not bound to the target workspace: unchanged.** The target directory is bound to the run before approval and used fail-closed afterwards, but the binding is stored in the run record. It is not part of the approval evidence or of the hashed decision.
 
 Additional limits include unverified responding-model identity, partial evidence coverage, cost data that is not billing evidence, and no general workspace sandbox. A build, test, approval record, or digest does not certify correctness. Real provider and end-to-end behavior require separate qualification.
 
@@ -27,3 +27,16 @@ Gated tasks and approval records do not establish authenticated operator identit
 ## Retained delivery experiment
 
 `deliver()` is not reachable from the currently shipped public CLI or Dashboard entrypoints. Delivery Adapter is retained experimental research/library code, not a supported delivery capability. The archive does not promise file/Git/callback delivery as a public workflow. This static entrypoint observation is not an operating-system access-control guarantee; the implementation remains in the source for study.
+
+## Further limits recorded in November 2026
+
+These were found while auditing areas the first audit had not covered. They are not fixed.
+
+- **The policy file is trusted as found.** An unsigned `policy.json` is accepted on every governed run. It cannot widen a task's tool capabilities, but it can add project checks (commands Aegis runs), delegation grants, an autonomy block, and pin Codex or DeepSeek workers. Removing the signature file, or restoring an older signed policy together with its signature, is not detected.
+- **A cancelled run does not stop a running worker.** Cancellation is recorded and honoured between steps; the harness process of a task that is already running is not signalled (only delegated child processes are). If the process driving the run dies while a cancellation is open, the run stays in an unconfirmed-cancellation state.
+- **A second terminal event is possible without a cancellation request.** Nothing prevents `ABORTED` being appended after `EXECUTION_COMPLETED` (or the reverse) by a caller that fails late; the run record and the lifecycle projection then disagree. No supported entry point is known to do this.
+- **A run lock left by a crash can need manual removal.** If a process dies between creating the per-run lock file and writing its owner token, or the recorded process id has been reused, the lock is treated as held and is not recovered automatically.
+- **`policy-eval` can differ from the run.** The planning-only preview applies failure-history tightening; the governed run does not.
+- **Codex time-outs send one termination signal.** On time-out or output overflow the Codex worker process is sent SIGTERM once, without escalation or confirmation of exit.
+- **DeepSeek delegation relies on the tool title.** A delegating `dsh` session is allowed exactly one kind of tool call, recognised by its title being the delegation tool's name. The title format of a real `dsh` was not observed; if it differs, delegation from `dsh` is refused.
+- **A missing response file skips review silently.** If a non-artifact task's saved response disappears between completion and the post-run audit, that task gets no review record.

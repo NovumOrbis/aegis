@@ -20,3 +20,10 @@ The exact original test and its failure evidence are retained in the private Sta
 ## Stage 2.3 launcher-contract migration
 
 The Stage 2.2 `src/executor-authority-binding.test.ts` source SHA-256 was `bdbb06f3aad49d4372e0b1aa6c5ab86080eb7ba6bd384ea67efd87c3e815cc24`. Its C3-T3 production-transport check read a deliberately excluded standalone `bin/aegis-serve.js`, causing ENOENT. The archive version scans all retained JavaScript launchers (including local provisioning), verifies package entrypoint coverage and the removed launcher's absence, and keeps the runtime forwarding guard and every other injection/identity assertion. The old launcher remains excluded; this migration grants no new execution authority. See ARCHIVE_TEST_MATRIX.md for the bounded fixture results and remaining gaps.
+
+## November 2026 remediation notes
+
+A second audit round re-checked the first source audit, ran the complete offline suite for the first time, and made a bounded set of fixes, each with a regression test. Two document-contract changes belong to this history:
+
+- `src/pa9-release-surface.test.ts` and `src/pa4-private-alpha-onboarding.test.ts` used to pin two candidate-stage status sentences of README.md and KNOWN_LIMITATIONS.md word for word. They now assert status invariants instead (development stopped; not a release; no roadmap or maintenance commitment; no document presents a review or approval as established). The table above still describes the earlier migration; where it says the README checks "pending independent review", read "publication-status invariants".
+- The detailed references `docs/ARCHITECTURE.md`, `docs/harnesses.md` and `docs/known-limitations.md` were restored from the development line after a claim-by-claim check against the source, with corrections. Design records, the change log and release-process documents of the development line were not restored; source comments that cite them (ADR numbers, `docs/design/...`) point at documents that are not part of this repository.

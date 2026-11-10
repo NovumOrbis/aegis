@@ -25,7 +25,7 @@ statements were checked by reading the source, not by running live agents.
   developed on macOS; other platforms were not validated. Networks that need a
   proxy or custom CA for the Claude Code CLI are not supported, because proxy
   and loader variables are not passed to executor children
-  (`src/subagent-bridge.ts:389-401`).
+  (`src/subagent-bridge.ts`).
 
 ## Execution
 
@@ -46,18 +46,18 @@ statements were checked by reading the source, not by running live agents.
   it (UNVERIFIED).
 - **The plan is produced once.** There is no re-planning or repair loop: the
   planner is called once per run, and a rejected planner output aborts the run
-  (`src/orchestration-runtime.ts:1514-1517,3110`).
+  (`src/orchestration-runtime.ts,3110`).
 - **Post-run review is recorded and does not gate completion.** After the
   waves finish, the static, Judge and consistency audits write `AUDIT_PASS` /
   `AUDIT_FAIL` events, and `EXECUTION_COMPLETED` is written regardless of those
-  results (`src/orchestration-runtime.ts:2927-3000`). A failed verdict is not
-  re-executed (`src/orchestration-runtime.ts:2261-2282`).
+  results (`src/orchestration-runtime.ts`). A failed verdict is not
+  re-executed (`src/orchestration-runtime.ts`).
 - **Parallel workers edit the same target directory in place.** Ready nodes run
   concurrently (default ceiling 3, lower for L3/L4 plans) with the project's
   registered target as their working directory; Aegis makes no copy, no
   isolated workspace, no per-worker snapshot and does not coordinate file-level
-  edits (`src/orchestration-runtime.ts:2843-2870`, `src/execute-node.ts:1161-1170`,
-  `src/policy-gate.ts:428-433`). The standalone `aegis workspace` commands are
+  edits (`src/orchestration-runtime.ts`, `src/execute-node.ts:1161-1170`,
+  `src/policy-gate.ts`). The standalone `aegis workspace` commands are
   not used by `aegis run`.
 - **Model identity is request-asserted.** The recorded model id for a Codex or
   DeepSeek node is the id Aegis asked for. Claude's `message.model` is
@@ -81,7 +81,7 @@ statements were checked by reading the source, not by running live agents.
 - **Harness re-assignment is silent.** A `harness_hint` naming a harness that
   `allowedHarnesses` does not list is assigned to `claude`; no warning is
   emitted, and the result is visible only in the persisted policy decision
-  (`src/policy-gate.ts:1811-1815`).
+  (`src/policy-gate.ts`).
 - **Codex refuses a workspace that has a `.codex` project config** under the
   default confinement, and user-level Claude settings and hooks are still
   trusted (see [`harnesses.md`](harnesses.md) section 9).
@@ -96,16 +96,20 @@ statements were checked by reading the source, not by running live agents.
   advances an existing run to its next gate, and a run that stopped before
   dispatch continues from its first incomplete durable phase; a restart that
   finds a node started but without a terminal event aborts the run instead of
-  replaying the worker (`src/orchestration-runtime.ts:2765-2780`). Whether
-  recovery can bypass the audit path is one of the open concerns in the root
-  file.
+  replaying the worker (`restoreSchedulerFromAudit` and its caller in
+  `src/orchestration-runtime.ts`). Tasks that completed before the interruption
+  are not reviewed by the continuing process: each gets an explicit
+  `AUDIT_UNVERIFIED` record with reason `audit_not_run_after_recovery`
+  (`recordAuditGapForRestoredNodes`), and the consistency check then covers only
+  the tasks executed after the interruption. This is the reported
+  recovery-bypasses-audit concern: recorded, not closed.
 - **A run needs a registered target.** `aegis run` and the dashboard's New run
   are refused (`target_working_directory_required`) unless the project was
   created with `aegis project init <name> --working-dir <existing-directory>`.
   Aegis never falls back to the current directory. There is no command to
   change a project's target later; create a new project for another repository.
   If the bound directory later disappears, the run stops with
-  `workspace_missing` (`src/orchestration-runtime.ts:2750-2755`).
+  `workspace_missing` (`src/orchestration-runtime.ts`).
 - **Clean Git is recommended, not enforced.** Aegis does not check whether the
   target repository has uncommitted or untracked changes. Start from a
   committed state on a disposable branch or worktree so you can tell the run's
@@ -120,7 +124,7 @@ statements were checked by reading the source, not by running live agents.
   (`src/doctor.ts:117-121`), and a run without working CLI authentication fails
   when it first calls a model. `ANTHROPIC_API_KEY` in your shell does not
   authenticate a governed run, because `ANTHROPIC_*` is stripped from
-  executor children (`src/subagent-bridge.ts:389-401`).
+  executor children (`src/subagent-bridge.ts`).
 - **Executor identity has a residual race.** The approved executable is
   hash-verified immediately before each spawn, but Node has no `fexecve`, so a
   same-user process that can replace the executable inside the interval before
@@ -145,7 +149,7 @@ statements were checked by reading the source, not by running live agents.
   also records the tool calls the CLI reports in its own stream-json transcript
   (`tool_activity`: ordinal, tool name, an unsalted SHA-256 of the input, and
   `ok` / `error` / `no_result`, `src/tool-activity.ts:23-32,105`) and the exact
-  allow/deny tool envelope the CLI was given (`src/subagent-bridge.ts:718-726`).
+  allow/deny tool envelope the CLI was given (`src/subagent-bridge.ts`).
   That is the CLI's own account, not an OS-level trace; inputs are kept only as
   digests (a short input can be guessed) and outputs are not kept, so it does
   not show what a tool did or that a test passed. A response saying it ran
@@ -157,22 +161,28 @@ statements were checked by reading the source, not by running live agents.
   `too_many_calls`, `transcript_too_large`, `src/tool-activity.ts:34-50`).
   A worker output in any other shape (plain text, empty output, no single
   final result line) fails the call with a generic error rather than a guessed
-  result (`src/subagent-bridge.ts:825-845`). Compatibility with the real CLI
+  result (`src/subagent-bridge.ts`). Compatibility with the real CLI
   was checked only against synthetic transcripts in this repository's tests
   (UNVERIFIED against a live CLI version).
-- **The Spec, Plan and Judge calls have no tool record.** They are given an
-  empty allow-list and an explicit deny list for write, shell, web and
-  delegation tools (`src/node-capability-authority.ts:70-78`), but they are not
-  launched with `--tools ""` and the CLI's default built-in read tools are not
-  removed from them (`src/claude-code-adapter.ts:382-393` applies that only to
-  confined text workers). This is the reported Judge read-permission concern.
+- **The Spec, Plan and Judge calls have no tool record, and their tool removal
+  is requested, not proven.** They run in an empty temporary directory, are
+  given an empty allow-list, and are passed explicit denials for write, shell,
+  web and delegation tools (`CLAUDE_EXPLICIT_DENIAL_TOOLS`) and for the built-in
+  read tools (`CLAUDE_READ_ONLY_BUILTIN_TOOLS`: Read, Grep, Glob, LS,
+  NotebookRead), both in `src/node-capability-authority.ts`. By default they are
+  not launched with `--tools ""`; `AEGIS_ROLE_NO_BUILTIN_TOOLS=1`
+  (`src/harness-invoke-options.ts`) adds it, and that combination with
+  `--json-schema` structured output has never been run against a real CLI.
+  A deny list covers only the names it lists; what the CLI enforces is
+  UNVERIFIED. This is the reported Judge read-permission concern, reduced but
+  not closed.
 - **`VERIFIED` means reviewed, not approved**, and never "the repository was
   verified". Inspect the complete change set yourself:
   `git status --untracked-files=all`, `git diff`, and `git diff --cached`, and
   open every untracked file `git status` lists.
 - **Model review can fail closed.** If policy leaves no eligible review model
   (one whose model id differs from the worker's), the task is `UNVERIFIED`,
-  never self-reviewed (`src/policy-gate.ts:1978-2015`).
+  never self-reviewed (`src/policy-gate.ts`).
 - **Audit-chain scope.** `aegis verify-chain` checks the HMAC chain of the
   retained log. The default key is a keyfile stored next to the log, so
   tamper-evidence holds only against someone who cannot read it, and removal
@@ -184,7 +194,7 @@ statements were checked by reading the source, not by running live agents.
   options (`--skip-spec` and `--spec-max-rounds` are CLI-only), and changing a
   project's target directory. The dashboard's graph, plan and provider-settings
   read endpoints are internal diagnostics, not a stable API, and their former
-  write routes answer HTTP 410 (`bin/aegis-dashboard.js:319-345`).
+  write routes answer HTTP 410 (`bin/aegis-dashboard.js`).
 - **The Claude Code plugin is not part of this snapshot.** There is no
   `.claude-plugin/`, hook or `/aegis:*` skill in the tree.
 - **Legacy and advanced commands** (`workspace`, `memory`, `pattern`,

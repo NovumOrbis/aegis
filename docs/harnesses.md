@@ -35,7 +35,7 @@ A node can be served by Codex or DeepSeek only if its declared capabilities
 express no tool at all: any `fileRead`, `fileWrite` or `shell` requirement maps
 to a profile these harnesses cannot hold, `network` and git are refused, and L4
 nodes are never admitted (`src/execution-profile.ts:150-157`,
-`src/policy-gate.ts:1829-1850`).
+`src/policy-gate.ts`).
 
 ## 1. Prerequisites
 
@@ -62,7 +62,7 @@ one, export `AEGIS_EXECUTOR=/absolute/path/to/claude` before approving
 time only; nothing downstream reads it.
 
 Claude workers are started with `--setting-sources user` and `--settings {}`
-(`src/subagent-bridge.ts:695-697`), so a target repository's own `.claude`
+(`src/subagent-bridge.ts`), so a target repository's own `.claude`
 settings and hooks are not loaded in a worker.
 
 ## 3. Codex
@@ -91,7 +91,7 @@ settings and hooks are not loaded in a worker.
    ```
 
    Without a matching record no Codex worker is admitted
-   (`src/policy-gate.ts:1850-1866`).
+   (`src/policy-gate.ts`).
 
 Codex is launched as `codex exec --json ... --skip-git-repo-check --ephemeral
 --ignore-user-config --ignore-rules -C <cwd> -m <model>` with every feature
@@ -133,7 +133,7 @@ Location: `<AEGIS state>/projects/<name>/policy.json`, i.e.
 `.aegis/projects/<name>/policy.json` under the directory you run `aegis` from,
 or under `AEGIS_ROOT` when set (`src/project-context.ts:251`). Sign it so
 PolicyGate trusts it: `aegis policy-sign` (an unsigned file is accepted with a
-stderr warning, `src/policy-gate.ts:593,710`; a present but invalid signature
+stderr warning, `src/policy-gate.ts,710`; a present but invalid signature
 refuses the policy, `:590`).
 
 Codex only:
@@ -168,14 +168,14 @@ DeepSeek added:
 
 Keep `launchArgs` and `textProfile` exactly as shown; Aegis refuses any other
 combination (`src/deepseek-acp-config.ts:105-127,160-170`). Fields are parsed in
-`src/policy-gate.ts:802-835` and `src/deepseek-acp-config.ts:245-286`.
+`src/policy-gate.ts` and `src/deepseek-acp-config.ts:245-286`.
 
 A node picks a worker harness through the plan's `harness_hint`. A hint naming
 a text-only worker harness is honoured only if `allowedHarnesses` lists it; a
 hint naming any harness that `allowedHarnesses` does not list is assigned to
 `claude` instead. This clamp is **silent**: PolicyGate writes no warning, and
 the assigned harness is visible only in the persisted policy decision that you
-approve (`src/policy-gate.ts:1798-1815`). An unknown hint produces a decomposer
+approve (`src/policy-gate.ts`). An unknown hint produces a decomposer
 warning only (`src/decomposer.ts:315-316`).
 
 Optional delegation (absent means no delegation exists):
@@ -197,24 +197,24 @@ the plan you approve.
   grant runs with `--tools ""` and `--max-turns 1`; a Codex worker runs under
   a generated read-only permission profile instead of the legacy sandbox; a
   DeepSeek worker runs under the text overlay
-  (`src/claude-code-adapter.ts:382-393`, `src/subagent-bridge.ts:690,700`,
+  (`src/claude-code-adapter.ts`, `src/subagent-bridge.ts,700`,
   `src/codex-cli-adapter.ts:106-107`).
 - `AEGIS_TEXT_NODE_CONFINEMENT=0` opts out (any other value, or unset, keeps it
   on). An opted-out run is **not** confined: a tool-less Claude node keeps the
   CLI's default built-in tools and turn limit, and Codex runs with the legacy
   `--sandbox read-only`, which can read the whole disk
-  (`src/harness-invoke-options.ts:51-60`). Do not use it with untrusted input.
+  (`src/harness-invoke-options.ts`). Do not use it with untrusted input.
 - Do not set `AEGIS_OFFLINE_FIXTURE_PROFILES`, `AEGIS_ACP_TRACE_FILE`,
   `AEGIS_CLAUDE_STDOUT_TRACE_FILE` or `AEGIS_CODEX_STDOUT_TRACE_FILE` in normal
   use. The trace files record prompts, replies and absolute paths
-  (`src/deepseek-acp-adapter.ts:702`, `src/subagent-bridge.ts:584-586`,
+  (`src/deepseek-acp-adapter.ts`, `src/subagent-bridge.ts`,
   `src/codex-cli-adapter.ts:427-428`).
 - Text produced by one provider is forwarded to the next node's provider. Do
   not put secrets in the goal or expect Aegis to redact them.
 - Executor children receive the host environment minus `AEGIS_*`, `ANTHROPIC_*`,
   `OMNIGENT_*`, `OPENAI_*`, anything ending in `_API_KEY`, `_AUTH_TOKEN`,
   `_TOKEN`, `_SECRET` or `_PROXY`, and loader/runtime-injection variables
-  (`src/subagent-bridge.ts:389-401`; an approval can add back only the
+  (`src/subagent-bridge.ts`; an approval can add back only the
   variables it names).
 
 ## 7. Run, approve, inspect
@@ -248,7 +248,7 @@ records a source label, not an authenticated person.
   DeepSeek workers has not been exercised.
 - Backend model identity: recorded ids are request-asserted.
 - Billing-accurate cost; observed tool activity for Codex and DeepSeek (the
-  ledger records `not_observed`, `src/claude-code-adapter.ts:242-253`,
+  ledger records `not_observed`, `src/claude-code-adapter.ts`,
   `src/codex-cli-adapter.ts:17`).
 - An earlier private development effort recorded a few real multi-harness
   demonstrations. Those records are not part of this repository and are not
@@ -259,12 +259,12 @@ records a source label, not an authenticated person.
 **Normal runs vs injected test judges.** `aegis run --goal` uses the real Plan
 Agent and the real Audit Judge, both on Claude Code. The orchestration library
 also accepts an injected judge (`options.judge`,
-`src/orchestration-runtime.ts:238,2119-2121`); `bin/aegis.js` never passes one.
+`src/orchestration-runtime.ts,2119-2121`); `bin/aegis.js` never passes one.
 A report from an injected judge is recorded with
 `reviewer_model: injected_test_transport` and shown as
 `UNVERIFIED / reviewer_test_transport` ("simulated; no model was invoked"),
-never as a model verification (`src/orchestration-runtime.ts:2224-2230`,
-`src/verification-state.ts:51`). `quality-score` reports `audit_pass_rate` over
+never as a model verification (`src/orchestration-runtime.ts`,
+`src/verification-state.ts`). `quality-score` reports `audit_pass_rate` over
 audit events without simulated model reviews, `raw_audit_event_pass_rate` over
 every audit event, and `simulated_review_events_excluded`
 (`bin/aegis.js:288-290`).

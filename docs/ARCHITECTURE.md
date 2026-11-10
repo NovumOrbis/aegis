@@ -57,46 +57,49 @@ or `bin/` ever sets them, and `waiting_for_human_edit` is only read, never set
 ### Facts about the lifecycle
 
 - **The plan is produced once.** `decomposeAndPolicy` is called a single time
-  per run (`src/orchestration-runtime.ts:3110`). A planner output the contract
+  per run (`src/orchestration-runtime.ts`). A planner output the contract
   rejects ends the run with `ABORTED` ("Plan output rejected",
-  `src/orchestration-runtime.ts:1514-1517`). There is no re-planning or repair
+  `src/orchestration-runtime.ts`). There is no re-planning or repair
   loop. A restart of an existing run that already reached the plan gate recovers
   the stored plan instead of calling the planner again
-  (`src/orchestration-runtime.ts:3097-3108`).
+  (`src/orchestration-runtime.ts`).
 - **Post-run review is recorded, not enforced.** After all waves succeed, the
   runtime writes the cost summary, runs the post-wave audit, optionally runs
   approved project checks, and then writes `EXECUTION_COMPLETED`
   unconditionally with respect to the audit outcome
-  (`src/orchestration-runtime.ts:2927-3000`). A failed judge verdict is
+  (`src/orchestration-runtime.ts`). A failed judge verdict is
   recorded as `AUDIT_FAIL` with a `remediation_action` and the loop moves on
-  (`src/orchestration-runtime.ts:2261-2282`); nothing re-executes the node
+  (`src/orchestration-runtime.ts`); nothing re-executes the node
   (`src/remediation.ts` only classifies). Whether a Judge conclusion should
   gate completion is one of the reported open concerns in the root
   `KNOWN_LIMITATIONS.md`.
 - **A failed node stops later waves, not its own wave.** If any node of a wave
   fails, the wave's other nodes still run to completion (`Promise.allSettled`),
   then the runtime returns without the post-run audit and without
-  `EXECUTION_COMPLETED` (`src/orchestration-runtime.ts:2843-2903`). The run
+  `EXECUTION_COMPLETED` (`src/orchestration-runtime.ts`). The run
   state then derives as `failed`.
 - **Parallel workers share the target directory.** All nodes whose
   dependencies are met are dispatched together, bounded by the decision's
   `maxConcurrency` (policy default 3, capped by the plan's worst risk level:
-  L4 one, L3 two; `src/policy-gate.ts:232,428-433,1421`). The orchestrator passes no isolated
+  L4 one, L3 two; `src/policy-gate.ts,428-433,1421`). The orchestrator passes no isolated
   workspace to `executeNode`, so each worker's cwd is the project's registered
-  target directory (`src/orchestration-runtime.ts:2843-2870`,
+  target directory (`src/orchestration-runtime.ts`,
   `src/execute-node.ts:1161-1170`). Concurrent writers can overwrite each
   other; Aegis does not coordinate file-level edits. The standalone
   `aegis workspace` commands are not used by `aegis run`.
 - **Crash recovery fails closed.** If a restart finds a node that has a
   `NODE_STARTED` but no terminal node event, the run is aborted rather than
-  the worker replayed (`src/orchestration-runtime.ts:2765-2780`). Runs that
+  the worker replayed (`runWaves` in `src/orchestration-runtime.ts`). Runs that
   stopped before dispatch continue from their first incomplete durable phase.
+  Tasks restored as completed are not reviewed again; each is given an explicit
+  `AUDIT_UNVERIFIED` / `audit_not_run_after_recovery` record before the run
+  closes.
 - **Compile-time disabled capabilities.** `moa`, `checkpointResume`,
   `executionResume` and `learnedPatternReuse` are `false` in a frozen
   constant with no runtime configuration path (`src/capability-profile.ts:1-17`).
   `aegis resume` only lists checkpoint evidence (`bin/aegis.js:2068`; its
   `--budget` path answers `capability_disabled`); the dashboard resume route
-  answers HTTP 501 `capability_disabled` (`bin/aegis-dashboard.js:170-177,3510-3514,4604-4608`).
+  answers HTTP 501 `capability_disabled` (`bin/aegis-dashboard.js,3510-3514,4604-4608`).
 
 ## Core modules
 
@@ -195,10 +198,10 @@ dispatch at `:2139`); there is no OpenAI-compatible server.
 `src/project-context.ts:422`), and persists it once as the run's
 `boundWorkspace`. A missing, empty, relative, unreadable or invalid target is
 refused with `target_working_directory_required` before any Spec, Plan or
-worker call (`src/orchestration-runtime.ts:3003-3010`). A persisted binding
+worker call (`src/orchestration-runtime.ts`). A persisted binding
 stays authoritative if the project configuration later changes; if the bound
 directory disappears the run stops with `workspace_missing`
-(`src/orchestration-runtime.ts:2750-2755`). There is no command that changes
+(`src/orchestration-runtime.ts`). There is no command that changes
 a project's target after creation. Git cleanliness is not checked.
 
 **Each node runs in a spawned worker.** Every node runs in a spawned CLI
@@ -219,7 +222,7 @@ unversioned, `src/decomposer.ts:246-248`), is response-only.
 **HMAC audit chain.** Every event is HMAC-chained with the previous one and
 `aegis verify-chain` re-checks the retained log. The key comes from
 `AEGIS_HMAC_SECRET`, else a per-project random keyfile next to the log
-(`src/audit-log.ts:9-10,1361-1362`), so tamper-evidence holds only against
+(`src/audit-log.ts,1361-1362`), so tamper-evidence holds only against
 someone who cannot read the key; set `AEGIS_HMAC_SECRET` from elsewhere if you
 need more. The chain is not provider attestation and does not prove what a
 model said is true. Detection of removal of trailing events is a reported open
@@ -227,7 +230,7 @@ concern (root `KNOWN_LIMITATIONS.md`, item 4) and is not claimed here.
 
 **Autonomy, where it applies.** The autonomy dial (`full` / `guarded` /
 `manual`, `src/autonomy.ts`) is engaged only when `policy.json` carries an
-`autonomy` block (`src/policy-gate.ts:987-991,1666-1682`). Governed
+`autonomy` block (`src/policy-gate.ts,1666-1682`). Governed
 `aegis run --goal` refuses `--autonomy` and `--strategy`
 (`bin/aegis.js:1568-1570`); the flags exist only on the planning/legacy
 `schedule` and `batch-approve` commands. The hard floor
@@ -251,7 +254,7 @@ pinned `dsh` entry) is resolved and hashed once at approval. On the enforced
 path the executor is constructed from that captured identity; PATH
 re-resolution, `AEGIS_EXECUTOR` lookup and the API fallback are unreachable
 there (`src/execute-node.ts:1238-1246`), and the identity is revalidated
-immediately before each spawn (`src/subagent-bridge.ts:495-520`). Revalidation
+immediately before each spawn (`src/subagent-bridge.ts`). Revalidation
 opens the path with `O_NOFOLLOW`, checks path, size and digest on the opened
 object (`src/executor-identity.ts:332-400`), but Node has no `fexecve`, so the
 kernel re-resolves the pathname at `execve`: a same-user process that can
@@ -260,26 +263,27 @@ residual is documented in the source (`src/executor-identity.ts:19-27`) and is
 not closed. Executor children receive the host environment minus `AEGIS_*`,
 `ANTHROPIC_*`, `OMNIGENT_*`, `OPENAI_*`, `*_API_KEY`, `*_AUTH_TOKEN`, `*_TOKEN`,
 `*_SECRET`, `*_PROXY` and loader/runtime-injection variables
-(`src/subagent-bridge.ts:389-401`).
+(`src/subagent-bridge.ts`).
 
 **Roles and model choice.** Spec, Plan and Audit Judge calls go through the
 same Claude Code adapter. The role default model tier is `opus` for the Spec
-Agent and `sonnet` for the Plan Agent (`src/policy-gate.ts:1140-1142`); policy
+Agent and `sonnet` for the Plan Agent (`src/policy-gate.ts`); policy
 tier pins, risk floors and allow-lists can change it. The CLI and dashboard
 entrypoints pass no test transport; the library accepts injected transports
-and an injected judge for tests only (`src/orchestration-runtime.ts:238`).
-Spec, Plan and Judge calls are given an empty allow-list and an explicit deny
-list (`Write`, `Edit`, `NotebookEdit`, `Bash`, `WebSearch`, `WebFetch` and the
-delegation surfaces, `src/node-capability-authority.ts:70-78`), but they are
-not started with `--tools ""` (that is applied only to confined text workers,
-`src/claude-code-adapter.ts:382-393`), so the CLI's default built-in read tools
-are not removed from them. This matches the reported open concern about the
-judge's read permissions in the root `KNOWN_LIMITATIONS.md`.
+and an injected judge for tests only (`src/orchestration-runtime.ts`).
+Spec, Plan and Judge calls are given an empty allow-list and explicit denials:
+`Write`, `Edit`, `NotebookEdit`, `Bash`, `WebSearch`, `WebFetch` and the
+delegation surfaces, plus the built-in read tools `Read`, `Grep`, `Glob`, `LS`
+and `NotebookRead` (`src/node-capability-authority.ts`,
+`noToolRoleSurface` in `src/claude-code-adapter.ts`). They are not started with
+`--tools ""` unless `AEGIS_ROLE_NO_BUILTIN_TOOLS=1` is set; that mode is
+untested against a real CLI together with structured output. Enforcement of
+these flags by the CLI is not established; see the root `KNOWN_LIMITATIONS.md`.
 
 **Reviewer independence.** The reviewer model is chosen to differ from the
 worker's model; when policy leaves no independent candidate the task is
-`UNVERIFIED`, not self-reviewed (`src/policy-gate.ts:1978-2015`,
-`src/orchestration-runtime.ts:1976-2000`).
+`UNVERIFIED`, not self-reviewed (`src/policy-gate.ts`,
+`src/orchestration-runtime.ts`).
 
 **Memory as observations, not instructions.** The legacy `aegis memory`
 commands inject memory context with explicit untrusted-data delimiters. The

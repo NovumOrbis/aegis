@@ -4,7 +4,16 @@ This is a historical research archive with development paused. There is no suppo
 
 The historical CLI classification is Developer Preview / Restricted Research Preview. The local process assumes the same user and a single operator. No operating-system sandbox is provided. It does not make hostile or untrusted workspaces safe and is not a multi-user system. Approval is not enterprise identity and access management.
 
-HMAC integrity depends on the key staying secret; it is not provider attestation and does not prove model statements. Deterministic checks are limited to those rules; the truth of arbitrary work cannot be proven by Aegis. Artifact review concerns a declared, historical file snapshot and does not cover the current repository state. See KNOWN_LIMITATIONS.md for all five unresolved critical concerns.
+HMAC integrity depends on the key staying secret; it is not provider attestation and does not prove model statements. Deterministic checks are limited to those rules; the truth of arbitrary work cannot be proven by Aegis. Artifact review concerns a declared, historical file snapshot and does not cover the current repository state. See KNOWN_LIMITATIONS.md for the five critical concerns and their current state.
+
+Specific limits of the local controls:
+
+- `verify-chain` does not detect removal of the newest audit entries or of the whole log, and by default the HMAC key file is stored in the same directory as the log.
+- The target directory is bound to the run record, not to the approval evidence or the hashed decision.
+- The dashboard sets its session cookie for any browser that loads its page from a loopback host name. It cannot tell apart other local processes or other users of the same machine.
+- Claude Code calls read the operator's user-level settings, including hooks. Settings inside the target repository are not read.
+- An unsigned `policy.json` is accepted; a policy file can add commands (project checks) that Aegis will run after the plan's work. Treat write access to the Aegis state directory as equivalent to approving commands.
+- The planner, spec and review calls are asked to run without tools through explicit CLI denials; enforcement by the third-party CLI was not checked on a real CLI.
 
 ## Child environment and reporting
 
