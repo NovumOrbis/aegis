@@ -1,80 +1,101 @@
-# Aegis — Historical Research in Agent Orchestration
+# Aegis
 
-**Project by NovumOrbis · Development paused · Historical research**
+**Project by NovumOrbis · Development paused (active feature work has stopped) · Research reference implementation**
 
-> Local publication candidate. Independent review and ownership confirmation remain pending.
+> Curated source snapshot for study and reuse. Not a product, not production-ready, no support or security commitment. Read [Known limitations](#known-limitations) before running anything.
 
-Aegis explores how people can turn goals into inspectable work carried out by coding agents: clarify the task, plan dependencies, approve execution, collect evidence, and review the result. It was independently developed over several months in 2026. The candidate preserves the ideas, implementation experiments, and limitations for study and reuse.
+Aegis is a multi-agent collaboration architecture that NovumOrbis started in June 2026 and led independently. The idea at its centre: a strong **Plan Agent** works out the complete goal together with the user, plans in detail, and splits the work into small, focused tasks for independent workers running in native agent harnesses and on models suited to each task. What the workers produce, and what checks and reviews find, is meant to flow back into planning, so that the project improves through repeated plan, execute and review loops. The original vision also includes a visual canvas for watching several projects and re-wiring the workflow by hand, project-level and global experience, and collaboration with a separate model-intelligence project (AMI). The aim was a better result at a sensible overall cost in quality, time and money, not the lowest token bill.
 
-It is experimental software with unresolved limitations. It has no production security guarantee, stable interface promise, support commitment, or maintenance SLA. A successful build, a model response, or an audit label does not establish that the resulting work is correct.
+Active feature development has stopped. This repository preserves the design, the code and the experiments as they were, with the implemented parts, the experimental parts and the unfinished vision labelled separately. **The loop itself was not finished**: what exists is one governed pass (clarify, plan once, human approval, parallel execution, recorded review and checks). Nothing here shows that the approach is correct, secure, or better than other systems.
 
-## Original direction
+## Timeline
 
-The original ambition was broader than a single agent or execution tool. As recalled and confirmed by the project owner, it included:
+| When | What | Basis |
+|---|---|---|
+| June 2026 | First private commit (15 June): Claude Code plugin with a Plan Agent definition, DAG decomposition, scheduler, LLM judge, HMAC audit log, pattern store, cost ledger. By the end of June: policy gate, dashboard, canvas, memory, autonomy levels, checkpoints, a harness registry and a spec-clarification agent had appeared | Private Git history. Early commits are large consolidated commits, so they date the work but are not a day-by-day record |
+| July to September 2026 | Plan-approval gate, rule-based model assignment with a static catalogue, separate verification states, human-governance records; narrowing to a single-harness (Claude Code) pre-alpha, labelled `0.6.0-prealpha.1` | Private Git history |
+| October 2026 | Truthfulness work on verification, cost and lifecycle reporting; experimental Codex and DeepSeek text workers, bounded delegation and project checks, labelled `4.0.0-preview.1` | Private Git history |
+| November 2026 | Feature work stopped; source audits, a bounded set of fixes with regression tests, clean-up and this snapshot | This repository |
 
-1. Clarifying intent and constraints before execution.
-2. Turning work into an explicit dependency graph.
-3. Dividing tasks across agents, models, and harnesses.
-4. Making execution and intermediate state visible.
-5. Keeping permissions and human approvals explicit.
-6. Reviewing evidence independently from the work that produced it.
-7. Retaining useful experience and memory across tasks.
-8. Choosing resources with cost and task requirements in mind.
-9. Keeping goals, consequential decisions, and final acceptance with the human.
+Version labels are internal stage names. There has never been a public release, tag or package. The private development history is not part of this repository, so readers cannot check the first three rows against it.
 
-These are research goals, not a checklist of completed capabilities. Early source material already includes cross-model review principles and an optional multi-harness backend. The broader original intent is an owner-confirmed account; it is not presented as a contemporaneous specification recovered word for word.
+Development used AI coding tools throughout. Design decisions and implementation were directed by NovumOrbis; the repository does not claim that every line was typed by hand.
 
-## How the implementation evolved
+## Original vision and what this snapshot contains
 
-| Source line | What it represents |
+| Area | Original vision | In this snapshot |
+|---|---|---|
+| Plan Agent and requirements | A strong planner discusses the full requirement and product shape with the user, then plans in detail | **Partly implemented.** A bounded clarification dialogue (Spec Agent) and one structured planning call (Plan Agent), both through Claude Code |
+| Plan loop | Worker output, review findings and check results return to the planner for repair, re-planning or further discussion | **Not implemented.** The plan is produced once. Suggested remediation is recorded in the audit log and used only for scoring and display; nothing acts on it |
+| Small tasks | Focused tasks with explicit scope, dependencies and acceptance, to limit drift and context load | **Implemented** as a dependency graph of typed tasks; implementation tasks must declare the files they touch. The intended effect on model behaviour was not measured |
+| Models by difficulty | Match model and harness to task difficulty; consult or escalate when needed | **Partly.** A fixed rule maps task type and risk to a Claude model tier. No consultation, escalation or outcome-based reassignment |
+| Native harnesses | Workers run in real agent harnesses, not only behind HTTP APIs | Claude Code for every role. **Experimental:** Codex and DeepSeek (`dsh`) as text-only workers, each needing an operator-written verification record. See [Harnesses](#harnesses) |
+| Parallelism and integration | Parallel workers with isolation and an integration step | Dependency-ordered waves, three workers at once by default. **No isolation and no merge step:** workers edit the same target directory in place |
+| Review | Whole-result audit, review by a different model, repair loop | Static checks, a Claude review model and a cross-task consistency check run after execution. **Results are recorded, not enforced.** The reviewer is always a Claude model. No repair |
+| Real checks and delivery | Verified final product and explicit delivery | **Project checks** (operator-declared commands run by Aegis itself) are implemented and recorded. No delivery step: the output is the edited target directory |
+| Canvas | Watch many projects; re-wire nodes, insert reviews and feedback loops by hand | Local dashboard: multi-project view, run creation, plan approval, cancellation, clarification replies, acceptance records. **The graph is read-only**; editing routes answer HTTP 410 |
+| Autonomy | Auto, Review Plan and Manual modes; required approvals can never be bypassed | **Only human plan approval is reachable.** Every governed run stops for approval; `--autonomy` is rejected by `aegis run` |
+| Experience and AMI | Project memory and cross-project experience; AMI supplies outside model information | Memory and pattern-store code exists and is reachable only through manual commands. **It is not fed into planning.** No interface to AMI exists in this repository; the model catalogue here is a static table |
+| Pause and resume | Continue across sessions | **Checkpoint resume is disabled** at compile time. `aegis run <run_id>` can continue an interrupted run from its audit log; it never re-runs a task that had started |
+| Beyond code | The same loop for other work, such as multi-modal production | **Not implemented.** Task types are fixed to software work |
+
+"Not implemented" rows are part of the original design. They are kept here as unfinished research, not as a roadmap.
+
+## How it works
+
+```
+aegis project init NAME --working-dir TARGET       register the repository to work on
+aegis run --goal "TEXT"
+  1. bind the target directory to the run (refused if none is registered)
+  2. Spec Agent asks clarifying questions (optional); you answer, then confirm the spec
+  3. Plan Agent returns a task graph (one call)
+  4. PolicyGate fixes, per task: risk, tools, model tier, reviewer, and any project checks
+  5. the run stops; a human approves or rejects the plan (terminal or dashboard)
+  6. tasks run in dependency-ordered waves; each worker is one harness process
+     started with only the tools its task was granted
+  7. after all tasks: static audit, review model, consistency check   (recorded)
+  8. project checks, if the policy file declares any                  (recorded)
+  9. EXECUTION_COMPLETED is written
+```
+
+"Completed" means the run finished. It does not mean a review or a check passed. Lifecycle, plan approval, verification state, acceptance and cost are reported separately; use `governance-status` and `quality-score` to read verification, not the exit code of `aegis run`.
+
+Where to start reading:
+
+| File | Role |
 |---|---|
-| Early plugin experiments | A Claude Code plugin, task graphs, audit records, and reviewer separation, with optional multi-harness backend and registry work appearing in early source snapshots |
-| Single-harness MVP, `0.6.0-prealpha.1` | A deliberately constrained supported execution path through Claude Code. This was an implementation boundary for that stage, not a reduction of the original vision |
-| Multi-harness preview, `4.0.0-preview.1` | The candidate baseline: experimental Codex and DeepSeek text workers and bounded delegation alongside the Claude-based workflow |
+| `bin/aegis.js`, `bin/aegis-dashboard.js`, `bin/dashboard.html` | CLI, local dashboard server, single-page dashboard. Plain JavaScript, outside type-checking and lint |
+| `src/orchestration-runtime.ts` | The run state machine: `startRun`, planning, approval, waves, post-run audit |
+| `src/execute-node.ts`, `src/claude-code-adapter.ts`, `src/subagent-bridge.ts` | One task: authority checks, harness launch, exact CLI arguments, child environment |
+| `src/policy-gate.ts`, `src/node-capability-authority.ts`, `src/execution-profile.ts` | What a task may do, and which harness may serve which profile |
+| `src/audit-log.ts`, `src/lifecycle-projection.ts`, `src/verification-state.ts` | HMAC-chained event log and the read-side projections built from it |
+| `src/project-check.ts` | Operator-declared commands run by Aegis after the plan's work |
 
-This candidate uses the multi-harness preview as its code starting point. It does not merge every historical branch or claim that older experiments are supported. Version labels identify historical source lines; they do not establish a stable public release sequence.
+Most of the code is authority binding and truthful reporting: a failed, skipped, simulated or unknown review is never shown as verified. That part is the most complete and the most reusable.
 
-The v4 design retains Claude Code for specification, planning, and the audit judge. The additional workers have a deliberately narrower text consultation role. Their presence in source is not proof that every provider, model, permission profile, or end-to-end workflow was successfully qualified. Model identifiers may reflect the requested model rather than independently verified responding identity; cost figures are not billing evidence.
+Longer references: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (lifecycle, state, dashboard routes), [docs/harnesses.md](docs/harnesses.md) (how each harness is launched and constrained), [docs/known-limitations.md](docs/known-limitations.md) (limits in detail). They were restored from the development line and corrected against the source in November 2026.
 
-## What is useful to study
+Code kept for study but not reachable from the CLI or dashboard: `src/serve-handler.ts` (an old OpenAI-compatible endpoint), `src/recursive-orchestration.ts`, `deliver()` in `src/delivery-adapters.ts`, the older provider executors, and the dashboard's graph and plan write handlers. `package.json` declares no library entry point.
 
-The TypeScript source contains experiments in deterministic scheduling, approval records, task state, artifact-bound review, execution evidence, and local workflow visualization. These mechanisms make assumptions and uncertainty more visible, but each has a limited scope. A review of declared files does not prove that all workspace changes were reviewed. A recorded approval is not necessarily an authenticated human identity. A trace or digest alone does not prove the semantics of the work.
+## Harnesses
 
-The layout is small enough to inspect directly:
+A model API returns text. A harness (Claude Code, Codex CLI, DeepSeek `dsh`) is a full agent with its own loop, tools, sessions and permission system. Aegis starts harness processes and constrains them through their own command-line and configuration surfaces. It asks; it cannot prove what a third-party CLI enforces.
 
-| Path | Purpose |
-|---|---|
-| `src/` | Implementation and tests |
-| `bin/` | Research CLI and local dashboard entry points |
-| `ARCHITECTURE.md`, `HISTORY.md`, `KNOWN_LIMITATIONS.md` | Curated architecture, history, and limitations |
-| `scripts/` | Explicitly labelled local research helpers |
-| `LICENSE` | License for project-owned code; third-party components retain their own terms |
+| | Claude Code | Codex CLI | DeepSeek `dsh` |
+|---|---|---|---|
+| Roles | Spec, Plan, worker, reviewer | Worker only | Worker only |
+| Usable profiles | text, read-only review, implement (Read/Write/Edit) | **text only** | **text only** (pinned `dsh` 0.2.1-rc.3) |
+| Shell for workers | None. No worker type is granted Bash | Disabled | Disabled |
+| How it is enabled | Default. Uses your local Claude Code login | Operator record in `policy.json` (executable hash and model descriptor) | Operator record in `policy.json` (entry-script hash, dedicated home) |
+| Model identity recorded | The id that was requested | The id that was requested | The id that was requested |
+| Cost recorded | Token usage the CLI reports, with coverage; not billing | Not recorded | Not recorded |
+| Tool activity recorded | The worker CLI's own transcript | Not observed | Not observed |
 
-Private development history, personal metadata, internal approval records, and raw execution logs are outside this candidate. Source comments may refer to internal design or evidence documents that are not included in this archive. Stage 2.x and Stage 3 labels name the November 2026 archive-preparation and review rounds; their private working records are not part of the public source.
-
-## Why development paused
-
-During 2026, related agent systems and harnesses increasingly addressed overlapping problems: decomposition, tool use, persistent work, recovery, memory, and coordination. The maintainer judged that independently maintaining a general orchestration and compensation layer offered less additional value as native capabilities improved, while maintenance and security validation remained substantial work.
-
-That is a maintenance decision, not a claim that these problems are solved. Independent evidence, explicit permission boundaries, and human decisions remain valuable.
-
-The following first-party documents provide context, fixed to versions available by 4 November 2026. They are descriptions of other projects, not a comparative runtime evaluation:
-
-| Project | Relevant context |
-|---|---|
-| [DeepSeek Super-agent prototype](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/README.md) | Research prototype and agent execution design; its README explicitly distinguishes the prototype from a formal product and notes that some described designs are not implemented |
-| [Paperclip](https://github.com/paperclipai/paperclip/blob/a0c08517660fae993019f756e2defbefc4eef942/README.md) | Multi-agent coordination, governance, budgets, and runtime adapters |
-| [OpenRig](https://github.com/mvschwarz/openrig/blob/a7bd8fe50f6b44cff6cbd1de58f3ddf4212bd14a/README.md) | Persistent agent teams and work across Claude and Codex harnesses |
-| [Symphony](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/README.md) | Issue-driven agent orchestration presented as an engineering preview |
-| [Hindsight](https://github.com/vectorize-io/hindsight/blob/1a37e009cbe9b8cd76b2c5d5b6c5745374e19507/README.md) | Memory retention, recall, and reflection, covering one part of the broader problem |
-
-Architectural overlap does not prove Aegis correct, secure, original, or production-ready. It also does not imply that these projects have identical goals or safety boundaries.
+Read/write profiles for Codex and DeepSeek are wired in source and switched off; they were never qualified on real harnesses. A task of type `test` can only read files; commands are run only by project checks.
 
 ## Build and inspect
 
-The source declares Node.js 20 or newer. The candidate was type-checked and built on macOS with Node.js 22.22.0 and npm 10.9.4. Other hosts were not qualified in this review.
-
-From a disposable checkout of the source, the build-only path is:
+The source declares Node.js 20 or newer. It was type-checked, linted, built and tested on macOS with Node.js 22.22.0. No other platform was tried.
 
 ```sh
 npm ci --ignore-scripts
@@ -82,65 +103,130 @@ npm run typecheck
 npm run build
 ```
 
-Dependency installation needs access to the package registry or a prepared cache. These commands do not require model credentials and do not start a model-backed run.
+These commands need the npm registry or a prepared cache. They need no model credentials and start no model.
 
-See [BUILD.md](BUILD.md) for commands and the scope of validation. The full suite has not been established as passing.
+After building, commands that touch no model and no target repository:
 
-Live execution is outside this minimal reproduction path. The reviewed prototype assumes a local operator and trusted workspaces; it does not provide a general operating-system sandbox. Its worker path can edit the bound workspace in place. Provider login, harness versions, tool permissions, and recovery behavior need separate qualification before any live use.
+```sh
+node bin/aegis.js --help
+node bin/aegis.js --version
+node bin/aegis.js project init demo --working-dir /absolute/path/to/an/existing/throwaway/repo
+node bin/aegis.js project current
+```
+
+Aegis keeps its state in `./.aegis` of the directory you run it from, or in `AEGIS_ROOT`. Keep that outside the target repository.
+
+Offline tests. Use the isolated harness, in a disposable copy, with a short private temporary directory exported as `TMPDIR` (macOS limits Unix socket paths to about 100 bytes):
+
+```sh
+node scripts/archive-tests.mjs core
+```
+
+It replaces `claude`, `codex` and `dsh` with inert stand-ins and uses a private `HOME`. Plain `npm test` inherits your `PATH`, `HOME` and environment; on a machine where real agent CLIs are installed and logged in, prefer the isolated form. [BUILD.md](BUILD.md) gives the isolated command for the whole suite and the recorded results.
+
+Live execution is outside this minimal reproduction path.
 
 ## Known limitations
 
-- The code is a research preview with no production or multi-user isolation guarantee.
-- Multi-harness experiments do not demonstrate fully verified planning and review across all harnesses.
-- Model identity, tool activity, audit integrity, and cost records have distinct evidence limits.
-- Five unresolved critical concerns involve recovery bypassing audit, judge results not gating completion, judge read-tool permissions, undetected audit-log tail truncation, and approval not binding the target workspace. Their current status has not been independently revalidated for this candidate. See [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).
-- Historical demonstrations and deterministic test substitutes are not equivalent to independent end-to-end product acceptance.
-- Interfaces, persisted formats, documentation, and tests may need changes before reuse; the archive is not a drop-in managed service.
+- **Research code.** No production use, no multi-user host, no untrusted repositories. There is no operating-system sandbox. The boundary assumed everywhere is one trusted local user. No stable API or persisted format.
+- **It edits your repository in place.** Aegis edits your repository in place; there is no isolated workspace or repository copy for `aegis run`, and parallel workers share that one directory. Use a clean branch or a throwaway clone and inspect `git status --untracked-files=all`, `git diff` and `git diff --cached` yourself.
+- **Review is recorded, not enforced.** A failed static check, a failing review verdict or a failing project check never stops `EXECUTION_COMPLETED`. `aegis run` exits 0 whether tasks failed or reviews failed. A failing project check is recorded and shown, but it does not change the verification state derived from the reviews.
+- **Review covers a captured subject.** For implementation tasks the reviewer sees the declared files as captured when the task completed; other tasks are response-only. This verifies a historical captured subject. It does not establish current working-tree equality. Files a worker changed without declaring them are not reviewed.
+- **Continuing an interrupted run does not review earlier tasks.** If the process stops after some tasks finished, `aegis run <run_id>` finishes the run without reviewing the tasks completed before the interruption. Each of them gets an explicit unverified record (`audit_not_run_after_recovery`). They are never shown as verified, and they are not reviewed later.
+- **Tool removal for the planner and reviewer is requested, not proven.** Spec, Plan and review calls run in an empty temporary directory, are granted no tool, and are passed explicit denials for write, shell, network, delegation and the built-in read tools (Read, Grep, Glob, LS, NotebookRead). A deny list covers only the names it lists, and what the Claude Code CLI enforces was not checked on a real CLI. `AEGIS_ROLE_NO_BUILTIN_TOOLS=1` asks the CLI to remove every built-in tool for these calls instead; that mode has never been run against a real CLI and may break their structured output. The `no-tools` label on those records names the intended envelope.
+- **The audit log has limits.** `verify-chain` detects edits, reordering and removal from the middle by someone without the key. It does not detect removal of the newest entries or of the whole file, and by default the key is stored next to the log.
+- **The policy file is trusted as found.** An unsigned `policy.json` is accepted. It cannot widen a task's tool capabilities, but it can add project checks (commands Aegis will run), delegation grants and autonomy settings. `policy-sign` detects edits only while the signature file is present; removing the signature, or restoring an older signed pair, is not detected.
+- **Approval does not carry the target directory.** The target is bound to the run before approval and is shown to the approver, but it is stored in the run record, not in the approval evidence.
+- **Approver identity is not verified.** An approval records a source label. The dashboard gives its session cookie to a browser that loads its page from the loopback address; it cannot tell other local processes or users apart.
+- **Your Claude Code user settings apply.** Calls read user-level settings, including hooks. Settings inside the target repository are not read.
+- **No real end-to-end acceptance.** See [Evidence](#evidence).
+- Cancellation is cooperative: a running worker process is not signalled, so a cancelled run stops when its current tasks finish or time out. No checkpoint resume; no retry. Model ids are requests, not proof of which model answered. Cost figures are not billing.
 
-## License and contributions
+The historical CLI classification is Developer Preview / Restricted Research Preview. That label is not a publication approval, a release or a support commitment. Runtime messages that say "Public Pre-Alpha" use an internal historical stage name for this same snapshot.
 
-Project-owned code is under the MIT License in `LICENSE`. Embedded D3 components are under ISC and retain their original copyright and license requirements. Their full notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+More detail: [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md), [docs/known-limitations.md](docs/known-limitations.md) and [SECURITY.md](SECURITY.md).
 
-Project-owned work is attributed to NovumOrbis; legitimate third-party authorship and license notices remain intact.
+## Running the governed workflow
 
-Development is paused. There is no commitment to review contributions, deliver fixes, or maintain compatibility. Any future contribution should explain its source and redistribution rights and must not contain credentials, personal information, private execution logs, or third-party material without an appropriate basis for redistribution.
+Not re-qualified for this snapshot. It uses your Claude Code subscription or quota, sends your goal and the files workers read to the model provider, and edits the registered target directory in place. Exporting `ANTHROPIC_API_KEY` does **not** authenticate a governed run: provider credentials and endpoint variables are removed from child environments, and the run relies on the local Claude Code login.
 
-## Retained runtime boundaries
+```sh
+node bin/aegis.js doctor                            # read-only readiness check
+node bin/aegis.js run --goal "TEXT"                 # creates a run; stops at a question or at plan approval
+node bin/aegis.js spec-reply EXEC_ID                # answer a clarification question
+node bin/aegis.js spec-confirm EXEC_ID              # lock the spec
+node bin/aegis.js await-approval EXEC_ID            # read the plan; approve or reject
+node bin/aegis.js run RUN_ID                        # continue the run to its next stop
+node bin/aegis.js run RUN_ID --status
+node bin/aegis.js governance-status EXEC_ID         # approval, verification, acceptance
+node bin/aegis.js quality-score EXEC_ID
+node bin/aegis.js cost-summary EXEC_ID
+node bin/aegis.js verify-chain
+node bin/aegis.js dashboard                         # local dashboard on 127.0.0.1
+```
 
-The historical CLI classification is Developer Preview / Restricted Research Preview. This archive is not a publication approval. Public Alpha is an internal historical milestone, not an achieved public release.
+A run for a project with no registered target fails with `target_working_directory_required`.
 
-Evidence is limited to declared files in a declared, historical file snapshot; it does not establish current working-tree equality. A missing registered target yields `target_working_directory_required`. The Claude Code plugin is not part of this preview.
+To have Aegis run real commands after the work, declare them in the project's `policy.json` (under the Aegis state directory, `.aegis/projects/NAME/policy.json`). They are bound into the decision you approve:
 
-The ledger records the tool calls the Claude Code CLI reports in its own transcript — not an OS-level trace of what those tools did.
+```json
+{ "projectChecks": [ { "id": "unit", "argv": ["node", "--test"], "timeoutMs": 120000 } ] }
+```
+
+A check is executed directly, without a shell, in the target directory. A passing check shows that this command exited 0 and nothing more. `node bin/aegis.js policy-sign` writes a signature for the file; see the policy-file limitation above for what that does and does not protect.
+
+## Evidence
+
+| Kind | What exists | What it does not show |
+|---|---|---|
+| Static review | Type-check, lint and build; two source audits in November 2026. The second re-checked the first one's findings independently, extended to locking, cancellation, the policy gate, delegation, the dashboard and the Codex/DeepSeek event parsers, and fixed a bounded set of defects with regression tests | These were AI-assisted reviews directed by the maintainer, not a third-party security audit |
+| Offline tests | 270 test files with 5,712 registered cases. In November 2026 the suite was run to completion for the first time, in an isolated offline environment and without the four browser files: 266 files, 5,673 cases, 5,671 passed, 0 failed, 2 skipped (opt-in cases that need private historical logs). All of them run against stand-ins for the harnesses, planner and reviewer. See [BUILD.md](BUILD.md) and `ARCHIVE_TEST_MATRIX.md` | Stand-ins say nothing about model or harness behaviour. The four browser test files were not run |
+| Real harness runs (October 2026, earlier source tree; from the maintainer's private records, not reproducible from this repository) | Six one-off text delegations between Claude, Codex and DeepSeek; one seven-task text chain across the three harnesses | Both were text only. The chain used a **stub planner and stub reviewer**. The delegations did not go through plan approval. No code was changed |
+| Real end-to-end software task | **None recorded.** No run is on record in which real models planned, edited code, were reviewed and passed project checks through `aegis run` | Everything about end-to-end quality |
+| The tool ledger | Records the tool calls the Claude Code CLI reports in its own transcript — not an OS-level trace of what those tools did. | Tool effects |
+
+The fixes made in November 2026 were validated only by offline tests. None of them was exercised against a real harness.
+
+## Why development stopped
+
+During 2026 other agent systems and the harnesses themselves took on more of the same problems: decomposition, delegation, persistent work, recovery, memory and coordination. The maintainer judged that maintaining a separate orchestration layer, its adapters, its interface and its validation alone offered less and less in return, and that stronger models and native harnesses were likely to absorb part of what an outside orchestrator adds. That is a judgement about where to spend effort, not a finding that these problems are solved.
+
+These first-party documents give context, fixed to versions available by 4 November 2026. They describe other projects; they are not a comparison of results.
+
+| Project | Context |
+|---|---|
+| [DeepSeek Super-agent prototype](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/README.md) | Research prototype of agent execution design; its README separates the prototype from a formal product |
+| [Paperclip](https://github.com/paperclipai/paperclip/blob/a0c08517660fae993019f756e2defbefc4eef942/README.md) | Multi-agent coordination, governance, budgets and runtime adapters |
+| [OpenRig](https://github.com/mvschwarz/openrig/blob/a7bd8fe50f6b44cff6cbd1de58f3ddf4212bd14a/README.md) | Persistent agent teams across Claude and Codex harnesses |
+| [Symphony](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/README.md) | Issue-driven agent orchestration, presented as an engineering preview |
+| [Hindsight](https://github.com/vectorize-io/hindsight/blob/1a37e009cbe9b8cd76b2c5d5b6c5745374e19507/README.md) | Memory retention, recall and reflection |
+
+Similar work elsewhere shows that the problem is shared. It does not show that Aegis is correct, secure, original or ready for production, and it does not mean these projects share goals or safety boundaries.
 
 ## Not available in this preview
 
 | Capability | Boundary |
 |---|---|
 | General multi-provider execution | Not generally qualified; experimental text workers have narrower scope. |
-| Claude Code plugin | Not included. |
+| Claude Code plugin | Not included; the plugin is not part of this preview. |
 | Runs without a registered target | Rejected. |
 | Remote execution | Disabled. The local loopback application/API provides run creation, spec interaction, approval/governance actions, cancellation, status/inspection; it is not a remote execution service/API. The diagnostic GET endpoints are not stable public APIs. |
 | Checkpoint resume | Not supported by the preview workflow. |
 | Automatic retry | Not supported by the preview workflow. |
-| MoA | Not qualified. |
+| MoA | Not qualified; disabled at compile time. |
 | Recursive orchestration | Not qualified as a general feature; bounded delegation is experimental. |
 | Whole-repository verification | Not established by declared-file evidence. |
-| Plan/DAG editing | Not supported as a public workflow. |
+| Plan/DAG editing | Not supported; the dashboard graph is read-only. |
 | Provider configuration | No general public configuration API. |
 
 ## Publication status
 
 This repository is a curated source snapshot of the `4.0.0-preview.1` line, prepared by NovumOrbis for reference. It is not a release: there is no tag, no package, no roadmap, no maintenance commitment and no response commitment for issues or pull requests.
 
-## Interpreting retained execution code
+## License and attribution
 
-Aegis edits your repository in place; no isolated workspace or repository copy is created for `aegis run`. Keep state outside the target. Inspect `git status --untracked-files=all`, `git diff` and `git diff --cached` yourself on a clean branch or worktree before and after any separately qualified use.
+Project-owned code is under the MIT License (`LICENSE`), copyright NovumOrbis. The dashboard embeds three D3 modules under the ISC license; their notices are kept in the file and in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). There are no runtime dependencies; development dependencies are listed in `package-lock.json` under their own licenses.
 
-Some checks remain response-only. Artifact review covers declared files captured when the task completed. This verifies a historical captured subject. It does not establish current working-tree equality.
+AMI (Agent Model Intelligence) is a separate project by the same author with its own repository and licenses.
 
-Exporting `ANTHROPIC_API_KEY` does **not** authenticate a governed run. This archive provides a build-only reproduction path and no new live-run qualification. See [SECURITY.md](SECURITY.md) for child-environment limits and [HISTORY.md](HISTORY.md) for the retired PA-4 onboarding assertions.
-
-## Archive test scope
-
-[ARCHIVE_TEST_MATRIX.md](ARCHIVE_TEST_MATRIX.md) distinguishes selected core regressions, other retained components, historical experiments, special environments and unresolved scope. It records fresh versus carried results and unexecuted coverage. The source-only recipes use offline fixtures, not real models. This matrix is preparation for independent source review, not a security fix or publication approval.
+Contributions are not being reviewed. If you reuse parts of this code, the limitations above travel with it. See [SECURITY.md](SECURITY.md), [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md), [HISTORY.md](HISTORY.md) and [BUILD.md](BUILD.md).
