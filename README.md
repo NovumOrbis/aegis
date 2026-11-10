@@ -131,7 +131,7 @@ The ledger records the tool calls the Claude Code CLI reports in its own transcr
 
 ## Publication status
 
-Nothing has been published by this preparation. Independent review and ownership confirmation remain pending.
+This repository is a curated source snapshot of the `4.0.0-preview.1` line, prepared by NovumOrbis for reference. It is not a release: there is no tag, no package, no roadmap, no maintenance commitment and no response commitment for issues or pull requests.
 
 ## Interpreting retained execution code
 

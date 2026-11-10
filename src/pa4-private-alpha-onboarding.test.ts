@@ -439,8 +439,12 @@ describe("PA-4 archive documents are truthful and consistent", () => {
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
     expect(build).toContain("Live execution is outside this minimal reproduction path");
     expect(build).not.toMatch(/aegis run --goal|### 6\. Start a run/);
-    expect(README).toContain("Development paused");
-    expect(README).toContain("Independent review and ownership confirmation remain pending");
+    // Q-03: the candidate-stage sentence "Independent review and ownership confirmation remain pending" is no longer
+    // pinned (it becomes false when the status changes). The invariant kept here: the README says development has
+    // stopped and never offers the live workflow as part of the build-only reproduction path (asserted above). The
+    // publication-status invariants live in pa9-release-surface.test.ts.
+    expect(README).toMatch(/Development (paused|stopped)/);
+    expect(README).toMatch(/not a release/i);
     expect(HISTORY).toContain("Quick Start heading order");
     expect(HISTORY).toContain("retired");
   });

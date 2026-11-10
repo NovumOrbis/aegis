@@ -132,14 +132,39 @@ describe("PA9-B public documents", () => {
   });
 
   it("status and known limitations are consistent and do not over-read slice closure", () => {
+    // Q-03: this test used to pin the candidate-stage status sentences word for word ("Independent review and
+    // ownership confirmation remain pending", "Nothing has been published"). Those sentences describe a moment, not
+    // the software: they become false the day the status changes, and every honest status update then failed the
+    // repository's own tests. What is asserted now holds under any truthful wording, before or after publication:
+    //   1. the README says development has stopped, and that the CLI classification is not a publication approval;
+    //   2. its "Publication status" section says the snapshot is not a release and carries no roadmap or
+    //      maintenance commitment;
+    //   3. KNOWN_LIMITATIONS says the same thing about release status;
+    //   4. no public document presents a review, audit, approval, endorsement or ownership confirmation as an
+    //      established fact (the same negation rule as the prohibited-claim sweep above).
     const status = read("README.md");
-    expect(status).toContain("Development paused");
-    expect(status).toContain("Independent review and ownership confirmation remain pending");
+    expect(status).toMatch(/Development (paused|stopped)/);
     expect(status).toContain("not a publication approval");
+    const publicationStart = status.indexOf("## Publication status");
+    expect(publicationStart).toBeGreaterThan(-1);
+    const publicationRest = status.slice(publicationStart + "## Publication status".length);
+    const publicationEnd = publicationRest.search(/\n## /);
+    const publication = publicationEnd < 0 ? publicationRest : publicationRest.slice(0, publicationEnd);
+    expect(publication).toMatch(/not a release/i);
+    expect(publication).toMatch(/\bno (roadmap|maintenance commitment)/i);
     const limits = read("KNOWN_LIMITATIONS.md");
     for (const re of [/no\s+operating-system\s+sandbox/i, /Claude Code is the default executor/, /No resume and no retry/, /Cancellation is cooperative/,
       /Clean Git is recommended, not enforced/, /NOT_PROVABLE/, /plugin is not part of this preview/i, /response-only/,
-      /declared, historical snapshot/, /Nothing has been published/]) expect(limits).toMatch(re);
+      /declared, historical snapshot/, /not a release/i]) expect(limits).toMatch(re);
+    const endorsement = /\b(independent(ly)?[- ](review(ed)?|audit(ed)?|verif(ied|ication))|security[- ](review(ed)?|audit(ed)?)|ownership|publication)\b[^.|\n]*\b(approved|passed|confirmed|certified|endorsed|cleared)\b/i;
+    for (const f of PUBLIC_DOCS) {
+      const lines = read(f).split("\n");
+      lines.forEach((line, i) => {
+        if (!endorsement.test(line)) return;
+        const window = `${lines[i - 1] ?? ""}\n${line}`;
+        expect(/\b(not|no|never|nor|without|none|pending|unconfirmed)\b/i.test(window), `${f}:${i + 1}: ${line.trim()}`).toBe(true);
+      });
+    }
 
   });
 
