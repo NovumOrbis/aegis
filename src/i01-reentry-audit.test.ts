@@ -177,6 +177,38 @@ describe("I-01 — re-entering an interrupted run records the audit it did not r
     expect(events(ctx, executionId).filter(event => event.event === "NODE_STARTED")).toHaveLength(2);
   }, 60000);
 
+  it("a task whose earlier audit ended at the static layer (precondition skip) is not given a recovery record", async () => {
+    const ctx = context();
+    const { run, executionId, log } = await approvedRun(ctx, "I-01 static precondition already recorded");
+    completeInEarlierProcess(ctx, log, executionId, "i1n1");
+    // The earlier process audited i1n1: the deterministic layer failed, so Layer 2 was recorded as not owed.
+    log.append("AUDIT_FAIL", executionId, { node_id: "i1n1", audit_layer: "static", checks_passed: [], checks_failed: ["x"], reason: "earlier process" });
+    log.append("AUDIT_SKIPPED", executionId, {
+      node_id: "i1n1", audit_layer: "llm_judge", verification_state: "SKIPPED", reason_code: "precondition_failed_static",
+      reason: "earlier process", required_layers: ["static", "consistency"], layers_run: ["static"],
+    });
+
+    await startRun(ctx, run.id, options(run.goal));
+
+    expect(getRun(ctx, run.id)?.status).toBe("completed");
+    const records = layer2(ctx, executionId, "i1n1");
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ event: "AUDIT_SKIPPED", reason_code: "precondition_failed_static" });
+    expect(events(ctx, executionId).some(event => event["reason_code"] === RECOVERY_CODE && event["node_id"] === "i1n1")).toBe(false);
+    const projected = deriveNodeVerification("i1n1", events(ctx, executionId));
+    expect(projected.reasonCode).toBe("precondition_failed_static");
+  }, 60000);
+
+  it("the recovery record states that no completed review exists, without claiming none was started", async () => {
+    const ctx = context();
+    const { run, executionId, log } = await approvedRun(ctx, "I-01 wording");
+    completeInEarlierProcess(ctx, log, executionId, "i1n1");
+    await startRun(ctx, run.id, options(run.goal));
+    const reason = String(layer2(ctx, executionId, "i1n1")[0]?.["reason"]);
+    expect(reason).toMatch(/no completed post-run review exists/);
+    expect(reason).not.toMatch(/was not executed|never (started|ran)/);
+  }, 60000);
+
   it("a second re-entry after completion adds nothing", async () => {
     const ctx = context();
     const { run, executionId, log } = await approvedRun(ctx, "I-01 idempotent re-entry");

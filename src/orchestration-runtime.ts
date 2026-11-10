@@ -2364,7 +2364,9 @@ const STATE_BEARING_AUDIT_EVENTS: ReadonlySet<string> = new Set([
  * explicit UNVERIFIED Layer-2 event per such task. Idempotent: a task that
  * already carries a state-bearing Layer-2 record (the earlier process got that
  * far, or a previous re-entry already recorded the gap) is left alone. No
- * model is invoked and no verdict is produced.
+ * model is invoked and no verdict is produced. The record says that no
+ * COMPLETED review exists; it does not claim that no reviewer call was ever
+ * started (the earlier process may have been interrupted mid-review).
  */
 function recordAuditGapForRestoredNodes(
   log: AuditLog,
@@ -2383,7 +2385,7 @@ function recordAuditGapForRestoredNodes(
       audit_layer: "llm_judge",
       verification_state: "UNVERIFIED",
       reason_code: AUDIT_NOT_RUN_AFTER_RECOVERY,
-      reason: "post-run audit was not executed for a task restored as completed after an interrupted run",
+      reason: "no completed post-run review exists for this task: it was restored as completed after an interrupted run and is not reviewed by the continuing process",
       required_layers: ["static", "llm_judge", "consistency"],
       layers_run: staticRan ? ["static"] : [],
     });
