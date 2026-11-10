@@ -1,7 +1,8 @@
 {
   "name": "aegis",
   "version": "4.0.0-preview.1",
-  "description": "Spec-driven multi-agent orchestration for AI coding agents",
+  "description": "Research reference implementation of governed multi-agent orchestration for coding agents",
+  "author": "NovumOrbis",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,7 +13,6 @@
     "multi-agent",
     "spec-refinement",
     "claude",
-    "autonomous",
     "cost-aware",
     "llm"
   ],
@@ -25,7 +25,6 @@
     "test": "vitest run --no-file-parallelism",
     "test:watch": "vitest",
     "lint": "eslint .",
-    "smoke": "npx ts-node --esm src/static-audit.ts",
     "demo:smoke": "node scripts/demo-smoke.mjs",
     "cli": "node bin/aegis.js",
     "dashboard": "node bin/aegis-dashboard.js",
@@ -56,6 +55,7 @@
     "KNOWN_LIMITATIONS.md",
     "SECURITY.md",
     "CONTRIBUTING.md",
+    "docs",
     "bin/aegis-dashboard.js",
     "bin/dashboard.html",
     "bin/aegis-principal.js",

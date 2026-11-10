@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Deterministic demo validation (docs/demo.md §3). This is development/CI
+ * Deterministic demo validation. This is development/CI
  * plumbing validation over existing build, doctor, and integration/test
  * seams. The lifecycle fixture may use intercepted role responses and a
  * compiled native stub executor; it is not live-model end-to-end execution,
@@ -34,4 +34,4 @@ step(
   ["vitest", "run", "src/run-lifecycle-integration.test.ts"],
 );
 
-process.stdout.write("\n[demo-smoke] deterministic development/CI plumbing validation passed. See docs/demo.md §2 for real-host mode.\n");
+process.stdout.write("\n[demo-smoke] deterministic development/CI plumbing validation passed. This used stand-ins only; it is not a live-model run.\n");
