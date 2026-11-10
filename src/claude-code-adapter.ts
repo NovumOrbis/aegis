@@ -19,7 +19,7 @@ import {
   type WorkerDispatchAuthority,
 } from "./agent-invocation.js";
 import type { HarnessAdapter, HarnessCapabilities, HarnessIdentity } from "./harness-adapter.js";
-import { markTermination, terminationOf, textNodeConfinementOn, type HarnessInvokeOptions } from "./harness-invoke-options.js";
+import { markTermination, roleNoBuiltinToolsOn, terminationOf, textNodeConfinementOn, type HarnessInvokeOptions } from "./harness-invoke-options.js";
 import { DELEGATION_CLAUDE_TOOL } from "./delegation-grant.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import {
@@ -202,6 +202,18 @@ function promptFor(request: AgentInvocation): string {
   });
 }
 
+/**
+ * I-03: tool surface of the three no-tool roles. Their envelope grants nothing; the argv must also say so for the
+ * CLI's built-in read tools, which an empty allow-list does not remove. The explicit denials are always on; removing
+ * every built-in tool (`--tools ""`) is opt-in until verified with structured output on a real CLI.
+ */
+function noToolRoleSurface(): Pick<ClaudeCliInvocationOptions, "denyReadOnlyBuiltins" | "noBuiltinTools"> {
+  return {
+    denyReadOnlyBuiltins: true,
+    ...(roleNoBuiltinToolsOn() ? { noBuiltinTools: true } : {}),
+  };
+}
+
 function cliOptionsFor(request: AgentInvocation): ClaudeCliInvocationOptions | undefined {
   if (request.authority.role === "plan_agent" &&
       request.output_contract_id === PLAN_AGENT_ROLE_CONTRACT.contract_id &&
@@ -209,6 +221,7 @@ function cliOptionsFor(request: AgentInvocation): ClaudeCliInvocationOptions | u
     return {
       jsonSchema: request.input.role_contract.json_schema,
       appendSystemPrompt: request.input.role_contract.instructions,
+      ...noToolRoleSurface(),
     };
   }
   if (request.authority.role === "audit_judge" &&
@@ -217,6 +230,7 @@ function cliOptionsFor(request: AgentInvocation): ClaudeCliInvocationOptions | u
     return {
       jsonSchema: request.input.role_contract.json_schema,
       appendSystemPrompt: request.input.role_contract.instructions,
+      ...noToolRoleSurface(),
     };
   }
   // The Spec Agent's sealed input names its system prompt by id; deliver that
@@ -227,7 +241,7 @@ function cliOptionsFor(request: AgentInvocation): ClaudeCliInvocationOptions | u
       request.output_contract_id === "aegis.spec-agent-json@v1" &&
       request.input.kind === "spec_round" &&
       request.input.system_prompt_id === SPEC_AGENT_SYSTEM_PROMPT_ID) {
-    return { jsonSchema: SPEC_AGENT_OUTPUT_SCHEMA, appendSystemPrompt: SPEC_AGENT_SYSTEM };
+    return { jsonSchema: SPEC_AGENT_OUTPUT_SCHEMA, appendSystemPrompt: SPEC_AGENT_SYSTEM, ...noToolRoleSurface() };
   }
   // F8: workers run in transcript mode so the CLI-reported tool calls can be
   // recorded (record-and-display only). No-tool roles keep the JSON envelope.

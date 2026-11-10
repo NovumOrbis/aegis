@@ -77,6 +77,24 @@ export const CLAUDE_EXPLICIT_DENIAL_TOOLS = deepFreeze([
   ...DELEGATION_SURFACE_TOOLS,
 ] as const);
 
+/**
+ * I-03: Claude Code built-in tools that read local files. The Spec, Plan and
+ * Audit Judge roles are no-tool roles, but "not granted" is not "denied": the
+ * CLI keeps its default built-in read tools unless told otherwise. These are
+ * named as explicit denials for those three roles. A deny list is, by nature,
+ * only as complete as the names it knows for a given CLI version; removing
+ * every built-in tool (`--tools ""`) is the stronger control and is available
+ * behind AEGIS_ROLE_NO_BUILTIN_TOOLS=1 until it is verified on a real CLI
+ * together with structured output.
+ */
+export const CLAUDE_READ_ONLY_BUILTIN_TOOLS = deepFreeze([
+  "Read",
+  "Grep",
+  "Glob",
+  "LS",
+  "NotebookRead",
+] as const);
+
 export interface NodeCapabilityProfile {
   /** Static candidate tools before the per-decision PolicyGate filter. */
   readonly staticTools: readonly string[];

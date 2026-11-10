@@ -47,6 +47,7 @@ import type { NodeType, DAGPlan, DAGNode } from "./decomposer.js";
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
 import {
   CLAUDE_EXPLICIT_DENIAL_TOOLS,
+  CLAUDE_READ_ONLY_BUILTIN_TOOLS,
   DELEGATION_SURFACE_TOOLS,
   GOVERNED_NODE_TYPES,
   isGovernedNodeType,
@@ -195,6 +196,11 @@ export interface ClaudeCliInvocationOptions {
    * grant, so the model's tool set is the one Aegis delegation tool and nothing else (`--allowedTools` only pre-approves).
    */
   readonly noBuiltinTools?: boolean;
+  /**
+   * I-03: also name the built-in read-only tools (`CLAUDE_READ_ONLY_BUILTIN_TOOLS`) as explicit `--disallowedTools`
+   * denials. Set for the no-tool roles (Spec, Plan, Audit Judge); never for a worker, whose Read grant is its own.
+   */
+  readonly denyReadOnlyBuiltins?: boolean;
   /** Upper bound on agent turns (`--max-turns`) for this call; absent leaves the CLI default. */
   readonly maxTurns?: number;
   /** V1 Slice 2: the host asks the call to stop (delegation timeout / cancellation). */
@@ -680,7 +686,11 @@ export function buildClaudeCliArgs(
   );
   const granted = new Set(safeAllowedTools);
   const allow = safeAllowedTools.flatMap(t => ["--allowedTools", t]);
-  const deny = CLAUDE_SECURITY_TOOLS.filter(t => !granted.has(t)).flatMap(t => [
+  const denied: readonly string[] = [
+    ...CLAUDE_SECURITY_TOOLS,
+    ...(options.denyReadOnlyBuiltins === true ? CLAUDE_READ_ONLY_BUILTIN_TOOLS : []),
+  ];
+  const deny = denied.filter(t => !granted.has(t)).flatMap(t => [
     "--disallowedTools",
     t,
   ]);

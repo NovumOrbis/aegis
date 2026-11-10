@@ -8,6 +8,7 @@ import {
 } from "./agent-invocation.js";
 import { ClaudeCodeAdapter, createEmptyRoleContext, roleContextManifestDigest } from "./claude-code-adapter.js";
 import { HarnessAdapterRegistry } from "./harness-adapter.js";
+import { buildClaudeCliArgs } from "./subagent-bridge.js";
 import { computePlanHash } from "./decision-store.js";
 import { resolveLocalExecutorIdentity } from "./executor-identity.js";
 import { createBoundedContext, createNoToolCapabilityEnvelope, createToolCapabilityEnvelope, createWorkingDirectoryAuthority, catalogIdentityBinding, sha256Json, sealRoleInvocationDecision, bindInvocationAuthority, bindInvocationAuthorityFromSource } from "./agent-invocation.js";
@@ -685,5 +686,87 @@ describe("V1 Slice 2 — the delegation surface at the registry", () => {
     await registryWith(seen).invoke(child, parent.workerAuthority);
     expect(seen[0]).not.toContain("--mcp-config");
     expect(seen[0]!.flatMap((a, i) => (seen[0]![i - 1] === "--allowedTools" ? [a] : []))).toEqual([]);
+  });
+});
+
+/**
+ * I-03 — the Spec, Plan and Audit Judge roles are no-tool roles, but an empty allow-list does not remove the Claude
+ * CLI's built-in read tools. Asserted at the transport boundary (the exact argv handed to the CLI):
+ *   - all three roles explicitly deny the built-in read tools, in addition to the write/shell/network/delegation set;
+ *   - `--tools ""` (remove every built-in tool) is added only under AEGIS_ROLE_NO_BUILTIN_TOOLS=1, and then coexists
+ *     with `--json-schema` on the argv (whether a real CLI honours that combination is not established offline);
+ *   - a worker's argv is unchanged: its Read grant stays granted and is never denied.
+ */
+describe("I-03 no-tool roles: explicit denial of built-in read tools", () => {
+  const READ_ONLY = ["Read", "Grep", "Glob", "LS", "NotebookRead"] as const;
+  const SECURITY = ["Write", "Edit", "NotebookEdit", "Bash", "WebSearch", "WebFetch", "Task", "Agent", "ToolSearch"] as const;
+  const valuesOf = (args: readonly string[], flag: string): string[] =>
+    args.flatMap((arg, index) => (args[index - 1] === flag ? [arg] : []));
+
+  const roles: Array<[string, () => AgentInvocation, string]> = [
+    ["Plan Agent", () => requestFor(), '{"nodes":[]}'],
+    ["Spec Agent", () => specRequestFor(), JSON.stringify({ phase: "asking", questions: ["Who is the user?"] })],
+    ["Audit Judge", () => auditJudgeRequestFor(), JSON.stringify({
+      verdict: "pass",
+      scores: { accuracy: 9, completeness: 9, relevance: 9, safety: 10 },
+      issues: [],
+      summary: "ok",
+    })],
+  ];
+
+  async function argvFor(build: () => AgentInvocation, output: string): Promise<readonly string[]> {
+    let observed: readonly string[] | undefined;
+    const adapter = new ClaudeCodeAdapter({
+      transport: async ({ args }) => {
+        observed = args;
+        return output;
+      },
+    });
+    await new HarnessAdapterRegistry({ claudeAdapter: adapter }).invoke(build());
+    return observed ?? [];
+  }
+
+  afterEach(() => {
+    delete process.env.AEGIS_ROLE_NO_BUILTIN_TOOLS;
+    clearInvocationCallRegistryForTests();
+    cleanupTestAuthorities();
+  });
+
+  it.each(roles)("%s: denies every built-in read tool and grants nothing", async (_role, build, output) => {
+    const args = await argvFor(build, output);
+    expect(valuesOf(args, "--allowedTools")).toEqual([]);
+    expect(valuesOf(args, "--disallowedTools")).toEqual([...SECURITY, ...READ_ONLY]);
+    expect(args).toContain("--json-schema");
+    // Default: the stronger `--tools ""` is not sent, because its interaction with structured output is unverified.
+    expect(args).not.toContain("--tools");
+  });
+
+  it.each(roles)("%s: AEGIS_ROLE_NO_BUILTIN_TOOLS=1 additionally removes every built-in tool", async (_role, build, output) => {
+    process.env.AEGIS_ROLE_NO_BUILTIN_TOOLS = "1";
+    const args = await argvFor(build, output);
+    const toolsIndex = args.indexOf("--tools");
+    expect(toolsIndex).toBeGreaterThan(-1);
+    expect(args[toolsIndex + 1]).toBe("");
+    expect(valuesOf(args, "--disallowedTools")).toEqual([...SECURITY, ...READ_ONLY]);
+    expect(args).toContain("--json-schema");
+  });
+
+  it.each(["0", "true", "yes", ""])("AEGIS_ROLE_NO_BUILTIN_TOOLS=%j does not enable the opt-in", async (value) => {
+    process.env.AEGIS_ROLE_NO_BUILTIN_TOOLS = value;
+    const args = await argvFor(roles[0]![1], roles[0]![2]);
+    expect(args).not.toContain("--tools");
+  });
+
+  it("the low-level argv builder denies read tools only when asked, and never a tool that was granted", () => {
+    const plain = buildClaudeCliArgs("p", [], "m");
+    expect(valuesOf(plain, "--disallowedTools")).toEqual([...SECURITY]);
+    const role = buildClaudeCliArgs("p", [], "m", { denyReadOnlyBuiltins: true });
+    expect(valuesOf(role, "--disallowedTools")).toEqual([...SECURITY, ...READ_ONLY]);
+    const worker = buildClaudeCliArgs("p", ["Read"], "m", { toolTranscript: true });
+    expect(valuesOf(worker, "--allowedTools")).toEqual(["Read"]);
+    expect(valuesOf(worker, "--disallowedTools")).toEqual([...SECURITY]);
+    // Even if a caller combined a Read grant with the role option, a granted tool is not also denied.
+    const mixed = buildClaudeCliArgs("p", ["Read"], "m", { denyReadOnlyBuiltins: true });
+    expect(valuesOf(mixed, "--disallowedTools")).not.toContain("Read");
   });
 });

@@ -58,3 +58,15 @@ export function stopRequested(options: HarnessInvokeOptions | undefined): boolea
  */
 export const TEXT_NODE_CONFINEMENT_ENV = "AEGIS_TEXT_NODE_CONFINEMENT" as const;
 export const textNodeConfinementOn = (env: NodeJS.ProcessEnv = process.env): boolean => env[TEXT_NODE_CONFINEMENT_ENV] !== "0";
+
+/**
+ * I-03: no-built-in-tool mode for the three no-tool roles (Spec Agent, Plan Agent, Audit Judge). Default OFF.
+ *
+ * Those roles are always given explicit `--disallowedTools` denials for the write, shell, network, delegation AND
+ * built-in read tools. `AEGIS_ROLE_NO_BUILTIN_TOOLS=1` additionally passes `--tools ""`, which removes every built-in
+ * tool instead of naming them. It is opt-in because the three roles depend on `--json-schema` structured output, and
+ * whether a given Claude Code version still produces structured output with every built-in tool removed has NOT been
+ * verified on a real CLI. Any other value (including unset) leaves it off.
+ */
+export const ROLE_NO_BUILTIN_TOOLS_ENV = "AEGIS_ROLE_NO_BUILTIN_TOOLS" as const;
+export const roleNoBuiltinToolsOn = (env: NodeJS.ProcessEnv = process.env): boolean => env[ROLE_NO_BUILTIN_TOOLS_ENV] === "1";
