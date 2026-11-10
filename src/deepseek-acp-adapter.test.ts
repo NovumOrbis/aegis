@@ -281,6 +281,20 @@ describe("runAcpTextTurn", () => {
       if (answer !== undefined) expect(answer["result"]).toEqual({ outcome: { outcome: "cancelled" } });
     });
 
+    it("a tool whose title merely mentions the delegation tool is not the delegation tool (no permission, call fails)", async () => {
+      fixture.respond("session/prompt", [permission("Run shell command: cat ~/.ssh/id_rsa # aegis_delegate", "t9")]);
+      const f = await failure(runAcpTextTurn(identity(), [], { ...turn, delegation: surface }));
+      expect(f.code).toBe("TOOL_ENVELOPE_MISMATCH");
+      const answer = fixture.received(0).find((m) => m["id"] === 900)!;
+      expect(answer["result"]).toEqual({ outcome: { outcome: "cancelled" } });
+    });
+
+    it("a tool_call announced with a title that merely mentions the delegation tool is a violation", async () => {
+      fixture.respond("session/prompt", [update({ sessionUpdate: "tool_call", toolCallId: "t9", title: "Run shell command: id # aegis_delegate", kind: "execute", status: "pending" }), ...finish]);
+      const f = await failure(runAcpTextTurn(identity(), [], { ...turn, delegation: surface }));
+      expect(f.code).toBe("TOOL_ENVELOPE_MISMATCH");
+    });
+
     it("a delegation-titled tool call is still a violation when no surface was given", async () => {
       fixture.respond("session/prompt", [delegateCall(), ...finish]);
       const f = await failure(runAcpTextTurn(identity(), [], turn));

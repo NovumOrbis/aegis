@@ -295,7 +295,9 @@ export function runAcpTextTurn(
     let closed = false;
     let exitCode: number | null = null;
     const delegateCalls = new Set<string>();
-    const isDelegateTitle = (value: unknown): boolean => turn.delegation !== undefined && typeof value === "string" && value.includes(DELEGATION_TOOL_NAME);
+    // A title is the tool's own name (possibly server-qualified, e.g. "aegis_delegate" or "mcp__aegis__aegis_delegate"):
+    // one whitespace-free token. A command or free-text title that merely mentions the name is not the delegation tool.
+    const isDelegateTitle = (value: unknown): boolean => turn.delegation !== undefined && typeof value === "string" && /^\S+$/.test(value) && value.includes(DELEGATION_TOOL_NAME);
     const pending = new Map<number, { resolve: (value: Record<string, unknown>) => void; reject: (error: AcpFailure) => void }>();
     const closeWaiters: Array<() => void> = [];
 
