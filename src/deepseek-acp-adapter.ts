@@ -116,6 +116,8 @@ const BENIGN_UPDATES: ReadonlySet<string> = new Set([
 ]);
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+/** Agent-controlled text that is echoed into a failure message (and so into audit records): printable, short. */
+const echo = (v: unknown): string => String(v).replace(/[^\x20-\x7e]/g, "?").slice(0, 64);
 
 /**
  * ACP `session/update: usage_update`: `{ sessionUpdate, used, size, cost? }` for this session, where `used` and `size`
@@ -369,9 +371,9 @@ export function runAcpTextTurn(
       }
       write({ jsonrpc: "2.0", id, error: { code: -32601, message: "method not found" } });
       if (method.startsWith("fs/") || method.startsWith("terminal/")) {
-        fail(new AcpFailure("TOOL_ENVELOPE_MISMATCH", `deepseek requested ${method} in a no-tool worker`));
+        fail(new AcpFailure("TOOL_ENVELOPE_MISMATCH", `deepseek requested ${echo(method)} in a no-tool worker`));
       } else {
-        fail(new AcpFailure("OUTPUT_CONTRACT_INVALID", `deepseek sent an unsupported request "${method}"`));
+        fail(new AcpFailure("OUTPUT_CONTRACT_INVALID", `deepseek sent an unsupported request "${echo(method)}"`));
       }
     };
 
@@ -393,7 +395,7 @@ export function runAcpTextTurn(
         }
       }
       if (kind === "tool_call" || kind === "tool_call_update") {
-        fail(new AcpFailure("TOOL_ENVELOPE_MISMATCH", `deepseek reported a ${kind} in a no-tool worker`));
+        fail(new AcpFailure("TOOL_ENVELOPE_MISMATCH", `deepseek reported a ${echo(kind)} in a no-tool worker`));
         return;
       }
       if (kind === "usage_update") {
@@ -403,7 +405,7 @@ export function runAcpTextTurn(
         return;
       }
       if (!BENIGN_UPDATES.has(kind)) {
-        fail(new AcpFailure("OUTPUT_CONTRACT_INVALID", `deepseek sent an unrecognised session update "${kind}"`));
+        fail(new AcpFailure("OUTPUT_CONTRACT_INVALID", `deepseek sent an unrecognised session update "${echo(kind)}"`));
         return;
       }
       if (kind === "agent_message_chunk") {
@@ -446,7 +448,7 @@ export function runAcpTextTurn(
       }
       pending.delete(id);
       if (isObject(parsed["error"])) {
-        waiter.reject(new AcpFailure("HARNESS_INVOCATION_FAILED", `deepseek ACP request failed (code ${String(parsed["error"]["code"])})`));
+        waiter.reject(new AcpFailure("HARNESS_INVOCATION_FAILED", `deepseek ACP request failed (code ${echo(parsed["error"]["code"])})`));
       } else if (isObject(parsed["result"])) {
         waiter.resolve(parsed["result"]);
       } else {
@@ -492,7 +494,7 @@ export function runAcpTextTurn(
       if (init["protocolVersion"] !== turn.protocolVersion) {
         throw new AcpFailure(
           "OUTPUT_CONTRACT_INVALID",
-          `deepseek negotiated ACP protocol version ${JSON.stringify(init["protocolVersion"])}, not the pinned ${turn.protocolVersion}`,
+          `deepseek negotiated ACP protocol version ${echo(JSON.stringify(init["protocolVersion"]))}, not the pinned ${turn.protocolVersion}`,
         );
       }
       if (turn.expectedAgentName !== undefined) {

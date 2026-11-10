@@ -58,6 +58,16 @@ describe("runAcpTextTurn", () => {
     expect(f.message).toMatch(message);
   });
 
+  it("agent-controlled text in a failure message is bounded (an error code or update kind of 100 KB)", async () => {
+    const big = "X".repeat(100_000);
+    writeFileSync(join(fixture.dir, "resp.session_prompt"), `${JSON.stringify({ jsonrpc: "2.0", id: ACP_ID, error: { code: big, message: "m" } })}\n`);
+    const f = await failure(run());
+    expect(f.message.length).toBeLessThan(300);
+    fixture.respond("session/prompt", [{ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess_fixture", update: { sessionUpdate: big } } }]);
+    const g = await failure(run());
+    expect(g.message.length).toBeLessThan(300);
+  });
+
   it("fails on a line that is not JSON-RPC", async () => {
     writeFileSync(join(fixture.dir, "resp.session_prompt"), "this is not json\n");
     const f = await failure(run());
