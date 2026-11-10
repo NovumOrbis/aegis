@@ -458,6 +458,51 @@ describe("CS-05: dashboard mutation boundary (items 16-24)", () => {
   });
 });
 
+// ─── N-DASH-02: malformed percent-escapes in a path segment ──────────────────
+// decodeURIComponent("%E0") throws URIError. Outside a try, the throw escaped the
+// request handler: the process-level uncaughtException hook kept the server up,
+// but the request was never answered, so any page could leave hung sockets with
+// e.g. <img src="http://127.0.0.1:<port>/api/execution/%E0">.
+
+describe("N-DASH-02: a malformed percent-escape in a path id is answered, not hung", () => {
+  let server: ServerHandle | null = null;
+
+  afterEach(() => {
+    if (server) {
+      try { server.child.kill("SIGTERM"); } catch { /* ignore */ }
+      try { rmSync(server.tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      server = null;
+    }
+  });
+
+  function answeredWithin(url: string, ms: number): Promise<number | "no response"> {
+    return Promise.race([
+      httpRequest(url).then((r) => r.status),
+      new Promise<"no response">((resolve) => setTimeout(() => resolve("no response"), ms)),
+    ]);
+  }
+
+  const SHARED = ["/api/execution/%E0/plan", "/api/run/%E0", "/api/node/%E0/output",
+    "/api/execution/%E0/checkpoints", "/api/execution/%E0/governance",
+    "/api/graphs/%E0", "/api/settings/providers/%E0"];
+  const CASES: Array<["detail" | "canvas", string[]]> = [
+    ["detail", SHARED],
+    ["canvas", [...SHARED, "/api/execution/%E0"]],
+  ];
+  for (const [mode, paths] of CASES) {
+    it(`every malformed-%-id route gets a 4xx response (${mode})`, async () => {
+      server = mode === "detail" ? await spawnDetail(TEST_EXEC_ID) : await spawnCanvas();
+      const results: Record<string, number | "no response"> = {};
+      for (const p of paths) results[p] = await answeredWithin(server.url + p, 1500);
+      expect(results).toEqual(Object.fromEntries(paths.map((p) => [p, expect.any(Number)])));
+      for (const p of paths) {
+        expect(results[p] as number).toBeGreaterThanOrEqual(400);
+        expect(results[p] as number).toBeLessThan(500);
+      }
+    }, 30000);
+  }
+});
+
 // ─── CS-07: canvas approval state validation (items 25-30) ───────────────────
 
 describe("CS-07: canvas approval state validation (items 25-30)", () => {

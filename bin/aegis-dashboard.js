@@ -154,6 +154,15 @@ function isValidRunId(id) {
   return typeof id === "string" && VALID_RUN_ID_RE.test(id);
 }
 
+/**
+ * N-DASH-02: decodeURIComponent throws on a malformed escape ("%E0"); outside a
+ * try that left the request unanswered. Returns null instead, which each route's
+ * existing id validation then rejects.
+ */
+function decodePathSegment(segment) {
+  try { return decodeURIComponent(segment); } catch { return null; }
+}
+
 const VALID_GRAPH_ID_RE = /^graph_[A-Za-z0-9_-]+$/;
 function isValidGraphId(id) {
   return typeof id === "string" && VALID_GRAPH_ID_RE.test(id);
@@ -1729,7 +1738,7 @@ function createRunApi(engine) {
 function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
   const execPlanMatch = pathname.match(/^\/api\/execution\/([^/]+)\/plan$/);
   if (execPlanMatch && method === "GET") {
-    const rawExecId = decodeURIComponent(execPlanMatch[1]);
+    const rawExecId = decodePathSegment(execPlanMatch[1]);
     if (!isValidDashboardExecutionId(rawExecId)) {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "invalid_execution_id" }));
@@ -1753,7 +1762,7 @@ function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
   const runIdMatch = pathname.match(/^\/api\/run\/([^/]+)(?:\/(cancel|spec-confirm|stream))?$/);
   if (runIdMatch) {
     // H3-1: validate runId before any filesystem lookup.
-    const rawRunId = decodeURIComponent(runIdMatch[1]);
+    const rawRunId = decodePathSegment(runIdMatch[1]);
     if (!isValidRunId(rawRunId)) {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "invalid_run_id" }));
@@ -2738,7 +2747,7 @@ function dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, pa
   }
   const match = pathname.match(/^\/api\/settings\/providers\/([^/]+)(?:\/(probe))?$/);
   if (!match) return false;
-  const providerId = decodeURIComponent(match[1]);
+  const providerId = decodePathSegment(match[1]);
   const sub = match[2];
   if (!sub && method === "PUT") {
     settingsApi.handlePutProvider(req, res, providerId, parsedUrl);
@@ -3138,7 +3147,7 @@ function dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl) {
   }
   const graphMatch = pathname.match(/^\/api\/graphs\/([^/]+)(?:\/(validate))?$/);
   if (!graphMatch) return false;
-  const rawGraphId = decodeURIComponent(graphMatch[1]);
+  const rawGraphId = decodePathSegment(graphMatch[1]);
   if (!isValidGraphId(rawGraphId)) {
     res.writeHead(400, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "invalid_graph_id" }));
@@ -3498,7 +3507,7 @@ async function runDetailMode(engine) {
     } else {
       if (denyIfCrossOrigin(req, res)) return;
     }
-    const decodedId = decodeURIComponent(id);
+    const decodedId = decodePathSegment(id);
     if (decodedId !== executionId) {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "execution_not_found" }));
@@ -3824,7 +3833,7 @@ async function runDetailMode(engine) {
     const governanceMatch = pathname.match(/^\/api\/execution\/([^/]+)\/governance$/);
     if (method === "GET" && governanceMatch) {
       if (denyIfCrossOrigin(req, res)) return;
-      const requested = decodeURIComponent(governanceMatch[1]);
+      const requested = decodePathSegment(governanceMatch[1]);
       if (!isValidDashboardExecutionId(requested) || requested !== executionId) {
         res.writeHead(404, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "execution_not_found" }));
@@ -4148,7 +4157,12 @@ async function runDetailMode(engine) {
     // ── GET /api/node/:id/output → per-node output SSE stream (v4.5) ──
     if (method === "GET" && pathname.startsWith("/api/node/") && pathname.endsWith("/output")) {
       if (denyIfCrossOrigin(req, res)) return;
-      const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -"/output".length));
+      const nodeId = decodePathSegment(pathname.slice("/api/node/".length, -"/output".length));
+      if (nodeId === null) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_node_id" }));
+        return;
+      }
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
@@ -4590,7 +4604,7 @@ async function runCanvasMode(engine) {
     } else {
       if (denyIfCrossOrigin(req, res)) return;
     }
-    const execId = decodeURIComponent(id);
+    const execId = decodePathSegment(id);
     const group = executionsMap.get(execId);
     if (!group) {
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -4911,7 +4925,7 @@ async function runCanvasMode(engine) {
     const governanceRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/governance$/);
     if (method === "GET" && governanceRouteMatch) {
       if (denyIfCrossOrigin(req, res)) return;
-      const execId = decodeURIComponent(governanceRouteMatch[1]);
+      const execId = decodePathSegment(governanceRouteMatch[1]);
       if (!isValidDashboardExecutionId(execId)) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "invalid_execution_id" }));
@@ -4975,7 +4989,12 @@ async function runCanvasMode(engine) {
     // ── GET /api/execution/:id → DashboardState JSON for one execution ──
     if (method === "GET" && pathname.startsWith("/api/execution/")) {
       if (denyIfCrossOrigin(req, res)) return;
-      const id = decodeURIComponent(pathname.slice("/api/execution/".length));
+      const id = decodePathSegment(pathname.slice("/api/execution/".length));
+      if (id === null) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_execution_id" }));
+        return;
+      }
       const selection = resolveCanvasProject(parsedUrl, res);
       if (!selection) return;
       const group = executionEventsForProject(selection, id);
@@ -5362,7 +5381,12 @@ async function runCanvasMode(engine) {
     // ── GET /api/node/:id/output?exec=<id> → per-node output SSE (v4.5) ──
     if (method === "GET" && pathname.startsWith("/api/node/") && pathname.endsWith("/output")) {
       if (denyIfCrossOrigin(req, res)) return;
-      const nodeId = decodeURIComponent(pathname.slice("/api/node/".length, -"/output".length));
+      const nodeId = decodePathSegment(pathname.slice("/api/node/".length, -"/output".length));
+      if (nodeId === null) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "invalid_node_id" }));
+        return;
+      }
       const execId = parsedUrl.searchParams.get("exec");
       if (!execId) {
         res.writeHead(400, { "Content-Type": "application/json" });
