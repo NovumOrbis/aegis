@@ -1412,6 +1412,12 @@ export function evaluatePolicyWithConfig(
   let worstSeverity = severityOf(plan.risk_level);
 
   for (const node of plan.nodes) {
+    // A node id that names an Object.prototype member ("__proto__", "constructor",
+    // ...) cannot be an own key of the nodes map: "__proto__" silently drops the
+    // node from the decision (and from the approval computation below). Refuse.
+    if (typeof node.id !== "string" || node.id in Object.prototype) {
+      throw new Error(`policy-gate: node id ${JSON.stringify(node.id)} is reserved and cannot be governed`);
+    }
     const policy = evaluateNode(node, config, l4ModelFloor, failureThreshold, failures, warnings);
     nodes[node.id] = policy;
     worstSeverity = Math.max(worstSeverity, severityOf(node.risk_level));

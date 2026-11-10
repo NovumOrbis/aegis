@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "fs";
 import { join } from "path";
 import {
   evaluatePolicy,
+  evaluatePolicyWithConfig,
   loadPolicyConfig,
   POLICY_DEFAULTS,
   signPolicyFile,
@@ -303,5 +304,28 @@ describe("F06 — policy file integrity via detached HMAC signature", () => {
     const sigPath = signPolicyFile(policyPath, TMP);
     const sig = readFileSync(sigPath, "utf8").trim();
     expect(sig).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe("N-POL-1 — a node id that is an Object.prototype key cannot leave the decision", () => {
+  it("never yields an auto-executing decision that omits an L4 node named __proto__", () => {
+    const hostile = plan({
+      risk_level: "L1",
+      nodes: [
+        { id: "a", name: "Research", description: "r", type: "research", depends_on: [], risk_level: "L1", estimated_tokens: 1000 },
+        { id: "__proto__", name: "Implement", description: "i", type: "implement", depends_on: ["a"], risk_level: "L4", estimated_tokens: 1000 },
+      ],
+    });
+    let decision: ReturnType<typeof evaluatePolicyWithConfig> | undefined;
+    try {
+      decision = evaluatePolicyWithConfig(hostile, {});
+    } catch {
+      decision = undefined; // refusing the plan is a correct, fail-closed outcome
+    }
+    if (decision !== undefined) {
+      expect(Object.keys(decision.nodes).sort()).toEqual(["__proto__", "a"]);
+      expect(decision.requireExecutionApproval).toBe(true);
+      expect(decision.autoExecute).toBe(false);
+    }
   });
 });
