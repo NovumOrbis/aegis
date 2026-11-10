@@ -1126,6 +1126,12 @@ export class AuditLog {
         hmac: "",
       };
       entry.hmac = this.computeHmac(entry, this.prevHash, CANON_VERSION_CURRENT);
+      // The tail above is only authoritative while this exact lock is still
+      // ours. A waiter may break a lock older than the staleness window; if
+      // that happened during this critical section, refuse (throws) instead
+      // of forking the chain. Refreshing the mtime here also keeps the lock
+      // from looking stale for the short remaining write.
+      this.touchAppendLock();
       this.prevHash = entry.hmac;
 
       secureAuditAppend(
