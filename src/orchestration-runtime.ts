@@ -2349,6 +2349,47 @@ function durableNodeStates(events: readonly AuditEvent[]): Map<string, DurableNo
   return states;
 }
 
+/** I-01: reason code for a task whose post-run audit did not run because the run was re-entered after it completed. */
+export const AUDIT_NOT_RUN_AFTER_RECOVERY = "audit_not_run_after_recovery";
+
+const STATE_BEARING_AUDIT_EVENTS: ReadonlySet<string> = new Set([
+  "AUDIT_PASS", "AUDIT_FAIL", "AUDIT_UNVERIFIED", "AUDIT_SKIPPED",
+]);
+
+/**
+ * I-01: the post-run audit only visits tasks this process executed (it needs
+ * the in-memory result of each). A task restored as completed from the audit
+ * log is therefore never audited when an interrupted run is re-entered. Rather
+ * than let the run close with no statement about its review, record one
+ * explicit UNVERIFIED Layer-2 event per such task. Idempotent: a task that
+ * already carries a state-bearing Layer-2 record (the earlier process got that
+ * far, or a previous re-entry already recorded the gap) is left alone. No
+ * model is invoked and no verdict is produced.
+ */
+function recordAuditGapForRestoredNodes(
+  log: AuditLog,
+  executionId: string,
+  restoredCompleted: readonly string[],
+): void {
+  if (restoredCompleted.length === 0) return;
+  const events = log.read(executionId);
+  for (const nodeId of restoredCompleted) {
+    const nodeAudit = events.filter(event =>
+      event["node_id"] === nodeId && STATE_BEARING_AUDIT_EVENTS.has(event.event));
+    if (nodeAudit.some(event => event["audit_layer"] === "llm_judge")) continue;
+    const staticRan = nodeAudit.some(event => event["audit_layer"] === "static");
+    log.append("AUDIT_UNVERIFIED", executionId, {
+      node_id: nodeId,
+      audit_layer: "llm_judge",
+      verification_state: "UNVERIFIED",
+      reason_code: AUDIT_NOT_RUN_AFTER_RECOVERY,
+      reason: "post-run audit was not executed for a task restored as completed after an interrupted run",
+      required_layers: ["static", "llm_judge", "consistency"],
+      layers_run: staticRan ? ["static"] : [],
+    });
+  }
+}
+
 function restoreSchedulerFromAudit(sched: Scheduler, events: readonly AuditEvent[]): string[] {
   const states = durableNodeStates(events);
   const incomplete = [...states.entries()]
@@ -2779,6 +2820,8 @@ async function runWaves(
     return;
   }
   const restoredStatus = sched.getStatus();
+  // I-01: tasks completed by an earlier process; this process holds no result for them.
+  const restoredCompleted = [...restoredStatus.completed];
   if (restoredStatus.failed.length > 0 || restoredStatus.blocked.length > 0 || restoredStatus.timedOut.length > 0) {
     // The durable failure already exists in the verified chain.  Rebuilding the
     // materialized run is sufficient; emitting EXECUTION_COMPLETED here would
@@ -2926,6 +2969,7 @@ async function runWaves(
     throw error;
   }
   if (!hasEvent(beforeFinalize, "COST_SUMMARY")) finalizeCost(executionId, log);
+  recordAuditGapForRestoredNodes(log, executionId, restoredCompleted);
   try {
     await runPostWaveAudit(
       run.id,

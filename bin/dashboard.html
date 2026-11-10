@@ -1628,6 +1628,7 @@ const REASON_TEXT = {
   reviewer_exception:            'Verification reason: reviewer_exception (classified as an internal error). A completed model review is not established from available evidence.',
   reviewer_test_transport:       'Simulated review: this report came from an injected test transport (a deterministic stub). No model was invoked, so it does not count as a model verification.',
   reviewer_identity_divergence:  'Verification reason: reviewer_identity_divergence. The reviewer identity could not be reconciled, so no review answer was accepted.',
+  audit_not_run_after_recovery:  'Verification reason: audit_not_run_after_recovery (this task finished before the run was interrupted, and the run was continued later without reviewing it). A completed model review is not established from available evidence.',
   policy_layer2_not_required:    'Verification reason: policy_layer2_not_required (a model review is classified as not owed for this work).',
   precondition_failed_static:    'Verification reason: precondition_failed_static (the deterministic checks are classified as failed, so no model review verdict is counted).',
   legacy_no_evidence:            'This run recorded no verification evidence at all.',

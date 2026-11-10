@@ -22,16 +22,16 @@ const layer2 = (fields: Record<string, unknown>): VerificationEvidence => ({
 const required = { requiredLayers: ["static", "llm_judge"] as const, postP4: true };
 
 describe("P4-B verification-state authority", () => {
-  it("freezes persisted/read-side states and all 25 reason codes (16 + 2 CVC-1 planned-task codes + 6 PA-8 artifact codes + the read-side reviewer_test_transport)", () => {
+  it("freezes persisted/read-side states and all 26 reason codes (16 + 2 CVC-1 planned-task codes + 6 PA-8 artifact codes + the I-01 recovery code + the read-side reviewer_test_transport)", () => {
     expect(PERSISTED_VERIFICATION_STATES).toEqual(["VERIFIED", "UNVERIFIED", "SKIPPED"]);
     expect(READ_SIDE_VERIFICATION_STATES).toEqual(["UNKNOWN_LEGACY"]);
-    expect(VERIFICATION_REASON_CODES).toHaveLength(25);
-    expect(new Set(VERIFICATION_REASON_CODES).size).toBe(25);
+    expect(VERIFICATION_REASON_CODES).toHaveLength(26);
+    expect(new Set(VERIFICATION_REASON_CODES).size).toBe(26);
     expect(VERIFICATION_REASON_CODES.slice(16, 18)).toEqual([
       "planned_task_not_completed",
       "planned_task_binding_invalid",
     ]);
-    expect(VERIFICATION_REASON_CODES.slice(24)).toEqual(["reviewer_test_transport"]);
+    expect(VERIFICATION_REASON_CODES.slice(24)).toEqual(["audit_not_run_after_recovery", "reviewer_test_transport"]);
     expect(VERIFICATION_REASON_CODES.slice(18, 24)).toEqual([
       "artifact_subject_absent",
       "artifact_subject_unreadable",

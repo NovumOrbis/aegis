@@ -46,6 +46,9 @@ export const VERIFICATION_REASON_CODES = [
   // PA-8: a known v3 implement node's captured artifact subject is missing,
   // unauthenticated, or unsupported — never a quality verdict.
   ...ARTIFACT_REASON_CODES,
+  // I-01: the task completed in an earlier process and the run was re-entered;
+  // the post-run audit never ran for it — never a quality verdict.
+  "audit_not_run_after_recovery",
   // Read-side only: the Layer-2 report came from an injected test transport (a deterministic stub, no model invoked).
   // Never persisted by a real review; derived from explicit reviewer provenance.
   "reviewer_test_transport",
@@ -128,6 +131,7 @@ const OPERATIONAL_UNVERIFIED_CODES = new Set<VerificationReasonCode>([
   "reviewer_invalid_response",
   "reviewer_exception",
   "reviewer_identity_divergence",
+  "audit_not_run_after_recovery",
   "reviewer_test_transport",
   "planned_task_not_completed",
   "planned_task_binding_invalid",
