@@ -159,7 +159,13 @@ More detail: [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md), [docs/known-limitatio
 
 ## Running the governed workflow
 
-Not re-qualified for this snapshot. It uses your Claude Code subscription or quota, sends your goal and the files workers read to the model provider, and edits the registered target directory in place. Exporting `ANTHROPIC_API_KEY` does **not** authenticate a governed run: provider credentials and endpoint variables are removed from child environments, and the run relies on the local Claude Code login.
+**Not re-qualified for this snapshot.** The commands below are the ones the CLI accepts; no real run of the current tree is on record (see [Evidence](#evidence)). Before starting one, know that a governed run:
+
+- **may consume model quota or cost money.** Every Spec, Plan, worker and review call starts a real harness process on your local Claude Code login (and on Codex or DeepSeek if you configured those workers). Aegis sets no spending limit;
+- **sends data to external model providers.** Your goal, your answers to clarification questions, the plan, the files workers read in the target directory, and the worker output handed to the review model all leave your machine through the harness;
+- **modifies files in the target workspace in place.** Workers edit the registered target directory directly. There is no copy, no isolation between parallel workers and no automatic rollback.
+
+Use a throwaway clone or a clean branch. Exporting `ANTHROPIC_API_KEY` does **not** authenticate a governed run: provider credentials and endpoint variables are removed from child environments, and the run relies on the local Claude Code login.
 
 ```sh
 node bin/aegis.js doctor                            # read-only readiness check
@@ -175,6 +181,8 @@ node bin/aegis.js cost-summary EXEC_ID
 node bin/aegis.js verify-chain
 node bin/aegis.js dashboard                         # local dashboard on 127.0.0.1
 ```
+
+`run --goal`, `run RUN_ID` (without `--status`) and `spec-reply` start harness processes. `spec-confirm` and `await-approval` write run state without calling a model. `doctor`, `run RUN_ID --status`, `governance-status`, `quality-score`, `cost-summary` and `verify-chain` start no harness process and call no model. Only the top-level `node bin/aegis.js --help` prints help. Subcommands have no `--help` of their own and treat it as an ordinary argument, so do not use `dashboard --help` or `run --help` to explore.
 
 A run for a project with no registered target fails with `target_working_directory_required`.
 
