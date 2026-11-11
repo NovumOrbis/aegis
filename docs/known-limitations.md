@@ -1,6 +1,6 @@
 # Known limitations (detailed)
 
-Aegis is a research reference implementation. Active development has stopped,
+Aegis is an experimental reference implementation. Active development has stopped,
 the repository is a curated source snapshot, there has never been a public
 release, tag or package, and there is no roadmap or support commitment. It is
 not production-ready and not a security control. The CLI help still prints

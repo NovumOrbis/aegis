@@ -1,7 +1,7 @@
 # Experimental Codex and DeepSeek workers
 
 This is a reference for how the experimental non-Claude workers are wired in
-this source snapshot. Aegis is a research reference implementation; active
+this source snapshot. Aegis is an experimental reference implementation; active
 development has stopped, nothing here is a supported workflow, and none of it
 is production-ready. Verified against the source of this snapshot by reading
 it; the behaviours below were not exercised against live Codex or DeepSeek

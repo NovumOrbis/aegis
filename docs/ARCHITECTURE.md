@@ -1,6 +1,6 @@
 # Aegis architecture (detailed reference)
 
-Aegis is a research reference implementation of a governed multi-agent
+Aegis is an experimental reference implementation of a governed multi-agent
 orchestration loop. Active development has stopped; this repository is a
 curated source snapshot. This document describes how the code in the snapshot
 is structured. It is not a roadmap, a support statement or a production-readiness

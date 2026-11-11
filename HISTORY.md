@@ -1,6 +1,6 @@
 # History
 
-Independently developed over several months in 2026, Aegis originally envisioned multi-agent, multi-model and multi-harness work with human decisions and independent evidence. The Claude Code-only 0.6 pre-alpha was a stage-specific single-harness MVP. The v4 preview continued the broader multi-harness direction with limited experimental workers. Development is paused as model autonomy and native harness capabilities improve, architectures converge, and maintenance and verification costs remain high. See the README for related independent projects.
+Independently developed over several months in 2026, Aegis originally envisioned multi-agent, multi-model and multi-harness work with human decisions and independent evidence. The Claude Code-only 0.6 pre-alpha was a stage-specific single-harness MVP. The v4 preview continued the broader multi-harness direction with limited experimental workers. Active development stopped in November 2026 as model autonomy and native harness capabilities improved, architectures converged, and maintenance and verification costs remained high. The repository is kept as an experimental reference implementation. See the README for related independent projects.
 
 ## PA-4 archive migration
 

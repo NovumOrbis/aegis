@@ -1,6 +1,6 @@
 # Security
 
-This is a historical research archive with development paused. There is no supported production version, security guarantee, response commitment, or SLA. Do not rely on the code as a security boundary. No private reporting channel is represented as available. Do not publish credentials, personal information, or private logs when discussing findings.
+This is the source of an experimental reference implementation whose active development has stopped. It is not a production system, it holds no security certification, and it is not maintained. There is no supported production version, security guarantee, response commitment, or SLA. Do not rely on the code as a security boundary. No private reporting channel is represented as available. Do not publish credentials, personal information, or private logs when discussing findings.
 
 The historical CLI classification is Developer Preview / Restricted Research Preview. The local process assumes the same user and a single operator. No operating-system sandbox is provided. It does not make hostile or untrusted workspaces safe and is not a multi-user system. Approval is not enterprise identity and access management.
 
@@ -19,4 +19,4 @@ Specific limits of the local controls:
 
 Exported variables are not a permission override. With the empty approved binding used by the retained Claude Code path, unapproved provider/endpoint, credential, proxy, and loader/runtime-injection variables are removed from child environments. Other experimental adapters have explicit approved-environment bindings; this does not authorize a user to bypass recorded decisions. Doctor reports removed-variable counts, not credential names or values. Environment filtering is not an OS sandbox or proof of provider authentication.
 
-Feedback and reporting: development is paused, with no maintained Private Alpha intake or response SLA. Do not publish credentials, personal information, or private logs. See [CONTRIBUTING.md](CONTRIBUTING.md) for provenance requirements.
+Feedback and reporting: development has stopped, with no maintained Private Alpha intake or response SLA. Do not publish credentials, personal information, or private logs. See [CONTRIBUTING.md](CONTRIBUTING.md) for provenance requirements.

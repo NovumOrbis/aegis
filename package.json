@@ -1,7 +1,7 @@
 {
   "name": "aegis",
   "version": "4.0.0-preview.1",
-  "description": "Research reference implementation of governed multi-agent orchestration for coding agents",
+  "description": "Experimental reference implementation of governed multi-agent orchestration for coding agents (development stopped)",
   "author": "NovumOrbis",
   "private": true,
   "type": "module",

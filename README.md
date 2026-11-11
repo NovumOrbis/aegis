@@ -1,12 +1,12 @@
 # Aegis
 
-**Project by NovumOrbis · Development paused (active feature work has stopped) · Research reference implementation**
+**Project by NovumOrbis · Development stopped (no active development) · Experimental reference implementation**
 
-> Curated source snapshot for study and reuse. Not a product, not production-ready, no support or security commitment. Read [Known limitations](#known-limitations) before running anything.
+> Curated source snapshot for study and reuse. Not a product, not production-ready, not security-certified and not maintained; no support or security commitment. Read [Known limitations](#known-limitations) before running anything.
 
 Aegis is a multi-agent collaboration architecture that NovumOrbis started in June 2026 and led independently. The idea at its centre: a strong **Plan Agent** works out the complete goal together with the user, plans in detail, and splits the work into small, focused tasks for independent workers running in native agent harnesses and on models suited to each task. What the workers produce, and what checks and reviews find, is meant to flow back into planning, so that the project improves through repeated plan, execute and review loops. The original vision also includes a visual canvas for watching several projects and re-wiring the workflow by hand, project-level and global experience, and collaboration with a separate model-intelligence project (AMI). The aim was a better result at a sensible overall cost in quality, time and money, not the lowest token bill.
 
-Active feature development has stopped. This repository preserves the design, the code and the experiments as they were, with the implemented parts, the experimental parts and the unfinished vision labelled separately. **The loop itself was not finished**: what exists is one governed pass (clarify, plan once, human approval, parallel execution, recorded review and checks). Nothing here shows that the approach is correct, secure, or better than other systems.
+Active development has stopped. This repository preserves the design, the code and the experiments as they were, with the implemented parts, the experimental parts and the unfinished vision labelled separately. **The loop itself was not finished**: what exists is one governed pass (clarify, plan once, human approval, parallel execution, recorded review and checks). Nothing here shows that the approach is correct, secure, or better than other systems.
 
 ## Timeline
 
@@ -198,7 +198,7 @@ A check is executed directly, without a shell, in the target directory. A passin
 
 | Kind | What exists | What it does not show |
 |---|---|---|
-| Static review | Type-check, lint and build; two source audits in November 2026. The second re-checked the first one's findings independently, extended to locking, cancellation, the policy gate, delegation, the dashboard and the Codex/DeepSeek event parsers, and fixed a bounded set of defects with regression tests | These were AI-assisted reviews directed by the maintainer, not a third-party security audit |
+| Static review | Type-check, lint and build; two source audits in November 2026. The second re-checked the first one's findings independently, extended to locking, cancellation, the policy gate, delegation, the dashboard and the Codex/DeepSeek event parsers, and fixed a bounded set of defects with regression tests | These were AI-assisted reviews directed by NovumOrbis, not a third-party security audit |
 | Offline tests | 270 test files with 5,717 registered cases. In November 2026 the suite was run to completion for the first time, in an isolated offline environment and without the four browser files: 266 files, 5,678 cases, 5,676 passed, 0 failed, 2 skipped (opt-in cases that need private historical logs). All of them run against stand-ins for the harnesses, planner and reviewer. See [BUILD.md](BUILD.md) and `ARCHIVE_TEST_MATRIX.md` | Stand-ins say nothing about model or harness behaviour. The four browser test files were not run |
 | Real harness runs (October 2026, earlier source tree; from the maintainer's private records, not reproducible from this repository) | Six one-off text delegations between Claude, Codex and DeepSeek; one seven-task text chain across the three harnesses | Both were text only. The chain used a **stub planner and stub reviewer**. The delegations did not go through plan approval. No code was changed |
 | Real end-to-end software task | **None recorded.** No run is on record in which real models planned, edited code, were reviewed and passed project checks through `aegis run` | Everything about end-to-end quality |
@@ -208,7 +208,7 @@ The fixes made in November 2026 were validated only by offline tests. None of th
 
 ## Why development stopped
 
-During 2026 other agent systems and the harnesses themselves took on more of the same problems: decomposition, delegation, persistent work, recovery, memory and coordination. The maintainer judged that maintaining a separate orchestration layer, its adapters, its interface and its validation alone offered less and less in return, and that stronger models and native harnesses were likely to absorb part of what an outside orchestrator adds. That is a judgement about where to spend effort, not a finding that these problems are solved.
+During 2026 other agent systems and the harnesses themselves took on more of the same problems: decomposition, delegation, persistent work, recovery, memory and coordination. NovumOrbis judged that maintaining a separate orchestration layer, its adapters, its interface and its validation alone offered less and less in return, and that stronger models and native harnesses were likely to absorb part of what an outside orchestrator adds. That is a judgement about where to spend effort, not a finding that these problems are solved.
 
 These first-party documents give context, fixed to versions available by 4 November 2026. They describe other projects; they are not a comparison of results.
 
@@ -240,7 +240,9 @@ Similar work elsewhere shows that the problem is shared. It does not show that A
 
 ## Publication status
 
-This repository is a curated source snapshot of the `4.0.0-preview.1` line, prepared by NovumOrbis for reference. It is not a release: there is no tag, no package, no roadmap, no maintenance commitment and no response commitment for issues or pull requests.
+This repository is a curated source snapshot of the `4.0.0-preview.1` line, prepared by NovumOrbis as an experimental reference implementation whose active development has stopped. It is not a release: there is no tag, no package, no roadmap, no maintenance commitment and no response commitment for issues or pull requests. It is not a production-grade system, not a security-certified one and not a maintained product.
+
+What stands behind the snapshot is listed under [Evidence](#evidence): AI-assisted source audits directed by NovumOrbis, re-checks of their findings in separate model contexts, offline tests against stand-ins, and NovumOrbis's own reading. None of that is a third-party security audit, and no real-model acceptance of the current tree was carried out.
 
 ## License and attribution
 
