@@ -1,0 +1,129 @@
+# Engineering decisions and trade-offs
+
+**Retrospective, written in November 2026.** These are thirteen short decision records reconstructed from the code, the commit history and the design records of the time. They are not contemporary ADRs and were never ratified; the five contemporary ADRs are in [docs/adr/](../adr/README.md). Each record says what was decided, why, what it cost and how it turned out, and points at the evidence.
+
+## R-1 A strong planner, deterministic everything else
+
+**Decision.** One capable model plans (and, before planning, clarifies the goal with the user); scheduling, policy, model assignment and gating are ordinary code. Principle P2 of the June design: "scheduling uses deterministic code, not LLM" (the June README lists its design principles with the open-source projects it took them from; this one is credited to Bernstein).
+
+**Why.** Planning is where a strong model pays for itself: it holds the whole goal, the product shape and the trade-offs. Scheduling and policy must be repeatable and explainable afterwards, which a model call is not.
+
+**Cost.** A plan is only as good as one planning call. The intended loop — results and review findings going back to the planner for re-planning — needs the planner to be called again with evidence, and was never built.
+
+**Outcome.** The split held from the first commit (`scheduler.ts`) and the policy gate of 20 June (`policy-gate.ts`) to the last tree (`assignment/engine.ts`). The plan loop is the largest unfinished part of the original design. Evidence: [design/policy-gate-and-model-selection](../design/policy-gate-and-model-selection.md) (June); README "Original vision".
+
+## R-2 Small, typed tasks with declared files
+
+**Decision.** The plan is a graph of small tasks with explicit dependencies; implementation tasks must declare the files they will touch.
+
+**Why.** Small tasks keep a worker's context short and its goal stable, let cheaper or faster models take simpler tasks, and allow parallel waves. Declared files later gave review something exact to look at (artifact snapshots, September).
+
+**Cost.** A planner has to know the files in advance; tasks that discover their scope while working do not fit. The effect on model behaviour was never measured.
+
+**Outcome.** Kept throughout (`planner-contract.ts`, `scope-validator.ts`, `artifact-scope.ts`).
+
+## R-3 A DAG for execution and a canvas for people
+
+**Decision.** The task graph is both the execution order and the main view: a dashboard over several projects in which a person can watch, and originally edit, the workflow.
+
+**Why.** A graph shows parallelism, blocking, cost and review status at a glance; an editable graph would let a person insert a review, re-wire a dependency or re-run part of the work, as in a node-based editing tool.
+
+**Cost.** An edit to a running graph is an act of authority. Once plan approval became a recorded, bound decision (August), an edit after approval would have bypassed it.
+
+**Outcome.** The editable DAG of June was turned read-only; its write routes answer HTTP 410. Watching and governance stayed (multi-project view, run creation, approval, cancellation). The single-round graph and the cross-round feedback loop were meant to look like one picture; only the single round exists. Evidence: Stages B and D in [architecture-evolution.md](architecture-evolution.md).
+
+## R-4 Use native harnesses instead of rebuilding them
+
+**Decision.** Workers run inside real agent harnesses — Claude Code from the start, Codex and DeepSeek's `dsh` in October — not behind a home-made agent loop.
+
+**Why.** The harnesses already do tool use, editing, permission prompts and context handling well and improve on their own. Rebuilding that would be large and always behind.
+
+**Cost.** Each harness has its own process model, configuration, transcript format and permission scheme, and each needs an adapter, a profile and tests. Aegis controls less: tool use is known only from the harness's own transcript.
+
+**Outcome.** Claude Code carries every role. Codex and DeepSeek are text-only experimental workers. The early direct-API executors remain in the tree but are not reachable from `aegis run`. Evidence: [../harnesses.md](../harnesses.md).
+
+## R-5 Review by a different model
+
+**Decision (vision).** The reviewer should differ from the writer — another model, ideally another vendor — because different models fail differently.
+
+**What happened.** The June code had a second review by a different Claude model ("P6 — cross-model" in `llm-judge.ts`). A reviewer from another vendor was never built, and in the published tree the review model is always a Claude model. In the way Aegis itself was developed, the idea was used: Codex reviews proposed security fixes in August, and in November each audit finding was re-checked in a separate, fresh context before it was fixed.
+
+**Outcome.** Review by a different vendor's model is unimplemented in the product and listed as future research in the README.
+
+## R-6 Two memories, kept apart
+
+**Decision.** Evidence memory (what happened, from the audit log) and preference or experience memory (what worked, which models did well) are separate systems; experience must not silently become authority (ADR-001, July).
+
+**Why.** Learned patterns that steer planning are an attack and error surface: a poisoned or stale pattern would act with the authority of the planner.
+
+**Cost.** Without provenance and review of what is learned, experience cannot be fed back safely, so it was not fed back.
+
+**Outcome.** The memory and pattern-store code exists and is reachable through manual commands; learned-pattern reuse was hard-disabled on 8 August, six days after a review had proposed requiring provenance for persisted patterns. Global and project experience, and the link to the separate AMI project, remain vision.
+
+## R-7 Evidence and authority before features
+
+**Decision.** From July onward, new work had to say what authority it relies on and what evidence it leaves: threat boundary (ADR-004), executor identity (ADR-006), bound policy decisions, fail-closed audit integrity, explicit verification states, human governance with CLI/dashboard parity (ADR-007).
+
+**Why.** An orchestrator that edits code with several agents is only useful if a person can trust its record of what was approved, what ran and what was checked.
+
+**Cost.** Most of August and September went into authority rather than into the loop, the canvas or experience. The test suite grew faster than the source (191 test files for 93 modules by September).
+
+**Outcome.** The published tree's strongest property is that it reports gaps instead of hiding them. Evidence: [docs/adr/](../adr/README.md); Phases 4 to 6 in [development-timeline.md](development-timeline.md).
+
+## R-8 Plain files, no database, no runtime dependencies
+
+**Decision.** TypeScript on Node.js with no runtime dependencies; state is an append-only JSONL log plus small JSON files written atomically under the project directory; the dashboard is a local loopback server with one HTML file.
+
+**Why.** Easy to inspect, copy and audit; nothing to install; the log is the source of truth and everything else is a projection that can be rebuilt.
+
+**Cost.** Concurrency needs file locks and careful write ordering; several November fixes were about exactly that (stale-broken locks, short writes). A cooperative same-user threat boundary is the most this design can promise.
+
+**Outcome.** Kept. Evidence: `package.json`, `src/audit-log.ts`, `src/atomic-file.ts`, `src/persisted-append.ts`, ADR-004.
+
+## R-9 Close what cannot be shown safe
+
+**Decision.** When a feature could not be shown to respect the authority model, it was disabled in code rather than left half-guarded: MoA, checkpoint resume, execution resume and learned-pattern reuse by compile-time constants (August); the serve launcher (September) and graph editing (HTTP 410, October) by failing closed; autonomy levels beyond plan approval and recursive orchestration beyond contracts by having no run path.
+
+**Why.** A disabled feature is honest; a partly guarded one invites trust it has not earned.
+
+**Cost.** Much of the June breadth is not usable in the published tree.
+
+**Outcome.** Each closed feature is listed in the README under "Not available in this preview".
+
+## R-10 Spend model capability where it pays, and record the cost
+
+**Decision.** Choose the model per task from its type and risk, with a floor that higher-risk tasks never go below, instead of running every task on the strongest model; record token use per task so that the trade-off between quality, time and money can be seen.
+
+**Why.** The aim was the best result at a sensible total cost, not the lowest token bill: the planner and the review justify a strong model, many small worker tasks do not. A floor keeps a cheap choice away from the tasks where a mistake costs most.
+
+**Cost.** Rule-based choice cannot learn from outcomes, and token counts are not billing data. Whether cheaper models on simpler tasks kept the quality was never measured. A learned model router was explored on a branch in July and never merged; the external model information that AMI was meant to supply never got an interface.
+
+**Outcome.** The policy gate chose models by risk from 20 June; in August a deterministic assignment engine with recorded reasons and a static model catalogue took over that choice inside the policy gate, keeping the risk floor. Cost is recorded with its coverage and is never shown as billing. Evidence: `src/policy-gate.ts`, `src/assignment/engine.ts`, `src/model-intelligence/catalog.ts`, `src/cost-ledger.ts`.
+
+## R-11 State from the log; recover only what can be shown
+
+**Decision.** The append-only audit log is the source of truth, and run state is a projection of it. After a crash Aegis reconciles from the log and never re-runs or completes a task whose outcome is not recorded (ADR-002's reconcile-only recovery). Cancellation is an admission-blocking, auditable record, and concurrent writers are serialised with file locks and atomic writes.
+
+**Why.** An orchestrator that edits code in place cannot safely guess what a half-finished task did. Re-running it could repeat a write or skip a review; claiming it finished would be false. A recorded "unknown" is worse for convenience and better for trust.
+
+**Cost.** No checkpoint resume and no retry. A run interrupted while a task was in flight is aborted, and a continued run does not review the tasks finished before the interruption (it records them as unverified instead). Cancellation is cooperative: a running worker is not signalled. A lock left by a crash can need manual removal. Checkpoint resume, built in June, was disabled at compile time on 8 August because it could bypass the audit path.
+
+**Outcome.** The design held, and the November audits found its weak points exactly in this area: a lock broken as stale during an append, short writes treated as success, an execution id minted outside the lifecycle lock. Each was fixed with a regression test. Evidence: ADR-002, `src/audit-log.ts`, `src/run-admission.ts`, `src/cancellation.ts`, `src/atomic-file.ts`, `src/persisted-append.ts`, [KNOWN_LIMITATIONS.md](../../KNOWN_LIMITATIONS.md).
+
+## R-12 Review in fresh contexts, in rounds
+
+**Decision.** Work is reviewed by a context that did not write it and carries none of its reasoning, and important work is reviewed again after it is changed (principle P3 of the June design: a fresh reviewer on re-audit). This applied to Aegis's own runs and, more strongly, to the way Aegis itself was developed.
+
+**Why.** A model reviewing its own output in the same context shares its assumptions and tends to confirm them. A fresh context finds different faults, and a second round shows whether a fix introduced new ones.
+
+**Cost.** Time and process. Much of August and September went into review rounds, corrective rounds and their records, and the review contexts were AI models directed by the owner, mostly from one vendor; none of this is a third-party audit.
+
+**Outcome.** ADR-004 went through six revisions after fresh-context reviews; the S1 implementation was reviewed in a fresh context and its findings closed the same day; Codex reviewed the security surface in August. In November one audit read the whole tree, a second re-checked each finding in a separate context before it was fixed, and each fix came with a regression test that fails on the code before the fix. Evidence: the audit commits of 10 and 11 November in this history; ADR-004 §18; [verification-history.md](verification-history.md).
+
+## R-13 Stop, and publish the record
+
+**Decision.** Stop active development and publish the code, the design records and the evidence as an experimental reference implementation.
+
+**Why.** Through 2026 the harnesses and other agent systems took on more of what an outside orchestrator adds. Maintaining a separate orchestration layer, its adapters and its validation alone offered less in return than recording what was learned.
+
+**Outcome.** This repository. The reasons are in the README under "Why development stopped".

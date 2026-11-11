@@ -2,9 +2,9 @@
 
 **Project by NovumOrbis · Development stopped (no active development) · Experimental reference implementation**
 
-> Curated source snapshot for study and reuse. Not a product, not production-ready, not security-certified and not maintained; no support or security commitment. Read [Known limitations](#known-limitations) before running anything.
+> Curated source and Git history for study and reuse. Not a product, not production-ready, not security-certified and not maintained; no support or security commitment. Read [Known limitations](#known-limitations) before running anything.
 
-Aegis is a multi-agent collaboration architecture that NovumOrbis started in June 2026 and led independently. The idea at its centre: a strong **Plan Agent** works out the complete goal together with the user, plans in detail, and splits the work into small, focused tasks for independent workers running in native agent harnesses and on models suited to each task. What the workers produce, and what checks and reviews find, is meant to flow back into planning, so that the project improves through repeated plan, execute and review loops. The original vision also includes a visual canvas for watching several projects and re-wiring the workflow by hand, project-level and global experience, and collaboration with a separate model-intelligence project (AMI). The aim was a better result at a sensible overall cost in quality, time and money, not the lowest token bill.
+Aegis is a multi-agent collaboration architecture that NovumOrbis started in June 2026 and led independently. The idea at its centre: a strong **Plan Agent** works out the complete goal together with the user, plans in detail, and splits the work into small, focused tasks for independent workers running in native agent harnesses and on models suited to each task. What the workers produce, and what checks and reviews find, is meant to flow back into planning, so that the project improves through repeated plan, execute and review loops. The original vision also includes a visual canvas for watching several projects and re-wiring the workflow by hand, project-level and global experience, and collaboration with a separate model-intelligence project (AMI, Agent Model Intelligence). The aim was a better result at a sensible overall cost in quality, time and money, not the lowest token bill.
 
 Active development has stopped. This repository preserves the design, the code and the experiments as they were, with the implemented parts, the experimental parts and the unfinished vision labelled separately. **The loop itself was not finished**: what exists is one governed pass (clarify, plan once, human approval, parallel execution, recorded review and checks). Nothing here shows that the approach is correct, secure, or better than other systems.
 
@@ -12,12 +12,20 @@ Active development has stopped. This repository preserves the design, the code a
 
 | When | What | Basis |
 |---|---|---|
-| June 2026 | First private commit (15 June): Claude Code plugin with a Plan Agent definition, DAG decomposition, scheduler, LLM judge, HMAC audit log, pattern store, cost ledger. By the end of June: policy gate, dashboard, canvas, memory, autonomy levels, checkpoints, a harness registry and a spec-clarification agent had appeared | Private Git history. Early commits are large consolidated commits, so they date the work but are not a day-by-day record |
-| July to September 2026 | Plan-approval gate, rule-based model assignment with a static catalogue, separate verification states, human-governance records; narrowing to a single-harness (Claude Code) pre-alpha, labelled `0.6.0-prealpha.1` | Private Git history |
-| October 2026 | Truthfulness work on verification, cost and lifecycle reporting; experimental Codex and DeepSeek text workers, bounded delegation and project checks, labelled `4.0.0-preview.1` | Private Git history |
+| June 2026 | First private commit (15 June, consolidating earlier work): Claude Code plugin with a Plan Agent definition, DAG decomposition, scheduler, LLM judge, HMAC audit log, pattern store, cost ledger. By the end of June: policy gate, dashboard, canvas, memory, autonomy levels, checkpoints, a harness registry and a spec-clarification agent had appeared | Git history of this repository, one commit per original commit. Early commits are large consolidated commits, so they date the work but are not a day-by-day record |
+| July to September 2026 | Plan-approval gate, rule-based model assignment with a static catalogue, separate verification states, human-governance records; narrowing to a single-harness (Claude Code) pre-alpha, frozen on 5 September and labelled `0.6.0-prealpha.1` on 1 October | Git history of this repository, one commit per milestone |
+| October 2026 | Truthfulness work on verification, cost and lifecycle reporting; experimental Codex and DeepSeek text workers, bounded delegation and project checks, labelled `4.0.0-preview.1` | Git history of this repository, one commit per milestone |
 | November 2026 | Development stopped; two source audits, a bounded set of fixes with regression tests, a documentation close-out (restored design records, a summary of the historical harness experiments) and this snapshot | This repository |
 
-Version labels are internal stage names. There has never been a public release, tag or package. The private development history is not part of this repository, so readers cannot check the first three rows against it.
+Version labels are internal stage names. There has never been a public release, tag or package. The Git history of this repository is a curated rebuild made in November 2026 from the private development history: every tree is the real source of its time and every commit carries the dates of the original work, but July to October is summarised in milestone commits and private records were left out. The original history stays private; [docs/history/git-history.md](docs/history/git-history.md) says exactly how the history was made, how its dates were chosen and what was changed.
+
+The engineering history in more detail:
+
+- [Development timeline](docs/history/development-timeline.md): the eight phases from June to November, what each one built and how it was checked
+- [Architecture evolution](docs/history/architecture-evolution.md): how the structure changed, stage by stage, with the modules at each point
+- [Engineering decisions and trade-offs](docs/history/engineering-decisions.md): thirteen retrospective decision records
+- [Verification history](docs/history/verification-history.md): kinds of evidence and how testing developed
+- [Historical decision and design records](docs/adr/README.md): the contemporary ADRs and design documents
 
 Development used AI coding tools throughout. Design decisions and implementation were directed by NovumOrbis; the repository does not claim that every line was typed by hand.
 
@@ -28,18 +36,19 @@ Development used AI coding tools throughout. Design decisions and implementation
 | Plan Agent and requirements | A strong planner discusses the full requirement and product shape with the user, then plans in detail | **Partly implemented.** A bounded clarification dialogue (Spec Agent) and one structured planning call (Plan Agent), both through Claude Code |
 | Plan loop | Worker output, review findings and check results return to the planner for repair, re-planning or further discussion | **Not implemented.** The plan is produced once. Suggested remediation is recorded in the audit log and used only for scoring and display; nothing acts on it |
 | Small tasks | Focused tasks with explicit scope, dependencies and acceptance, to limit drift and context load | **Implemented** as a dependency graph of typed tasks; implementation tasks must declare the files they touch. The intended effect on model behaviour was not measured |
-| Models by difficulty | Match model and harness to task difficulty; consult or escalate when needed | **Partly.** A rule-based assignment picks a Claude model tier from task type, risk, the planner's per-task hint and optional policy-file settings; a risk floor always applies. No consultation, escalation or outcome-based reassignment |
+| Models by difficulty | Match model and harness to task difficulty, weighing quality, time and cost together; consult or escalate when needed | **Partly.** A rule-based assignment picks a Claude model tier from task type, risk, the planner's per-task hint and optional policy-file settings; a risk floor always applies. No consultation, escalation or outcome-based reassignment |
+| Worker loop | Each worker iterates and checks its own work in a short loop before it reports back | **Left to the harness.** A worker is one harness process, and the harness's own agent loop does the iterating; Aegis adds no self-check step of its own and sees that loop only through Claude Code's transcript |
 | Native harnesses | Workers run in real agent harnesses, not only behind HTTP APIs | Claude Code for every role. **Experimental:** Codex and DeepSeek (`dsh`) as text-only workers, each needing an operator-written verification record. See [Harnesses](#harnesses) |
 | Parallelism and integration | Parallel workers with isolation and an integration step | Dependency-ordered waves, three workers at once by default. **No isolation and no merge step:** workers edit the same target directory in place |
 | Review | Whole-result audit, review by a different model, repair loop | Static checks, a Claude review model and a cross-task consistency check run after execution. **Results are recorded, not enforced.** The reviewer is always a Claude model. No repair |
 | Real checks and delivery | Verified final product and explicit delivery | **Project checks** (operator-declared commands run by Aegis itself) are implemented and recorded. No delivery step: the output is the edited target directory |
-| Canvas | Watch many projects; re-wire nodes, insert reviews and feedback loops by hand | Local dashboard: multi-project view, run creation, plan approval, cancellation, clarification replies, acceptance records. **The graph is read-only**; editing routes answer HTTP 410 |
+| Canvas | A graph-native canvas over many projects: watch runs, branch tasks, re-wire nodes, insert reviews and feedback loops by hand | Local dashboard: multi-project view, run creation, plan approval, cancellation, clarification replies, acceptance records. **The graph is read-only**; editing routes answer HTTP 410 |
 | Autonomy | Auto, Review Plan and Manual modes; required approvals can never be bypassed | **Only human plan approval is reachable.** Every governed run stops for approval; `--autonomy` is rejected by `aegis run` |
 | Experience and AMI | Project memory and cross-project experience; AMI supplies outside model information | Memory and pattern-store code exists and is reachable only through manual commands. **It is not fed into planning.** No interface to AMI exists in this repository; the model catalogue here is a static table |
 | Pause and resume | Continue across sessions | **Checkpoint resume is disabled** at compile time. `aegis run <run_id>` can continue an interrupted run from its audit log only when no task was in flight; if a task had started and has no recorded outcome, the run is aborted rather than the task re-run |
 | Beyond code | The same loop for other work, such as multi-modal production | **Not implemented.** Task types are fixed to software work |
 
-"Not implemented" rows are part of the original design. They are kept here as unfinished research, not as a roadmap.
+"Not implemented" rows are part of the original design. They are kept here as unfinished research, not as a roadmap. The design was the project's own from June 2026; the June README credited six engineering principles (for example deterministic scheduling and a fresh reviewer) to existing open-source projects, and the projects named under [Why development stopped](#why-development-stopped) are later context, not sources. [docs/history/development-timeline.md](docs/history/development-timeline.md#where-the-ideas-came-from) gives the details and the dates at which each part first appears in the code.
 
 ### Future research / unimplemented vision
 
@@ -58,7 +67,8 @@ aegis run --goal "TEXT"
   1. bind the target directory to the run (refused if none is registered)
   2. Spec Agent asks clarifying questions (optional); you answer, then confirm the spec
   3. Plan Agent returns a task graph (one call)
-  4. PolicyGate fixes, per task: risk, tools, model tier, reviewer, and any project checks
+  4. PolicyGate (deterministic policy code) fixes, per task: risk, tools,
+     model tier, reviewer, and any project checks
   5. the run stops; a human approves or rejects the plan (terminal or dashboard)
   6. tasks run in dependency-ordered waves; each worker is one harness process
      started with only the tools its task was granted
@@ -200,8 +210,8 @@ A check is executed directly, without a shell, in the target directory. A passin
 
 | Kind | What exists | What it does not show |
 |---|---|---|
-| Static review | Type-check, lint and build; two source audits in November 2026. The second re-checked the first one's findings independently, extended to locking, cancellation, the policy gate, delegation, the dashboard and the Codex/DeepSeek event parsers, and fixed a bounded set of defects with regression tests | These were AI-assisted reviews directed by NovumOrbis, not a third-party security audit |
-| Offline tests | 270 test files with 5,717 registered cases. In November 2026 the suite was run to completion for the first time, in an isolated offline environment and without the four browser files: 266 files, 5,678 cases, 5,676 passed, 0 failed, 2 skipped (opt-in cases that need private historical logs). All of them run against stand-ins for the harnesses, planner and reviewer. A repeat of the same selection at the documentation close-out, with no code change in between, gave 5,675 passed and 1 failed: a dashboard test that opens the host's default browser and depends on its timing (it passed in two of three separate re-runs). See [BUILD.md](BUILD.md) and `ARCHIVE_TEST_MATRIX.md` | Stand-ins say nothing about model or harness behaviour. The four browser test files were not run |
+| Static review | Type-check, lint and build; two source audits in November 2026. The second re-checked the first one's findings in a separate model context, extended to locking, cancellation, the policy gate, delegation, the dashboard and the Codex/DeepSeek event parsers, and fixed a bounded set of defects with regression tests | These were AI-assisted reviews directed by NovumOrbis, not a third-party security audit |
+| Offline tests | 270 test files with 5,717 registered cases. In November 2026 the suite was run to completion for the first time, in an isolated offline environment and without the four browser files, first on the candidate before the fixes and then after them. After the fixes: 266 files, 5,678 cases, 5,676 passed, 0 failed, 2 skipped (opt-in cases that need private historical logs). All of them run against stand-ins for the harnesses, planner and reviewer. A repeat of the same selection at the documentation close-out, with no code change in between, gave 5,675 passed and 1 failed: a dashboard test that opens the host's default browser and depends on its timing (it passed in two of three separate re-runs). After the unused D3 modules were removed from the dashboard, the selection was run again: 5,676 passed, 0 failed, 2 skipped; and again after the unreachable dashboard write handlers were removed: 5,676 passed, 0 failed, 2 skipped. See [BUILD.md](BUILD.md) and `ARCHIVE_TEST_MATRIX.md` | Stand-ins say nothing about model or harness behaviour. The four browser test files are not part of this run; one local observation of them is in BUILD.md and is not a browser qualification |
 | Historical real harness runs (October 2026 and earlier, on **earlier source trees**; from private development records, not reproducible from this repository). Summary and evidence grades: [docs/history/real-harness-experiments.md](docs/history/real-harness-experiments.md) | One captured Claude Code 2.1.201 session in which a delegation to DeepSeek failed. Written records of six one-off text delegations between Claude, Codex and DeepSeek (one direction needed three attempts) and of one seven-task text chain across the three harnesses that completed after three failed attempts | Nothing about the current tree. All were text only and ran on uncommitted trees. The chain used a **stub planner and stub reviewer** and a scripted approval. The delegations did not go through plan approval. No code was changed. The raw run records are held privately and were not re-examined for this snapshot |
 | Real end-to-end software task | **None recorded.** No run is on record in which real models planned, edited code, were reviewed and passed project checks through `aegis run`. A status page of the development line says one end-to-end run with a real Claude Code CLI took place before October 2026; no record of what it did was found, so it is listed as an unconfirmed historical claim | Everything about end-to-end quality |
 | The tool ledger | Records the tool calls the Claude Code CLI reports in its own transcript — not an OS-level trace of what those tools did. | Tool effects |
@@ -234,7 +244,7 @@ Similar work elsewhere shows that the problem is shared. It does not show that A
 | Remote execution | Disabled. The local loopback application/API provides run creation, spec interaction, approval/governance actions, cancellation, status/inspection; it is not a remote execution service/API. The diagnostic GET endpoints are not stable public APIs. |
 | Checkpoint resume | Not supported by the preview workflow. |
 | Automatic retry | Not supported by the preview workflow. |
-| MoA | Not qualified; disabled at compile time. |
+| MoA (mixture of agents: several workers answer one task, one answer is combined) | Not qualified; disabled at compile time. |
 | Recursive orchestration | Not qualified as a general feature; bounded delegation is experimental. |
 | Whole-repository verification | Not established by declared-file evidence. |
 | Plan/DAG editing | Not supported; the dashboard graph is read-only. |
@@ -242,7 +252,7 @@ Similar work elsewhere shows that the problem is shared. It does not show that A
 
 ## Publication status
 
-This repository is a curated source snapshot of the `4.0.0-preview.1` line, prepared by NovumOrbis as an experimental reference implementation whose active development has stopped. It is not a release: there is no tag, no package, no roadmap, no maintenance commitment and no response commitment for issues or pull requests. It is not a production-grade system, not a security-certified one and not a maintained product.
+This repository is the curated source and Git history of the `4.0.0-preview.1` line, prepared by NovumOrbis as an experimental reference implementation whose active development has stopped. It is not a release: there is no tag, no package, no roadmap, no maintenance commitment and no response commitment for issues or pull requests. It is not a production-grade system, not a security-certified one and not a maintained product.
 
 What stands behind the snapshot is listed under [Evidence](#evidence): AI-assisted source audits directed by NovumOrbis, re-checks of their findings in separate model contexts, offline tests against stand-ins, and NovumOrbis's own reading. None of that is a third-party security audit, and no real-model acceptance of the current tree was carried out.
 

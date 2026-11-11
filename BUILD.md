@@ -1,5 +1,7 @@
 # Build and verification
 
+The current result is under [November 2026 complete offline run](#november-2026-complete-offline-run). The Stage 2.2 and Stage 2.3 sections before it are kept as the historical record of earlier preparation rounds.
+
 Node.js 20 or newer is declared; npm and registry access or a prepared cache are needed. From a disposable copy:
 
 ```sh
@@ -38,7 +40,7 @@ Stage 2.3 freshly passed 848 unique directed cases (809 core, 38 historical Serv
 
 ## November 2026 complete offline run
 
-The whole suite was run to completion, in isolation, twice: once on the unmodified candidate and once after the November 2026 fixes. The command (from the repository root, after `npm run build`):
+The whole suite was run to completion, in isolation, five times: once on the unmodified candidate, once after the November 2026 fixes, once more at the documentation close-out, once after the unused D3 modules were removed from the dashboard and once after the unreachable dashboard write handlers were removed. The command (from the repository root, after `npm run build`):
 
 ```sh
 umask 077
@@ -54,8 +56,10 @@ env -i PATH="$T/bin:$(dirname "$(command -v node)"):/usr/bin:/bin:/usr/sbin:/sbi
 | Candidate before the fixes | 262 | 5,643 | 5,641 | 0 | 2 |
 | After the November 2026 fixes | 266 | 5,678 | 5,676 | 0 | 2 |
 | Documentation close-out (same code as the row above; documents and the package description changed) | 266 | 5,678 | 5,675 | 1 | 2 |
+| After removing the unused D3 modules (`bin/dashboard.html` and six dashboard test files changed) | 266 | 5,678 | 5,676 | 0 | 2 |
+| After removing the handlers behind the dashboard's disabled write routes (`bin/aegis-dashboard.js`, `bin/aegis.js` and `src/serve-handler.ts` changed; no test file changed) | 266 | 5,678 | 5,676 | 0 | 2 |
 
-The two skipped cases are the opt-in historical audit-log cases described in ARCHIVE_TEST_MATRIX.md. The four excluded files (39 cases) start a real Chrome browser and were not run; browser behaviour remains unqualified. Several tests are timing-sensitive and can time out when the machine is under other load; run the suite on an otherwise idle machine. Per-file results of the run after the fixes (second row) are recorded in `archive-test-plan.json` (`remediation_full_run`).
+The two skipped cases are the opt-in historical audit-log cases described in ARCHIVE_TEST_MATRIX.md. The four excluded files (39 cases) start a real Chrome browser and are not part of this run; browser behaviour remains unqualified. After the unused D3 modules were removed from the dashboard (November 2026), the four browser files were run on one macOS machine against a local headless Chrome with its own temporary profile, on the tree before and after the removal. Before: 35 of 39 passed; BROWSER-LIVE-05 failed an assertion and three of the five checkpoint-display cases timed out. After: the task panel passed 10 of 10; the rendered run header passed 12 of 17, its first five cases timing out while the shared browser and dashboard were starting, and passed 17 of 17 in a run whose local copy of the test added Chrome's `--use-mock-keychain` and `--password-store=basic` flags; live convergence passed 6 of 7 (BROWSER-LIVE-05 failed again); the checkpoint-display cases, which exercise a recovery display whose resume control is disabled, timed out in four or five of five, and in all five when repeated on the earlier tree. A first run of the header and task-panel files while other dashboards were running on the same machine timed out in all their cases. When the unreachable dashboard write handlers were removed, the four files were run once more on the same machine, before and after the removal, with the Chrome flags `--use-mock-keychain` and `--password-store=basic` added through a `CHROME_PATH` wrapper (the test files were not changed): 39 of 39 passed on both trees. These are observations of one machine, not a browser qualification. Several tests are timing-sensitive and can time out when the machine is under other load; run the suite on an otherwise idle machine. Per-file results of the run after the fixes (second row) are recorded in `archive-test-plan.json` (`remediation_full_run`).
 
 The one failure in the close-out run is the third case of `src/bin-dashboard-idle-shutdown.test.ts`. That case starts the dashboard with `--open`, and the dashboard then calls `/usr/bin/open` (macOS) or `/usr/bin/xdg-open` (Linux) by absolute path, which the stand-ins on `PATH` do not replace. On a desktop session this opens a tab in the default browser at a loopback address. If the tab connects before the shortened idle period ends, the server does not shut down and the case times out. The file was re-run on its own three times on the same code: it passed twice and failed once. The case is therefore dependent on the host, and the isolated run is not free of host side effects: it can open a browser tab. Run the suite in a session without a desktop browser to avoid both.
 

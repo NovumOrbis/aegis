@@ -1,7 +1,7 @@
 # Known limitations (detailed)
 
 Aegis is an experimental reference implementation. Active development has stopped,
-the repository is a curated source snapshot, there has never been a public
+the repository is a curated source snapshot with a rebuilt Git history, there has never been a public
 release, tag or package, and there is no roadmap or support commitment. It is
 not production-ready and not a security control. The CLI help still prints
 "Developer Preview / Restricted Research Preview"; that is a historical label,

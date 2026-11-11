@@ -4,14 +4,16 @@ Stage 2.3 engineering observations, supplemented by Stage 3 independent review a
 
 ## November 2026 complete run (supersedes the "no execution result" columns below)
 
-The sections after this one are the record of the earlier preparation rounds (Stage 2.2 to 3.1) and are kept unchanged as history. At that time the suite had never been run to completion. In November 2026 it was run to completion twice in an isolated offline environment (stand-ins for every agent CLI, private `HOME` and `TMPDIR`): on the candidate as it was, and again after a bounded set of fixes that added regression tests. The command and the totals are in [BUILD.md](BUILD.md); per-file results of the final run are in `archive-test-plan.json` under `remediation_full_run`.
+The sections after this one are the record of the earlier preparation rounds (Stage 2.2 to 3.1) and are kept unchanged as history. At that time the suite had never been run to completion. In November 2026 it was run to completion twice in an isolated offline environment (stand-ins for every agent CLI, private `HOME` and `TMPDIR`): on the candidate as it was, and again after a bounded set of fixes that added regression tests. It was repeated at the documentation close-out, after the unused D3 modules were removed from the dashboard and after the unreachable dashboard write handlers were removed; see BUILD.md. The command and the totals are in [BUILD.md](BUILD.md); per-file results of the final run are in `archive-test-plan.json` under `remediation_full_run`.
 
 | Tree | Files | Cases | Passed | Failed | Skipped |
 |---|---:|---:|---:|---:|---:|
 | Candidate before the fixes | 262 | 5,643 | 5,641 | 0 | 2 |
 | After the November 2026 fixes | 266 | 5,678 | 5,676 | 0 | 2 |
+| After removing the unused D3 modules | 266 | 5,678 | 5,676 | 0 | 2 |
+| After removing the unreachable dashboard write handlers | 266 | 5,678 | 5,676 | 0 | 2 |
 
-- The suite now has 270 test files and 5,717 registered cases (previously 266 and 5,682): four regression files (10 cases) and 25 further cases in existing files were added; none was removed or skipped. Four existing assertions were changed because the contract they pinned was changed on purpose; HISTORY.md describes the document-contract changes; the remaining detail is in the private development history, which is not part of this repository.
+- The suite now has 270 test files and 5,717 registered cases (previously 266 and 5,682): four regression files (10 cases) and 25 further cases in existing files were added; none was removed or skipped. Four existing assertions were changed because the contract they pinned was changed on purpose; HISTORY.md describes the document-contract changes; the commits of the November audit in this repository's history explain the others.
 - The four browser files (39 cases) are not part of the isolated run. In one unplanned run during the November work they executed against a local Chrome: 33 cases passed and 6 timed out (the first three cases of `browser-live-convergence` and of `f8-rendered-task-panel`). That observation was not repeated and has no before-the-fixes comparison, so browser behaviour remains unqualified.
 - The selected core group of `scripts/archive-tests.mjs` now holds 803 cases (previously 802) because one regression case was added to a file in that group.
 - Test files changed by the November 2026 fixes carry `pre_remediation_sha256` in the plan next to their current hash. Thirteen test files later had comment-only edits when private references were removed for publication; their current hashes were updated, and the recorded results were measured before those comment edits (`public_text_cleanup_note` in the plan).

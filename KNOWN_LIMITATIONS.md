@@ -16,7 +16,7 @@ The audit records what Aegis did, an excerpt of what each worker said and each r
 
 **Tool use is recorded only as the worker CLI's own transcript.** Unsupported or missing transcript evidence is recorded as "transcript not available", never as zero calls. The review models have no tool record. This also applies to a worker that failed before its call was admitted. Model text is recorded as an excerpt and digest of each worker's response, and each review model's parsed verdict; a verdict is not an observed test run.
 
-Historical pilot status: NOT_ESTABLISHED_FROM_REPOSITORY_EVIDENCE; outcome: NOT_RECORDED. Historical slice closure is not publication approval. No new pilot or human ratification is claimed by this archive.
+Historical pilot status: NOT_ESTABLISHED_FROM_REPOSITORY_EVIDENCE; outcome: NOT_RECORDED (in plain words: no pilot run and no pilot result is on record). Historical slice closure is not publication approval. No new pilot or human ratification is claimed by this archive.
 
 ## PA-4 constraints retained for archive readers
 

@@ -6,7 +6,7 @@ Read it with three limits in mind:
 
 1. **Every run below is historical.** Each was made on the source tree of its time, most of them on uncommitted working trees in October 2026. None was made on the code in this repository.
 2. **The current snapshot was tested offline only.** The fixes of November 2026 and the complete test run recorded in [`../../BUILD.md`](../../BUILD.md) used stand-ins for every harness, the planner and the reviewer. No real-model acceptance of the current tree was carried out, and this page is not a substitute for one.
-3. **The raw records are not here.** The run bundles (drivers, protocol traces, audit events, outputs) and the full Git history are held privately. A reader of this repository cannot check any entry on this page.
+3. **The raw records are not here.** The run bundles (drivers, protocol traces, audit events, outputs) and the original Git history are held privately; the history in this repository is a curated rebuild without them ([git-history.md](git-history.md)). A reader of this repository cannot check any entry on this page.
 
 ## How strong each record is
 
