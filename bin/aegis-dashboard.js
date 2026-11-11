@@ -44,7 +44,7 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import path from "path";
 import { execFile, spawn } from "child_process";
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "crypto";
+import { createHash, randomBytes, timingSafeEqual } from "crypto";
 
 // ─── ESM __dirname equivalent ────────────────────────────────────────────────
 const __filename = fileURLToPath(import.meta.url);
@@ -166,14 +166,6 @@ function decodePathSegment(segment) {
 const VALID_GRAPH_ID_RE = /^graph_[A-Za-z0-9_-]+$/;
 function isValidGraphId(id) {
   return typeof id === "string" && VALID_GRAPH_ID_RE.test(id);
-}
-
-function containsMoaStrategy(value) {
-  const nodes = value && Array.isArray(value.nodes) ? value.nodes : [];
-  return nodes.some((node) => (
-    node?.config?.executionPlan?.strategy === "moa" ||
-    node?.executionPlan?.strategy === "moa"
-  ));
 }
 
 function sendCapabilityDisabled(res, capability, site) {
@@ -328,7 +320,8 @@ function denyIfMutationBoundaryFails(req, res) {
 // canonical core writers. Each route below is refused with HTTP 410 before the
 // request body is read and before any file write, graph or plan save, runner
 // spawn, provider probe or network activity. No credential, header, or
-// environment setting re-enables them.
+// environment setting re-enables them, and the handlers that once served them
+// have been removed.
 const UNSUPPORTED_SURFACE_ROUTES = [
   { method: "POST", pattern: /^\/api\/run$/ },
   { method: "POST", pattern: /^\/api\/graphs$/ },
@@ -951,7 +944,6 @@ const BIN_PATH = path.join(__dirname, "aegis.js");
 
 function createRunApi(engine) {
   const {
-    createRun,
     getRun,
     listRuns,
     patchRun,
@@ -1149,33 +1141,6 @@ function createRunApi(engine) {
     return child;
   }
 
-  const VALID_AUTONOMY = new Set(["full", "guarded", "manual"]);
-  const VALID_STRATEGY = new Set(["intelligent", "cost-optimized", "quality-first", "fixed"]);
-  const VALID_PROVIDER_STRATEGY = new Set(["cost-optimized", "quality-first", "local-first"]);
-
-  function parseRunConfig(parsed) {
-    // H3-7: validate / clamp all config fields so NaN/invalid values can't reach the runtime.
-    const cfg = parsed.config && typeof parsed.config === "object" ? parsed.config : {};
-    const rawAutonomy = parsed.autonomy ?? cfg.autonomy;
-    const rawStrategy = parsed.strategy ?? cfg.strategy;
-    const config = {
-      autonomy: VALID_AUTONOMY.has(rawAutonomy) ? rawAutonomy : "guarded",
-      strategy: VALID_STRATEGY.has(rawStrategy) ? rawStrategy : "intelligent",
-    };
-    const skipSpec = parsed.skipSpec ?? cfg.skipSpec;
-    if (skipSpec !== undefined) config.skipSpec = !!skipSpec;
-    const rawProviderStrategy = parsed.providerStrategy ?? cfg.providerStrategy;
-    if (rawProviderStrategy !== undefined && VALID_PROVIDER_STRATEGY.has(rawProviderStrategy)) {
-      config.providerStrategy = rawProviderStrategy;
-    }
-    const rawMaxRounds = parsed.specMaxRounds ?? cfg.specMaxRounds;
-    if (rawMaxRounds !== undefined) {
-      const n = Number(rawMaxRounds);
-      config.specMaxRounds = Number.isFinite(n) && n >= 1 && n <= 10 ? Math.round(n) : 5;
-    }
-    return config;
-  }
-
   function specSnapshot(ctx, run) {
     const state = run.specId ? loadSpecState(ctx, run.specId) : null;
     const phase = state?.phase ?? "asking";
@@ -1198,51 +1163,6 @@ function createRunApi(engine) {
       openQuestions: questions.length,
       refinedGoal,
     };
-  }
-
-  /**
-   * Legacy `POST /api/run` handler. PA-9: the route is disabled
-   * (`denyIfUnsupportedSurface` answers 410 before any routing), so this
-   * handler is unreachable; New run is `handleDashboardCreateRun`.
-   */
-  function handleCreateRun(req, res) {
-    if (denyIfMutationBoundaryFails(req, res)) return;
-    readBodyCapped(req, res, (body) => {
-      let parsed;
-      try {
-        parsed = JSON.parse(body || "{}");
-      } catch {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_json" }));
-        return;
-      }
-      if (typeof parsed.goal !== "string" || !parsed.goal.trim()) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "missing_goal" }));
-        return;
-      }
-
-      const hasProject = Object.prototype.hasOwnProperty.call(parsed, "project");
-      if (hasProject && parsed.project !== undefined && typeof parsed.project !== "string") {
-        invalidProjectResponse(res, "project name must be a string");
-        return;
-      }
-      const rawProject = hasProject ? parsed.project : undefined;
-      const resolved = resolveProjectRequest(rawProject, res);
-      if (!resolved) return;
-      const { ctx, spawnProject } = resolved;
-      const config = parseRunConfig(parsed);
-      const run = createRun(ctx, null, config, parsed.goal);
-      spawnRunner(ctx, run.id, spawnProject);
-
-      res.writeHead(201, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({
-        run_id: run.id,
-        status: run.status,
-        project: ctx.name,
-        stream: `/api/run/${run.id}/stream${spawnProject ? `?project=${encodeURIComponent(spawnProject)}` : ""}`,
-      }));
-    });
   }
 
   // ── Dashboard New run: goal-only admission (canvas mode) ──────────────────
@@ -1717,7 +1637,6 @@ function createRunApi(engine) {
 
   return {
     handleListProjects,
-    handleCreateRun,
     handleDashboardCreateRun,
     handleListRuns,
     handleGetRun,
@@ -1749,10 +1668,6 @@ function dispatchRunApi(runApi, req, res, method, pathname, parsedUrl) {
   }
   if (pathname === "/api/projects" && method === "GET") {
     runApi.handleListProjects(req, res);
-    return true;
-  }
-  if (pathname === "/api/run" && method === "POST") {
-    runApi.handleCreateRun(req, res);
     return true;
   }
   if (pathname === "/api/runs" && method === "GET") {
@@ -2552,31 +2467,12 @@ function createProviderSettingsApi(engine) {
     validateProjectName,
     isLegacyLayout,
     getAegisRoot,
-    DASHBOARD_PROVIDER_IDS,
     globalDashboardSettingsPath,
     projectDashboardSettingsPath,
     readDashboardSettings,
-    writeDashboardSettings,
     emptyDashboardSettings,
-    findSecretLikeField,
-    isSafeProviderBaseUrl,
-    sanitizeProviderPreference,
-    updateProviderPreference,
     buildProviderSettingsStatus,
-    probeProvider,
-    createKeyedMutex,
   } = engine;
-
-  const providerIds = new Set(DASHBOARD_PROVIDER_IDS);
-
-  /** In-process per-filePath mutex for provider settings writes. */
-  const settingsMutex = createKeyedMutex();
-  const withSettingsLock = (filePath, fn) => settingsMutex.withLock(filePath, fn);
-
-  function invalidProvider(res, providerId) {
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "provider_not_found", providerId }));
-  }
 
   function resolveSettingsProject(parsedUrl, res) {
     const projectName = projectQueryValue(parsedUrl);
@@ -2623,120 +2519,8 @@ function createProviderSettingsApi(engine) {
     res.end(JSON.stringify(loadStatus(selection), null, 2));
   }
 
-  function parseJsonBody(body, res) {
-    try {
-      return JSON.parse(body || "{}");
-    } catch {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "invalid_json" }));
-      return null;
-    }
-  }
-
-  function rejectSecretsIfPresent(parsed, res) {
-    const secretPath = findSecretLikeField(parsed);
-    if (!secretPath) return false;
-    res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({
-      error: "secret_field_rejected",
-      message: `Secret-like settings field is not allowed (${secretPath}). Values are redacted and were not persisted.`,
-    }));
-    return true;
-  }
-
-  function handlePutProvider(req, res, providerId, parsedUrl) {
-    if (denyIfMutationBoundaryFails(req, res)) return;
-    if (!providerIds.has(providerId)) {
-      invalidProvider(res, providerId);
-      return;
-    }
-    readBodyCapped(req, res, (body) => {
-      const parsed = parseJsonBody(body, res);
-      if (!parsed) return;
-      if (rejectSecretsIfPresent(parsed, res)) return;
-      const { scope, ...rawPreference } = parsed;
-      const targetScope = parsedUrl.searchParams.get("scope") ?? scope ?? "project";
-      if (targetScope !== "global" && targetScope !== "project") {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_scope", allowed: ["global", "project"] }));
-        return;
-      }
-      const sanitized = sanitizeProviderPreference(providerId, rawPreference);
-      if (!sanitized.ok) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: sanitized.code ?? "invalid_provider_settings", message: sanitized.error }));
-        return;
-      }
-      const selection = resolveSettingsProject(parsedUrl, res);
-      if (!selection) return;
-      const targetPath = targetScope === "global" || !selection.projectPath ? selection.globalPath : selection.projectPath;
-      withSettingsLock(targetPath, () => new Promise((resolve) => {
-        try {
-          const current = readDashboardSettings(targetPath);
-          const updated = updateProviderPreference(current, providerId, sanitized.preference);
-          writeDashboardSettings(targetPath, updated);
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            ok: true,
-            project: selection.ctx.name,
-            providerId,
-            scope: targetScope === "global" || !selection.projectPath ? "global" : "project",
-            legacyDefault: selection.legacyDefault,
-            status: loadStatus(selection).providers.find((p) => p.id === providerId) ?? null,
-          }, null, 2));
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "settings_write_failed", message: err?.message ?? String(err) }));
-        }
-        resolve();
-      })).catch(() => {});
-    });
-  }
-
-  function handleProbeProvider(req, res, providerId, parsedUrl) {
-    if (denyIfMutationBoundaryFails(req, res)) return;
-    if (!providerIds.has(providerId)) {
-      invalidProvider(res, providerId);
-      return;
-    }
-    readBodyCapped(req, res, async (body) => {
-      const parsed = parseJsonBody(body, res);
-      if (!parsed) return;
-      if (rejectSecretsIfPresent(parsed, res)) return;
-      const selection = resolveSettingsProject(parsedUrl, res);
-      if (!selection) return;
-      const status = loadStatus(selection);
-      const row = status.providers.find((p) => p.id === providerId);
-      const baseUrl = typeof parsed.baseUrl === "string" ? parsed.baseUrl : row?.baseUrl;
-      if (!baseUrl) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "missing_base_url" }));
-        return;
-      }
-      if (!isSafeProviderBaseUrl(baseUrl)) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          error: "invalid_base_url",
-          message: "baseUrl must be a clean origin URL with no username, password, path, query string, or fragment",
-        }));
-        return;
-      }
-      const result = await probeProvider({ providerId, baseUrl, timeoutMs: 700 });
-      if (providerId !== "ollama") {
-        res.writeHead(400, { "Content-Type": "application/json" });
-      } else if (!result.ok && /loopback/.test(result.message)) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-      } else {
-        res.writeHead(200, { "Content-Type": "application/json" });
-      }
-      res.end(JSON.stringify(result));
-    });
-  }
-
   return {
     handleListProviders,
-    handlePutProvider,
-    handleProbeProvider,
   };
 }
 
@@ -2745,24 +2529,10 @@ function dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, pa
     settingsApi.handleListProviders(req, res, parsedUrl);
     return true;
   }
-  const match = pathname.match(/^\/api\/settings\/providers\/([^/]+)(?:\/(probe))?$/);
-  if (!match) return false;
-  const providerId = decodePathSegment(match[1]);
-  const sub = match[2];
-  if (!sub && method === "PUT") {
-    settingsApi.handlePutProvider(req, res, providerId, parsedUrl);
-    return true;
-  }
-  if (sub === "probe" && method === "POST") {
-    settingsApi.handleProbeProvider(req, res, providerId, parsedUrl);
-    return true;
-  }
   return false;
 }
 
 // ─── Graph API (Dashboard Productization PR 3) ───────────────────────────────
-
-const ACTIVE_RUN_STATUSES = new Set(["running", "spec_refining", "spec_confirmed", "waiting_for_approval", "waiting_for_human_edit"]);
 
 function createGraphApi(engine) {
   const {
@@ -2771,37 +2541,8 @@ function createGraphApi(engine) {
     isLegacyLayout,
     getAegisRoot,
     getGraph,
-    saveGraph,
     listRuns,
-    validatePlanGraph,
-    evaluatePolicy,
-    PatternStore,
-    validatePlanCapabilityFeasibility,
-    createKeyedMutex,
-    isCapabilityEnabled,
   } = engine;
-  const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
-  const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
-
-  /** In-process per-graphId mutex (Promise-chain tail pattern). */
-  const graphMutex = createKeyedMutex();
-  const withGraphLock = (graphId, fn) => graphMutex.withLock(graphId, fn);
-
-  function capabilityFeasibilityForDag(dag) {
-    const patternStore = new PatternStore(PATTERN_STORE_PATH);
-    const policyDecision = evaluatePolicy(dag, patternStore, POLICY_CONFIG_PATH);
-    return validatePlanCapabilityFeasibility(dag, policyDecision);
-  }
-
-  function rejectInfeasiblePlan(res, feasibility) {
-    res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({
-      error: "capability_infeasible",
-      details: feasibility.errors,
-      violations: feasibility.violations,
-    }));
-    return true;
-  }
 
   function resolveGraphProject(parsedUrl, res) {
     const projectName = projectQueryValue(parsedUrl);
@@ -2879,270 +2620,15 @@ function createGraphApi(engine) {
     res.end(JSON.stringify(graph, null, 2));
   }
 
-  /** POST /api/graphs/:graphId/validate → validate without saving. */
-  function handleValidateGraph(req, res, graphId, parsedUrl) {
-    if (denyIfMutationBoundaryFails(req, res)) return;
-    const ctx = resolveGraphProject(parsedUrl, res);
-    if (!ctx) return;
-    readBodyCapped(req, res, (body) => {
-      let parsed;
-      try {
-        parsed = JSON.parse(body || "{}");
-      } catch {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_json" }));
-        return;
-      }
-      try {
-        // Use body as the graph if supplied, otherwise load from disk.
-        const graphCandidate = (parsed && typeof parsed === "object" && parsed.nodes) ? parsed : getGraph(ctx, graphId);
-        if (!graphCandidate) {
-          res.writeHead(404, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "graph_not_found", graphId }));
-          return;
-        }
-        if (graphCandidate.id && graphCandidate.id !== graphId) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "graph_id_mismatch", expected: graphId, got: graphCandidate.id }));
-          return;
-        }
-        if (containsMoaStrategy(graphCandidate) && !isCapabilityEnabled("moa")) {
-          sendCapabilityDisabled(res, "moa", "dashboard graph validation");
-          return;
-        }
-        const result = validatePlanGraph({ ...graphCandidate, id: graphId });
-        if (!result.ok) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: result.error, ...(result.code ? { code: result.code } : {}) }));
-          return;
-        }
-        const feasibility = capabilityFeasibilityForDag(result.dag);
-        if (!feasibility.feasible) {
-          rejectInfeasiblePlan(res, feasibility);
-          return;
-        }
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, graphId, nodeCount: graphCandidate.nodes?.length ?? 0 }));
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "internal_error", message: err?.message ?? String(err) }));
-      }
-    });
-  }
-
-  /** PUT /api/graphs/:graphId → update graph (version CAS + active-run lock + mutex). */
-  function handlePutGraph(req, res, graphId, parsedUrl) {
-    if (denyIfMutationBoundaryFails(req, res)) return;
-    const ctx = resolveGraphProject(parsedUrl, res);
-    if (!ctx) return;
-    readBodyCapped(req, res, (body) => {
-      let parsed;
-      try {
-        parsed = JSON.parse(body || "{}");
-      } catch {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_json" }));
-        return;
-      }
-      try {
-      if (typeof parsed !== "object" || parsed === null) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_body", hint: "body must be a JSON object" }));
-        return;
-      }
-      if (typeof parsed.expectedVersion !== "number") {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "missing_expected_version", hint: "supply expectedVersion matching the graph's current metadata.version" }));
-        return;
-      }
-      const expectedVersion = parsed.expectedVersion;
-      const graphPatch = parsed.graph ?? parsed;
-      if (containsMoaStrategy(graphPatch) && !isCapabilityEnabled("moa")) {
-        sendCapabilityDisabled(res, "moa", "dashboard graph update");
-        return;
-      }
-
-      withGraphLock(graphId, () => new Promise((resolve) => {
-        try {
-          // Active-run check inside the lock (§4.3).
-          const runs = listRuns(ctx);
-          const hasActiveRun = runs.some((r) => r.graphId === graphId && ACTIVE_RUN_STATUSES.has(r.status));
-          if (hasActiveRun) {
-            res.writeHead(423, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "graph_locked_active_run", hint: "the graph is in use by an active run; save as a copy via POST /api/graphs" }));
-            resolve();
-            return;
-          }
-          // CAS: verify expected version matches current.
-          const current = getGraph(ctx, graphId);
-          if (!current) {
-            res.writeHead(404, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "graph_not_found", graphId }));
-            resolve();
-            return;
-          }
-          if (current.metadata.version !== expectedVersion) {
-            res.writeHead(409, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "version_conflict", currentVersion: current.metadata.version, expectedVersion }));
-            resolve();
-            return;
-          }
-          // Merge patch onto the current graph.
-          const updated = {
-            ...current,
-            ...graphPatch,
-            id: graphId,
-            metadata: {
-              ...current.metadata,
-              ...(graphPatch.metadata ?? {}),
-              version: current.metadata.version,
-            },
-          };
-          if (containsMoaStrategy(updated) && !isCapabilityEnabled("moa")) {
-            sendCapabilityDisabled(res, "moa", "dashboard graph update");
-            resolve();
-            return;
-          }
-          // Validate before saving.
-          const validationResult = validatePlanGraph(updated);
-          if (!validationResult.ok) {
-            res.writeHead(400, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: validationResult.code ?? "validation_failed", message: validationResult.error }));
-            resolve();
-            return;
-          }
-          const feasibility = capabilityFeasibilityForDag(validationResult.dag);
-          if (!feasibility.feasible) {
-            rejectInfeasiblePlan(res, feasibility);
-            resolve();
-            return;
-          }
-          saveGraph(ctx, updated);
-          const saved = getGraph(ctx, graphId);
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: true, graph: saved }, null, 2));
-          resolve();
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "save_failed", message: err?.message ?? String(err) }));
-          resolve();
-        }
-      })).catch(() => {});
-      } catch (err) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_request", message: err?.message ?? String(err) }));
-      }
-    });
-  }
-
-  /**
-   * POST /api/graphs → create a new PlanGraph. Always creates: this endpoint
-   * never touches an existing graph file, so it can never bypass the
-   * withGraphLock + expectedVersion CAS + active-run 423 protections that
-   * guard PUT /api/graphs/:graphId (§4.3 of the design doc). A server-side
-   * id is minted regardless of any `id` the client supplies, either as a
-   * fresh graph (`{ graph }`) or as a save-as-copy of an existing graph
-   * (`{ fromGraphId }`).
-   */
-  function handleCreateGraph(req, res, parsedUrl) {
-    if (denyIfMutationBoundaryFails(req, res)) return;
-    const ctx = resolveGraphProject(parsedUrl, res);
-    if (!ctx) return;
-    readBodyCapped(req, res, (body) => {
-      let parsed;
-      try {
-        parsed = JSON.parse(body || "{}");
-      } catch {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_json" }));
-        return;
-      }
-      try {
-        let graph;
-        if (typeof parsed.fromGraphId === "string") {
-          if (!isValidGraphId(parsed.fromGraphId)) {
-            res.writeHead(400, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "invalid_graph_id", field: "fromGraphId" }));
-            return;
-          }
-          const source = getGraph(ctx, parsed.fromGraphId);
-          if (!source) {
-            res.writeHead(404, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "source_graph_not_found", graphId: parsed.fromGraphId }));
-            return;
-          }
-          graph = { ...source, id: `graph_${randomUUID()}`, metadata: { ...source.metadata, version: 1 } };
-        } else {
-          const bodyGraph = parsed.graph ?? (parsed.nodes ? parsed : null);
-          if (!bodyGraph || typeof bodyGraph !== "object") {
-            res.writeHead(400, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "missing_graph", hint: "supply { graph: <PlanGraph> } or { fromGraphId } to create a graph" }));
-            return;
-          }
-          // Server-side id always wins: never trust a client-supplied id for
-          // the primary graphId, otherwise POST could overwrite an existing
-          // (possibly active-run-locked) graph file (H1 audit finding).
-          graph = {
-            ...bodyGraph,
-            id: `graph_${randomUUID()}`,
-            metadata: {
-              ...(bodyGraph.metadata && typeof bodyGraph.metadata === "object" ? bodyGraph.metadata : {}),
-              version: 1,
-              project: ctx.name,
-              source: "dashboard",
-            },
-          };
-        }
-        if (containsMoaStrategy(graph) && !isCapabilityEnabled("moa")) {
-          sendCapabilityDisabled(res, "moa", "dashboard graph creation");
-          return;
-        }
-        // Defense-in-depth: a fresh randomUUID() colliding with an existing
-        // graph file is not expected to happen, but if it ever did, refuse
-        // rather than silently overwrite.
-        if (getGraph(ctx, graph.id)) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "graph_id_collision", graphId: graph.id }));
-          return;
-        }
-        const validationResult = validatePlanGraph(graph);
-        if (!validationResult.ok) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: validationResult.code ?? "validation_failed", message: validationResult.error }));
-          return;
-        }
-        const feasibility = capabilityFeasibilityForDag(validationResult.dag);
-        if (!feasibility.feasible) {
-          rejectInfeasiblePlan(res, feasibility);
-          return;
-        }
-        saveGraph(ctx, graph);
-        const saved = getGraph(ctx, graph.id);
-        res.writeHead(201, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, graphId: graph.id, graph: saved }, null, 2));
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "internal_error", message: err?.message ?? String(err) }));
-      }
-    });
-  }
-
   return {
     handleListGraphs,
     handleGetGraph,
-    handleValidateGraph,
-    handlePutGraph,
-    handleCreateGraph,
   };
 }
 
 function dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl) {
   if (pathname === "/api/graphs" && method === "GET") {
     graphApi.handleListGraphs(req, res, parsedUrl);
-    return true;
-  }
-  if (pathname === "/api/graphs" && method === "POST") {
-    graphApi.handleCreateGraph(req, res, parsedUrl);
     return true;
   }
   const graphMatch = pathname.match(/^\/api\/graphs\/([^/]+)(?:\/(validate))?$/);
@@ -3159,14 +2645,6 @@ function dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl) {
     graphApi.handleGetGraph(req, res, graphId, parsedUrl);
     return true;
   }
-  if (!sub && method === "PUT") {
-    graphApi.handlePutGraph(req, res, graphId, parsedUrl);
-    return true;
-  }
-  if (sub === "validate" && method === "POST") {
-    graphApi.handleValidateGraph(req, res, graphId, parsedUrl);
-    return true;
-  }
   return false;
 }
 
@@ -3178,11 +2656,6 @@ async function runDetailMode(engine) {
     AuditLog,
     scoreExecution,
     loadPlanFromYaml,
-    validateDAG,
-    savePlanToYaml,
-    evaluatePolicy,
-    PatternStore,
-    validatePlanCapabilityFeasibility,
     assessPlanApprovalGate,
     checkPlanApprovalAdmission,
     checkPlanApprovalGatedConfirmation,
@@ -3203,8 +2676,6 @@ async function runDetailMode(engine) {
     // PA-2: the core derives the gated tasks from this project's run plan.
     projectContext: detailProject,
   };
-  const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
-  const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
   const runApi = createRunApi(engine);
   const operatorBindingStore = createOperatorBindingStore(engine);
   const operatorSessionApi = createOperatorSessionApi(operatorBindingStore);
@@ -3228,7 +2699,7 @@ async function runDetailMode(engine) {
   let waves = null;
   /** @type {import('../dist/dashboard-state.js').QualityBadgeState|null} */
   let badge = null;
-  /** @type {number|null} The plan file's mtime — the DAG editor's optimistic-lock token */
+  /** @type {number|null} The plan file's mtime (reported as the plan version; the editor that used it as a lock token was removed) */
   let planVersion = null;
 
   function currentGovernance() {
@@ -3586,14 +3057,9 @@ async function runDetailMode(engine) {
     res.end(JSON.stringify({ error: "not_found" }));
   }
 
-  // ── v4.9: GET /api/plan (internal diagnostic). PA-9: POST /api/plan and
-  // POST /api/plan/validate are refused by denyIfUnsupportedSurface first, so
-  // the POST branches below are unreachable. ──
-  // The interactive DAG editor's server-side surface. The mtime of the plan
-  // file doubles as an optimistic-concurrency version token (no separate
-  // version store needed) and `phase !== 'review'` is the authoritative lock
-  // (P1) — a hand-crafted request can't bypass it even if a stale client UI
-  // still shows the edit form.
+  // ── v4.9: GET /api/plan (internal diagnostic): the plan and its file mtime.
+  // The former DAG-editor writes (POST /api/plan, POST /api/plan/validate) are
+  // refused with 410 by denyIfUnsupportedSurface; their handlers were removed. ──
   function handlePlanApi(req, res, method, sub) {
     if (method === "GET" && !sub) {
       if (denyIfCrossOrigin(req, res)) return;
@@ -3613,106 +3079,6 @@ async function runDetailMode(engine) {
       const version = fs.statSync(PLAN_PATH).mtimeMs;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ plan: dagPlan, version }));
-      return;
-    }
-
-    if (method === "POST" && sub === "validate") {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-      readBodyCapped(req, res, (body) => {
-        let parsed;
-        try {
-          parsed = JSON.parse(body);
-        } catch {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_json" }));
-          return;
-        }
-        const result = validateDAG(parsed.plan);
-        const errors = [...result.errors];
-        if (result.valid) {
-          try {
-            const patternStore = new PatternStore(PATTERN_STORE_PATH);
-            const policyDecision = evaluatePolicy(parsed.plan, patternStore, POLICY_CONFIG_PATH);
-            const feasibility = validatePlanCapabilityFeasibility(parsed.plan, policyDecision);
-            errors.push(...feasibility.errors);
-          } catch (err) {
-            errors.push(`capability feasibility evaluation failed: ${err?.message ?? String(err)}`);
-          }
-        }
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ valid: result.valid && errors.length === 0, errors }));
-      });
-      return;
-    }
-
-    if (method === "POST" && !sub) {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-      readBodyCapped(req, res, (body) => {
-        let parsed;
-        try {
-          parsed = JSON.parse(body);
-        } catch {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_json" }));
-          return;
-        }
-
-        if (state.phase !== "review") {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "execution in progress" }));
-          return;
-        }
-
-        const liveVersion = fs.existsSync(PLAN_PATH) ? fs.statSync(PLAN_PATH).mtimeMs : null;
-        if (liveVersion !== parsed.version) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "plan changed" }));
-          return;
-        }
-
-        const result = validateDAG(parsed.plan);
-        if (!result.valid) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_plan", details: result.errors }));
-          return;
-        }
-
-        let policyDecision;
-        try {
-          const patternStore = new PatternStore(PATTERN_STORE_PATH);
-          policyDecision = evaluatePolicy(parsed.plan, patternStore, POLICY_CONFIG_PATH);
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "policy_eval_failed", message: err?.message ?? String(err) }));
-          return;
-        }
-
-        const feasibility = validatePlanCapabilityFeasibility(parsed.plan, policyDecision);
-        if (!feasibility.feasible) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            error: "capability_infeasible",
-            details: feasibility.errors,
-            violations: feasibility.violations,
-          }));
-          return;
-        }
-
-        try {
-          savePlanToYaml(parsed.plan, PLAN_PATH);
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "save_failed", message: err?.message ?? String(err) }));
-          return;
-        }
-
-        tryLoadPlan();
-        policy = policyDecision;
-        rebuildState();
-
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ success: true, policyDecision }));
-      });
       return;
     }
 
@@ -4262,11 +3628,6 @@ async function runCanvasMode(engine) {
     buildCanvasState,
     AuditLog,
     loadPlanFromYaml,
-    validateDAG,
-    savePlanToYaml,
-    evaluatePolicy,
-    PatternStore,
-    validatePlanCapabilityFeasibility,
     resolveProject,
     validateProjectName,
     isLegacyLayout,
@@ -4280,8 +3641,6 @@ async function runCanvasMode(engine) {
     dashboardAttribution,
     safeAttributionProjection,
   } = engine;
-  const POLICY_CONFIG_PATH = process.env.AEGIS_POLICY_CONFIG ?? ".aegis/policy.json";
-  const PATTERN_STORE_PATH = process.env.AEGIS_PATTERN_STORE ?? ".aegis/patterns.jsonl";
   const runApi = createRunApi(engine);
   const operatorBindingStore = createOperatorBindingStore(engine);
   const operatorSessionApi = createOperatorSessionApi(operatorBindingStore);
@@ -4759,149 +4118,6 @@ async function runCanvasMode(engine) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "plan_parse_failed", message: err?.message ?? String(err) }));
       }
-      return;
-    }
-
-    // ── POST /api/plan/validate — unreachable: disabled by PA-9 (410 above) ──
-    if (method === "POST" && pathname === "/api/plan/validate") {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-      readBodyCapped(req, res, (body) => {
-        let parsed;
-        try {
-          parsed = JSON.parse(body);
-        } catch {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_json" }));
-          return;
-        }
-
-        const { plan } = parsed;
-        if (!plan || typeof plan !== "object") {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "missing_plan" }));
-          return;
-        }
-
-        if (containsMoaStrategy(plan) && !engine.isCapabilityEnabled("moa")) {
-          sendCapabilityDisabled(res, "moa", "dashboard plan validation");
-          return;
-        }
-
-        const result = validateDAG(plan);
-        const errors = [...result.errors];
-        if (result.valid) {
-          try {
-            const patternStore = new PatternStore(PATTERN_STORE_PATH);
-            const policyDecision = evaluatePolicy(plan, patternStore, POLICY_CONFIG_PATH);
-            const feasibility = validatePlanCapabilityFeasibility(plan, policyDecision);
-            errors.push(...feasibility.errors);
-          } catch (err) {
-            errors.push(`capability feasibility evaluation failed: ${err?.message ?? String(err)}`);
-          }
-        }
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ valid: result.valid && errors.length === 0, errors }));
-      });
-      return;
-    }
-
-    // ── POST /api/plan — unreachable: disabled by PA-9 (410 above) ──
-    if (method === "POST" && pathname === "/api/plan") {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-      readBodyCapped(req, res, (body) => {
-        let parsed;
-        try {
-          parsed = JSON.parse(body);
-        } catch {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_json" }));
-          return;
-        }
-
-        const { plan, version } = parsed;
-        if (!plan || typeof plan !== "object") {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "missing_plan" }));
-          return;
-        }
-
-        if (containsMoaStrategy(plan) && !engine.isCapabilityEnabled("moa")) {
-          sendCapabilityDisabled(res, "moa", "dashboard plan save");
-          return;
-        }
-
-        // Validate the plan
-        const validation = validateDAG(plan);
-        if (!validation.valid) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_plan", details: validation.errors || [] }));
-          return;
-        }
-
-        // Check version mismatch (optimistic locking)
-        if (fs.existsSync(PLAN_PATH)) {
-          const stat = fs.statSync(PLAN_PATH);
-          if (stat.mtimeMs !== version) {
-            res.writeHead(409, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "plan changed" }));
-            return;
-          }
-        }
-
-        // Check if any tracked execution is still running — PLAN_PATH is
-        // shared across every execution on this canvas, so any one of them
-        // mid-flight locks edits. detailState's phase can't be used here: it
-        // only reaches "executing" once an approval record says "go", which
-        // canvas mode never loads per-execution, so it would never trip.
-        // buildCanvas()'s per-execution status is derived purely from node
-        // started/completed/failed events instead, so it catches in-flight
-        // runs even before any approval is recorded.
-        for (const summary of buildCanvas().executions) {
-          // WP-3: lock on any unsettled run (waiting, not started, unknown and
-          // cancelling included), not only one the projection calls running.
-          if (summary.status !== "completed" && summary.status !== "aborted" && summary.status !== "failed") {
-            res.writeHead(409, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "execution in progress" }));
-            return;
-          }
-        }
-
-        // Evaluate policy and feasibility before persistence. An infeasible
-        // plan must not become the dashboard's current executable plan.
-        let policyDecision;
-        try {
-          const patternStore = new PatternStore(PATTERN_STORE_PATH);
-          policyDecision = evaluatePolicy(plan, patternStore, POLICY_CONFIG_PATH);
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "policy_evaluation_failed", message: err?.message ?? String(err) }));
-          return;
-        }
-
-        const feasibility = validatePlanCapabilityFeasibility(plan, policyDecision);
-        if (!feasibility.feasible) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            error: "capability_infeasible",
-            details: feasibility.errors,
-            violations: feasibility.violations,
-          }));
-          return;
-        }
-
-        // Save the plan
-        try {
-          fs.mkdirSync(path.dirname(PLAN_PATH), { recursive: true });
-          savePlanToYaml(plan, PLAN_PATH);
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "save_failed", message: err?.message ?? String(err) }));
-          return;
-        }
-
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ success: true, policyDecision }));
-      });
       return;
     }
 

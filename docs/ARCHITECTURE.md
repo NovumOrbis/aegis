@@ -97,9 +97,9 @@ or `bin/` ever sets them, and `waiting_for_human_edit` is only read, never set
 - **Compile-time disabled capabilities.** `moa`, `checkpointResume`,
   `executionResume` and `learnedPatternReuse` are `false` in a frozen
   constant with no runtime configuration path (`src/capability-profile.ts:1-17`).
-  `aegis resume` only lists checkpoint evidence (`bin/aegis.js:2068`; its
+  `aegis resume` only lists checkpoint evidence (`bin/aegis.js:2058`; its
   `--budget` path answers `capability_disabled`); the dashboard resume route
-  answers HTTP 501 `capability_disabled` (`bin/aegis-dashboard.js,3510-3514,4604-4608`).
+  answers HTTP 501 `capability_disabled` (`bin/aegis-dashboard.js:2994-2999,3981-3986`).
 
 ## Core modules
 
@@ -130,7 +130,7 @@ or `bin/` ever sets them, and `waiting_for_human_edit` is only read, never set
 ## Where state lives
 
 Aegis state is under `./.aegis` of the directory you run `aegis` from, or
-`AEGIS_ROOT` when set (`bin/aegis.js:2070-2076`). Per project, under
+`AEGIS_ROOT` when set (`bin/aegis.js:2060-2066`). Per project, under
 `projects/<name>/` (`src/project-context.ts:240-257`):
 `project.json` (including the registered `workingDirectory`,
 `src/project-context.ts:329-335`), `audit-log.jsonl`, `keyfile`, `policy.json`
@@ -145,11 +145,11 @@ current-plan implementation tasks are under that directory's `artifacts/`
 ## Dashboard HTTP surface
 
 `bin/aegis-dashboard.js`, started by `aegis dashboard` (default: the project-wide
-canvas; `--exec <id>` for one execution, `bin/aegis.js:681-700`), listens on
-`127.0.0.1` only (`:859`). Mutating requests pass four checks: same origin,
+canvas; `--exec <id>` for one execution, `bin/aegis.js:671-690`), listens on
+`127.0.0.1` only (`:861`). Mutating requests pass four checks: same origin,
 per-process session token, JSON content type, and an `X-Aegis-Request: 1`
-header (`:303-311,348`; the token is printed once or supplied as
-`AEGIS_DASHBOARD_TOKEN`, `:204-213`). Every governance write is delegated to
+header (`:194-202,276-314`; the token is printed once or supplied as
+`AEGIS_DASHBOARD_TOKEN`, `:205-215`). Every governance write is delegated to
 the same core writer the CLI uses; the dashboard has no authority semantics of
 its own.
 
@@ -166,7 +166,8 @@ execution, run, governance and event-stream views. `--skip-spec` and
 **Disabled routes.** These legacy write routes are not part of the supported
 surface. In both server modes each answers HTTP 410
 `{ "error": "unsupported_surface" }` before any other routing, before the body
-is read (`:319-345,3732,4691`):
+is read (`:316-347,3111,4068`). The handlers that once served them were
+removed in November 2026; only the refusals remain:
 
 | Method | Route |
 |---|---|
@@ -232,7 +233,7 @@ concern (root `KNOWN_LIMITATIONS.md`, item 4) and is not claimed here.
 `manual`, `src/autonomy.ts`) is engaged only when `policy.json` carries an
 `autonomy` block (`src/policy-gate.ts,1666-1682`). Governed
 `aegis run --goal` refuses `--autonomy` and `--strategy`
-(`bin/aegis.js:1568-1570`); the flags exist only on the planning/legacy
+(`bin/aegis.js:1558-1560`); the flags exist only on the planning/legacy
 `schedule` and `batch-approve` commands. The hard floor
 (`production_deploy`, `credential_access`, `src/autonomy.ts:67-70`) is compiled
 in, not configurable, and the execution path requires explicit approval for

@@ -88,7 +88,7 @@ Longer references: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (lifecycle, stat
 
 Historical records, kept as written apart from the edits listed in the note that heads each one (the note also says how the record differs from the current code): [docs/adr/](docs/adr/README.md) (architecture decision records) and [docs/design/](docs/adr/README.md#design-records) (design documents). They show how the design evolved; they do not describe this snapshot.
 
-Code kept for study but not reachable from the CLI or dashboard: `src/serve-handler.ts` (an old OpenAI-compatible endpoint), `src/recursive-orchestration.ts`, `deliver()` in `src/delivery-adapters.ts`, the older provider executors, and the dashboard's graph and plan write handlers. `package.json` declares no library entry point.
+Code kept for study but not reachable from the CLI or dashboard: `src/serve-handler.ts` (an old OpenAI-compatible endpoint), `src/recursive-orchestration.ts`, `src/approval-gate.ts` (the original four-level approval gate, superseded by `src/plan-approval.ts`), `deliver()` in `src/delivery-adapters.ts`, and the older provider executors. `src/r3-output-contract.ts` is a fixture for one verification test. The dashboard's former run, graph, plan and provider-settings write handlers sat behind routes that answer HTTP 410 and have been removed; the 410 refusals remain. `package.json` declares no library entry point.
 
 ## Harnesses
 

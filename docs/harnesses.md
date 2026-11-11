@@ -234,7 +234,7 @@ aegis cost-summary <exec_id>
 aegis replay <exec_id>
 ```
 
-Every command above appears in `aegis --help` (`bin/aegis.js:2015-2062`).
+Every command above appears in `aegis --help` (`bin/aegis.js:2005-2052`).
 Per node, `NODE_COMPLETED` records harness, requested model id, output path
 and `output_sha256` (`src/execute-node.ts:1842-1861`); with delegation,
 `DELEGATION_*` events record source, target, model, profile and the task/result
@@ -270,7 +270,7 @@ never as a model verification (`src/orchestration-runtime.ts`,
 `src/verification-state.ts`). `quality-score` reports `audit_pass_rate` over
 audit events without simulated model reviews, `raw_audit_event_pass_rate` over
 every audit event, and `simulated_review_events_excluded`
-(`bin/aegis.js:288-290`).
+(`bin/aegis.js:278-280`).
 
 **Codex refuses a workspace that has a Codex project config.** Under the
 default confinement Codex runs with a read-only permission profile instead of

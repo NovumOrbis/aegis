@@ -686,7 +686,7 @@ export function createServeHandler(
   };
 }
 
-// ─── Boot helper (shared by `aegis serve` and bin/aegis-serve.js) ────────────
+// ─── Boot helper (historical: `aegis serve` is a fail-closed stub and there is no bin/aegis-serve.js; only tests call it) ─
 
 export interface ServeBootInfo {
   server: Server;

@@ -66,7 +66,7 @@ statements were checked by reading the source, not by running live agents.
   figures are client estimates from a static price catalog and the token counts
   the CLI reports. When a call reports no usage its tokens are marked
   estimated, and the cost summary records the coverage of measured usage
-  (`src/execute-node.ts:1842-1850`, `bin/aegis.js:398-437`).
+  (`src/execute-node.ts:1842-1850`, `bin/aegis.js:388-427`).
 - **Tool activity of non-Claude workers is not observed.** For Codex and
   DeepSeek nodes the ledger records `unavailable: not_observed`; their
   text-only status rests on the launch confinement, not on an observed
@@ -91,7 +91,7 @@ statements were checked by reading the source, not by running live agents.
   (`src/capability-profile.ts:1-17`). Bounded `aegis_delegate` is the only
   delegation, at depth 1.
 - **No resume and no retry.** Checkpoints may be listed as evidence;
-  `aegis resume` continues nothing (`bin/aegis.js:2068`) and the dashboard resume
+  `aegis resume` continues nothing (`bin/aegis.js:2058`) and the dashboard resume
   route answers HTTP 501. There is no automatic retry. `aegis run <run_id>`
   advances an existing run to its next gate, and a run that stopped before
   dispatch continues from its first incomplete durable phase; a restart that
@@ -203,8 +203,8 @@ statements were checked by reading the source, not by running live agents.
   grouped separately in `aegis --help`, and are not part of the supported
   workflow. Planning-only commands (`decompose`, `spec`, `spec-advance`,
   `policy-eval`, `schedule`) never create execution authority
-  (`bin/aegis.js:2015-2068`). Three commands, `audit-append`, `execute-node`
-  and `finalize-cost`, refuse to run (`bin/aegis.js:2099-2112`).
+  (`bin/aegis.js:2005-2058`). Three commands, `audit-append`, `execute-node`
+  and `finalize-cost`, refuse to run (`bin/aegis.js:2089-2102`).
 - **Formats may change.** Nothing here is a stable API, CLI or persisted-format
   guarantee.
 - **Operator identity records are local bookkeeping.** See
@@ -217,7 +217,7 @@ statements were checked by reading the source, not by running live agents.
 - When a call reports no usage, its tokens are estimated, and the cost summary
   records the coverage of measured usage; an execution total is reported as
   UNKNOWN unless every model invocation has measured usage
-  (`bin/aegis.js:398-437`).
+  (`bin/aegis.js:388-427`).
 
 ## Status
 
