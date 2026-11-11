@@ -1747,7 +1747,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "1eb3dd8bfa7563fc744d83c5b15732ce87a13a99664ebe65a1032598b8f3465d",
+      "sha256": "51bfe99fc3dc6ccdd1c43daf5756c6e837cfa3d0ae75790d27fbf727c0460159",
       "stage2_2_attempt": {
         "not_started": 20
       },
@@ -1785,7 +1785,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "12e6208561375691107ffd077406aabae0f038a3f875c4311c43b4c49cd9dedf",
+      "sha256": "2a84f5781abfaee2889fa0a97755733ee4dc5583724750a6e59bd6baf95cb2ab",
       "stage2_2_attempt": {
         "not_started": 19
       },
@@ -1804,7 +1804,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "c4e618d3d19d33fac5cf29ea4e9a6e5f9ae5e2c30f6b89df66f231363de736c9",
+      "sha256": "6f975b174bd8743ac92012dae91e0079bc1ffcf99a14daceea8841bf5b2dda05",
       "stage2_2_attempt": {
         "passed": 59
       },
@@ -1861,7 +1861,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "ec3ddccf3e33de9766aed109180031694e3f3462476adf8e7493296690de2115",
+      "sha256": "84160167885752e2ab7f1573e7c8da1059741785d74722e2fedfc3e818503e1a",
       "stage2_2_attempt": {
         "passed": 30
       },
@@ -2726,7 +2726,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "ccfe05ad444971753ea171c08e90c5826cedc9f3b32a2c6952ac536e24b044ba",
+      "sha256": "a50be9d88e079e425334b77891690db1d9de1a14d5f155e4f6a1981db7d25c9d",
       "stage2_2_attempt": {
         "passed": 14
       },
@@ -2764,7 +2764,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "731e9e1fb81ff58bbd3014dd0be92d0e5b076ff366f2082e693d78c235c097d3",
+      "sha256": "de0fc4650d154a9f5ea8e5f85af59bebede182d01910150b8e20633706791946",
       "stage2_2_attempt": {
         "not_started": 3
       },
@@ -5325,5 +5325,6 @@
   ],
   "stage3_1_note": "Execution counts retain their named historical provenance; changed hashes/scope do not create new passes.",
   "remediation_note": "remediation_full_run records, per file, the complete isolated offline run of November 2026 on the remediated tree (stand-ins for every harness, planner and reviewer). stage2_* fields are unchanged historical provenance.",
-  "public_text_cleanup_note": "Public text clean-up, November 2026: 13 test files had comment-only edits that removed references to private documents, branches and one commit (no assertion, fixture or test name changed). Their sha256 values above were updated to the published bytes. stage2_*, stage2_3_fresh and remediation_full_run results were recorded before these comment edits; pre_remediation_sha256, where present, still names the file as it was before the November 2026 fixes."
+  "public_text_cleanup_note": "Public text clean-up, November 2026: 13 test files had comment-only edits that removed references to private documents, branches and one commit (no assertion, fixture or test name changed). Their sha256 values above were updated to the published bytes. stage2_*, stage2_3_fresh and remediation_full_run results were recorded before these comment edits; pre_remediation_sha256, where present, still names the file as it was before the November 2026 fixes.",
+  "d3_removal_note": "Removal of the unused D3 modules, November 2026: bin/dashboard.html no longer embeds d3-selection, d3-dispatch and d3-drag, which it had not called since August 2026. Six dashboard test files select the dashboard's inline script by position; with the D3 script gone it is the first script rather than the second, so their index changed from [1] to [0] (no assertion, fixture or test name changed). Their sha256 values above were updated to the published bytes; results recorded in stage2_*, stage2_3_fresh and remediation_full_run predate this edit."
 }

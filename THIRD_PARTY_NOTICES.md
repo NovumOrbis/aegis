@@ -1,12 +1,16 @@
 # Third-party notices
 
-`bin/dashboard.html` embeds minified code from the following D3 modules; their upstream copyright banners remain in the file. Each is distributed under ISC with the identical notice below.
+The current tree contains no third-party source code. Packages installed by `npm install` are not part of this repository; their licenses travel with them (`package-lock.json` lists them).
+
+## Earlier versions: D3
+
+From 4 July to 11 November 2026, `bin/dashboard.html` embedded minified code from three D3 modules, each under the ISC license with the notice below:
 
 - d3-selection 3.0.0: https://github.com/d3/d3-selection/tree/v3.0.0
 - d3-dispatch 3.0.1: https://github.com/d3/d3-dispatch/tree/v3.0.1
 - d3-drag 3.0.0: https://github.com/d3/d3-drag/tree/v3.0.0
 
-The original modules are embedded in an HTML dashboard.
+They drew and dragged the dependency graph of the dashboard until 26 August 2026, when the graph was redrawn as plain SVG markup; from then on the embedded modules were no longer called, and they were removed in November 2026. Every commit of this history whose dashboard contains them also contains this notice (see [docs/history/git-history.md](docs/history/git-history.md)).
 
 ```text
 Copyright 2010-2021 Mike Bostock

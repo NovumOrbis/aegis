@@ -12,7 +12,7 @@ import { runInNewContext } from "node:vm";
 const HTML = readFileSync(new URL("../bin/dashboard.html", import.meta.url), "utf8");
 
 function page() {
-  const source = [...HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)][1]?.[1];
+  const source = [...HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)][0]?.[1];
   if (!source) throw new Error("dashboard application script was not found");
   const element = (id: string): Record<string, unknown> => ({
     id, innerHTML: "", textContent: "",

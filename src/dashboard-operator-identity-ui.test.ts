@@ -12,7 +12,7 @@ import { readFileSync } from "fs";
 import { runInNewContext } from "node:vm";
 
 const HTML = readFileSync(new URL("../bin/dashboard.html", import.meta.url), "utf8");
-const SCRIPT = [...HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)][1]?.[1] ?? "";
+const SCRIPT = [...HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)][0]?.[1] ?? "";
 
 const CREDENTIAL = "op_" + "c0ffee".repeat(10) + "abcd";
 const PRINCIPAL_ID = "0d7c1f4e-2b8a-4c61-9e3f-5a6b7c8d9e01";

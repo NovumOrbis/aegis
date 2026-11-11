@@ -13,7 +13,7 @@ const HTML = readFileSync(new URL("../bin/dashboard.html", import.meta.url), "ut
 type FakeResponse = { ok: boolean; status: number; body: unknown };
 
 function harness() {
-  const source = [...HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)][1]?.[1];
+  const source = [...HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)][0]?.[1];
   if (!source) throw new Error("dashboard application script was not found");
   const element = (id: string): Record<string, unknown> => ({
     id, innerHTML: "", textContent: "",

@@ -8,7 +8,7 @@ type FakeResponse = { ok: boolean; status: number; body: unknown };
 
 function dashboardHarness() {
   const scripts = [...HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-  const source = scripts[1]?.[1];
+  const source = scripts[0]?.[1];
   if (!source) throw new Error("dashboard application script was not found");
 
   const elements = new Map<string, Record<string, unknown>>();

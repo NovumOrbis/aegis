@@ -1,4 +1,4 @@
 Aegis
 Copyright 2026 NovumOrbis.
 Project-owned code is licensed under MIT; see LICENSE.
-The dashboard includes D3 components; see THIRD_PARTY_NOTICES.md.
+Earlier versions of the dashboard embedded D3 components; see THIRD_PARTY_NOTICES.md.

@@ -248,7 +248,7 @@ What stands behind the snapshot is listed under [Evidence](#evidence): AI-assist
 
 ## License and attribution
 
-Project-owned code is under the MIT License (`LICENSE`), copyright NovumOrbis. The dashboard embeds three D3 modules under the ISC license; their notices are kept in the file and in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). There are no runtime dependencies; development dependencies are listed in `package-lock.json` under their own licenses.
+Project-owned code is under the MIT License (`LICENSE`), copyright NovumOrbis. The current tree contains no third-party code; earlier versions of the dashboard embedded three D3 modules under the ISC license, whose notice is kept in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). There are no runtime dependencies; development dependencies are listed in `package-lock.json` under their own licenses.
 
 AMI (Agent Model Intelligence) is a separate project by the same author with its own repository and licenses.
 
