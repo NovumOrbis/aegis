@@ -489,7 +489,7 @@ function afterEachCleanup(path: string): void {
   afterEach(() => { if (existsSync(path)) rmSync(path); });
 }
 
-// ─── YAML quote-stripping regression (fix/yaml-quote-parsing) ─────────────────
+// ─── YAML quote-stripping regression (YAML quote-parsing fix) ─────────────────
 
 describe("loadPlanFromYaml — quoted scalar values", () => {
   const TMP = ".aegis/test-quote-parsing.yml";

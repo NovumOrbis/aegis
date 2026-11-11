@@ -1,6 +1,6 @@
 /**
- * Aegis Model Pricing — v4.2 (design: docs/design/token-tracking.md §3),
- * extended v4.7 (design: docs/design/multi-provider.md) to be provider-aware.
+ * Aegis Model Pricing — v4.2 (design: private token-tracking design document §3),
+ * extended v4.7 (design: private multi-provider design document) to be provider-aware.
  *
  * One table turns measured token counts into a per-node USD cost. Cost is
  * always computed from the model that actually ran the node, so the

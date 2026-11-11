@@ -1,5 +1,5 @@
 /**
- * Aegis Provider Registry — v4.7 (design: docs/design/multi-provider.md)
+ * Aegis Provider Registry — v4.7 (design: private multi-provider design document)
  *
  * Declares the built-in model providers (anthropic, openai, deepseek, ollama,
  * custom) and the deterministic lookups used to resolve a harness/tier into a

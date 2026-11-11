@@ -111,7 +111,7 @@ describe("computeCostSummary", () => {
     expect(s.by_harness).toEqual({});
   });
 
-  // ─── v4.7 by_provider (design: docs/design/multi-provider.md §3) ──────────
+  // ─── v4.7 by_provider (design: private multi-provider design document §3) ──────────
 
   it("groups by provider read from NODE_STARTED's provider field", () => {
     const events = [

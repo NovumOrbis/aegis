@@ -4,12 +4,12 @@ These documents were written during the private development of Aegis between Jun
 
 How to read them:
 
-- **They are historical.** Each file starts with a note that gives its date, how far the current code follows it, the differences found when it was compared with the source in November 2026, and the edits made for publication. Below that note the text is the original.
+- **They are historical.** Each file starts with a note that gives its date, how far the current code follows it, the differences found when it was compared with the source in November 2026, and the edits made for publication. Below that note the text is the original apart from those listed edits.
 - **They do not describe this snapshot.** For what the code does today, read [`../ARCHITECTURE.md`](../ARCHITECTURE.md), [`../harnesses.md`](../harnesses.md) and [`../../KNOWN_LIMITATIONS.md`](../../KNOWN_LIMITATIONS.md). Where a record and the code differ, the code is what exists.
 - **They are not plans.** Version numbers, phases, gates and future work named in them are plans of their time. Development has stopped and none of them is a commitment.
 - **The comparison was made by reading source, not by running it.** The notes list what was checked and what was not.
 - **Status words inside the texts** such as "RATIFIED", "APPROVED" or "FROZEN" record steps of a private review process. This repository holds no evidence of those steps and does not assert them.
-- Identifiers such as P0-B1, S1, PKG-C3, HD-7-3 or G7 are internal work-package and decision labels. Commit hashes, branch names and pull-request numbers in the texts point into the private history, which is not part of this repository.
+- Identifiers such as P0-B1, S1, PKG-C3, HD-7-3 or G7 are internal work-package and decision labels. The private history is not part of this repository, so pointers into it were taken out when the snapshot was prepared: private commit, tree and blob hashes, digests of earlier revisions of a record, the names of private development branches and a pull-request number were removed or replaced with a short description, and the note at the head of each file says where. `main` and `origin/main` in the texts mean the main line of the private repository. Documents the texts cite by path that do not exist here (for example under `docs/verification/`, or `docs/ROADMAP.md`) are private records; the names are kept because the decisions are about those documents.
 
 ## Architecture decision records
 

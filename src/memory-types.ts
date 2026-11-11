@@ -1,5 +1,5 @@
 /**
- * Aegis Two-Layer Memory — shared type definitions (v4.8, design: docs/design/memory-system.md)
+ * Aegis Two-Layer Memory — shared type definitions (v4.8, design: private memory-system design document)
  *
  * Project Memory is shared (per-project, lives under the project's `.aegis`
  * tree) and Personal Memory is private (per-user, lives under `~/.aegis/`,

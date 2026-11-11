@@ -1,6 +1,6 @@
 /**
  * Aegis Memory Context — injection into agent prompts (v4.8, design:
- * docs/design/memory-system.md §4)
+ * private memory-system design document §4)
  *
  * Produces a compact context string injected into the Plan Agent prompt
  * (tech stack, conventions, success patterns) and the Spec Agent prompt (AC

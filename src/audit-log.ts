@@ -107,7 +107,7 @@ export type EventType =
   // node was paused.
   | "NODE_PAUSED"             // historical: unenforced dashboard pause request
   | "NODE_RESUMED"            // historical: unenforced dashboard resume request
-  // ── v4.3 spec refinement (design docs/design/spec-refinement.md §7) ──
+  // ── v4.3 spec refinement (design: private spec-refinement design document §7) ──
   | "SPEC_STARTED"            // refinement engaged: goal + deterministic trigger score
   | "SPEC_QUESTION"           // the Spec Agent asked a round of clarifying questions
   | "SPEC_REFINED"            // a round's answers were ingested → refined spec
@@ -396,7 +396,7 @@ export interface CostSummaryFields {
   total_cost_usd: number;
   by_model: Record<string, { tokens: number; cost: number; node_count: number }>;
   by_harness: Record<string, { tokens: number; cost: number; node_count: number }>;
-  /** Backing provider breakdown (v4.7 — design: docs/design/multi-provider.md §3). Nodes on "claude" are excluded. */
+  /** Backing provider breakdown (v4.7 — design: private multi-provider design document §3). Nodes on "claude" are excluded. */
   by_provider: Record<string, { tokens: number; cost: number; node_count: number }>;
   estimated_fraction: number;  // 0–1; expected 0.00 under forced spawn
   // ── WP-2 explicit contract. Absent on COST_SUMMARY events written before

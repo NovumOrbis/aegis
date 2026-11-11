@@ -1,5 +1,5 @@
 /**
- * `aegis decompose` CLI (fix/release-ux). Spawned against compiled dist/,
+ * `aegis decompose` CLI (release-UX fix). Spawned against compiled dist/,
  * mirroring bin-spec.test.ts. PA-9: the Plan role is answered by the
  * test-only native role fixture approved through `AEGIS_EXECUTOR`, so the CLI
  * spawns a real executor process through its production path; the loopback

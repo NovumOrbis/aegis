@@ -1,7 +1,7 @@
 /**
  * Execution Profiles and the per-harness permission mapping (V1 Slice 1).
  *
- * Product Profiles (docs/AEGIS_PRODUCT_TARGET_FREEZE_2026-10-25.md §2):
+ * Product Profiles (private product-target freeze of 2026-10-25, §2):
  *   text_consult  process explicitly supplied material; no tool
  *   review        inspect approved candidate artifacts; no write, no shell
  *   implement     native reads and writes inside the approved workspace

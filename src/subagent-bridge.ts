@@ -670,7 +670,7 @@ export const CLAUDE_SECURITY_TOOLS = [
  * HONEST BOUNDARY: this constrains what Aegis ASKS the third-party CLI to do.
  * Aegis does not implement that CLI and cannot prove its internal enforcement;
  * that assumption is documented, not claimed as an Aegis control. See
- * docs/verification/capability-enforcement.md.
+ * the Harnesses section of README.md.
  */
 export function buildClaudeCliArgs(
   prompt: string,

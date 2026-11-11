@@ -124,7 +124,7 @@ describe("dashboard verification truthfulness", () => {
    *
    * The core handoff requires the opposite: "`SKIPPED` remains distinguishable
    * from `VERIFIED` and `UNVERIFIED`"
-   * (docs/evidence/core-runtime-governance/FINAL_CORE_HANDOFF.md, Badge/score).
+   * (private core-runtime handoff record, Badge/score section).
    * The assertion now checks that distinguishability directly, and additionally
    * that a skip is still never presented as a pass.
    */

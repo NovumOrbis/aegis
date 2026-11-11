@@ -1,6 +1,6 @@
 /**
  * Tests for the v4.2 harness registry (design §D.3), extended v4.7 (design:
- * docs/design/multi-provider.md).
+ * private multi-provider design document).
  */
 
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";

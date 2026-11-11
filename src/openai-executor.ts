@@ -1,5 +1,5 @@
 /**
- * Aegis OpenAI-compatible Executor — v4.7 (design: docs/design/multi-provider.md §6/§7)
+ * Aegis OpenAI-compatible Executor — v4.7 (design: private multi-provider design document §6/§7)
  *
  * One HTTP executor shared by every provider that speaks the OpenAI
  * `/v1/chat/completions` schema (openai, deepseek, ollama, custom). Satisfies

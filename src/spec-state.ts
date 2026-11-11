@@ -2,7 +2,7 @@
  * Aegis Spec Refinement — state model + persistence (v4.3 "Clarify").
  *
  * Before decomposition, a Spec Agent refines a vague goal into a precise,
- * confirmed spec via Socratic dialogue (design docs/design/spec-refinement.md).
+ * confirmed spec via Socratic dialogue (design: private spec-refinement design document).
  * A markdown skill cannot block mid-turn to await input, so the *durable* state
  * of the dialogue lives here, on disk — the turn boundary is the "wait", and the
  * skill resumes from the spec file on the user's next message (design §4.1, S4).

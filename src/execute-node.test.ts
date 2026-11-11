@@ -480,7 +480,7 @@ describe("finalizeCost", () => {
   });
 });
 
-// ─── v4.7 multi-provider harness (design: docs/design/multi-provider.md §6/§7) ─
+// ─── v4.7 multi-provider harness (design: private multi-provider design document §6/§7) ─
 
 function sseFetchStub(content: string): typeof fetch {
   const body = `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\ndata: [DONE]\n\n`;

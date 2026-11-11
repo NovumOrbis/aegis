@@ -32,7 +32,7 @@ describe("pricingFor", () => {
   });
 });
 
-// ─── v4.7 provider-aware pricing (design: docs/design/multi-provider.md §3) ──
+// ─── v4.7 provider-aware pricing (design: private multi-provider design document §3) ──
 
 describe("pricingFor (provider-aware)", () => {
   it("prices an exact provider model id from provider-registry.ts, not the anthropic table", () => {

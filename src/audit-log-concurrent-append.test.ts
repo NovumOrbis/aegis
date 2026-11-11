@@ -5,7 +5,7 @@
  * process entirely). Before this fix, the orchestrator's long-lived instance
  * and cancelRun's fresh instance deterministically produced duplicate seq
  * numbers and an HMAC fork on every mid-execution cancel
- * (docs/verification/F5-cancel-chain-break-investigation.md).
+ * (recorded in a private F5 cancel-chain-break investigation).
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";

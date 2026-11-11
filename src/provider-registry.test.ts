@@ -1,5 +1,5 @@
 /**
- * Tests for the v4.7 provider registry (design: docs/design/multi-provider.md).
+ * Tests for the v4.7 provider registry (design: private multi-provider design document).
  */
 
 import { describe, it, expect } from "vitest";

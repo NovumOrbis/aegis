@@ -414,7 +414,7 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "60c8514837634aa7e46a8808792b2348772df24d1e1d0a766b6bd789b3c9a670",
+      "sha256": "d623fec2b6b0d17b27f19592043d489495563ad851560d693ab9c1a3d822b53f",
       "stage2_2_attempt": {
         "not_started": 18
       },
@@ -931,7 +931,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "d7b87f839ec62507e1993101fd1ecdff90162642b0a78bf1e4c1fe8d5ab82663",
+      "sha256": "2b1648c62f14d2e11540802c825c327433294c784b7849656c0501b69d122286",
       "stage2_2_attempt": {
         "not_started": 2
       },
@@ -1162,7 +1162,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "09f89fbadf53e85bef61f351bad536e12c27968c185f7323a218884f00242b9c",
+      "sha256": "39eaf3899d2f6677eba80b39389f6a634ea76b77d8a05caf4f547cea3d498830",
       "stage2_2_attempt": {
         "not_started": 5
       },
@@ -1390,7 +1390,7 @@
       "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "99eb413964d327f97837bc233ed084171f152c55a62df3d617bbaa749f60ff28",
+      "sha256": "5f4708c9b0909d3c9467a8e1b6addcb5a13e65ab7649c4469346d60faf3447f9",
       "stage2_2_attempt": {
         "failed": 7
       },
@@ -1690,7 +1690,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "6ef11379c37741630d1c397d088b6dc512039a2d8a2b790a21bda406c3fdb611",
+      "sha256": "8a72ed7a34a6462ce5430109f748ba6ddfa3b7746f25f5eb4166d033cfb49124",
       "stage2_2_attempt": {
         "not_started": 13
       },
@@ -1975,7 +1975,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "724ae90120dc3d1583ab223f6b7a6a7333248f228586ea722c14d084c8853fbc",
+      "sha256": "5bd8a97f93bc76a5f4359770b38a1b9b39dbd0e0c352ae34f4c3836e98963024",
       "stage2_2_attempt": {
         "passed": 46
       },
@@ -2284,7 +2284,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "d2ffd93c63b91418969227082d486b2cacd246ccb19ef459dd5f6a918a676f7b",
+      "sha256": "e7e3cf6a4ebc32994fce0c6462ca7d6271b2edc5a9441b74c31835e226d993f3",
       "stage2_2_attempt": {
         "passed": 45
       },
@@ -2609,7 +2609,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "90795f13c57a18a69d270f39d89af1054f57ebfe00ca453aa815fae8fb69fb6c",
+      "sha256": "9c3d641a27ea29c766ba73ff896cfa0f0f87d8a4ee31f17aa9b8badecd126af0",
       "stage2_2_attempt": {
         "passed": 36
       },
@@ -2958,7 +2958,7 @@
       "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "470b1b1627c7ec3bf349c9afb1506ae6355abada91ac0baaf8ca90522f784ff2",
+      "sha256": "c64d8caa73359375adc964760abaacb7d755ce5a4d3a0490223b907c4e242529",
       "stage2_2_attempt": {
         "not_started": 23
       },
@@ -3359,7 +3359,7 @@
       "scope_evidence": "reviewed test header/imports; README unsupported-feature and evidence limits",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "faa6b9d4a2a3a109c852aa4b2e1a6276e733caf492b17d593a2729b2b141368c",
+      "sha256": "1b1a6656e52d38410f5a9e6f19726dbe99146849906f0b09b66ed5eae559de95",
       "stage2_2_attempt": {
         "not_started": 12
       },
@@ -4090,7 +4090,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "9daee773e0e722fd08a03d3bf458c0718996250aec1fade62c0658484cd74b46",
+      "sha256": "6e3ec25706ad45e38fc9ca4baef49bb76d12e9099e9253193efcc3fe212b8404",
       "stage2_2_attempt": {
         "passed": 61
       },
@@ -4189,7 +4189,7 @@
       "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "946eba4d9cf9055343d46786b1dbe21c16ab561848e70fffa633081179c72c96",
+      "sha256": "ad9c0ea22a5dfa0041965e38d56be7d43787bcea85e14b0d19affecaa0e20d58",
       "stage2_2_attempt": {
         "not_started": 16
       },
@@ -4303,7 +4303,7 @@
       "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "9d778d5c03fba59603976755c53a6c514cc396f0274cadd76401bd0ede31a9cf",
+      "sha256": "aa39e15acd9f7d28aa9323fe9cea911e84193dfea99e45325371c0f3963db382",
       "stage2_2_attempt": {
         "not_started": 24
       },
@@ -5324,5 +5324,6 @@
     }
   ],
   "stage3_1_note": "Execution counts retain their named historical provenance; changed hashes/scope do not create new passes.",
-  "remediation_note": "remediation_full_run records, per file, the complete isolated offline run of November 2026 on the remediated tree (stand-ins for every harness, planner and reviewer). stage2_* fields are unchanged historical provenance."
+  "remediation_note": "remediation_full_run records, per file, the complete isolated offline run of November 2026 on the remediated tree (stand-ins for every harness, planner and reviewer). stage2_* fields are unchanged historical provenance.",
+  "public_text_cleanup_note": "Public text clean-up, November 2026: 13 test files had comment-only edits that removed references to private documents, branches and one commit (no assertion, fixture or test name changed). Their sha256 values above were updated to the published bytes. stage2_*, stage2_3_fresh and remediation_full_run results were recorded before these comment edits; pre_remediation_sha256, where present, still names the file as it was before the November 2026 fixes."
 }

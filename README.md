@@ -86,7 +86,7 @@ Most of the code is authority binding and truthful reporting: a failed, skipped,
 
 Longer references: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (lifecycle, state, dashboard routes), [docs/harnesses.md](docs/harnesses.md) (how each harness is launched and constrained), [docs/known-limitations.md](docs/known-limitations.md) (limits in detail). They were restored from the development line and corrected against the source in November 2026.
 
-Historical records, kept as written and each headed by a note on how it differs from the current code: [docs/adr/](docs/adr/README.md) (architecture decision records) and [docs/design/](docs/adr/README.md#design-records) (design documents). They show how the design evolved; they do not describe this snapshot.
+Historical records, kept as written apart from the edits listed in the note that heads each one (the note also says how the record differs from the current code): [docs/adr/](docs/adr/README.md) (architecture decision records) and [docs/design/](docs/adr/README.md#design-records) (design documents). They show how the design evolved; they do not describe this snapshot.
 
 Code kept for study but not reachable from the CLI or dashboard: `src/serve-handler.ts` (an old OpenAI-compatible endpoint), `src/recursive-orchestration.ts`, `deliver()` in `src/delivery-adapters.ts`, the older provider executors, and the dashboard's graph and plan write handlers. `package.json` declares no library entry point.
 
@@ -135,7 +135,7 @@ Offline tests. Use the isolated harness, in a disposable copy, with a short priv
 node scripts/archive-tests.mjs core
 ```
 
-It replaces `claude`, `codex` and `dsh` with inert stand-ins and uses a private `HOME`. Plain `npm test` inherits your `PATH`, `HOME` and environment; on a machine where real agent CLIs are installed and logged in, prefer the isolated form. [BUILD.md](BUILD.md) gives the isolated command for the whole suite and the recorded results.
+It replaces `claude`, `codex`, `dsh`, `deepseek` and `aider` with inert stand-ins and uses a private `HOME`. Plain `npm test` inherits your `PATH`, `HOME` and environment; on a machine where real agent CLIs are installed and logged in, prefer the isolated form. [BUILD.md](BUILD.md) gives the isolated command for the whole suite and the recorded results.
 
 Live execution is outside this minimal reproduction path.
 

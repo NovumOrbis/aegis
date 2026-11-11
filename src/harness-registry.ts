@@ -1,6 +1,6 @@
 /**
  * Aegis Harness Registry — v4.2 (design §D.3), extended v4.7 (design:
- * docs/design/multi-provider.md)
+ * private multi-provider design document)
  *
  * Declares each agent harness's strengths, the models it can drive, and its
  * relative cost weight, plus the rules for resolving a node's `harness_hint`

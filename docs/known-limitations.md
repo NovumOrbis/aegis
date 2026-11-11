@@ -221,6 +221,6 @@ statements were checked by reading the source, not by running live agents.
 
 ## Status
 
-- Nothing has been published: there is no public release, tag or package.
+- Nothing has been released: there is no public release, tag or package.
   Active development has stopped, and nothing in this document is a promise of
   future work.

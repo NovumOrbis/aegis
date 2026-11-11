@@ -1,5 +1,5 @@
 /**
- * Aegis Two-Layer Memory — persistence layer (v4.8, design: docs/design/memory-system.md §8)
+ * Aegis Two-Layer Memory — persistence layer (v4.8, design: private memory-system design document §8)
  *
  * Project Memory is shared, keyed off the existing per-project `ProjectContext`
  * (`.aegis/projects/<name>/memory/project-memory.json`) — computed here from

@@ -1,5 +1,5 @@
 /**
- * Aegis Node Context Builder — v4.2 (design: docs/design/token-tracking.md §B.3)
+ * Aegis Node Context Builder — v4.2 (design: private token-tracking design document §B.3)
  *
  * Under forced-spawn execution every node runs in a fresh `claude -p` process
  * with a COLD context — none of the main session's accumulated knowledge carries

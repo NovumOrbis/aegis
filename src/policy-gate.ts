@@ -173,7 +173,7 @@ export interface PolicyConfig {
    */
   autonomy?: AutonomyConfig;
   /**
-   * NEW (v4.7 — design: docs/design/multi-provider.md §2): per-provider
+   * NEW (v4.7 — design: private multi-provider design document §2): per-provider
    * config (enable + credential/endpoint override), keyed by provider id
    * ("openai" | "deepseek" | "ollama" | "custom"). `anthropic` is implicit
    * and always present, exactly as `claude` is always available in

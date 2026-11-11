@@ -1,5 +1,5 @@
 /**
- * Tests for the v4.7 OpenAI-compatible executor (design: docs/design/multi-provider.md §6/§7).
+ * Tests for the v4.7 OpenAI-compatible executor (design: private multi-provider design document §6/§7).
  */
 
 import { describe, it, expect, vi } from "vitest";

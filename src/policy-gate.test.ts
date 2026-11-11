@@ -316,7 +316,7 @@ describe("evaluatePolicy — harness selection (§15.7)", () => {
   });
 });
 
-// ─── v4.7 multi-provider config (design: docs/design/multi-provider.md §2/§5) ─
+// ─── v4.7 multi-provider config (design: private multi-provider design document §2/§5) ─
 
 describe("evaluatePolicy — providers config validation", () => {
   it("ignores an unknown provider id in the providers block", () => {

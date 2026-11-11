@@ -1,6 +1,6 @@
 /**
  * Aegis Memory Agent — extraction + deterministic merge (v4.8, design:
- * docs/design/memory-system.md §2-7)
+ * private memory-system design document §2-7)
  *
  * The agent never writes memory directly: it emits *candidate* facts
  * (`extractMemoryFromExecution`), and a separate deterministic merge step

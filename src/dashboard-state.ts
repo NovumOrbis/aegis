@@ -127,7 +127,7 @@ export interface CostState {
   // ── v4.2 §C/§D.6 measured breakdown (from COST_SUMMARY, else computed from nodes) ──
   costByModel?: Record<string, CostBreakdownEntry>;
   costByHarness?: Record<string, CostBreakdownEntry>;
-  // ── v4.7 multi-provider breakdown (design: docs/design/multi-provider.md §3) ──
+  // ── v4.7 multi-provider breakdown (design: private multi-provider design document §3) ──
   costByProvider?: Record<string, CostBreakdownEntry>;
   estimatedFraction?: number;
   // ── WP-2 (F2): `totalTokens` and `estimatedCostUsd` are recorded subtotals

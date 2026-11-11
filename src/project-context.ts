@@ -1,5 +1,5 @@
 /**
- * Aegis Project Layer — path resolution (v4.0, design: docs/design/project-layer.md)
+ * Aegis Project Layer — path resolution (v4.0, design: private project-layer design document)
  *
  * Computes per-project storage paths and hands them to the existing
  * path-parameterized stores (AuditLog, PatternStore, CostLedger,

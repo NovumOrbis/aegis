@@ -7,7 +7,7 @@
  * behaviour the browser gets.
  *
  * The contract under test is the core handoff's frontend contract:
- * `docs/evidence/core-runtime-governance/FINAL_CORE_HANDOFF.md`
+ * (a private core-runtime handoff record, not part of this repository)
  *   - persisted verification states VERIFIED / UNVERIFIED / SKIPPED, read-side
  *     UNKNOWN_LEGACY, and their reason codes
  *   - no evidence is NOT perfect evidence
