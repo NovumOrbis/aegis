@@ -15,7 +15,7 @@ Active development has stopped. This repository preserves the design, the code a
 | June 2026 | First private commit (15 June): Claude Code plugin with a Plan Agent definition, DAG decomposition, scheduler, LLM judge, HMAC audit log, pattern store, cost ledger. By the end of June: policy gate, dashboard, canvas, memory, autonomy levels, checkpoints, a harness registry and a spec-clarification agent had appeared | Private Git history. Early commits are large consolidated commits, so they date the work but are not a day-by-day record |
 | July to September 2026 | Plan-approval gate, rule-based model assignment with a static catalogue, separate verification states, human-governance records; narrowing to a single-harness (Claude Code) pre-alpha, labelled `0.6.0-prealpha.1` | Private Git history |
 | October 2026 | Truthfulness work on verification, cost and lifecycle reporting; experimental Codex and DeepSeek text workers, bounded delegation and project checks, labelled `4.0.0-preview.1` | Private Git history |
-| November 2026 | Feature work stopped; source audits, a bounded set of fixes with regression tests, clean-up and this snapshot | This repository |
+| November 2026 | Development stopped; two source audits, a bounded set of fixes with regression tests, a documentation close-out (restored design records, a summary of the historical harness experiments) and this snapshot | This repository |
 
 Version labels are internal stage names. There has never been a public release, tag or package. The private development history is not part of this repository, so readers cannot check the first three rows against it.
 
@@ -85,6 +85,8 @@ Where to start reading:
 Most of the code is authority binding and truthful reporting: a failed, skipped, simulated or unknown review is never shown as verified. That part is the most complete and the most reusable.
 
 Longer references: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (lifecycle, state, dashboard routes), [docs/harnesses.md](docs/harnesses.md) (how each harness is launched and constrained), [docs/known-limitations.md](docs/known-limitations.md) (limits in detail). They were restored from the development line and corrected against the source in November 2026.
+
+Historical records, kept as written and each headed by a note on how it differs from the current code: [docs/adr/](docs/adr/README.md) (architecture decision records) and [docs/design/](docs/adr/README.md#design-records) (design documents). They show how the design evolved; they do not describe this snapshot.
 
 Code kept for study but not reachable from the CLI or dashboard: `src/serve-handler.ts` (an old OpenAI-compatible endpoint), `src/recursive-orchestration.ts`, `deliver()` in `src/delivery-adapters.ts`, the older provider executors, and the dashboard's graph and plan write handlers. `package.json` declares no library entry point.
 
