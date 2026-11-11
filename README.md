@@ -1,8 +1,8 @@
 # Aegis
 
-**Project by NovumOrbis · Development stopped (no active development) · Experimental reference implementation**
+**An experimental multi-agent orchestration project by NovumOrbis**
 
-> Curated source and Git history for study and reuse. Not a product, not production-ready, not security-certified and not maintained; no support or security commitment. Read [Known limitations](#known-limitations) before running anything.
+> Much of the engineering was carried out with AI coding agents. Aegis is research code, not production-ready software; it may contain bugs, incomplete features and inconsistent engineering practices. Active development has stopped. See [Known limitations](#known-limitations) before using it.
 
 Aegis is a multi-agent collaboration architecture that NovumOrbis started in June 2026 and led independently. The idea at its centre: a strong **Plan Agent** works out the complete goal together with the user, plans in detail, and splits the work into small, focused tasks for independent workers running in native agent harnesses and on models suited to each task. What the workers produce, and what checks and reviews find, is meant to flow back into planning, so that the project improves through repeated plan, execute and review loops. The original vision also includes a visual canvas for watching several projects and re-wiring the workflow by hand, project-level and global experience, and collaboration with a separate model-intelligence project (AMI, Agent Model Intelligence). The aim was a better result at a sensible overall cost in quality, time and money, not the lowest token bill.
 
@@ -26,8 +26,6 @@ The engineering history in more detail:
 - [Engineering decisions and trade-offs](docs/history/engineering-decisions.md): thirteen retrospective decision records
 - [Verification history](docs/history/verification-history.md): kinds of evidence and how testing developed
 - [Historical decision and design records](docs/adr/README.md): the contemporary ADRs and design documents
-
-Development used AI coding tools throughout. Design decisions and implementation were directed by NovumOrbis; the repository does not claim that every line was typed by hand.
 
 ## Original vision and what this snapshot contains
 
@@ -151,7 +149,7 @@ Live execution is outside this minimal reproduction path.
 
 ## Known limitations
 
-- **Research code.** No production use, no multi-user host, no untrusted repositories. There is no operating-system sandbox. The boundary assumed everywhere is one trusted local user. No stable API or persisted format.
+- **Operating boundary.** Designed for one trusted local user, not for multi-user hosts or untrusted repositories. There is no operating-system sandbox, stable API or stable persisted format.
 - **It edits your repository in place.** Aegis edits your repository in place; there is no isolated workspace or repository copy for `aegis run`, and parallel workers share that one directory. Use a clean branch or a throwaway clone and inspect `git status --untracked-files=all`, `git diff` and `git diff --cached` yourself.
 - **Review is recorded, not enforced.** Once every task has completed, a failed static check, a failing review verdict or a failing project check never stops `EXECUTION_COMPLETED`. `aegis run` exits 0 whether tasks failed or reviews failed. A failing project check is recorded and shown, but it does not change the verification state derived from the reviews.
 - **Review covers a captured subject.** For implementation tasks the reviewer sees the declared files as captured when the task completed; other tasks are response-only. This verifies a historical captured subject. It does not establish current working-tree equality. Files a worker changed without declaring them are not reviewed.
@@ -252,9 +250,9 @@ Similar work elsewhere shows that the problem is shared. It does not show that A
 
 ## Publication status
 
-This repository is the curated source and Git history of the `4.0.0-preview.1` line, prepared by NovumOrbis as an experimental reference implementation whose active development has stopped. It is not a release: there is no tag, no package, no roadmap, no maintenance commitment and no response commitment for issues or pull requests. It is not a production-grade system, not a security-certified one and not a maintained product.
+This repository preserves the curated source and Git history of the `4.0.0-preview.1` line. It is not a release: no release, tag or package has been issued, and there is no roadmap. Development has stopped, with no maintenance commitment and no support or security-response commitment.
 
-What stands behind the snapshot is listed under [Evidence](#evidence): AI-assisted source audits directed by NovumOrbis, re-checks of their findings in separate model contexts, offline tests against stand-ins, and NovumOrbis's own reading. None of that is a third-party security audit, and no real-model acceptance of the current tree was carried out.
+The [Evidence](#evidence) section records source reviews, re-checks in separate model contexts and offline tests. These do not constitute an independent third-party security audit or real-model end-to-end acceptance of the current tree.
 
 ## License and attribution
 

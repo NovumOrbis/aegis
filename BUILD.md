@@ -44,7 +44,7 @@ The whole suite was run to completion, in isolation, five times: once on the unm
 
 ```sh
 umask 077
-T="$(mktemp -d /tmp/aa.XXXXXX)"; mkdir "$T/bin" "$T/home" "$T/tmp"
+T="$(cd "$(mktemp -d /tmp/aa.XXXXXX)" && pwd -P)"; mkdir "$T/bin" "$T/home" "$T/tmp"
 for n in claude codex deepseek dsh aider; do ln -s /usr/bin/true "$T/bin/$n"; done
 env -i PATH="$T/bin:$(dirname "$(command -v node)"):/usr/bin:/bin:/usr/sbin:/sbin" HOME="$T/home" TMPDIR="$T/tmp" CI=1 NO_COLOR=1 \
   node node_modules/vitest/vitest.mjs run --no-file-parallelism \
