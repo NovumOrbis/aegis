@@ -250,9 +250,12 @@ records a source label, not an authenticated person.
 - Billing-accurate cost; observed tool activity for Codex and DeepSeek (the
   ledger records `not_observed`, `src/claude-code-adapter.ts`,
   `src/codex-cli-adapter.ts:17`).
-- An earlier private development effort recorded a few real multi-harness
-  demonstrations. Those records are not part of this repository and are not
-  reproducible from it; treat any such claim as UNVERIFIED.
+- Private development records of October 2026 describe a few real
+  multi-harness demonstrations on earlier source trees (text only, stub planner
+  and reviewer for the managed chain). They are summarised, with evidence
+  grades and limits, in [`history/real-harness-experiments.md`](history/real-harness-experiments.md).
+  The raw records are not part of this repository and nothing in it reproduces
+  them; none of them is a check of the current code.
 
 ## 9. Behaviours to know
 
