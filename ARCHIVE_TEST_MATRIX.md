@@ -62,7 +62,7 @@ In particular, **1,426 core-component cases have no execution result**. The 802-
 
 ## Independent review and short macOS temporary paths
 
-Stage labels describe archive-preparation/review rounds in November 2026, not product release versions. The Stage 2.2/2.3 counts below are historical preparation evidence. Stage 3 independently reproduced the public `archive-tests.mjs core` selection: the first full invocation passed 801/802; its one Unix-socket-path failure was resolved by rerunning the affected 23-case PA-8 file with a short TMPDIR, all 23 passing. Thus all 802 distinct selected cases have independent reproduction evidence across those invocations; this is not 825 distinct tests or a new Stage 3.1 full run.
+Stage labels describe archive-preparation/review rounds in November 2026, not product release versions. In this file "independent review" and "independent reproduction" name a separate preparation round working in its own context. They are not a statement that a third party reviewed or approved the code; the README's Evidence table lists the reviews that exist and what they are not. The Stage 2.2/2.3 counts below are historical preparation evidence. Stage 3 independently reproduced the public `archive-tests.mjs core` selection: the first full invocation passed 801/802; its one Unix-socket-path failure was resolved by rerunning the affected 23-case PA-8 file with a short TMPDIR, all 23 passing. Thus all 802 distinct selected cases have independent reproduction evidence across those invocations; this is not 825 distinct tests or a new Stage 3.1 full run.
 
 On macOS, Unix-domain socket paths have a small byte budget (the independent review encountered the 104-byte limit). Use a short private TMPDIR before invoking the public recipe:
 
