@@ -111,7 +111,10 @@ describe("P4-E duplicate authority closure", () => {
     };
 
     await bridge.executePlan(node, plan, EXEC_ID);
-    expect(calls[1]).toBe(calls[0]);
+    // A1: under a decision the plan is rebuilt from the persisted node, which
+    // carries no strategy, so the caller's debate plan cannot add workers. The
+    // single worker still uses the already-resolved node identity.
+    expect(calls).toHaveLength(1);
     expect(calls.every(model => model === "claude-sonnet-4-6")).toBe(true);
   });
 

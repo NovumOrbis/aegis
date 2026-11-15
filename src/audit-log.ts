@@ -15,12 +15,16 @@ import {
   closeSync,
   constants,
   fstatSync,
+  fsyncSync,
+  lstatSync,
+  openSync,
+  readdirSync,
   readFileSync,
   unlinkSync,
   utimesSync,
   writeSync,
 } from "fs";
-import { createHmac, randomBytes, randomUUID } from "crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "crypto";
 import {
   CANON_VERSION_CURRENT,
   CANON_VERSION_FIELD,
@@ -48,6 +52,7 @@ import {
   revalidateAuditDomain,
   secureAuditAppend,
   secureAuditSnapshot,
+  secureAuditTruncate,
   type AuditDomainSnapshot,
 } from "./audit-authority.js";
 import { dirname, join } from "path";
@@ -78,7 +83,7 @@ export type EventType =
   | "AUDIT_PASS"
   | "AUDIT_FAIL"
   | "AUDIT_UNVERIFIED"      // a required Layer-2 review did not conclude; not a quality verdict.
-  | "AUDIT_SKIPPED"         // verification was not owed (policy or static precondition). NOT a quality verdict.
+  | "AUDIT_SKIPPED"         // a layer did not run: not owed by policy, or (A6) not attempted after a static failure — the latter is UNVERIFIED. NOT a quality verdict.
   | "STRATEGY_ADAPTED"
   | "EXECUTION_COMPLETED"
   | "ABORTED"
@@ -144,6 +149,7 @@ export type EventType =
   | "CHILD_RUN_TERMINAL"
   | "CHILD_RUN_CANCEL_REQUESTED"
   // ── chain maintenance ──
+  | "AUDIT_TAIL_RECOVERED"   // A2: an unterminated, invalid final fragment was preserved as evidence and truncated
   | "CHAIN_REPAIRED";        // the HMAC chain was re-signed via verify-chain --repair --confirm-repair
 
 export interface AuditEvent {
@@ -164,6 +170,134 @@ export class AuditIntegrityError extends Error {
       `audit chain integrity failure${brokenAt === undefined ? "" : ` at line ${brokenAt}`}: ${reason}`
     );
     this.name = "AuditIntegrityError";
+  }
+}
+
+/**
+ * A2: execution id that carries audit-log maintenance events. It never names
+ * a run, so run/status projections that filter by execution id ignore it.
+ */
+export const AUDIT_MAINTENANCE_EXECUTION_ID = "audit_maintenance";
+
+/** A2: the operator command that performs torn-tail recovery. */
+export const TORN_TAIL_RECOVERY_COMMAND = "aegis verify-chain --recover-torn-tail";
+
+/** A2: torn-tail recovery refused; the log was not changed. */
+export class AuditTailRecoveryRefusedError extends Error {
+  readonly code = "AUDIT_TAIL_RECOVERY_REFUSED" as const;
+
+  constructor(readonly reason: string) {
+    super(`audit torn-tail recovery refused: ${reason}`);
+    this.name = "AuditTailRecoveryRefusedError";
+  }
+}
+
+/** A2: what a completed torn-tail recovery did. */
+export interface TornTailRecoveryResult {
+  /** Byte offset the log was truncated to (start of the fragment). */
+  truncatedAtOffset: number;
+  fragmentBytes: number;
+  fragmentSha256: string;
+  /** File holding the fragment bytes (base64) and recovery metadata. */
+  evidencePath: string;
+  /** seq of the chained AUDIT_TAIL_RECOVERED event. */
+  recoverySeq: number;
+  /**
+   * True when this call found no torn tail but chained the event for an
+   * earlier recovery whose evidence was written and whose truncation happened,
+   * but whose event append failed (`recorded_late: true` in the event).
+   */
+  completedEarlierRecovery: boolean;
+}
+
+/** A2: torn-tail evidence files and whether the verified chain records them. */
+export interface TornTailEvidenceInspection {
+  recorded: string[];
+  /** Valid evidence the chain does not record: an incomplete recovery. */
+  unrecorded: string[];
+  /** Files that are not well-formed evidence (bad digest, kind or shape). */
+  invalid: string[];
+}
+
+interface TornTailEvidence {
+  path: string;
+  truncated_at_offset: number;
+  fragment_bytes: number;
+  fragment_sha256: string;
+  prior_seq: number;
+  prior_hmac: string | null;
+  fragment_verification: string;
+}
+
+/**
+ * A2: authenticate evidence facts with the audit key, domain-separated from
+ * chain entries. Without it, anyone able to write `<log>.torn-tail/` but not
+ * holding the key could forge a self-consistent file and have a later
+ * completion chain a false recovery event.
+ */
+function tornTailEvidenceHmac(secret: string, facts: {
+  log_path: string;
+  truncated_at_offset: number;
+  fragment_bytes: number;
+  fragment_sha256: string;
+  prior_seq: number;
+  prior_hmac: string | null;
+  fragment_verification: string;
+}): string {
+  const canonical = JSON.stringify([
+    "aegis.audit.torn_tail_evidence.v1",
+    facts.log_path,
+    facts.truncated_at_offset,
+    facts.fragment_bytes,
+    facts.fragment_sha256,
+    facts.prior_seq,
+    facts.prior_hmac,
+    facts.fragment_verification,
+  ]);
+  return createHmac("sha256", secret).update(canonical).digest("hex");
+}
+
+/** Parse, self-check and authenticate one evidence file; null when it is not valid evidence. */
+function readTornTailEvidence(path: string, secret: string, logPath: string): TornTailEvidence | null {
+  try {
+    if (!lstatSync(path).isFile()) return null;
+    const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    if (raw["kind"] !== "aegis.audit.torn_tail_evidence" || raw["version"] !== 1) return null;
+    const fragment = Buffer.from(String(raw["fragment_base64"] ?? ""), "base64");
+    const sha = createHash("sha256").update(fragment).digest("hex");
+    if (sha !== raw["fragment_sha256"] || fragment.length !== raw["fragment_bytes"] || fragment.length === 0) return null;
+    const offset = raw["truncated_at_offset"];
+    const priorSeq = raw["prior_seq"];
+    const priorHmac = raw["prior_hmac"];
+    if (!Number.isInteger(offset) || !Number.isInteger(priorSeq) || (priorHmac !== null && typeof priorHmac !== "string")) {
+      return null;
+    }
+    if (raw["log_path"] !== logPath || typeof raw["fragment_verification"] !== "string") return null;
+    const expected = tornTailEvidenceHmac(secret, {
+      log_path: logPath,
+      truncated_at_offset: offset as number,
+      fragment_bytes: fragment.length,
+      fragment_sha256: sha,
+      prior_seq: priorSeq as number,
+      prior_hmac: priorHmac as string | null,
+      fragment_verification: raw["fragment_verification"] as string,
+    });
+    const stored = raw["evidence_hmac"];
+    if (typeof stored !== "string" || stored.length !== expected.length ||
+        !timingSafeEqual(Buffer.from(stored, "utf8"), Buffer.from(expected, "utf8"))) {
+      return null;
+    }
+    return {
+      path,
+      truncated_at_offset: offset as number,
+      fragment_bytes: fragment.length,
+      fragment_sha256: sha,
+      prior_seq: priorSeq as number,
+      prior_hmac: priorHmac as string | null,
+      fragment_verification: raw["fragment_verification"],
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -1085,7 +1219,13 @@ export class AuditLog {
     try {
       const snapshot = this.readVerifiedSnapshot(domain);
       if (!snapshot.result.valid) {
-        throw new AuditIntegrityError(snapshot.result.reason, snapshot.result.brokenAt);
+        throw new AuditIntegrityError(
+          snapshot.needsSeparator
+            ? `${snapshot.result.reason} (the final line is unterminated; if it is a torn write from a crashed process, ` +
+              `\`${TORN_TAIL_RECOVERY_COMMAND}\` preserves it as evidence and truncates it)`
+            : snapshot.result.reason,
+          snapshot.result.brokenAt,
+        );
       }
       if (isHumanEvidenceEvent(event)) {
         persistedFields = normalizeAuditFields(admitHumanEvidence(humanAdmission!, this, event, executionId, snapshot.result.events));
@@ -1107,43 +1247,350 @@ export class AuditLog {
         }
         if (!allowed) return null;
       }
-      const tail = snapshot.result.events.at(-1);
-      if (tail !== undefined) {
-        this.seq = safeSeq(tail.seq);
-        this.prevHash = tail.hmac;
-      }
-      const needsSeparator = snapshot.needsSeparator;
-      this.seq += 1;
-      const entry: AuditEvent = {
-        ...persistedFields,
-        ts: new Date().toISOString(),
+      return this.writeChainedEntry(
+        domain,
+        snapshot.result.events.at(-1),
+        snapshot.needsSeparator,
         event,
-        execution_id: executionId,
-        seq: this.seq,
-        // Written inside the entry so the version selector is itself covered
-        // by this entry's HMAC and cannot be downgraded without detection.
-        [CANON_VERSION_FIELD]: CANON_VERSION_CURRENT,
-        hmac: "",
-      };
-      entry.hmac = this.computeHmac(entry, this.prevHash, CANON_VERSION_CURRENT);
-      // The tail above is only authoritative while this exact lock is still
-      // ours. A waiter may break a lock older than the staleness window; if
-      // that happened during this critical section, refuse (throws) instead
-      // of forking the chain. Refreshing the mtime here also keeps the lock
-      // from looking stale for the short remaining write.
-      this.touchAppendLock();
-      this.prevHash = entry.hmac;
-
-      secureAuditAppend(
-        this.path,
-        `${needsSeparator ? "\n" : ""}${JSON.stringify(entry)}\n`,
-        domain
+        executionId,
+        persistedFields,
       );
-      this._chainBroken = false;
-      return entry;
     } finally {
       this.releaseAppendLock();
     }
+  }
+
+  /**
+   * Compose, sign and durably append one entry after `tail`. The caller holds
+   * the append lock and has verified the snapshot `tail` came from.
+   */
+  private writeChainedEntry(
+    domain: AuditDomainSnapshot,
+    tail: AuditEvent | undefined,
+    needsSeparator: boolean,
+    event: EventType,
+    executionId: string,
+    persistedFields: Record<string, unknown>,
+  ): AuditEvent {
+    if (tail !== undefined) {
+      this.seq = safeSeq(tail.seq);
+      this.prevHash = tail.hmac;
+    }
+    this.seq += 1;
+    const entry: AuditEvent = {
+      ...persistedFields,
+      ts: new Date().toISOString(),
+      event,
+      execution_id: executionId,
+      seq: this.seq,
+      // Written inside the entry so the version selector is itself covered
+      // by this entry's HMAC and cannot be downgraded without detection.
+      [CANON_VERSION_FIELD]: CANON_VERSION_CURRENT,
+      hmac: "",
+    };
+    entry.hmac = this.computeHmac(entry, this.prevHash, CANON_VERSION_CURRENT);
+    // The tail above is only authoritative while this exact lock is still
+    // ours. A waiter may break a lock older than the staleness window; if
+    // that happened during this critical section, refuse (throws) instead
+    // of forking the chain. Refreshing the mtime here also keeps the lock
+    // from looking stale for the short remaining write.
+    this.touchAppendLock();
+    this.prevHash = entry.hmac;
+
+    secureAuditAppend(
+      this.path,
+      `${needsSeparator ? "\n" : ""}${JSON.stringify(entry)}\n`,
+      domain
+    );
+    this._chainBroken = false;
+    return entry;
+  }
+
+  /**
+   * A2 (2026-11-15 remediation): recover from a torn final line left by a
+   * crashed writer. Explicit operator action (`aegis verify-chain
+   * --recover-torn-tail`); `append()` never does this on its own.
+   *
+   * Under the append lock it accepts ONLY this shape: every newline-terminated
+   * line verifies as one complete chain, and the bytes after the last newline
+   * are non-empty and are not a valid next entry. Anything else is refused
+   * with the log unchanged. On acceptance it
+   *   1. writes the fragment (base64), its SHA-256, offset and the prior chain
+   *      head to a new evidence file `<log>.torn-tail/…` (exclusive create,
+   *      fsync) BEFORE any mutation;
+   *   2. truncates exactly the fragment bytes through an identity-checked
+   *      descriptor that re-proves the bytes are the ones verified;
+   *   3. appends a normally chained AUDIT_TAIL_RECOVERED event carrying the
+   *      same facts.
+   * No existing entry or HMAC is rewritten, so nothing is re-signed. A crash
+   * between 1 and 3 leaves an evidence file without a chain event, which is
+   * visible and harmless; a repeated recovery writes a distinct file.
+   */
+  /**
+   * A2: list `<log>.torn-tail/` evidence and classify each file against the
+   * verified chain. An `unrecorded` entry means a recovery preserved and
+   * truncated a fragment but never chained its event; `aegis verify-chain`
+   * reports it and `--recover-torn-tail` can complete it.
+   */
+  inspectTornTailEvidence(): TornTailEvidenceInspection {
+    const { recorded, unrecorded, invalid } = this.classifyTornTailEvidence(this.read());
+    return { recorded, unrecorded, invalid };
+  }
+
+  private classifyTornTailEvidence(events: readonly AuditEvent[]): TornTailEvidenceInspection & {
+    pending: TornTailEvidence[];
+  } {
+    const dir = `${this.path}.torn-tail`;
+    const result = { recorded: [] as string[], unrecorded: [] as string[], invalid: [] as string[], pending: [] as TornTailEvidence[] };
+    let dirStat;
+    try {
+      dirStat = lstatSync(dir);
+    } catch {
+      return result; // no evidence directory: nothing was ever recovered
+    }
+    // Never follow a substituted evidence location: a symlink or non-directory
+    // is reported invalid and nothing in it is read.
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      result.invalid.push(dir);
+      return result;
+    }
+    let names: string[];
+    try {
+      names = readdirSync(dir).filter((name) => name.endsWith(".json")).sort();
+    } catch {
+      result.invalid.push(dir);
+      return result;
+    }
+    const recoveries = events.filter((event) => event.event === "AUDIT_TAIL_RECOVERED");
+    for (const name of names) {
+      const path = join(dir, name);
+      const evidence = readTornTailEvidence(path, this.secret, this.path);
+      if (evidence === null) {
+        result.invalid.push(path);
+        continue;
+      }
+      const chained = recoveries.some((event) =>
+        event["evidence_file"] === path ||
+        (event["fragment_sha256"] === evidence.fragment_sha256 &&
+          event["truncated_at_offset"] === evidence.truncated_at_offset &&
+          event["prior_seq"] === evidence.prior_seq));
+      if (chained) {
+        result.recorded.push(path);
+      } else {
+        result.unrecorded.push(path);
+        result.pending.push(evidence);
+      }
+    }
+    return result;
+  }
+
+  recoverTornTail(): TornTailRecoveryResult {
+    if (this.readOnly) throw new Error("audit-log: read-only instance cannot recover");
+    const domain = captureAuditDomain(this.path);
+    requireFilesystemCapabilities(domain.physicalRoot, "audit-append", [
+      "lstat_dev_ino",
+      "o_nofollow",
+      "o_excl",
+      "symlink_detection",
+      "cooperative_lockfile",
+      "ownership_permission",
+    ]);
+    revalidateAuditDomain(domain);
+    this.acquireAppendLock(domain);
+    try {
+      const bytes = secureAuditSnapshot(this.path, domain);
+      const offset = bytes.lastIndexOf(0x0a) + 1;
+      const fragment = bytes.subarray(offset);
+      if (fragment.length === 0) {
+        return this.completeEarlierRecovery(domain, bytes);
+      }
+      const prefixLines = bytes.subarray(0, offset).toString("utf8").split("\n").filter(Boolean);
+      const prefix = this.verifyInternal(prefixLines);
+      if (!prefix.valid) {
+        throw new AuditTailRecoveryRefusedError(
+          `corruption is not confined to the final fragment (line ${String(prefix.brokenAt)}: ${prefix.reason ?? "invalid"})`
+        );
+      }
+      const withFragment = this.verifyInternal([...prefixLines, fragment.toString("utf8")]);
+      if (withFragment.valid) {
+        throw new AuditTailRecoveryRefusedError(
+          "the final line is a complete, valid entry that only lacks its newline; append handles this without recovery"
+        );
+      }
+      // A torn write is a prefix of one `JSON.stringify(entry)` and cannot
+      // itself parse. A final line that parses but fails verification is a
+      // complete record with a wrong HMAC/seq (edit, forgery, foreign key) —
+      // not a tear. Refuse it so recovery can never remove a tampered record.
+      let fragmentParses = false;
+      try {
+        JSON.parse(fragment.toString("utf8"));
+        fragmentParses = true;
+      } catch {
+        // expected for a torn write
+      }
+      if (fragmentParses) {
+        throw new AuditTailRecoveryRefusedError(
+          `the final line is complete JSON that fails chain verification (${withFragment.reason ?? "invalid"}); ` +
+            "that is not a torn write and is not recovered"
+        );
+      }
+      const events = prefixLines.map((line) => JSON.parse(line) as AuditEvent);
+      const tail = events.at(-1);
+      const fragmentSha256 = createHash("sha256").update(fragment).digest("hex");
+      const priorSeq = tail?.seq ?? 0;
+      const facts = {
+        truncated_at_offset: offset,
+        fragment_bytes: fragment.length,
+        fragment_sha256: fragmentSha256,
+        prior_seq: priorSeq,
+        prior_hmac: tail?.hmac ?? null,
+        fragment_verification: withFragment.reason ?? "invalid",
+      };
+      const evidenceDir = `${this.path}.torn-tail`;
+      const evidencePath = join(
+        evidenceDir,
+        `after-seq-${priorSeq}-${fragmentSha256.slice(0, 16)}-${randomBytes(4).toString("hex")}.json`,
+      );
+      exclusiveCreateFile(
+        evidencePath,
+        JSON.stringify({
+          kind: "aegis.audit.torn_tail_evidence",
+          version: 1,
+          log_path: this.path,
+          detected_at: new Date().toISOString(),
+          ...facts,
+          fragment_base64: fragment.toString("base64"),
+          evidence_hmac: tornTailEvidenceHmac(this.secret, { log_path: this.path, ...facts }),
+        }, null, 2) + "\n",
+      );
+      // The evidence's directory entry must be durable before any byte of the
+      // log is removed: otherwise a power loss could keep the truncation and
+      // lose the only copy of the fragment. A failure here aborts before
+      // truncation; the log keeps its torn tail and the evidence file stays.
+      this.syncEvidenceDirectory(evidenceDir);
+      // ...and the evidence directory's own entry in the log's directory
+      // (it may have just been created).
+      this.syncEvidenceDirectory(dirname(evidenceDir));
+      // Truncate only while this exact append lock is still ours.
+      this.touchAppendLock();
+      secureAuditTruncate(this.path, bytes, offset, domain);
+      if (tail === undefined) {
+        // Whole-file fragment: the recovery event is the genesis entry. Do not
+        // inherit sequence state from an earlier use of this instance.
+        this.seq = 0;
+        this.prevHash = "genesis";
+      }
+      let entry: AuditEvent;
+      try {
+        entry = this.writeChainedEntry(
+          domain,
+          tail,
+          false,
+          "AUDIT_TAIL_RECOVERED",
+          AUDIT_MAINTENANCE_EXECUTION_ID,
+          normalizeAuditFields({ ...facts, evidence_file: evidencePath }),
+        );
+      } catch (err) {
+        // The fragment is already preserved and truncated; the chain is valid
+        // but does not yet record the recovery. Say so explicitly.
+        throw new Error(
+          `audit torn-tail recovery incomplete: the fragment was preserved in ${evidencePath} and truncated ` +
+            `at offset ${offset}, but the AUDIT_TAIL_RECOVERED event could not be appended ` +
+            `(${err instanceof Error ? err.message : String(err)}). The evidence file is the only record of this recovery until \`${TORN_TAIL_RECOVERY_COMMAND}\` is run again to chain it.`
+        );
+      }
+      return {
+        truncatedAtOffset: offset,
+        fragmentBytes: fragment.length,
+        fragmentSha256,
+        evidencePath,
+        recoverySeq: entry.seq,
+        completedEarlierRecovery: false,
+      };
+    } finally {
+      this.releaseAppendLock();
+    }
+  }
+
+  /**
+   * A2: chain the AUDIT_TAIL_RECOVERED event for an earlier recovery whose
+   * event append failed. Caller holds the append lock over `bytes`. Accepted
+   * only for exactly one self-consistent evidence file whose recorded chain
+   * head (`prior_seq`, `prior_hmac`) and truncation offset match this log.
+   */
+  /** fsync a directory so a newly created entry in it survives a crash. */
+  private syncEvidenceDirectory(dir: string): void {
+    const fd = openSync(dir, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  private completeEarlierRecovery(domain: AuditDomainSnapshot, bytes: Buffer): TornTailRecoveryResult {
+    const lines = bytes.toString("utf8").split("\n").filter(Boolean);
+    const verdict = this.verifyInternal(lines);
+    if (!verdict.valid) {
+      throw new AuditIntegrityError(verdict.reason ?? "audit chain invalid", verdict.brokenAt);
+    }
+    const events = lines.map((line) => JSON.parse(line) as AuditEvent);
+    const { pending: allPending } = this.classifyTornTailEvidence(events);
+    // Several files can describe the SAME truncation (e.g. a run that failed
+    // before truncating, then a rerun that truncated but could not chain its
+    // event). Identical facts are one recovery; once it is chained, every copy
+    // matches it and reads as recorded. Differing facts still need a human.
+    const factsKey = (e: TornTailEvidence) => JSON.stringify([
+      e.fragment_sha256, e.fragment_bytes, e.truncated_at_offset, e.prior_seq, e.prior_hmac,
+    ]);
+    const pending = allPending.filter((e, i) => allPending.findIndex((o) => factsKey(o) === factsKey(e)) === i);
+    if (pending.length === 0) {
+      throw new AuditTailRecoveryRefusedError(
+        "the log ends with a complete line; there is no torn tail and no unrecorded recovery evidence"
+      );
+    }
+    if (pending.length > 1) {
+      throw new AuditTailRecoveryRefusedError(
+        `${pending.length} unrecorded recovery evidence files exist; resolve them by hand: ${pending.map((e) => e.path).join(", ")}`
+      );
+    }
+    const evidence = pending[0]!;
+    const anchor = evidence.prior_seq === 0 ? undefined : events[evidence.prior_seq - 1];
+    const anchorHmac = anchor?.hmac ?? null;
+    const anchorOffset = lines
+      .slice(0, evidence.prior_seq)
+      .reduce((sum, line) => sum + Buffer.byteLength(line, "utf8") + 1, 0);
+    if ((evidence.prior_seq > 0 && anchor === undefined) || anchorHmac !== evidence.prior_hmac ||
+        anchorOffset !== evidence.truncated_at_offset) {
+      throw new AuditTailRecoveryRefusedError(
+        `unrecorded evidence ${evidence.path} does not match this log's chain at seq ${evidence.prior_seq}; not recorded`
+      );
+    }
+    const entry = this.writeChainedEntry(
+      domain,
+      events.at(-1),
+      false,
+      "AUDIT_TAIL_RECOVERED",
+      AUDIT_MAINTENANCE_EXECUTION_ID,
+      normalizeAuditFields({
+        truncated_at_offset: evidence.truncated_at_offset,
+        fragment_bytes: evidence.fragment_bytes,
+        fragment_sha256: evidence.fragment_sha256,
+        prior_seq: evidence.prior_seq,
+        prior_hmac: evidence.prior_hmac,
+        fragment_verification: evidence.fragment_verification,
+        evidence_file: evidence.path,
+        recorded_late: true,
+      }),
+    );
+    return {
+      truncatedAtOffset: evidence.truncated_at_offset,
+      fragmentBytes: evidence.fragment_bytes,
+      fragmentSha256: evidence.fragment_sha256,
+      evidencePath: evidence.path,
+      recoverySeq: entry.seq,
+      completedEarlierRecovery: true,
+    };
   }
 
   /** Read all entries, optionally filtered by execution_id */

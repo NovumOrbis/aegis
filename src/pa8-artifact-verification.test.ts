@@ -961,7 +961,8 @@ describe("PA-8 LS-1, acceptance, surfaces, and recovery", () => {
     expect(judgeEvent(result.events, "n2")).toMatchObject({ event: "AUDIT_SKIPPED", reason_code: "precondition_failed_static" });
     expect(result.judgeCalls.some(c => c.nodeId === "n2")).toBe(false);
     const state = nodeState(result.events, "n2");
-    expect(state.state).toBe("SKIPPED");
+    expect(state.state).toBe("UNVERIFIED"); // A6: a static failure is unverified, not waived
+    expect(state.reasonCode).toBe("precondition_failed_static");
     expect(state.state).not.toBe("VERIFIED");
     expect(deriveExecutionVerification({ events: result.events as readonly VerificationEvidence[] }).state).not.toBe("VERIFIED");
   });

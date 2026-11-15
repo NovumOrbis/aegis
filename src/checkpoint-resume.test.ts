@@ -91,7 +91,8 @@ describe("executePlan — checkpoint on budget exhaustion", () => {
   it("CS09-T13: checkpoint writing remains enabled for debate budget exhaustion", async () => {
     const checkpointStore = new CheckpointStore(CHECKPOINT_DIR);
     const bridge = new SubAgentBridge(EXEC_ID, { executor: repeatingExecutor(), checkpointStore });
-    const n = node({ type: "review", risk_level: "L4", estimated_tokens: 5 });
+    // A1: debate is no longer implied by an L3+ review; annotate it explicitly.
+    const n = node({ type: "review", risk_level: "L4", estimated_tokens: 5, executionPlan: { strategy: "debate" } });
     const plan = buildNodeExecutionPlan(n);
 
     await bridge.executePlan(n, plan, EXEC_ID);

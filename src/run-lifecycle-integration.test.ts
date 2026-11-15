@@ -24,7 +24,7 @@
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import { appendFileSync, existsSync, rmSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "fs";
-import { execFileSync, spawn, type ChildProcess } from "child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "child_process";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { randomBytes } from "crypto";
@@ -433,6 +433,20 @@ async function approveSpawnedPlan(server: ServerHandle, runId: string): Promise<
 }
 
 function resumeSpawnedRun(server: ServerHandle, runId: string): void {
+  try {
+    runSpawnedRunCli(server, runId);
+  } catch (err) {
+    // A3: a completed run that is not verified exits 3 after printing its
+    // state; that is a reported outcome, not a runner failure. Anything else
+    // is still a failure.
+    const e = err as { status?: number; stdout?: string };
+    const state = JSON.parse(e.stdout ?? "null") as { run?: { status?: string }; outcome?: { verified?: boolean } } | null;
+    if (e.status === 3 && state?.run?.status === "completed" && state.outcome?.verified === false) return;
+    throw err;
+  }
+}
+
+function runSpawnedRunCli(server: ServerHandle, runId: string): void {
   execFileSync(process.execPath, [CLI_BIN, "run", runId, "--project", PROJECT], {
     cwd: server.tmpDir,
     env: {
@@ -628,6 +642,64 @@ describe("dashboard-spawned run — full lifecycle to a real 'completed' termina
     expect(final.run.status).toBe("completed");
     expect(final.run.specId).toBeDefined();
   }, 20000);
+
+  it("A3: a dashboard-spawned runner that exits 3 (completed, not verified) is not recorded as a failure", async () => {
+    server = await spawnDashboard(lifecycleFixture(chainPlan("ship the widget")));
+    const runId = await createRunViaApi(server, "ship the widget");
+    const waiting = await poll(
+      async () => (await httpRequest(server!.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
+      (st) => st?.run?.status === "waiting_for_approval"
+    );
+    const executionId = waiting.run.executionId as string;
+    const q = `?project=${PROJECT}`;
+    // Approve through the dashboard itself, so the DASHBOARD spawns `aegis run`.
+    const view = (await httpRequest(`${server.url}/api/execution/${executionId}/governance${q}`)).json as Record<string, any>;
+    const plan = view.governance.plan as { planHash: string; decisionId: string; gatedTasks?: Array<{ nodeId: string }> };
+    const expectedBinding = { planHash: plan.planHash, decisionId: plan.decisionId };
+    const challenge = await httpRequest(`${server.url}/api/execution/${executionId}/challenge${q}`, {
+      method: "POST", body: JSON.stringify({ action: "go", expectedBinding }),
+    });
+    expect(challenge.status).toBe(200);
+    const gatedIds = (plan.gatedTasks ?? []).map((t) => t.nodeId);
+    const approve = await httpRequest(`${server.url}/approve${q}`, {
+      method: "POST",
+      body: JSON.stringify({
+        executionId, decision: "go", expectedBinding,
+        challengeId: (challenge.json as { challengeId: string }).challengeId,
+        ...(gatedIds.length > 0 ? { confirmedGatedTaskIds: gatedIds } : {}),
+      }),
+    });
+    expect(approve.status).toBe(200);
+
+    const final = await poll(
+      async () => (await httpRequest(server!.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>,
+      (st) => st?.run?.status === "completed" || st?.run?.status === "failed" || st?.run?.status === "cancelled"
+    );
+    expect(final.run.status).toBe("completed");
+    // The stand-in reviewer fails the work, so this run exercises exit 3.
+    const status = JSON.parse(execFileSync(process.execPath, [CLI_BIN, "run", runId, "--status", "--project", PROJECT], {
+      cwd: server.tmpDir,
+      env: { ...process.env, AEGIS_ROOT: server.aegisRoot, AEGIS_HMAC_SECRET: HMAC_SECRET, PATH: pathWithoutClaude() },
+      encoding: "utf8",
+      timeout: 30000,
+    })) as { outcome?: { execution: string; verified: boolean } };
+    expect(status.outcome).toMatchObject({ execution: "completed", verified: false });
+
+    // Wait for the dashboard's runner child to exit, then check that its
+    // non-zero exit was not converted into a failure terminal.
+    const pid = final.run.processInfo?.pid as number | undefined;
+    expect(pid).toEqual(expect.any(Number));
+    await poll(async () => { try { process.kill(pid!, 0); return true; } catch { return false; } }, (alive) => alive === false);
+    await new Promise((r) => setTimeout(r, 300)); // let the exit handler run
+    const events = readFileSync(join(server.aegisRoot, "projects", PROJECT, "audit-log.jsonl"), "utf8")
+      .split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>)
+      .filter((e) => e["execution_id"] === executionId);
+    expect(events.some((e) => e["event"] === "EXECUTION_COMPLETED")).toBe(true);
+    expect(events.some((e) => e["event"] === "ABORTED")).toBe(false);
+    expect(JSON.stringify(events)).not.toContain("runner exited unexpectedly");
+    const after = (await httpRequest(server.url + `/api/run/${runId}?project=${PROJECT}`)).json as Record<string, any>;
+    expect(after.run.status).toBe("completed");
+  }, 30000);
 });
 
 // ─── Part D: real `aegis run` CLI, no dashboard ────────────────────────────
@@ -721,9 +793,13 @@ describe("aegis run CLI — cross-process consistency", () => {
     );
 
     const result = runCli(["run", runId]);
-    expect(result.code).toBe(0);
     const parsed = JSON.parse(result.stdout);
     expect(parsed.run.status).toBe("completed");
+    // A3: "completed" is execution only. The exit code follows the separately
+    // reported verification: 0 for VERIFIED/SKIPPED, 3 otherwise.
+    expect(parsed.outcome.execution).toBe("completed");
+    const verification = parsed.outcome.verification.state;
+    expect(result.code).toBe(verification === "VERIFIED" || verification === "SKIPPED" ? 0 : 3);
     expect(parsed.nodes.n1.status).toBe("completed");
     expect(parsed.nodes.n3.status).toBe("completed");
     expect(fixture.calls().filter((role) => role === "worker")).toHaveLength(3);
@@ -733,4 +809,27 @@ describe("aegis run CLI — cross-process consistency", () => {
     expect(onDisk.status).toBe("completed");
     expect(onDisk.cost?.total_cost_usd).toBeGreaterThanOrEqual(0);
   }, 20000);
+
+  it("A3: 'aegis await-approval' only approves (exit 0, still running); 'aegis run' then applies the verification exit rule", () => {
+    const pending = runCli(["run", "--goal", "ship the widget", "--skip-spec"]);
+    expect(pending.code).toBe(0);
+    const { id: runId, executionId } = JSON.parse(pending.stdout).run as { id: string; executionId: string };
+    const approved = spawnSync(process.execPath, [BIN, "await-approval", executionId], {
+      env: { ...env, AEGIS_AWAIT_STDIN: "1" },
+      input: "go\n",
+      encoding: "utf8",
+      timeout: 60000,
+    });
+    // Approval hands back a running run; no worker has executed, so exit 0
+    // cannot be read as "completed" or "verified".
+    expect(approved.status).toBe(0);
+    expect(JSON.parse(approved.stdout).runtime).toMatchObject({ resumed: true, status: "running" });
+    expect(fixture.calls().filter((role) => role === "worker")).toHaveLength(0);
+
+    const result = runCli(["run", runId]);
+    const parsed = JSON.parse(result.stdout);
+    expect(parsed.outcome.execution).toBe("completed");
+    const verification = parsed.outcome.verification.state;
+    expect(result.code).toBe(verification === "VERIFIED" || verification === "SKIPPED" ? 0 : 3);
+  }, 60000);
 });

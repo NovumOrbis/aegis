@@ -691,7 +691,14 @@ int main(int argc, char **argv) {
     const inv = ((done["tool_activity"] as Record<string, unknown>)["invocations"] as Record<string, unknown>[])[0]!;
     expect(inv).toMatchObject({ status: "unavailable", reason: "unsupported_transcript" });
   }, 60_000);
-  it("L4-03: a worker call still running when the node fails is recorded as not_settled, never 'recorded'", async () => {
+  // L4-03, adapted 2026-11-15 (A1): this scenario used the implicit
+  // parallel-split of an implement task above 8,000 estimated tokens, so a
+  // second worker of the SAME node was still running when the first failed
+  // (recorded as not_settled). A1 removed that implicit fan-out from governed
+  // runs; the state can no longer arise there. The not_settled projection
+  // itself stays covered in f8-ext-corrective.test.ts. This test now pins the
+  // A1 side of the same scenario and keeps the ledger-consistency checks.
+  it("L4-03 (A1): a governed 9,000-token implement node starts one worker; the ledger stays consistent", async () => {
     PLAN_OVERRIDE = {
       planVersion: 3, goal: "build a split widget", risk_level: "L2",
       nodes: [
@@ -709,11 +716,13 @@ int main(int argc, char **argv) {
       const invs = (failed["tool_activity"] as Record<string, unknown>)["invocations"] as Record<string, unknown>[];
       const admitted = events.filter((e) => e.event === "INVOCATION_ADMITTED" && e["node_id"] === "n1").length;
       expect(invs.length).toBe(admitted);
-      // X1-04: a call still running is not_settled; one execute-node settled while stopping the node is not_observed.
-      expect(invs.some((i) => i["reason"] === "not_settled" || i["reason"] === "not_observed")).toBe(true);
-      expect(projectToolActivity(failed as unknown as Record<string, unknown>)).toMatchObject({ state: "unavailable" });
+      // A1: exactly one worker invocation for the node; the "(part 2)" worker never starts.
+      expect(admitted).toBe(1);
+      expect(invs.some((i) => i["reason"] === "not_settled")).toBe(false);
+      // The single worker settled, so its transcript ledger is recorded (no unsettled sibling).
+      expect(projectToolActivity(failed as unknown as Record<string, unknown>)).toMatchObject({ state: "recorded" });
       const view = buildDashboardState(events as never, { executionId: failed["execution_id"] as string, invocationIndex: buildInvocationIndex(events as never) }).nodes["n1"]!.toolActivity as { state: string; reasons: string[] };
-      expect(view.state).toBe("unavailable");
+      expect(view.state).toBe("recorded");
       expect(view.reasons).not.toContain("settlement_mismatch");
     } finally { PLAN_OVERRIDE = null; }
   }, 60_000);

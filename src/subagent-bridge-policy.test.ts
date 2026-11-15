@@ -184,7 +184,7 @@ describe("SubAgentBridge — policy-driven model resolution", () => {
     expect(usedTools).toContain("Read");
   });
 
-  it("gives every delegated sub-agent the same filtered parent tool envelope", async () => {
+  it("refuses a governed parallel-split before any sub-agent is spawned (A1)", async () => {
     const delegatedTools: string[][] = [];
     const executor: AgentExecutor = async (_prompt, tools) => {
       delegatedTools.push([...tools]);
@@ -217,14 +217,12 @@ describe("SubAgentBridge — policy-driven model resolution", () => {
     };
     const bridge = governedBridge(decision, plan, { executor });
 
-    await bridge.executePlan(node, buildNodeExecutionPlan(node), EXEC_ID);
-
-    expect(delegatedTools).toHaveLength(2);
-    expect(delegatedTools[0]).toEqual(["Read", "Write", "Edit"]);
-    expect(delegatedTools[1]).toEqual(delegatedTools[0]);
-    expect(delegatedTools.flat()).not.toContain("Bash");
-    expect(delegatedTools.flat()).not.toContain("Task");
-    expect(delegatedTools.flat()).not.toContain("Agent");
+    // A1: a governed node may not fan out into several write-capable workers;
+    // the bridge refuses before any sub-agent is spawned, so no tool envelope
+    // is ever issued.
+    await expect(bridge.executePlan(node, buildNodeExecutionPlan(node), EXEC_ID))
+      .rejects.toThrow(/exactly one worker per node/);
+    expect(delegatedTools).toHaveLength(0);
     expect(delegatedTools.flat()).not.toContain("ToolSearch");
   });
 

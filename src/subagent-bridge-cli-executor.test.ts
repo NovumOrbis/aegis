@@ -18,7 +18,7 @@
  */
 
 import { describe, it, expect, afterEach, beforeEach } from "vitest";
-import { mkdtempSync, writeFileSync, chmodSync, rmSync } from "fs";
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, readFileSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -349,5 +349,61 @@ process.stdout.write(JSON.stringify({
     const options = { jsonSchema: PLAN_AGENT_JSON_SCHEMA, appendSystemPrompt: PLAN_AGENT_SYSTEM };
     const exec = makeClaudeCliExecutor({ bin: fakeBin });
     await expect(exec("the prompt", [], "sonnet", options)).rejects.toThrow(/error_max_structured_output_retries/);
+  });
+});
+
+// ─── A5 (2026-11-15 remediation): time-out reaps the child before reporting ────
+describe("makeClaudeCliExecutor — time-out terminates the child (A5)", () => {
+  function alive(pid: number): boolean {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  }
+
+  it("a stand-in that ignores SIGTERM is gone when the time-out is reported", async () => {
+    const pidFile = join(fakeBinDir, "pid");
+    writeFakeClaude(`
+      process.on('SIGTERM', () => {});
+      require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      setInterval(() => {}, 1000);
+    `);
+    // The time-out must outlast the stand-in's start-up, or the child is
+    // killed before it installs its SIGTERM handler and the case under test
+    // never happens. A 400ms budget was observed to lose that race in a full
+    // parallel run (the pid file was never written), so the budget is 2000ms.
+    const exec = makeClaudeCliExecutor({ bin: join(fakeBinDir, "claude"), timeoutMs: 2000, killGraceMs: 300 });
+    let message = "";
+    try {
+      await exec("p", [], "claude-sonnet-4-6");
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toMatch(/timed out after 2000ms/);
+    expect(existsSync(pidFile), "the stand-in started and installed its SIGTERM handler").toBe(true);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    const stillAlive = alive(pid);
+    if (stillAlive) process.kill(pid, "SIGKILL"); // never leak the stand-in
+    expect(stillAlive).toBe(false);
+    expect(message).toMatch(/SIGKILL/);
+    expect(message).toMatch(/descendant processes are not tracked/);
+  }, 15_000);
+
+  it("a stand-in that honours SIGTERM is reported as terminated by SIGTERM", async () => {
+    writeFakeClaude(`setInterval(() => {}, 1000);`);
+    const exec = makeClaudeCliExecutor({ bin: join(fakeBinDir, "claude"), timeoutMs: 300, killGraceMs: 2000 });
+    await expect(exec("p", [], "claude-sonnet-4-6")).rejects.toThrow(/timed out after 300ms; child exited after SIGTERM/);
+  }, 15_000);
+});
+
+// ─── A17: stdout is decoded as one UTF-8 stream, not per chunk ────────────────
+describe("makeClaudeCliExecutor — split UTF-8 sequences (A17)", () => {
+  it("reassembles a multi-byte character split across two writes", async () => {
+    // "é" is 0xC3 0xA9; write the two bytes separately with a pause between.
+    writeFakeClaude(`
+      const out = process.stdout;
+      out.write(Buffer.from('{"result":"caf'));
+      out.write(Buffer.from([0xC3]));
+      setTimeout(() => { out.write(Buffer.from([0xA9])); out.write(Buffer.from('"}')); }, 50);
+    `);
+    const result = await fakeClaudeExecutor()("p", [], "claude-sonnet-4-6");
+    expect(typeof result === "string" ? result : result.output).toBe("café");
   });
 });

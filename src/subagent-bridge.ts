@@ -358,6 +358,10 @@ function resolveAllowlist(nodeType: NodeType): string[] {
 
 const CLAUDE_CLI_TIMEOUT_MS = 5 * 60 * 1000;
 const CLAUDE_CLI_MAX_BUFFER_BYTES = 1024 * 1024; // mirrors child_process's execFile default
+/** A5: how long the child gets after SIGTERM (and again after SIGKILL). */
+const CLAUDE_CLI_KILL_GRACE_MS = 5 * 1000;
+/** A5: stated on every forced termination — only the direct child is signalled. */
+const CLAUDE_CLI_UNTRACKED_DESCENDANTS = "descendant processes are not tracked";
 
 /**
  * Runs `claude -p ...` via `spawn` (not `execFile`/`execFileAsync`): `execFile`
@@ -489,6 +493,9 @@ function runClaudeCli(
     transcript?: StreamTranscriptCollector;
     /** The host asks the call to stop: kill the child and say whether it was seen to exit. */
     signal?: AbortSignal;
+    /** Test seams for the time-out path only; they change timing, never argv, env or identity. */
+    timeoutMs?: number;
+    killGraceMs?: number;
   }
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -545,13 +552,48 @@ function runClaudeCli(
     let stderr = "";
     let settled = false;
     let overflowed = false;
+    const timeoutMs = opts.timeoutMs ?? CLAUDE_CLI_TIMEOUT_MS;
+    const killGraceMs = opts.killGraceMs ?? CLAUDE_CLI_KILL_GRACE_MS;
+
+    // A5 (2026-11-15 remediation): a time-out or overflow terminates the
+    // direct child (SIGTERM, wait, SIGKILL, wait) BEFORE the failure is
+    // reported, and says whether its exit was seen. Only that child is
+    // signalled; processes it started are not tracked.
+    let childExited = false;
+    const exitWaiters: Array<() => void> = [];
+    child.on("exit", () => {
+      childExited = true;
+      for (const wake of exitWaiters.splice(0)) wake();
+    });
+    const waitForExit = (ms: number): Promise<boolean> =>
+      childExited
+        ? Promise.resolve(true)
+        : new Promise((res) => {
+            const t = setTimeout(() => res(childExited), ms);
+            exitWaiters.push(() => { clearTimeout(t); res(true); });
+          });
+    const terminateChild = async (): Promise<{ outcome: string; exited: boolean }> => {
+      if (childExited) return { outcome: "child had already exited", exited: true };
+      child.kill("SIGTERM");
+      if (await waitForExit(killGraceMs)) return { outcome: "child exited after SIGTERM", exited: true };
+      child.kill("SIGKILL");
+      if (await waitForExit(killGraceMs)) return { outcome: "child exited after SIGKILL", exited: true };
+      return { outcome: `child pid ${String(child.pid)} did not exit after SIGKILL; termination unconfirmed`, exited: false };
+    };
+    const rejectAfterTermination = (reason: string): void => {
+      void terminateChild().then(({ outcome, exited }) => {
+        rejectPromise(markTermination(
+          new Error(`${reason}; ${outcome}; ${CLAUDE_CLI_UNTRACKED_DESCENDANTS}`),
+          exited ? "confirmed" : "unknown",
+        ));
+      });
+    };
 
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      child.kill();
-      rejectPromise(new Error(`claude CLI timed out after ${CLAUDE_CLI_TIMEOUT_MS}ms`));
-    }, CLAUDE_CLI_TIMEOUT_MS);
+      rejectAfterTermination(`claude CLI timed out after ${timeoutMs}ms`);
+    }, timeoutMs);
 
     if (opts.signal !== undefined) {
       opts.signal.addEventListener("abort", () => {
@@ -580,24 +622,28 @@ function runClaudeCli(
       overflowed = true;
       settled = true;
       clearTimeout(timer);
-      child.kill();
-      rejectPromise(new Error("claude CLI output exceeded maxBuffer"));
+      rejectAfterTermination("claude CLI output exceeded maxBuffer");
     };
 
-    // L2-03: transcript mode decodes stdout as one UTF-8 stream, so a
-    // multi-byte character split across chunks is never corrupted.
-    if (transcript) child.stdout?.setEncoding("utf8");
+    // L2-03 / A17: both streams are decoded as one UTF-8 stream in every mode,
+    // so a multi-byte character split across chunks is never corrupted.
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
     // Diagnostics, off unless a file is named: the raw stream-json the CLI wrote, to learn a format the
     // ledger parser does not read. It holds the prompt and the reply, never credentials.
     const rawCapture = process.env["AEGIS_CLAUDE_STDOUT_TRACE_FILE"];
-    child.stdout?.on("data", (chunk: Buffer | string) => {
+    // Once settled (time-out, overflow or abort), further output is discarded
+    // so a flooding child cannot grow memory during the termination window.
+    child.stdout?.on("data", (chunk: string) => {
+      if (settled) return;
       if (rawCapture !== undefined && rawCapture !== "") { try { appendFileSync(rawCapture, chunk); } catch { /* diagnostics only */ } }
-      if (transcript) transcript.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
-      else stdout += chunk.toString();
+      if (transcript) transcript.push(chunk);
+      else stdout += chunk;
       checkOverflow();
     });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
+    child.stderr?.on("data", (chunk: string) => {
+      if (settled) return;
+      stderr += chunk;
       checkOverflow();
     });
 
@@ -757,6 +803,9 @@ export function makeClaudeCliExecutor(
     approvedExecutor?: LocalExecutorIdentity;
     /** The decision's approved environment, compared to the descriptor's. */
     expectedEnv?: ApprovedEnvBinding;
+    /** Test seams for the time-out path only; they change timing, never argv, env or identity. */
+    timeoutMs?: number;
+    killGraceMs?: number;
   } = {}
 ): AgentExecutor {
   return async (prompt, allowedTools, model, options): Promise<ExecutorResult> => {
@@ -771,6 +820,8 @@ export function makeClaudeCliExecutor(
       ...(opts.expectedEnv ? { expectedEnv: opts.expectedEnv } : {}),
       ...(collector ? { transcript: collector } : {}),
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(opts.killGraceMs !== undefined ? { killGraceMs: opts.killGraceMs } : {}),
     });
     const expectsStructuredOutput = options?.jsonSchema !== undefined;
     let data: {
@@ -1439,6 +1490,18 @@ export class SubAgentBridge {
     // refuse direct-library MoA calls before any plan-dependent work or I/O.
     if (effectivePlan.strategy === "moa") {
       assertCapabilityEnabled("moa", "SubAgentBridge.executePlan");
+    }
+
+    // A1 (2026-11-15 remediation): the approved decision authorizes exactly
+    // one worker process per node. Any other strategy would start workers the
+    // approval never named, so a governed dispatch of one is refused here,
+    // before any spawn or I/O. Independent DAG nodes are unaffected: they still
+    // run in parallel waves up to the decision's concurrency ceiling.
+    if (this.decision && effectivePlan.strategy !== "single") {
+      throw new Error(
+        `decision_incomplete: strategy "${effectivePlan.strategy}" cannot execute under policy enforcement — ` +
+          "the approved decision authorizes exactly one worker per node"
+      );
     }
 
     // CS-04 §5: when a PolicyDecision is present, the decision's pinned modelId

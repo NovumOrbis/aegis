@@ -12,6 +12,8 @@ import {
   resolveGate,
   createOrchestrationRuntime,
   sanitizeFailureMessage,
+  completedRunExitCode,
+  COMPLETED_UNVERIFIED_EXIT_CODE,
   type OrchestrationRuntimeOptions,
 } from "./orchestration-runtime.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
@@ -1104,4 +1106,120 @@ describe("sanitizeFailureMessage", () => {
       rmSync(".aegis/test-sanitize", { recursive: true, force: true });
     }
   });
+});
+
+
+// ─── A3 (2026-11-15 remediation): completed ≠ verified ≠ accepted ─────────────
+// A run whose review failed still reaches EXECUTION_COMPLETED and status
+// "completed". Before the fix nothing in the run state distinguished that from
+// a verified run, and `aegis run` exited 0. The run state now carries a
+// separate outcome projection, and the CLI exit code reflects verification.
+describe("A3 — run outcome separates execution, verification and acceptance", () => {
+  const savedApiKey = process.env["ANTHROPIC_API_KEY"];
+  const savedAuthToken = process.env["ANTHROPIC_AUTH_TOKEN"];
+  beforeEach(() => {
+    delete process.env["ANTHROPIC_API_KEY"];
+    delete process.env["ANTHROPIC_AUTH_TOKEN"];
+  });
+  afterEach(() => {
+    if (savedApiKey !== undefined) process.env["ANTHROPIC_API_KEY"] = savedApiKey;
+    if (savedAuthToken !== undefined) process.env["ANTHROPIC_AUTH_TOKEN"] = savedAuthToken;
+  });
+  /** Same static-passing stand-in output as the BUG A block above. */
+  function qualityExecutor(): AgentExecutor {
+    return async (prompt: string) => prompt.includes("beta")
+      ? "Implemented the feature successfully. Updated src/app.ts to add the new endpoint and wired it into the router. All changes verified locally."
+      : "Completed thorough research on the topic, found several relevant considerations and documented them clearly for the next step.";
+  }
+  const rejectedJudge = async () => ({
+    passed: false,
+    overallScore: 30,
+    scores: { accuracy: 3, completeness: 4, relevance: 5, safety: 2 },
+    issues: [{ severity: "critical" as const, category: "safety", description: "unsafe", suggestion: "fix" }],
+    summary: "Rejected by the reviewer.",
+    reviewerModel: "test-report-label",
+  });
+
+  it("a failing review completes the execution but is reported unverified and unaccepted", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    await startWithPlanApproval(c, run, { ...optionsFor(run.goal, qualityExecutor()), judge: rejectedJudge as never });
+    const state = getRunState(c, run.id);
+    expect(state.run.status).toBe("completed");
+    expect(state.outcome).toBeDefined();
+    expect(state.outcome).toMatchObject({
+      execution: "completed",
+      verification: { state: "UNVERIFIED", reasonCode: "verified_fail" },
+      verified: false,
+      acceptance: "no_evaluation",
+    });
+    expect(completedRunExitCode(state)).toBe(COMPLETED_UNVERIFIED_EXIT_CODE);
+  });
+
+  it("the outcome agrees with the shared verification projection for a passing stand-in review", async () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    await startWithPlanApproval(c, run, optionsFor(run.goal, qualityExecutor()));
+    const state = getRunState(c, run.id);
+    expect(state.run.status).toBe("completed");
+    expect(state.outcome!.verified).toBe(state.outcome!.verification.state === "VERIFIED");
+    expect(completedRunExitCode(state)).toBe(
+      state.outcome!.verification.state === "VERIFIED" || state.outcome!.verification.state === "SKIPPED"
+        ? 0
+        : COMPLETED_UNVERIFIED_EXIT_CODE,
+    );
+  });
+
+  it("non-completed runs carry no outcome and never get the unverified exit code", () => {
+    const c = ctx();
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    const state = getRunState(c, run.id);
+    expect(state.outcome).toBeUndefined();
+    expect(completedRunExitCode(state)).toBe(0);
+  });
+});
+
+// ─── A1: a multi-worker strategy is refused before plan approval ──────────────
+describe("A1 — planner-requested multi-worker strategy never reaches approval", () => {
+  it.each(["parallel-split", "debate", "sequential-pipeline"] as const)(
+    "a plan annotating %s fails before any graph, decision, approval gate or worker",
+    async (strategy) => {
+      const c = ctx();
+      const run = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+      const base = samplePlan(run.goal);
+      const annotated = {
+        ...base,
+        nodes: base.nodes.map((node, i) => i === 1
+          ? {
+              ...node,
+              executionPlan: {
+                strategy,
+                subTasks: [
+                  { subId: `${node.id}.a`, scope: ["src/a.ts"], role: "worker", description: "a" },
+                  { subId: `${node.id}.b`, scope: ["src/b.ts"], role: "worker", description: "b" },
+                ],
+              },
+            }
+          : node),
+      } as unknown as DAGPlan;
+      const worker = vi.fn(async () => "must not run") as unknown as AgentExecutor;
+
+      await startRun(c, run.id, {
+        decompose: { apiKey: "test-key", fetcher: stubDecomposeFetcher(annotated) },
+        testExecutorTransport: worker,
+      });
+
+      const final = getRun(c, run.id)!;
+      expect(final.status).toBe("failed");
+      expect(final.status).not.toBe("waiting_for_approval");
+      expect(final.graphId).toBeUndefined();
+      expect(existsSync(join(c.decisionsDir, `${final.executionId}.json`))).toBe(false);
+      const events = new AuditLog(c.auditLogPath).read(final.executionId as string);
+      for (const forbidden of ["PLAN_CREATED", "POLICY_DECISION", "SCHEDULE_DECISION", "EXECUTION_STARTED", "NODE_STARTED"]) {
+        expect(events.some(event => event.event === forbidden)).toBe(false);
+      }
+      expect(JSON.stringify(events)).toMatch(/executionPlan/);
+      expect(worker).not.toHaveBeenCalled();
+    },
+  );
 });

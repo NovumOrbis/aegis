@@ -4,7 +4,6 @@ import {
   buildNodeExecutionPlan,
   singleStrategyPlan,
   riskAtLeast,
-  SPLIT_TOKEN_THRESHOLD,
   type IntraNodeStrategy,
 } from "./node-execution-plan.js";
 import type { DAGNode, NodeType, RiskLevel } from "./decomposer.js";
@@ -53,35 +52,17 @@ describe("resolveStrategy — default", () => {
   });
 });
 
-describe("resolveStrategy — parallel-split trigger", () => {
-  it("large implement node (> threshold) → parallel-split", () => {
-    expect(resolveStrategy(node({ type: "implement", estimated_tokens: SPLIT_TOKEN_THRESHOLD + 1 }))).toBe("parallel-split");
+// A1 (2026-11-15): the implicit token-size split and the L3+ review debate
+// were removed. These cases pin that no node becomes multi-agent unless its
+// strategy is explicitly annotated.
+describe("resolveStrategy — no implicit multi-agent strategy (A1)", () => {
+  it("a large implement node stays single", () => {
+    expect(resolveStrategy(node({ type: "implement", estimated_tokens: 9000 }))).toBe("single");
+    expect(resolveStrategy(node({ type: "implement", estimated_tokens: 500000, risk_level: "L4" }))).toBe("single");
   });
 
-  it("implement node exactly at threshold does NOT split (strictly greater)", () => {
-    expect(resolveStrategy(node({ type: "implement", estimated_tokens: SPLIT_TOKEN_THRESHOLD }))).toBe("single");
-  });
-
-  it("a large NON-implement node does not split", () => {
-    expect(resolveStrategy(node({ type: "deliver", estimated_tokens: SPLIT_TOKEN_THRESHOLD + 5000 }))).toBe("single");
-  });
-});
-
-describe("resolveStrategy — debate trigger", () => {
-  it("review node at L3 → debate", () => {
-    expect(resolveStrategy(node({ type: "review", risk_level: "L3" }))).toBe("debate");
-  });
-
-  it("review node at L4 → debate", () => {
-    expect(resolveStrategy(node({ type: "review", risk_level: "L4" }))).toBe("debate");
-  });
-
-  it("review node at L2 → single (below debate risk)", () => {
-    expect(resolveStrategy(node({ type: "review", risk_level: "L2" }))).toBe("single");
-  });
-
-  it("a non-review L4 node does not debate", () => {
-    expect(resolveStrategy(node({ type: "test", risk_level: "L4" }))).toBe("single");
+  it.each<RiskLevel>(["L3", "L4"])("a review node at %s stays single", (risk) => {
+    expect(resolveStrategy(node({ type: "review", risk_level: risk }))).toBe("single");
   });
 });
 
@@ -123,8 +104,8 @@ describe("buildNodeExecutionPlan", () => {
     expect(plan.tokenBudget).toBe(1000);
   });
 
-  it("builds a debate plan with 3 rounds and synthesize merge for an L3 review", () => {
-    const plan = buildNodeExecutionPlan(node({ type: "review", risk_level: "L3", estimated_tokens: 4000 }));
+  it("builds a debate plan with 3 rounds and synthesize merge for an annotated review", () => {
+    const plan = buildNodeExecutionPlan(node({ type: "review", risk_level: "L3", estimated_tokens: 4000, executionPlan: { strategy: "debate" } }));
     expect(plan.strategy).toBe("debate");
     expect(plan.rounds).toBe(3);
     expect(plan.mergeStrategy).toBe("synthesize");

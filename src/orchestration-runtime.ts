@@ -25,6 +25,17 @@
  * kills a child process or patches a terminal status independently of the log.
  */
 
+import {
+  deriveExecutionVerification,
+  type VerificationEvidence,
+  type VerificationReasonCode,
+  type VerificationState,
+} from "./verification-state.js";
+import {
+  readAcceptanceRecords,
+  summarizeAcceptance,
+  type AcceptanceSemanticStatus,
+} from "./acceptance-record.js";
 import { existsSync, readFileSync, statSync } from "fs";
 import { randomUUID } from "crypto";
 import { isAbsolute, join } from "path";
@@ -204,6 +215,64 @@ export interface RunState {
   nodes: Record<string, NodeExecutionState>;
   /** Live run-level gates currently exposed by the runtime (§7.3). */
   pendingGates: HumanGate[];
+  /**
+   * A3: present only when `run.status === "completed"`. `completed` means the
+   * execution finished; it says nothing about review. Verification and
+   * acceptance are separate projections and are reported separately here.
+   */
+  outcome?: RunOutcome;
+}
+
+/**
+ * A3 (2026-11-15 remediation): the three facts a "completed" run must never
+ * conflate.
+ *   execution    — every wave finished and EXECUTION_COMPLETED is recorded;
+ *   verification — the shared projection (`deriveExecutionVerification`, the
+ *                  same one the dashboard badge uses) over the run's events,
+ *                  with every graph node owed;
+ *   acceptance   — the G5 acceptance-record projection; completion and
+ *                  verification never imply it.
+ * Review still gates nothing (documented in known limitations): this makes the
+ * result truthful, it does not make review consequential.
+ */
+export interface RunOutcome {
+  execution: "completed";
+  verification: { state: VerificationState; reasonCode: VerificationReasonCode };
+  /** True only for VERIFIED. SKIPPED (review not owed by policy) is not verified. */
+  verified: boolean;
+  acceptance: AcceptanceSemanticStatus;
+}
+
+/** A3: `aegis run` exit status for a completed run whose verification is neither VERIFIED nor SKIPPED. */
+export const COMPLETED_UNVERIFIED_EXIT_CODE = 3;
+
+/**
+ * A3: process exit status for `aegis run` after it reports `state`. Only a
+ * completed run is judged here; refusals and failures keep their own paths.
+ * VERIFIED and SKIPPED (policy said review was not owed) exit 0; UNVERIFIED and
+ * UNKNOWN_LEGACY exit COMPLETED_UNVERIFIED_EXIT_CODE.
+ */
+export function completedRunExitCode(state: RunState): number {
+  if (state.run.status !== "completed" || state.outcome === undefined) return 0;
+  const verification = state.outcome.verification.state;
+  return verification === "VERIFIED" || verification === "SKIPPED" ? 0 : COMPLETED_UNVERIFIED_EXIT_CODE;
+}
+
+function deriveRunOutcome(
+  events: readonly AuditEvent[],
+  executionId: string,
+  graph: PlanGraph | null,
+): RunOutcome {
+  const verification = deriveExecutionVerification({
+    events: events as readonly VerificationEvidence[],
+    ...(graph !== null ? { requiredNodeIds: graph.nodes.map(node => node.id) } : {}),
+  });
+  return {
+    execution: "completed",
+    verification: { state: verification.state, reasonCode: verification.reasonCode },
+    verified: verification.state === "VERIFIED",
+    acceptance: summarizeAcceptance(readAcceptanceRecords(events, executionId)).semantic.status,
+  };
 }
 
 export interface OrchestrationRuntimeOptions {
@@ -1561,6 +1630,12 @@ async function decomposeAndPolicy(
     return requireRun(ctx, run.id);
   }
 
+  // A1: a governed plan cannot request a multi-worker strategy. The planner
+  // contract (additionalProperties: false on nodes) rejects `executionPlan`
+  // before this DAG exists, i.e. before approval is requested — pinned by the
+  // A1 test in orchestration-runtime.test.ts — and SubAgentBridge.executePlan
+  // refuses any non-single plan at dispatch. No third check is kept here.
+
   const decision = evaluatePolicyWithConfig(dag, policyConfig, undefined, {
     projectIdentity: ctx.projectIdentity,
     policySource,
@@ -1951,10 +2026,12 @@ async function runPostWaveAudit(
       log.append("AUDIT_SKIPPED", executionId, {
         node_id: nodeId,
         audit_layer: "llm_judge",
-        verification_state: "SKIPPED",
+        // A6: the static failure leaves the node UNVERIFIED. Layer 2 was owed
+        // and not attempted because its precondition failed.
+        verification_state: "UNVERIFIED",
         reason_code: "precondition_failed_static",
-        reason: "static audit precondition failed; Layer-2 verification was not owed",
-        required_layers: ["static", "consistency"],
+        reason: "static audit precondition failed; Layer-2 verification was not attempted",
+        required_layers: ["static", "llm_judge", "consistency"],
         layers_run: ["static"],
       });
       continue; // short-circuit, matching the per-node bridge pipeline
@@ -3363,7 +3440,15 @@ export function getRunState(ctx: ProjectContext, runId: string): RunState {
         }]
       : [];
 
-  return { run, graph, nodes, pendingGates };
+  return {
+    run,
+    graph,
+    nodes,
+    pendingGates,
+    ...(run.status === "completed" && run.executionId !== undefined
+      ? { outcome: deriveRunOutcome(auditEvents, run.executionId, graph) }
+      : {}),
+  };
 }
 
 /**

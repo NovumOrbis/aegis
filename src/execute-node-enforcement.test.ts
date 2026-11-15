@@ -731,3 +731,52 @@ describe("P0-B2-001/P0-B2-002 — bound production decision loading", () => {
     expect(events().find(event => event.event === "NODE_STARTED")).toBeUndefined();
   });
 });
+
+// ─── A1 (2026-11-15 remediation): no implicit multi-agent strategies ───────────
+// A governed node must never be silently turned into several workers. Before
+// the fix, an implement node above SPLIT_TOKEN_THRESHOLD became a two-worker
+// parallel-split, and a review node at L3+ became a three-round debate; neither
+// appears in the approved decision nor counts against maxConcurrency.
+describe("A1 — governed nodes run exactly one worker", () => {
+  it("a large implement node at L3 spawns one worker, not a parallel-split", async () => {
+    const calls: Call[] = [];
+    const n = node({ estimated_tokens: 9000, risk_level: "L3", required_capabilities: ["fileRead", "fileWrite"] });
+    const executionPlan = plan(n, "L3");
+    persist(executionPlan, decision(nodePolicy({ effectiveRisk: "L3", allowFileWrite: true })));
+    await runPersisted(executionPlan, calls);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.prompt).not.toMatch(/\(part [12]\)/);
+    expect(events().filter(e => e.event === "NODE_COMPLETED")).toHaveLength(1);
+  });
+
+  it("a review node at L3 spawns one worker, not a debate", async () => {
+    const calls: Call[] = [];
+    const n = node({ type: "review", risk_level: "L3", estimated_tokens: 4000 });
+    const executionPlan = plan(n, "L3");
+    persist(executionPlan, decision(nodePolicy({ nodeType: "review", effectiveRisk: "L3" })));
+    await runPersisted(executionPlan, calls);
+    expect(calls).toHaveLength(1);
+    expect(events().filter(e => e.event === "NODE_COMPLETED")).toHaveLength(1);
+  });
+
+  it("refuses an explicitly annotated multi-agent strategy under a decision before any spawn", async () => {
+    const calls: Call[] = [];
+    const n = node({
+      estimated_tokens: 9000,
+      required_capabilities: ["fileRead", "fileWrite"],
+      executionPlan: {
+        strategy: "parallel-split",
+        subTasks: [
+          { subId: "n2.a", scope: ["a.ts"], role: "worker", description: "part a" },
+          { subId: "n2.b", scope: ["b.ts"], role: "worker", description: "part b" },
+        ],
+      },
+    });
+    const executionPlan = plan(n);
+    persist(executionPlan, decision(nodePolicy({ allowFileWrite: true })));
+    await expect(runPersisted(executionPlan, calls)).rejects.toThrow(/exactly one worker per node/);
+    expect(calls).toHaveLength(0);
+    expect(events().some(e => e.event === "NODE_FAILED")).toBe(true);
+    expect(events().some(e => e.event === "NODE_COMPLETED")).toBe(false);
+  });
+});

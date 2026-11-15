@@ -135,6 +135,8 @@ const OPERATIONAL_UNVERIFIED_CODES = new Set<VerificationReasonCode>([
   "reviewer_test_transport",
   "planned_task_not_completed",
   "planned_task_binding_invalid",
+  // A6: a failed static precondition is not a waiver; the node is unverified.
+  "precondition_failed_static",
   ...ARTIFACT_REASON_CODES,
 ]);
 
@@ -368,7 +370,7 @@ function invalidTerminalReason(event: VerificationEvidence): VerificationReasonC
 
 function compatible(state: VerificationState, reason: VerificationReasonCode): boolean {
   if (state === "VERIFIED") return reason === "verified_pass";
-  if (state === "SKIPPED") return reason === "policy_layer2_not_required" || reason === "precondition_failed_static";
+  if (state === "SKIPPED") return reason === "policy_layer2_not_required";
   if (state === "UNVERIFIED") return OPERATIONAL_UNVERIFIED_CODES.has(reason);
   return reason === "legacy_no_evidence";
 }
@@ -383,8 +385,8 @@ function compatible(state: VerificationState, reason: VerificationReasonCode): b
  * call id from reviewer_input_digest. Static PASS alone, consistency PASS
  * alone, a response-only PASS, a policy skip, or a historical subjectless
  * receipt never satisfies it. A known v3 implement node without a subject is
- * INCOMPLETE/UNVERIFIED — never UNKNOWN_LEGACY. A static precondition skip
- * (LS-1) stays SKIPPED, which is not VERIFIED.
+ * INCOMPLETE/UNVERIFIED — never UNKNOWN_LEGACY. A static precondition
+ * failure (LS-1) is UNVERIFIED (A6), which is not VERIFIED.
  */
 function enforceArtifactSubject(
   result: NodeVerificationResult,
@@ -405,8 +407,7 @@ function enforceArtifactSubject(
     const problem = artifactReceiptProblem(nodeId, terminal, allEvents, scope);
     return problem === null ? result : unverified(problem);
   }
-  if (result.state === "UNKNOWN_LEGACY" ||
-      (result.state === "SKIPPED" && result.reasonCode !== "precondition_failed_static")) {
+  if (result.state === "UNKNOWN_LEGACY" || result.state === "SKIPPED") {
     const recorded = ordered(nodeEvents)
       .map(reasonFromEvent)
       .filter((reason): reason is ArtifactReasonCode => isArtifactReasonCode(reason))
@@ -512,12 +513,19 @@ function deriveNodeVerificationFromEvidence(
   const postP4 = inferPostP4(input, events) || layer2Required;
   const layersRun = normalizeLayers(events.map(eventLayer));
   const staticEvents = events.filter((event) => eventLayer(event) === "static");
-  const staticFailed = staticEvents.some((event) => event.event === "AUDIT_FAIL");
+  // A6: judge by the latest static record, so a later static pass is not
+  // overridden by an earlier failure.
+  const staticFailed = latest(staticEvents)?.event === "AUDIT_FAIL";
   const layer2Events = ordered(events.filter(isTerminalLayer2Event));
 
-  if (staticFailed && layer2Required) {
+  // A6 (2026-11-15 remediation): a failed static layer means the node did not
+  // earn verification. It was previously projected SKIPPED ("not owed"),
+  // which made it learning-eligible and let the dashboard show it as waived.
+  // It is UNVERIFIED whether or not Layer 2 was required, and records written
+  // by earlier builds (verification_state SKIPPED) are corrected here on read.
+  if (staticFailed) {
     return {
-      state: "SKIPPED",
+      state: "UNVERIFIED",
       reasonCode: "precondition_failed_static",
       requiredLayers,
       layersRun,

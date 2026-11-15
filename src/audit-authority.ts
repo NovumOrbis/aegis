@@ -4,6 +4,7 @@ import {
   constants,
   fstatSync,
   fsyncSync,
+  ftruncateSync,
   openSync,
   readFileSync,
 } from "fs";
@@ -185,6 +186,48 @@ export function secureAuditAppend(
     assertAuditLeaf(domain, leaf, opened, "audit log");
     assertDescriptorIdentity(fd, leaf, opened);
     writeFully(fd, data);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * A2: truncate the audit log to `keepLength` bytes through a no-follow,
+ * identity-checked descriptor. The caller must hold the append lock. The
+ * current bytes are re-read through the same descriptor and must equal
+ * `expected` exactly, so only the snapshot the caller verified can be cut.
+ */
+export function secureAuditTruncate(
+  path: string,
+  expected: Buffer,
+  keepLength: number,
+  capturedDomain: AuditDomainSnapshot
+): void {
+  assertDomainDescribes(capturedDomain, path);
+  requireFilesystemCapabilities(capturedDomain.physicalRoot, "audit-append", [
+    "lstat_dev_ino", "o_nofollow", "symlink_detection", "cooperative_lockfile",
+    "ownership_permission",
+  ]);
+  if (!Number.isInteger(keepLength) || keepLength < 0 || keepLength > expected.length) {
+    throw new AuditAuthorityError("audit truncate length out of range", path);
+  }
+  revalidateAuditDomain(capturedDomain);
+  const leaf = physicalAuditLeaf(capturedDomain, path);
+  const initial = observeIdentity(leaf);
+  if (initial === null || initial.type !== "file") {
+    throw new AuditAuthorityError("audit truncate leaf is not a regular file", leaf);
+  }
+  assertAuditLeaf(capturedDomain, leaf, initial, "audit log");
+  const fd = openNoFollow(leaf, constants.O_RDWR);
+  try {
+    assertDescriptorIdentity(fd, leaf, initial);
+    const current = readFileSync(fd);
+    if (!current.equals(expected)) {
+      throw new AuditAuthorityError("audit log changed between verification and truncation", leaf);
+    }
+    assertAuditLeaf(capturedDomain, leaf, initial, "audit log");
+    ftruncateSync(fd, keepLength);
     fsyncSync(fd);
   } finally {
     closeSync(fd);

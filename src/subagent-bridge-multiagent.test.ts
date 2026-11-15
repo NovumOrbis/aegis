@@ -221,8 +221,9 @@ describe("executePlan — sequential-pipeline", () => {
 
 describe("executePlan — debate", () => {
   function debateNode(): { node: DAGNode; plan: NodeExecutionPlan } {
-    const n = node({ type: "review", risk_level: "L3", estimated_tokens: 100000 });
-    return { node: n, plan: buildNodeExecutionPlan(n) }; // resolves to debate, synthesize
+    // A1: debate must be annotated; an L3 review no longer implies it.
+    const n = node({ type: "review", risk_level: "L3", estimated_tokens: 100000, executionPlan: { strategy: "debate" } });
+    return { node: n, plan: buildNodeExecutionPlan(n) }; // debate, synthesize
   }
 
   it("runs deliberation rounds then a synthesizer merge", async () => {

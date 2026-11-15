@@ -86,7 +86,8 @@ describe("P4-B verification-state authority", () => {
     expect(result.reasonCode).toBe(reason);
   });
 
-  it("derives SKIPPED for policy and static-precondition skips", () => {
+  // A6: a static-precondition failure is UNVERIFIED, not SKIPPED.
+  it("derives SKIPPED for policy skips and UNVERIFIED for static-precondition failures", () => {
     const policy = deriveNodeVerification({ nodeId: "n1", layer2Required: false, postP4: true, events: [
       layer2({ event: "AUDIT_SKIPPED", verification_state: "SKIPPED", verification_reason_code: "policy_layer2_not_required" }),
     ] });
@@ -95,7 +96,7 @@ describe("P4-B verification-state authority", () => {
     ] });
     expect(policy.state).toBe("SKIPPED");
     expect(policy.reasonCode).toBe("policy_layer2_not_required");
-    expect(staticPrecondition.state).toBe("SKIPPED");
+    expect(staticPrecondition.state).toBe("UNVERIFIED");
     expect(staticPrecondition.reasonCode).toBe("precondition_failed_static");
   });
 
@@ -215,13 +216,14 @@ describe("P4-B verification-state authority", () => {
     expect(execution.reasonCode).toBe("verified_pass");
   });
 
-  it("V5/V6: preserves static-precondition and policy-not-required skip semantics", () => {
+  // A6: static-precondition failure now rolls up UNVERIFIED; policy skip unchanged.
+  it("V5/V6: static-precondition failure is UNVERIFIED; policy-not-required stays SKIPPED", () => {
     const staticSkipped = deriveNodeVerification({ nodeId: "n1", ...required, events: [
       { event: "AUDIT_FAIL", audit_layer: "static", node_id: "n1" },
     ] });
     const policySkipped = deriveNodeVerification({ nodeId: "n2", layer2Required: false, postP4: true, events: [] });
     expect(deriveExecutionVerification([staticSkipped]).reasonCode).toBe("precondition_failed_static");
-    expect(deriveExecutionVerification([staticSkipped]).state).toBe("SKIPPED");
+    expect(deriveExecutionVerification([staticSkipped]).state).toBe("UNVERIFIED");
     expect(deriveExecutionVerification([policySkipped]).reasonCode).toBe("policy_layer2_not_required");
     expect(deriveExecutionVerification([policySkipped]).state).toBe("SKIPPED");
   });
@@ -288,5 +290,62 @@ describe("P4-B verification-state authority", () => {
     expect(isLearningEligible("SKIPPED")).toBe(true);
     expect(isLearningEligible("UNVERIFIED")).toBe(false);
     expect(isLearningEligible("UNKNOWN_LEGACY")).toBe(false);
+  });
+});
+
+// ─── A6 (2026-11-15 remediation): a static failure is never "not owed" ─────────
+// Before the fix a node whose static layer failed projected as SKIPPED with
+// reason precondition_failed_static: learning-eligible, and shown by the
+// dashboard as "waived" / "review not owed". It is a failed precondition, so
+// the node did not earn verification: it must project UNVERIFIED.
+describe("A6 — static failure projects UNVERIFIED", () => {
+  // Exactly the pair the runtime writes (orchestration-runtime.ts, static fail).
+  const runtimeStaticFailure = (verificationState: string, requiredLayers: string[]): VerificationEvidence[] => [
+    { event: "AUDIT_FAIL", audit_layer: "static", node_id: "n1", seq: 1, reason: "too short" },
+    {
+      event: "AUDIT_SKIPPED", audit_layer: "llm_judge", node_id: "n1", seq: 2,
+      verification_state: verificationState, reason_code: "precondition_failed_static",
+      required_layers: requiredLayers, layers_run: ["static"],
+    },
+  ];
+
+  it.each([
+    ["current runtime records", "UNVERIFIED", ["static", "llm_judge", "consistency"]],
+    ["pre-fix runtime records (read-side correction)", "SKIPPED", ["static", "consistency"]],
+  ])("%s → UNVERIFIED, not learning-eligible", (_label, state, layers) => {
+    const node = deriveNodeVerification({ nodeId: "n1", events: runtimeStaticFailure(state, layers) });
+    expect(node.state).toBe("UNVERIFIED");
+    expect(node.reasonCode).toBe("precondition_failed_static");
+    expect(isLearningEligible(node.state)).toBe(false);
+    const execution = deriveExecutionVerification({ events: runtimeStaticFailure(state, layers) });
+    expect(execution.state).toBe("UNVERIFIED");
+    expect(execution.reasonCode).toBe("precondition_failed_static");
+    expect(isLearningEligible(execution.state)).toBe(false);
+    expect(badgeEligibility(execution.state).allowVerifiedWording).toBe(false);
+  });
+
+  it("a static failure on a node whose Layer 2 was not required is still UNVERIFIED", () => {
+    const node = deriveNodeVerification({ nodeId: "n1", layer2Required: false, postP4: true, events: [
+      { event: "AUDIT_FAIL", audit_layer: "static", node_id: "n1" },
+    ] });
+    expect(node.state).toBe("UNVERIFIED");
+    expect(node.reasonCode).toBe("precondition_failed_static");
+  });
+
+  it("a policy skip without any static failure stays SKIPPED", () => {
+    const node = deriveNodeVerification({ nodeId: "n1", layer2Required: false, postP4: true, events: [
+      { event: "AUDIT_PASS", audit_layer: "static", node_id: "n1" },
+    ] });
+    expect(node.state).toBe("SKIPPED");
+    expect(node.reasonCode).toBe("policy_layer2_not_required");
+  });
+
+  it("judges the latest static record: a later static pass is not latched as a failure", () => {
+    const node = deriveNodeVerification({ nodeId: "n1", layer2Required: false, postP4: true, events: [
+      { event: "AUDIT_FAIL", audit_layer: "static", node_id: "n1", seq: 1 },
+      { event: "AUDIT_PASS", audit_layer: "static", node_id: "n1", seq: 2 },
+    ] });
+    expect(node.state).toBe("SKIPPED");
+    expect(node.reasonCode).toBe("policy_layer2_not_required");
   });
 });

@@ -516,7 +516,12 @@ async function cmdExecuteNode(engine, args, ctx) {
   fail("aegis execute-node is not available in Public Pre-Alpha; use `aegis run --goal \"...\"` and `aegis await-approval <exec_id>`", 2);
 }
 
-/** verify-chain [--repair] — verify the audit chain; repair is unavailable. */
+/**
+ * verify-chain [--recover-torn-tail] — verify the audit chain.
+ * Chain repair (re-signing) is unavailable. `--recover-torn-tail` (A2) only
+ * removes an unterminated, invalid final fragment after a valid chain,
+ * preserving it as evidence and chaining an AUDIT_TAIL_RECOVERED event.
+ */
 async function cmdVerifyChain(engine, args, ctx) {
   // C1 hard-disable: reject every repair request before loading the audit
   // object, resolving a keyfile, acquiring a lock, or touching repair state.
@@ -527,7 +532,46 @@ async function cmdVerifyChain(engine, args, ctx) {
   const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
   const log = new engine.AuditLog(logPath);
 
+  if (args.includes("--recover-torn-tail")) {
+    let recovery;
+    try {
+      recovery = log.recoverTornTail();
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err), 1);
+    }
+    const verified = log.verify();
+    out({ recovered: true, ...recovery, chain: verified });
+    if (!verified.valid) process.exit(1);
+    return;
+  }
+
   const result = log.verify();
+  // A2: a recovery that preserved and truncated a fragment but could not chain
+  // its event leaves evidence the chain does not record. Never stay silent.
+  if (result.valid) {
+    const evidence = log.inspectTornTailEvidence();
+    if (evidence.recorded.length + evidence.unrecorded.length + evidence.invalid.length > 0) {
+      out({ ...result, torn_tail_evidence: evidence });
+      if (evidence.unrecorded.length > 0) {
+        console.error(
+          `aegis: ${evidence.unrecorded.length} torn-tail evidence file(s) are not recorded in the chain ` +
+            "(an incomplete recovery); run `aegis verify-chain --recover-torn-tail` to chain them"
+        );
+        // The chain verifies, but bytes were removed without a chained record.
+        process.exitCode = 1;
+      }
+      if (evidence.invalid.length > 0) {
+        console.error(
+          `aegis: ${evidence.invalid.length} file(s) in the torn-tail evidence directory are not valid evidence ` +
+            "(unauthenticated, altered, or not a regular file/directory); inspect them by hand"
+        );
+        // Evidence that fails authentication is an integrity signal, not noise.
+        process.exitCode = 1;
+      }
+      return;
+    }
+  }
+
   out(result);
   if (!result.valid) process.exit(1);
 }
@@ -1598,6 +1642,19 @@ async function cmdRun(engine, args, ctx) {
         `Register your target repository with: aegis project init ${ctx.name} --working-dir <existing-target-directory>`
     );
   }
+  // A3: "completed" means the execution finished. A completed run whose
+  // verification is not VERIFIED (or SKIPPED by policy) exits non-zero so a
+  // script cannot read a failed or unconcluded review as success.
+  const exitCode = engine.completedRunExitCode(state);
+  if (exitCode !== 0) {
+    const v = state.outcome.verification;
+    console.error(
+      `aegis: run ${runId} execution completed, but it is not verified ` +
+        `(verification ${v.state}: ${v.reasonCode}; acceptance: ${state.outcome.acceptance}).`
+    );
+    // exitCode (not exit()) so the JSON already written to a pipe is flushed.
+    process.exitCode = exitCode;
+  }
 }
 
 /**
@@ -2028,6 +2085,7 @@ Inspection (read-only):
   cost-summary <execution_id>     human-readable per-model/harness cost breakdown (--json)
   quality-score <execution_id>    print badge and quality score (0-100)
   verify-chain                    verify the audit log HMAC chain (repair is unavailable)
+  verify-chain --recover-torn-tail  preserve and truncate a torn final line, then chain AUDIT_TAIL_RECOVERED
   replay <execution_id>           reconstruct snapshot + parallel waves
 
 Planning-only (planning state never grants execution authority or approval):

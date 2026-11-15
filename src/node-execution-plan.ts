@@ -77,9 +77,6 @@ export interface NodeExecutionPlan {
 
 // ─── Trigger thresholds (deterministic, P2) ───────────────────────────────────
 
-/** A write-heavy implement node larger than this many tokens splits in parallel. */
-export const SPLIT_TOKEN_THRESHOLD = 8000;
-
 const RISK_ORDER: Record<RiskLevel, number> = { L1: 1, L2: 2, L3: 3, L4: 4 };
 
 /** True when `level` is at least `min` on the L1<L2<L3<L4 scale. */
@@ -92,14 +89,20 @@ export function riskAtLeast(level: RiskLevel, min: RiskLevel): boolean {
 /**
  * Resolve the intra-node strategy for a node — deterministic, no LLM (P2).
  *
- * Layered, most-specific-wins:
- *   1. explicit annotation (`node.executionPlan.strategy`) — always wins
- *   2. implement node with estimated_tokens > SPLIT_TOKEN_THRESHOLD → parallel-split
- *   3. review node at risk_level ≥ L3 → debate
- *   4. otherwise → single
+ *   1. explicit annotation (`node.executionPlan.strategy`) wins
+ *   2. otherwise → single
+ *
+ * A1 (2026-11-15 remediation): earlier builds also turned an implement node
+ * with `estimated_tokens > 8000` into a two-worker `parallel-split` and a
+ * review node at L3+ into a three-round `debate`. Neither was visible in the
+ * approved decision, counted against `maxConcurrency` or passed through the
+ * risk cap, so extra write-capable workers ran without explicit authority.
+ * Multi-agent strategies now run only when explicitly annotated, and a
+ * governed bridge refuses any non-single plan (`SubAgentBridge.executePlan`).
+ * The removed heuristic is preserved in Git history and
+ * `docs/known-limitations.md`.
  */
 export function resolveStrategy(node: DAGNode): IntraNodeStrategy {
-  // 1. Explicit user/decomposer annotation always wins.
   const annotated = node.executionPlan?.strategy;
   if (annotated) {
     if (annotated === "moa") {
@@ -107,18 +110,6 @@ export function resolveStrategy(node: DAGNode): IntraNodeStrategy {
     }
     return annotated;
   }
-
-  // 2. Big write-heavy implement → split the work across disjoint slices.
-  if (node.type === "implement" && node.estimated_tokens > SPLIT_TOKEN_THRESHOLD) {
-    return "parallel-split";
-  }
-
-  // 3. High-risk review → adversarial debate (P6 cross-model review).
-  if (node.type === "review" && riskAtLeast(node.risk_level, "L3")) {
-    return "debate";
-  }
-
-  // 4. Default: a single agent, exactly as v3.1 behaved.
   return "single";
 }
 
