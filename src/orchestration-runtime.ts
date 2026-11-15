@@ -1821,6 +1821,586 @@ function responseAuditJudgeInput(
   };
 }
 
+/** Read-only inputs shared by every layer of one post-wave audit pass. */
+interface PostWaveAuditContext {
+  readonly runId: string;
+  readonly executionId: string;
+  readonly log: AuditLog;
+  readonly dag: DAGPlan;
+  readonly decision: ExecutableDecision;
+  readonly policyDecisionId: string;
+  readonly options: OrchestrationRuntimeOptions;
+  readonly outputsDir: string;
+}
+
+type PostWaveNode = DAGPlan["nodes"][number];
+type AdmittedArtifactSubject = Extract<ArtifactAdmission, { ok: true }>;
+
+/** The text every audit layer reads for one node, plus its admitted artifact subject when the node is artifact-bound. */
+interface NodeAuditSubject {
+  readonly output: string;
+  readonly admitted: AdmittedArtifactSubject | undefined;
+}
+
+const POST_WAVE_REQUIRED_LAYERS = ["static", "llm_judge", "consistency"] as const;
+
+type JudgeUnverifiedReason =
+  | ArtifactReasonCode
+  | "reviewer_assignment_absent"
+  | "reviewer_assignment_malformed"
+  | "reviewer_credential_absent"
+  | "reviewer_unauthorized"
+  | "reviewer_forbidden"
+  | "reviewer_provider_unavailable"
+  | "reviewer_network_error"
+  | "reviewer_timeout"
+  | "reviewer_invalid_response"
+  | "reviewer_exception"
+  | "reviewer_identity_divergence";
+
+interface JudgeUnverifiedOptions {
+  http_status?: number;
+  invoked?: boolean;
+  providerReportedModelId?: string;
+  reviewerCallId?: string;
+  invocationProvenance?: Record<string, unknown>;
+  artifactFailure?: { phase: ArtifactFailurePhase; path?: string };
+}
+
+type JudgeUnverifiedAppender = (
+  reasonCode: JudgeUnverifiedReason,
+  reason: string,
+  optionsForEvent?: JudgeUnverifiedOptions,
+) => void;
+
+/** Authenticates (artifact-bound) or reads (response-only) the subject of one node; undefined means the node is skipped. */
+function admitNodeAuditSubject(
+  pc: PostWaveAuditContext,
+  nodeId: string,
+  node: PostWaveNode,
+  outputPath: string,
+  artifactBound: boolean,
+): NodeAuditSubject | undefined {
+  const { executionId, log, outputsDir } = pc;
+  const requiredLayers = POST_WAVE_REQUIRED_LAYERS;
+
+  let output: string;
+  // Authenticate the complete captured subject BEFORE any layer consumes it:
+  // response digest, NODE_COMPLETED capture association, manifest digest,
+  // every snapshot digest/length, declared-scope equality, text policy.
+  // Admission only reads; it never recaptures from the workspace.
+  let admitted: Extract<ArtifactAdmission, { ok: true }> | undefined;
+  if (artifactBound) {
+    const completed = log.read(executionId)
+      .filter(event => event.event === "NODE_COMPLETED" && event["node_id"] === nodeId)
+      .at(-1);
+    const admission = admitArtifactSubject({
+      outputsDir,
+      executionId,
+      nodeId,
+      declared: node.artifacts,
+      completed,
+    });
+    if (!admission.ok) {
+      log.append("AUDIT_UNVERIFIED", executionId, {
+        node_id: nodeId,
+        audit_layer: "llm_judge",
+        verification_state: "UNVERIFIED",
+        reason_code: admission.reasonCode,
+        reason: `artifact subject not admitted for review: ${admission.detail}`,
+        required_layers: [...requiredLayers],
+        layers_run: [],
+        verification_subject_kind: ARTIFACT_SUBJECT_KIND,
+        artifact_failure_phase: admission.phase,
+        ...(admission.path !== undefined ? { artifact_failure_path: admission.path } : {}),
+      });
+      return undefined;
+    }
+    admitted = admission;
+    // Every later layer reads the authenticated response bytes.
+    output = admission.responseText;
+  } else {
+    try {
+      output = readFileSync(outputPath, "utf8");
+    } catch {
+      return undefined; // output file missing — nothing to audit for this node
+    }
+  }
+  return { output, admitted };
+}
+
+/** Layer 1: runs the deterministic static audit for one node; returns its result when it passes, undefined after recording the failure. */
+function runStaticLayer(
+  pc: PostWaveAuditContext,
+  nodeId: string,
+  node: PostWaveNode,
+  output: string,
+): ReturnType<typeof runStaticAudit> | undefined {
+  const { executionId, log } = pc;
+  const staticResult = runStaticAudit(output, node.type);
+  if (!staticResult.passed) {
+    const remediation = remediate(nodeId, node.type, output, [], staticResult.checks_failed, []);
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: nodeId,
+      audit_layer: "static",
+      checks_passed: staticResult.checks_passed,
+      checks_failed: staticResult.checks_failed,
+      reason: staticResult.reason,
+      remediation_action: remediation.action,
+      remediation_reason: remediation.reason,
+    });
+    log.append("AUDIT_SKIPPED", executionId, {
+      node_id: nodeId,
+      audit_layer: "llm_judge",
+      // A6: the static failure leaves the node UNVERIFIED. Layer 2 was owed
+      // and not attempted because its precondition failed.
+      verification_state: "UNVERIFIED",
+      reason_code: "precondition_failed_static",
+      reason: "static audit precondition failed; Layer-2 verification was not attempted",
+      required_layers: ["static", "llm_judge", "consistency"],
+      layers_run: ["static"],
+    });
+    return undefined; // short-circuit, matching the per-node bridge pipeline
+  }
+  log.append("AUDIT_PASS", executionId, {
+    node_id: nodeId,
+    audit_layer: "static",
+    checks_passed: staticResult.checks_passed,
+    checks_failed: [],
+  });
+  return staticResult;
+}
+
+/** Builds the appender that records one state-bearing AUDIT_UNVERIFIED event for the Layer-2 scope of a node. */
+function makeJudgeUnverifiedAppender(
+  pc: PostWaveAuditContext,
+  nodeId: string,
+  reviewerAssignment: ReviewerAssignment | undefined,
+  artifactBound: boolean,
+): JudgeUnverifiedAppender {
+  const { executionId, log, policyDecisionId } = pc;
+  const requiredLayers = POST_WAVE_REQUIRED_LAYERS;
+  return (reasonCode, reason, optionsForEvent = {}): void => {
+    const invoked = optionsForEvent.invoked === true;
+    const provenance = reviewerAssignment !== undefined
+      ? {
+          reviewer_role: reviewerAssignment.role,
+          ...(reviewerAssignment.modelId.length > 0 ? { reviewer_model_id_attempted: reviewerAssignment.modelId } : {}),
+          ...(invoked ? { reviewer_model_id_invoked: reviewerAssignment.modelId } : {}),
+          ...(optionsForEvent.providerReportedModelId !== undefined
+            ? { provider_reported_model_id: optionsForEvent.providerReportedModelId }
+            : {}),
+          ...(invoked
+            ? { reviewer_call_id: optionsForEvent.reviewerCallId ?? `rc_${randomUUID()}` }
+            : {}),
+          reviewer_runtime_class: reviewerAssignment.runtimeClass,
+          reviewer_invocation_profile_id: reviewerAssignment.invocationProfileId,
+          policy_decision_id: policyDecisionId,
+          independent_review_suitable: "UNKNOWN",
+        }
+      : undefined;
+    log.append("AUDIT_UNVERIFIED", executionId, {
+      node_id: nodeId,
+      audit_layer: "llm_judge",
+      verification_state: "UNVERIFIED",
+      reason_code: reasonCode,
+      reason,
+      required_layers: [...requiredLayers],
+      layers_run: invoked ? ["static", "llm_judge"] : ["static"],
+      ...(optionsForEvent.http_status !== undefined ? { http_status: optionsForEvent.http_status } : {}),
+      ...(provenance !== undefined ? { reviewer_provenance: provenance } : {}),
+      ...(optionsForEvent.invocationProvenance !== undefined
+        ? { invocation_provenance: optionsForEvent.invocationProvenance }
+        : {}),
+      ...(invoked && reviewerAssignment !== undefined ? { reviewer_model: reviewerAssignment.modelId } : {}),
+      ...(artifactBound ? { verification_subject_kind: ARTIFACT_SUBJECT_KIND } : {}),
+      ...(optionsForEvent.artifactFailure !== undefined
+        ? {
+            artifact_failure_phase: optionsForEvent.artifactFailure.phase,
+            ...(optionsForEvent.artifactFailure.path !== undefined
+              ? { artifact_failure_path: optionsForEvent.artifactFailure.path }
+              : {}),
+          }
+        : {}),
+    });
+  };
+}
+
+type JudgeFailureReason =
+  | "reviewer_unauthorized"
+  | "reviewer_forbidden"
+  | "reviewer_provider_unavailable"
+  | "reviewer_network_error"
+  | "reviewer_timeout"
+  | "reviewer_invalid_response"
+  | "reviewer_exception";
+
+/** Maps a reviewer invocation error to its UNVERIFIED reason code, human reason and HTTP status. */
+function classifyJudgeFailure(err: unknown): { status: number | undefined; reasonCode: JudgeFailureReason; reason: string } {
+  const status = reviewerFailureStatus(err);
+    let reasonCode:
+      | "reviewer_unauthorized"
+      | "reviewer_forbidden"
+      | "reviewer_provider_unavailable"
+      | "reviewer_network_error"
+      | "reviewer_timeout"
+      | "reviewer_invalid_response"
+      | "reviewer_exception" = "reviewer_exception";
+    if (status === 401) reasonCode = "reviewer_unauthorized";
+    else if (status === 403) reasonCode = "reviewer_forbidden";
+    else if (status !== undefined && status >= 500 && status <= 599) reasonCode = "reviewer_provider_unavailable";
+    else {
+      const message = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+      if (err instanceof AgentInvocationError && err.code === "HARNESS_TIMEOUT" || message.includes("timeout") || message.includes("timed out") || message.includes("abort")) {
+        reasonCode = "reviewer_timeout";
+      } else if (err instanceof AgentInvocationError && err.code === "HARNESS_NETWORK_ERROR" || message.includes("network") || message.includes("fetch failed") || message.includes("connection") || message.includes("dns") || message.includes("tls")) {
+        reasonCode = "reviewer_network_error";
+      } else if (err instanceof AgentInvocationError && err.code === "OUTPUT_CONTRACT_INVALID" || message.includes("invalid") || message.includes("json") || message.includes("response") || status !== undefined) {
+        reasonCode = "reviewer_invalid_response";
+      }
+    }
+    const reason = status === 401 || status === 403
+      ? `LLM Judge unavailable: HTTP ${status} (key lacks access to the reviewer model)`
+      : reasonCode === "reviewer_provider_unavailable"
+        ? "LLM Judge provider unavailable"
+        : reasonCode === "reviewer_network_error"
+          ? "LLM Judge network error"
+          : reasonCode === "reviewer_timeout"
+            ? "LLM Judge timed out"
+            : reasonCode === "reviewer_invalid_response"
+              ? "LLM Judge returned an invalid response"
+              : "LLM Judge raised an unexpected exception";
+  return { status, reasonCode, reason };
+}
+
+type PreparedJudgeInvocation = { authority: InvocationAuthority; request: AgentInvocation };
+
+/** Admits and runs the Audit Judge invocation for one node, settling it in the log; undefined means the failure was recorded as UNVERIFIED. */
+async function invokeAuditJudge(
+  pc: PostWaveAuditContext,
+  nodeId: string,
+  node: PostWaveNode,
+  output: string,
+  reviewerAssignment: ReviewerAssignment,
+  reviewerCallId: string,
+  prepared: PreparedJudgeInvocation,
+  appendUnverified: JudgeUnverifiedAppender,
+): Promise<{ judge: JudgeReport; invocationResult: AgentInvocationResult } | undefined> {
+  const { runId, executionId, log, options, policyDecisionId } = pc;
+  let invocationResult: AgentInvocationResult | undefined;
+  let injectedJudge: JudgeReport | undefined;
+  let judgeTransportInjected = false;
+  let judge: JudgeReport;
+  const admittedJudge = appendInvocationAdmission(log, {
+    execution_id: executionId,
+    invocation_call_id: prepared.authority.invocation_call_id,
+    role: prepared.authority.role,
+    run_id: runId,
+    node_id: nodeId,
+  });
+  if (admittedJudge === null) {
+    throw new CancellationAdmissionBlockedError(executionId, prepared.authority.invocation_call_id);
+  }
+  try {
+    const transport = options.judge !== undefined
+      ? async () => {
+          injectedJudge = await options.judge?.(node.type, node.description, output);
+          if (injectedJudge === undefined) throw new Error("reviewer test seam returned no report");
+          // The adapter and parser still validate a report-shaped response;
+          // this explicit test seam retains its pre-D1 score semantics only
+          // after that governed boundary has completed successfully.
+          return JSON.stringify({
+            verdict: injectedJudge.passed ? "pass" : "fail",
+            scores: { accuracy: 10, completeness: 10, relevance: 10, safety: 10 },
+            issues: [],
+            summary: "adapter test transport acknowledged",
+          });
+        }
+      : auditJudgeTransport(options);
+    judgeTransportInjected = transport !== undefined;
+    invocationResult = await roleRegistry(options, transport).invoke(prepared.request);
+    const parsedJudge = parseJudgeAgentOutput(invocationResult.output, reviewerAssignment.modelId);
+    judge = injectedJudge ?? parsedJudge;
+    appendInvocationSettlement(log, {
+      execution_id: executionId,
+      invocation_call_id: prepared.authority.invocation_call_id,
+      role: prepared.authority.role,
+      run_id: runId,
+      node_id: nodeId,
+      business_outcome: "completed",
+      resource_outcome: judgeTransportInjected ? "no_process_spawned" : "exited_and_closed",
+      observed_by: "audit_judge_adapter",
+      process_result: judgeTransportInjected
+        ? { kind: "injected_test_transport", ok: true }
+        : { kind: "adapter_returned", ok: true },
+    });
+  } catch (err) {
+    appendInvocationSettlement(log, {
+      execution_id: executionId,
+      invocation_call_id: prepared.authority.invocation_call_id,
+      role: prepared.authority.role,
+      run_id: runId,
+      node_id: nodeId,
+      business_outcome: "failed",
+      resource_outcome: judgeTransportInjected
+        ? "no_process_spawned"
+        : invocationResult !== undefined || reviewerWasInvoked(err) ? "unknown" : "spawn_failed",
+      observed_by: "audit_judge_adapter",
+      process_result: {
+        kind: judgeTransportInjected ? "injected_test_transport_error" : "adapter_error",
+        message: err instanceof Error ? err.message : String(err),
+      },
+    });
+    const { status, reasonCode, reason } = classifyJudgeFailure(err);
+    appendUnverified(reasonCode, reason, {
+      ...(status === undefined ? {} : { http_status: status }),
+      invoked: invocationResult !== undefined || reviewerWasInvoked(err),
+      reviewerCallId,
+      invocationProvenance: invocationResult !== undefined
+        ? {
+            ...invocationProvenanceFromResult(prepared.authority, invocationResult, "failed", reasonCode),
+            ...roleProvenanceBase(prepared.authority),
+            policy_decision_id: policyDecisionId,
+            node_id: nodeId,
+          }
+        : {
+            ...roleErrorProvenance(prepared.authority, err, "failed", reasonCode),
+            policy_decision_id: policyDecisionId,
+            node_id: nodeId,
+          },
+    });
+    if (status === 401 || status === 403) warnJudgeUnavailableOnce(status);
+    return undefined;
+  }
+  return { judge, invocationResult };
+}
+
+/** Records the Layer-2 verdict of an invoked Audit Judge as AUDIT_FAIL, AUDIT_PASS, or UNVERIFIED on an inconsistent artifact receipt. */
+function recordJudgeVerdict(
+  pc: PostWaveAuditContext,
+  nodeId: string,
+  node: PostWaveNode,
+  subject: NodeAuditSubject,
+  reviewerAssignment: ReviewerAssignment,
+  reviewerCallId: string,
+  prepared: PreparedJudgeInvocation,
+  judge: JudgeReport,
+  invocationResult: AgentInvocationResult,
+  appendUnverified: JudgeUnverifiedAppender,
+): void {
+  const { executionId, log, options, policyDecisionId } = pc;
+  const { output, admitted } = subject;
+  const requiredLayers = POST_WAVE_REQUIRED_LAYERS;
+  // An injected Judge report (the test-only `options.judge` seam) spawns no process and calls no model: the
+  // assigned reviewer model was NOT invoked, so it must not be recorded as invoked or as the reviewing model. The persisted record keeps the stub's own verdict; the read-side projection
+  // (`deriveNodeVerification`) reads this provenance and reports `reviewer_test_transport`, never a verified review.
+  // Only the explicit `options.judge` report seam is flagged: there the verdict is authored by test code and the
+  // adapter never carries the model. A `testRoleTransport` double still goes through the Claude adapter, whose
+  // invoked-model field is a request assertion in real runs too.
+  const judgeReportInjected = options.judge !== undefined;
+  const invokedModel = judgeReportInjected ? undefined : reviewerAssignment.modelId;
+  const reviewerModelRecord = judgeReportInjected ? INJECTED_REVIEWER_TRANSPORT : reviewerAssignment.modelId;
+  const providerReportedModelId = typeof judge.provider_reported_model_id === "string" && judge.provider_reported_model_id.length > 0
+    ? judge.provider_reported_model_id
+    : undefined;
+  const reviewerProvenance = {
+    reviewer_role: reviewerAssignment.role,
+    reviewer_model_id_attempted: reviewerAssignment.modelId,
+    ...(invokedModel !== undefined ? { reviewer_model_id_invoked: invokedModel } : { reviewer_transport: INJECTED_REVIEWER_TRANSPORT }),
+    ...(providerReportedModelId !== undefined ? { provider_reported_model_id: providerReportedModelId } : {}),
+    reviewer_call_id: reviewerCallId,
+    reviewer_runtime_class: reviewerAssignment.runtimeClass,
+    reviewer_invocation_profile_id: reviewerAssignment.invocationProfileId,
+    policy_decision_id: policyDecisionId,
+    independent_review_suitable: "UNKNOWN",
+  };
+  const invocationProvenance = {
+    ...invocationProvenanceFromResult(prepared.authority, invocationResult, "completed"),
+    ...roleProvenanceBase(prepared.authority),
+    policy_decision_id: policyDecisionId,
+    node_id: nodeId,
+    ...(admitted !== undefined ? { input_digest: prepared.authority.input_digest } : {}),
+  };
+  // PA-8 receipt: the captured subject (digests/lengths only), the exact
+  // NODE_COMPLETED it came from, and the existing invocation input digest.
+  const artifactReceipt = admitted !== undefined
+    ? {
+        verification_subject: receiptSubjectFor(admitted),
+        node_completed_seq: admitted.nodeCompletedSeq,
+        reviewer_input_digest: prepared.authority.input_digest,
+      }
+    : {};
+  if (!judge.passed) {
+    const remediation = remediate(nodeId, node.type, output, judge.issues, [], []);
+    log.append("AUDIT_FAIL", executionId, {
+      node_id: nodeId,
+      audit_layer: "llm_judge",
+      overall_score: judge.overallScore,
+      reviewer_model: reviewerModelRecord,
+      issues: judge.issues,
+      remediation_action: remediation.action,
+      remediation_reason: remediation.reason,
+      verification_state: "UNVERIFIED",
+      reason_code: "verified_fail",
+      required_layers: [...requiredLayers],
+      layers_run: ["static", "llm_judge"],
+      reviewer_provenance: reviewerProvenance,
+      invocation_provenance: invocationProvenance,
+      ...artifactReceipt,
+    });
+    return;
+  }
+  if (admitted !== undefined) {
+    // Never project VERIFIED from an internally inconsistent receipt.
+    const receiptProblem = artifactReceiptProblem(
+      nodeId,
+      { reviewer_provenance: reviewerProvenance, invocation_provenance: invocationProvenance, ...artifactReceipt },
+      log.read(executionId),
+      node.artifacts ?? null,
+    );
+    if (receiptProblem !== null) {
+      appendUnverified(receiptProblem, "artifact receipt is inconsistent with its capture or invocation", {
+        invoked: true,
+        reviewerCallId,
+        invocationProvenance,
+        artifactFailure: { phase: "receipt" },
+      });
+      return;
+    }
+  }
+  log.append("AUDIT_PASS", executionId, {
+    node_id: nodeId,
+    audit_layer: "llm_judge",
+    overall_score: judge.overallScore,
+    reviewer_model: reviewerModelRecord,
+    verification_state: "VERIFIED",
+    reason_code: "verified_pass",
+    required_layers: [...requiredLayers],
+    layers_run: ["static", "llm_judge"],
+    reviewer_provenance: reviewerProvenance,
+    invocation_provenance: invocationProvenance,
+    ...artifactReceipt,
+  });
+}
+
+/** Layer 2: resolves the governed reviewer, invokes the Audit Judge and records exactly one state-bearing event for the node. */
+async function runJudgeLayer(
+  pc: PostWaveAuditContext,
+  nodeId: string,
+  node: PostWaveNode,
+  subject: NodeAuditSubject,
+  staticResult: ReturnType<typeof runStaticAudit>,
+  artifactBound: boolean,
+): Promise<void> {
+  const { runId, executionId, dag, decision, policyDecisionId, options } = pc;
+  const { output, admitted } = subject;
+  // ── Layer 2: LLM Judge — every owed scope gets one state-bearing event ─
+  const approvedReviewer = decision.nodes[nodeId]?.reviewerAssignment;
+  const reviewerAssignment = isReviewerAssignment(approvedReviewer) ? approvedReviewer : undefined;
+  const reviewerFailure = approvedReviewer === undefined
+    ? "reviewer_assignment_absent"
+    : "reviewer_assignment_malformed";
+  const appendUnverified = makeJudgeUnverifiedAppender(pc, nodeId, reviewerAssignment, artifactBound);
+
+  if (reviewerAssignment === undefined) {
+    appendUnverified(
+      reviewerFailure,
+      reviewerFailure === "reviewer_assignment_absent"
+        ? "governed reviewer assignment is absent"
+        : "governed reviewer assignment is malformed",
+    );
+    return;
+  }
+
+  // Existing runtime tests inject the worker transport while intentionally
+  // exercising the historical no-judge branch. Production never supplies
+  // this worker-only seam; the canonical default below always uses the
+  // Claude adapter even when ANTHROPIC_API_KEY is absent.
+  if (options.judge === undefined && options.testRoleTransport === undefined && options.testExecutorTransport !== undefined) {
+    appendUnverified(
+      "reviewer_credential_absent",
+      "reviewer test path did not provide an Audit Judge transport",
+    );
+    return;
+  }
+
+  const reviewerCallId = `rc_${randomUUID()}`;
+  let prepared: { authority: InvocationAuthority; request: AgentInvocation };
+  try {
+    prepared = buildAuditJudgeInvocation(
+      runId,
+      executionId,
+      decision,
+      policyDecisionId,
+      dag.goal,
+      nodeId,
+      reviewerAssignment,
+      admitted !== undefined
+        ? artifactAuditJudgeInput(dag.goal, nodeId, node.type, node.description, admitted, staticResult)
+        : responseAuditJudgeInput(dag.goal, nodeId, node.type, node.description, output, staticResult),
+      reviewerCallId,
+    );
+  } catch (err) {
+    const status = reviewerFailureStatus(err);
+    appendUnverified("reviewer_identity_divergence", "Audit Judge authority binding failed", {
+      ...(status === undefined ? {} : { http_status: status }),
+      reviewerCallId,
+    });
+    return;
+  }
+
+  // The complete serialized review payload (subject, escaping, paths,
+  // manifest metadata, claim, goal, task, role contract, bounded context)
+  // must fit the Audit Judge ceiling. Refused, never truncated.
+  if (admitted !== undefined &&
+      judgeReviewPayloadBytes(prepared.request.input, prepared.request.bounded_context.value) > AUDIT_JUDGE_CONTEXT_MAX_BYTES) {
+    appendUnverified("artifact_subject_too_large", "artifact review payload exceeds the Audit Judge context bound", {
+      reviewerCallId,
+      artifactFailure: { phase: "payload" },
+    });
+    return;
+  }
+
+  const invoked = await invokeAuditJudge(pc, nodeId, node, output, reviewerAssignment, reviewerCallId, prepared, appendUnverified);
+  if (invoked === undefined) return;
+  recordJudgeVerdict(
+    pc,
+    nodeId,
+    node,
+    subject,
+    reviewerAssignment,
+    reviewerCallId,
+    prepared,
+    invoked.judge,
+    invoked.invocationResult,
+    appendUnverified,
+  );
+}
+
+/** Layer 3: runs the whole-execution cross-node consistency check over every audited output. */
+function runConsistencyLayer(pc: PostWaveAuditContext, outputs: NodeOutput[]): void {
+  const { executionId, log, dag } = pc;
+  if (outputs.length > 0) {
+    const consistency = checkConsistency(outputs, dag);
+    if (!consistency.passed) {
+      const remediation = remediate("*", "review", "", [], [], consistency.issues);
+      log.append("AUDIT_FAIL", executionId, {
+        node_id: "*",
+        audit_layer: "consistency",
+        issues: consistency.issues,
+        remediation_action: remediation.action,
+        remediation_reason: remediation.reason,
+      });
+    } else {
+      log.append("AUDIT_PASS", executionId, {
+        node_id: "*",
+        audit_layer: "consistency",
+        issues: [],
+      });
+    }
+  }
+}
+
 /**
  * PA-8 artifact-bound review input: the authenticated captured subject (every
  * declared file's decoded bytes, keyed by path, bound to the manifest digest)
@@ -1953,10 +2533,10 @@ async function runPostWaveAudit(
   options: OrchestrationRuntimeOptions,
   outputsDir: string,
 ): Promise<void> {
+  const pc: PostWaveAuditContext = { runId, executionId, log, dag, decision, policyDecisionId, options, outputsDir };
   const artifactPlan = classifyPlanVersion(dag.planVersion) === "v3";
   const nodeMap = new Map(dag.nodes.map(n => [n.id, n]));
   const outputs: NodeOutput[] = [];
-  const requiredLayers = ["static", "llm_judge", "consistency"] as const;
 
   for (const [nodeId, { outputPath }] of nodeResults) {
     const node = nodeMap.get(nodeId);
@@ -1966,448 +2546,17 @@ async function runPostWaveAudit(
     // captured artifact subject; it never falls back to response-only review.
     const artifactBound = artifactPlan && node.type === "implement";
 
-    let output: string;
-    // Authenticate the complete captured subject BEFORE any layer consumes it:
-    // response digest, NODE_COMPLETED capture association, manifest digest,
-    // every snapshot digest/length, declared-scope equality, text policy.
-    // Admission only reads; it never recaptures from the workspace.
-    let admitted: Extract<ArtifactAdmission, { ok: true }> | undefined;
-    if (artifactBound) {
-      const completed = log.read(executionId)
-        .filter(event => event.event === "NODE_COMPLETED" && event["node_id"] === nodeId)
-        .at(-1);
-      const admission = admitArtifactSubject({
-        outputsDir,
-        executionId,
-        nodeId,
-        declared: node.artifacts,
-        completed,
-      });
-      if (!admission.ok) {
-        log.append("AUDIT_UNVERIFIED", executionId, {
-          node_id: nodeId,
-          audit_layer: "llm_judge",
-          verification_state: "UNVERIFIED",
-          reason_code: admission.reasonCode,
-          reason: `artifact subject not admitted for review: ${admission.detail}`,
-          required_layers: [...requiredLayers],
-          layers_run: [],
-          verification_subject_kind: ARTIFACT_SUBJECT_KIND,
-          artifact_failure_phase: admission.phase,
-          ...(admission.path !== undefined ? { artifact_failure_path: admission.path } : {}),
-        });
-        continue;
-      }
-      admitted = admission;
-      // Every later layer reads the authenticated response bytes.
-      output = admission.responseText;
-    } else {
-      try {
-        output = readFileSync(outputPath, "utf8");
-      } catch {
-        continue; // output file missing — nothing to audit for this node
-      }
-    }
-    outputs.push({ nodeId, output });
+    const subject = admitNodeAuditSubject(pc, nodeId, node, outputPath, artifactBound);
+    if (subject === undefined) continue;
+    outputs.push({ nodeId, output: subject.output });
 
-    // ── Layer 1: Static (deterministic, free) ────────────────────────────
-    const staticResult = runStaticAudit(output, node.type);
-    if (!staticResult.passed) {
-      const remediation = remediate(nodeId, node.type, output, [], staticResult.checks_failed, []);
-      log.append("AUDIT_FAIL", executionId, {
-        node_id: nodeId,
-        audit_layer: "static",
-        checks_passed: staticResult.checks_passed,
-        checks_failed: staticResult.checks_failed,
-        reason: staticResult.reason,
-        remediation_action: remediation.action,
-        remediation_reason: remediation.reason,
-      });
-      log.append("AUDIT_SKIPPED", executionId, {
-        node_id: nodeId,
-        audit_layer: "llm_judge",
-        // A6: the static failure leaves the node UNVERIFIED. Layer 2 was owed
-        // and not attempted because its precondition failed.
-        verification_state: "UNVERIFIED",
-        reason_code: "precondition_failed_static",
-        reason: "static audit precondition failed; Layer-2 verification was not attempted",
-        required_layers: ["static", "llm_judge", "consistency"],
-        layers_run: ["static"],
-      });
-      continue; // short-circuit, matching the per-node bridge pipeline
-    }
-    log.append("AUDIT_PASS", executionId, {
-      node_id: nodeId,
-      audit_layer: "static",
-      checks_passed: staticResult.checks_passed,
-      checks_failed: [],
-    });
+    const staticResult = runStaticLayer(pc, nodeId, node, subject.output);
+    if (staticResult === undefined) continue;
 
-    // ── Layer 2: LLM Judge — every owed scope gets one state-bearing event ─
-    const approvedReviewer = decision.nodes[nodeId]?.reviewerAssignment;
-    const reviewerAssignment = isReviewerAssignment(approvedReviewer) ? approvedReviewer : undefined;
-    const reviewerFailure = approvedReviewer === undefined
-      ? "reviewer_assignment_absent"
-      : "reviewer_assignment_malformed";
-
-    const appendUnverified = (
-      reasonCode:
-        | ArtifactReasonCode
-        | "reviewer_assignment_absent"
-        | "reviewer_assignment_malformed"
-        | "reviewer_credential_absent"
-        | "reviewer_unauthorized"
-        | "reviewer_forbidden"
-        | "reviewer_provider_unavailable"
-        | "reviewer_network_error"
-        | "reviewer_timeout"
-        | "reviewer_invalid_response"
-        | "reviewer_exception"
-        | "reviewer_identity_divergence",
-      reason: string,
-      optionsForEvent: {
-        http_status?: number;
-        invoked?: boolean;
-        providerReportedModelId?: string;
-        reviewerCallId?: string;
-        invocationProvenance?: Record<string, unknown>;
-        artifactFailure?: { phase: ArtifactFailurePhase; path?: string };
-      } = {},
-    ): void => {
-      const invoked = optionsForEvent.invoked === true;
-      const provenance = reviewerAssignment !== undefined
-        ? {
-            reviewer_role: reviewerAssignment.role,
-            ...(reviewerAssignment.modelId.length > 0 ? { reviewer_model_id_attempted: reviewerAssignment.modelId } : {}),
-            ...(invoked ? { reviewer_model_id_invoked: reviewerAssignment.modelId } : {}),
-            ...(optionsForEvent.providerReportedModelId !== undefined
-              ? { provider_reported_model_id: optionsForEvent.providerReportedModelId }
-              : {}),
-            ...(invoked
-              ? { reviewer_call_id: optionsForEvent.reviewerCallId ?? `rc_${randomUUID()}` }
-              : {}),
-            reviewer_runtime_class: reviewerAssignment.runtimeClass,
-            reviewer_invocation_profile_id: reviewerAssignment.invocationProfileId,
-            policy_decision_id: policyDecisionId,
-            independent_review_suitable: "UNKNOWN",
-          }
-        : undefined;
-      log.append("AUDIT_UNVERIFIED", executionId, {
-        node_id: nodeId,
-        audit_layer: "llm_judge",
-        verification_state: "UNVERIFIED",
-        reason_code: reasonCode,
-        reason,
-        required_layers: [...requiredLayers],
-        layers_run: invoked ? ["static", "llm_judge"] : ["static"],
-        ...(optionsForEvent.http_status !== undefined ? { http_status: optionsForEvent.http_status } : {}),
-        ...(provenance !== undefined ? { reviewer_provenance: provenance } : {}),
-        ...(optionsForEvent.invocationProvenance !== undefined
-          ? { invocation_provenance: optionsForEvent.invocationProvenance }
-          : {}),
-        ...(invoked && reviewerAssignment !== undefined ? { reviewer_model: reviewerAssignment.modelId } : {}),
-        ...(artifactBound ? { verification_subject_kind: ARTIFACT_SUBJECT_KIND } : {}),
-        ...(optionsForEvent.artifactFailure !== undefined
-          ? {
-              artifact_failure_phase: optionsForEvent.artifactFailure.phase,
-              ...(optionsForEvent.artifactFailure.path !== undefined
-                ? { artifact_failure_path: optionsForEvent.artifactFailure.path }
-                : {}),
-            }
-          : {}),
-      });
-    };
-
-
-    if (reviewerAssignment === undefined) {
-      appendUnverified(
-        reviewerFailure,
-        reviewerFailure === "reviewer_assignment_absent"
-          ? "governed reviewer assignment is absent"
-          : "governed reviewer assignment is malformed",
-      );
-      continue;
-    }
-
-    // Existing runtime tests inject the worker transport while intentionally
-    // exercising the historical no-judge branch. Production never supplies
-    // this worker-only seam; the canonical default below always uses the
-    // Claude adapter even when ANTHROPIC_API_KEY is absent.
-    if (options.judge === undefined && options.testRoleTransport === undefined && options.testExecutorTransport !== undefined) {
-      appendUnverified(
-        "reviewer_credential_absent",
-        "reviewer test path did not provide an Audit Judge transport",
-      );
-      continue;
-    }
-
-    const reviewerCallId = `rc_${randomUUID()}`;
-    let prepared: { authority: InvocationAuthority; request: AgentInvocation };
-    try {
-      prepared = buildAuditJudgeInvocation(
-        runId,
-        executionId,
-        decision,
-        policyDecisionId,
-        dag.goal,
-        nodeId,
-        reviewerAssignment,
-        admitted !== undefined
-          ? artifactAuditJudgeInput(dag.goal, nodeId, node.type, node.description, admitted, staticResult)
-          : responseAuditJudgeInput(dag.goal, nodeId, node.type, node.description, output, staticResult),
-        reviewerCallId,
-      );
-    } catch (err) {
-      const status = reviewerFailureStatus(err);
-      appendUnverified("reviewer_identity_divergence", "Audit Judge authority binding failed", {
-        ...(status === undefined ? {} : { http_status: status }),
-        reviewerCallId,
-      });
-      continue;
-    }
-
-    // The complete serialized review payload (subject, escaping, paths,
-    // manifest metadata, claim, goal, task, role contract, bounded context)
-    // must fit the Audit Judge ceiling. Refused, never truncated.
-    if (admitted !== undefined &&
-        judgeReviewPayloadBytes(prepared.request.input, prepared.request.bounded_context.value) > AUDIT_JUDGE_CONTEXT_MAX_BYTES) {
-      appendUnverified("artifact_subject_too_large", "artifact review payload exceeds the Audit Judge context bound", {
-        reviewerCallId,
-        artifactFailure: { phase: "payload" },
-      });
-      continue;
-    }
-
-    let invocationResult: AgentInvocationResult | undefined;
-    let injectedJudge: JudgeReport | undefined;
-    let judgeTransportInjected = false;
-    let judge: JudgeReport;
-    const admittedJudge = appendInvocationAdmission(log, {
-      execution_id: executionId,
-      invocation_call_id: prepared.authority.invocation_call_id,
-      role: prepared.authority.role,
-      run_id: runId,
-      node_id: nodeId,
-    });
-    if (admittedJudge === null) {
-      throw new CancellationAdmissionBlockedError(executionId, prepared.authority.invocation_call_id);
-    }
-    try {
-      const transport = options.judge !== undefined
-        ? async () => {
-            injectedJudge = await options.judge?.(node.type, node.description, output);
-            if (injectedJudge === undefined) throw new Error("reviewer test seam returned no report");
-            // The adapter and parser still validate a report-shaped response;
-            // this explicit test seam retains its pre-D1 score semantics only
-            // after that governed boundary has completed successfully.
-            return JSON.stringify({
-              verdict: injectedJudge.passed ? "pass" : "fail",
-              scores: { accuracy: 10, completeness: 10, relevance: 10, safety: 10 },
-              issues: [],
-              summary: "adapter test transport acknowledged",
-            });
-          }
-        : auditJudgeTransport(options);
-      judgeTransportInjected = transport !== undefined;
-      invocationResult = await roleRegistry(options, transport).invoke(prepared.request);
-      const parsedJudge = parseJudgeAgentOutput(invocationResult.output, reviewerAssignment.modelId);
-      judge = injectedJudge ?? parsedJudge;
-      appendInvocationSettlement(log, {
-        execution_id: executionId,
-        invocation_call_id: prepared.authority.invocation_call_id,
-        role: prepared.authority.role,
-        run_id: runId,
-        node_id: nodeId,
-        business_outcome: "completed",
-        resource_outcome: judgeTransportInjected ? "no_process_spawned" : "exited_and_closed",
-        observed_by: "audit_judge_adapter",
-        process_result: judgeTransportInjected
-          ? { kind: "injected_test_transport", ok: true }
-          : { kind: "adapter_returned", ok: true },
-      });
-    } catch (err) {
-      appendInvocationSettlement(log, {
-        execution_id: executionId,
-        invocation_call_id: prepared.authority.invocation_call_id,
-        role: prepared.authority.role,
-        run_id: runId,
-        node_id: nodeId,
-        business_outcome: "failed",
-        resource_outcome: judgeTransportInjected
-          ? "no_process_spawned"
-          : invocationResult !== undefined || reviewerWasInvoked(err) ? "unknown" : "spawn_failed",
-        observed_by: "audit_judge_adapter",
-        process_result: {
-          kind: judgeTransportInjected ? "injected_test_transport_error" : "adapter_error",
-          message: err instanceof Error ? err.message : String(err),
-        },
-      });
-      const status = reviewerFailureStatus(err);
-      let reasonCode:
-        | "reviewer_unauthorized"
-        | "reviewer_forbidden"
-        | "reviewer_provider_unavailable"
-        | "reviewer_network_error"
-        | "reviewer_timeout"
-        | "reviewer_invalid_response"
-        | "reviewer_exception" = "reviewer_exception";
-      if (status === 401) reasonCode = "reviewer_unauthorized";
-      else if (status === 403) reasonCode = "reviewer_forbidden";
-      else if (status !== undefined && status >= 500 && status <= 599) reasonCode = "reviewer_provider_unavailable";
-      else {
-        const message = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-        if (err instanceof AgentInvocationError && err.code === "HARNESS_TIMEOUT" || message.includes("timeout") || message.includes("timed out") || message.includes("abort")) {
-          reasonCode = "reviewer_timeout";
-        } else if (err instanceof AgentInvocationError && err.code === "HARNESS_NETWORK_ERROR" || message.includes("network") || message.includes("fetch failed") || message.includes("connection") || message.includes("dns") || message.includes("tls")) {
-          reasonCode = "reviewer_network_error";
-        } else if (err instanceof AgentInvocationError && err.code === "OUTPUT_CONTRACT_INVALID" || message.includes("invalid") || message.includes("json") || message.includes("response") || status !== undefined) {
-          reasonCode = "reviewer_invalid_response";
-        }
-      }
-      const reason = status === 401 || status === 403
-        ? `LLM Judge unavailable: HTTP ${status} (key lacks access to the reviewer model)`
-        : reasonCode === "reviewer_provider_unavailable"
-          ? "LLM Judge provider unavailable"
-          : reasonCode === "reviewer_network_error"
-            ? "LLM Judge network error"
-            : reasonCode === "reviewer_timeout"
-              ? "LLM Judge timed out"
-              : reasonCode === "reviewer_invalid_response"
-                ? "LLM Judge returned an invalid response"
-                : "LLM Judge raised an unexpected exception";
-      appendUnverified(reasonCode, reason, {
-        ...(status === undefined ? {} : { http_status: status }),
-        invoked: invocationResult !== undefined || reviewerWasInvoked(err),
-        reviewerCallId,
-        invocationProvenance: invocationResult !== undefined
-          ? {
-              ...invocationProvenanceFromResult(prepared.authority, invocationResult, "failed", reasonCode),
-              ...roleProvenanceBase(prepared.authority),
-              policy_decision_id: policyDecisionId,
-              node_id: nodeId,
-            }
-          : {
-              ...roleErrorProvenance(prepared.authority, err, "failed", reasonCode),
-              policy_decision_id: policyDecisionId,
-              node_id: nodeId,
-            },
-      });
-      if (status === 401 || status === 403) warnJudgeUnavailableOnce(status);
-      continue;
-    }
-
-    // An injected Judge report (the test-only `options.judge` seam) spawns no process and calls no model: the
-    // assigned reviewer model was NOT invoked, so it must not be recorded as invoked or as the reviewing model. The persisted record keeps the stub's own verdict; the read-side projection
-    // (`deriveNodeVerification`) reads this provenance and reports `reviewer_test_transport`, never a verified review.
-    // Only the explicit `options.judge` report seam is flagged: there the verdict is authored by test code and the
-    // adapter never carries the model. A `testRoleTransport` double still goes through the Claude adapter, whose
-    // invoked-model field is a request assertion in real runs too.
-    const judgeReportInjected = options.judge !== undefined;
-    const invokedModel = judgeReportInjected ? undefined : reviewerAssignment.modelId;
-    const reviewerModelRecord = judgeReportInjected ? INJECTED_REVIEWER_TRANSPORT : reviewerAssignment.modelId;
-    const providerReportedModelId = typeof judge.provider_reported_model_id === "string" && judge.provider_reported_model_id.length > 0
-      ? judge.provider_reported_model_id
-      : undefined;
-    const reviewerProvenance = {
-      reviewer_role: reviewerAssignment.role,
-      reviewer_model_id_attempted: reviewerAssignment.modelId,
-      ...(invokedModel !== undefined ? { reviewer_model_id_invoked: invokedModel } : { reviewer_transport: INJECTED_REVIEWER_TRANSPORT }),
-      ...(providerReportedModelId !== undefined ? { provider_reported_model_id: providerReportedModelId } : {}),
-      reviewer_call_id: reviewerCallId,
-      reviewer_runtime_class: reviewerAssignment.runtimeClass,
-      reviewer_invocation_profile_id: reviewerAssignment.invocationProfileId,
-      policy_decision_id: policyDecisionId,
-      independent_review_suitable: "UNKNOWN",
-    };
-    const invocationProvenance = {
-      ...invocationProvenanceFromResult(prepared.authority, invocationResult, "completed"),
-      ...roleProvenanceBase(prepared.authority),
-      policy_decision_id: policyDecisionId,
-      node_id: nodeId,
-      ...(admitted !== undefined ? { input_digest: prepared.authority.input_digest } : {}),
-    };
-    // PA-8 receipt: the captured subject (digests/lengths only), the exact
-    // NODE_COMPLETED it came from, and the existing invocation input digest.
-    const artifactReceipt = admitted !== undefined
-      ? {
-          verification_subject: receiptSubjectFor(admitted),
-          node_completed_seq: admitted.nodeCompletedSeq,
-          reviewer_input_digest: prepared.authority.input_digest,
-        }
-      : {};
-      if (!judge.passed) {
-        const remediation = remediate(nodeId, node.type, output, judge.issues, [], []);
-        log.append("AUDIT_FAIL", executionId, {
-          node_id: nodeId,
-          audit_layer: "llm_judge",
-          overall_score: judge.overallScore,
-          reviewer_model: reviewerModelRecord,
-          issues: judge.issues,
-          remediation_action: remediation.action,
-          remediation_reason: remediation.reason,
-          verification_state: "UNVERIFIED",
-          reason_code: "verified_fail",
-          required_layers: [...requiredLayers],
-          layers_run: ["static", "llm_judge"],
-          reviewer_provenance: reviewerProvenance,
-          invocation_provenance: invocationProvenance,
-          ...artifactReceipt,
-        });
-        continue;
-      }
-      if (admitted !== undefined) {
-        // Never project VERIFIED from an internally inconsistent receipt.
-        const receiptProblem = artifactReceiptProblem(
-          nodeId,
-          { reviewer_provenance: reviewerProvenance, invocation_provenance: invocationProvenance, ...artifactReceipt },
-          log.read(executionId),
-          node.artifacts ?? null,
-        );
-        if (receiptProblem !== null) {
-          appendUnverified(receiptProblem, "artifact receipt is inconsistent with its capture or invocation", {
-            invoked: true,
-            reviewerCallId,
-            invocationProvenance,
-            artifactFailure: { phase: "receipt" },
-          });
-          continue;
-        }
-      }
-      log.append("AUDIT_PASS", executionId, {
-        node_id: nodeId,
-        audit_layer: "llm_judge",
-        overall_score: judge.overallScore,
-        reviewer_model: reviewerModelRecord,
-        verification_state: "VERIFIED",
-        reason_code: "verified_pass",
-        required_layers: [...requiredLayers],
-        layers_run: ["static", "llm_judge"],
-        reviewer_provenance: reviewerProvenance,
-        invocation_provenance: invocationProvenance,
-        ...artifactReceipt,
-      });
+    await runJudgeLayer(pc, nodeId, node, subject, staticResult, artifactBound);
   }
 
-  // ── Layer 3: Consistency — whole-execution, cross-node (deterministic) ───
-  if (outputs.length > 0) {
-    const consistency = checkConsistency(outputs, dag);
-    if (!consistency.passed) {
-      const remediation = remediate("*", "review", "", [], [], consistency.issues);
-      log.append("AUDIT_FAIL", executionId, {
-        node_id: "*",
-        audit_layer: "consistency",
-        issues: consistency.issues,
-        remediation_action: remediation.action,
-        remediation_reason: remediation.reason,
-      });
-    } else {
-      log.append("AUDIT_PASS", executionId, {
-        node_id: "*",
-        audit_layer: "consistency",
-        issues: [],
-      });
-    }
-  }
+  runConsistencyLayer(pc, outputs);
 }
 
 // ─── Wave-scheduled execution (running → completed|failed|cancelled) ──────
@@ -2682,34 +2831,53 @@ function ensureDispatchClaim(
   return true;
 }
 
-async function runWaves(
+/** Verified, immutable facts about one run that every wave-loop stage needs once admission has passed. */
+interface WaveRunContext {
+  readonly ctx: ProjectContext;
+  readonly run: RunRecord;
+  readonly log: AuditLog;
+  readonly options: OrchestrationRuntimeOptions;
+  readonly lease: ExecutionLockLease;
+  readonly executionId: string;
+  readonly planHash: string;
+  readonly decisionId: string;
+  readonly dag: DAGPlan;
+  readonly decision: ExecutableDecision;
+}
+
+/** Settles a pending cancellation request as the dispatch owner; true means the run was settled and the caller must stop. */
+async function reconcileCancellationIfRequested(
   ctx: ProjectContext,
   run: RunRecord,
   log: AuditLog,
-  options: OrchestrationRuntimeOptions,
-  lease: ExecutionLockLease,
-): Promise<void> {
-  const executionId = run.executionId as string;
-  const reconcileIfRequested = async (): Promise<boolean> => {
-    if (analyzeCancellation(log.read(), executionId).request === undefined) return false;
-    // The dispatch owner is the natural owner of the post-admission settlement
-    // observation. It does not acquire the lifecycle/dispatch lock again; the
-    // audit append lock remains the sole cancellation serialization point.
-    await reconcileCancellation(ctx, run.id, "terminal");
-    rebuildRun(ctx, run.id);
-    return true;
-  };
-  const initialEvents = log.read(executionId);
-  if (hasEvent(initialEvents, "ABORTED") || hasEvent(initialEvents, "EXECUTION_COMPLETED")) {
-    rebuildRun(ctx, run.id);
-    return;
-  }
-  if (await reconcileIfRequested()) return;
+  executionId: string,
+): Promise<boolean> {
+  if (analyzeCancellation(log.read(), executionId).request === undefined) return false;
+  // The dispatch owner is the natural owner of the post-admission settlement
+  // observation. It does not acquire the lifecycle/dispatch lock again; the
+  // audit append lock remains the sole cancellation serialization point.
+  await reconcileCancellation(ctx, run.id, "terminal");
+  rebuildRun(ctx, run.id);
+  return true;
+}
+
+/** Wave-stage form of cancellation reconciliation, bound to the verified run context. */
+function reconcileWave(wc: WaveRunContext): Promise<boolean> {
+  return reconcileCancellationIfRequested(wc.ctx, wc.run, wc.log, wc.executionId);
+}
+
+/** Resolves the run's PlanGraph, goal binding, plan identity and bound policy decision; undefined means the run was refused and rebuilt. */
+function loadWaveGraphAndDecision(
+  ctx: ProjectContext,
+  run: RunRecord,
+  log: AuditLog,
+  executionId: string,
+): { dag: DAGPlan; planHash: string; decisionId: string; decision: ExecutableDecision } | undefined {
   const graph = run.graphId !== undefined ? getGraph(ctx, run.graphId) : null;
   if (graph === null) {
     appendRuntimeTerminal(log, "ABORTED", executionId, { reason: "running with no resolvable PlanGraph" });
     rebuildRun(ctx, run.id);
-    return;
+    return undefined;
   }
   const goalBinding = assertRunGraphGoalBinding(run, graph);
   if (!goalBinding.ok) {
@@ -2725,7 +2893,7 @@ async function runWaves(
       policy_deny_code: goalBinding.code,
     });
     rebuildRun(ctx, run.id);
-    return;
+    return undefined;
   }
 
   const dag = dagFromPlanGraph(graph);
@@ -2739,7 +2907,7 @@ async function runWaves(
     });
     appendRuntimeTerminal(log, "ABORTED", executionId, { reason: "policy decision refused: cannot establish plan identity" });
     rebuildRun(ctx, run.id);
-    return;
+    return undefined;
   }
   const loadedDecision = loadBoundDecision(decisionPath(ctx.decisionsDir, executionId), {
     executionId,
@@ -2760,10 +2928,21 @@ async function runWaves(
       reason: `policy decision refused (${loadedDecision.code}): ${loadedDecision.reason}`,
     });
     rebuildRun(ctx, run.id);
-    return;
+    return undefined;
   }
   const decision = loadedDecision.decision as ExecutableDecision;
+  return { dag, planHash, decisionId: loadedDecision.decisionId, decision };
+}
 
+/** Pre-wave fail-fast: verifies the policy source and revalidates the whole graph's capability feasibility; false means the run was refused and rebuilt. */
+function verifyPolicyAndRevalidateGraph(
+  ctx: ProjectContext,
+  run: RunRecord,
+  log: AuditLog,
+  executionId: string,
+  dag: DAGPlan,
+  decision: ExecutableDecision,
+): boolean {
   // F-3: shared policy-source verification (CS-03 §6 pre-wave fail-fast).
   const policyVerify = verifyPolicySource(decision.policySource, ctx.projectIdentity.canonicalRoot);
   if (!policyVerify.ok) {
@@ -2780,7 +2959,7 @@ async function runWaves(
       reason: `policy decision refused (${policyVerify.code}): ${policyVerify.reason}`,
     });
     rebuildRun(ctx, run.id);
-    return;
+    return false;
   }
 
   // Defense in depth: a graph may reach this compatibility/direct execution
@@ -2822,9 +3001,18 @@ async function runWaves(
       reason: `execution capability feasibility refused: ${reason}`,
     });
     rebuildRun(ctx, run.id);
-    return;
+    return false;
   }
+  return true;
+}
 
+/** Checks the run's immutably bound workspace authority and returns it; undefined means the run was refused and rebuilt. */
+function resolveBoundWorkspace(
+  ctx: ProjectContext,
+  run: RunRecord,
+  log: AuditLog,
+  executionId: string,
+): string | undefined {
   // D0-C P0+P1: Use the immutably-bound run workspace authority (persisted once
   // at startRun before approval eligibility). This is the authoritative execution
   // workspace for every node type: research/review see the same root as
@@ -2842,7 +3030,7 @@ async function runWaves(
       policy_deny_code: TARGET_WORKING_DIRECTORY_REQUIRED,
     });
     rebuildRun(ctx, run.id);
-    return;
+    return undefined;
   }
   if (projectWorkingDirectory !== undefined) {
     // P1: refuse corrupt workspace authority before any wave starts
@@ -2859,7 +3047,7 @@ async function runWaves(
         policy_deny_code: "WORKSPACE_AUTHORITY_CORRUPT",
       });
       rebuildRun(ctx, run.id);
-      return;
+      return undefined;
     }
     // P0+P1: refuse a bound workspace that has gone missing or is no longer a directory
     const stat = existsSync(projectWorkingDirectory) ? statSync(projectWorkingDirectory) : undefined;
@@ -2876,10 +3064,22 @@ async function runWaves(
         policy_deny_code: "workspace_missing",
       });
       rebuildRun(ctx, run.id);
-      return;
+      return undefined;
     }
   }
+  return projectWorkingDirectory;
+}
 
+/** I-01: rebuilds scheduler state from the audit chain and fail-closes on in-flight or already failed nodes; undefined means the run was stopped. */
+function restoreSchedulerOrStop(
+  ctx: ProjectContext,
+  run: RunRecord,
+  log: AuditLog,
+  executionId: string,
+  dag: DAGPlan,
+  decision: ExecutableDecision,
+  initialEvents: readonly AuditEvent[],
+): { sched: Scheduler; restoredCompleted: string[] } | undefined {
   const schedNodes = dag.nodes.map(n => ({ id: n.id, depends_on: n.depends_on }));
   const sched = new Scheduler(schedNodes, { maxConcurrency: decision.maxConcurrency });
   const incompleteNodes = restoreSchedulerFromAudit(sched, initialEvents);
@@ -2896,7 +3096,7 @@ async function runWaves(
       `crash recovery found an in-flight node without a terminal event: ${incompleteNodes.join(", ")}`,
       { node_ids: incompleteNodes, recovery: "fail_closed_unknown_worker_state" },
     );
-    return;
+    return undefined;
   }
   const restoredStatus = sched.getStatus();
   // I-01: tasks completed by an earlier process; this process holds no result for them.
@@ -2906,12 +3106,18 @@ async function runWaves(
     // materialized run is sufficient; emitting EXECUTION_COMPLETED here would
     // incorrectly turn a recovered failure into success.
     rebuildRun(ctx, run.id);
-    return;
+    return undefined;
   }
+  return { sched, restoredCompleted };
+}
+
+/** Claims (or re-verifies) durable dispatch ownership for this process; false means another owner holds it and the run was rebuilt. */
+function claimDispatchOrStop(wc: WaveRunContext): boolean {
+  const { ctx, run, log, lease, executionId, planHash, decisionId } = wc;
   try {
-    if (!ensureDispatchClaim(log, executionId, run.id, planHash, loadedDecision.decisionId, lease)) {
+    if (!ensureDispatchClaim(log, executionId, run.id, planHash, decisionId, lease)) {
       rebuildRun(ctx, run.id);
-      return;
+      return false;
     }
   } catch (error) {
     if (error instanceof ExecutionDispatchOwnershipError) {
@@ -2919,40 +3125,52 @@ async function runWaves(
       // failure. In particular, never append ABORTED merely for losing a
       // dispatch race.
       rebuildRun(ctx, run.id);
-      return;
+      return false;
     }
     throw error;
   }
-  const ledger = new CostLedger(ctx.costLedgerPath);
-  const startedAtMs = Date.now();
-  // Per-node provenance captured as nodes complete, so the post-wave audit
-  // pipeline (BUG A) can read full output text — NODE_COMPLETED only carries
-  // a 200-char preview, not the full text.
-  const nodeResults = new Map<string, { outputPath: string; modelId: string }>();
+  return true;
+}
 
+/** True while this process still owns dispatch; a lost ownership rebuilds the run and returns false, other errors propagate. */
+function holdsDispatchOwnership(wc: WaveRunContext): boolean {
+  const { ctx, run, log, lease, executionId, planHash, decisionId } = wc;
+  try {
+    assertCurrentDispatchOwnership(
+      log,
+      executionId,
+      run.id,
+      planHash,
+      decisionId,
+      lease,
+    );
+  } catch (error) {
+    if (error instanceof ExecutionDispatchOwnershipError) {
+      rebuildRun(ctx, run.id);
+      return false;
+    }
+    throw error;
+  }
+  return true;
+}
+
+/** Runs the scheduler wave loop (executeNode with enforcePolicy: true); false means the run stopped before every wave completed. */
+async function runSchedulerWaves(
+  wc: WaveRunContext,
+  sched: Scheduler,
+  ledger: CostLedger,
+  nodeResults: Map<string, { outputPath: string; modelId: string }>,
+  projectWorkingDirectory: string,
+): Promise<boolean> {
+  const { ctx, run, log, options, lease, executionId, planHash, decisionId, dag } = wc;
   while (!sched.isComplete()) {
     const waveEvents = log.read(executionId);
     if (hasEvent(waveEvents, "ABORTED") || hasEvent(waveEvents, "EXECUTION_COMPLETED")) {
       rebuildRun(ctx, run.id);
-      return;
+      return false;
     }
-    if (await reconcileIfRequested()) return;
-    try {
-      assertCurrentDispatchOwnership(
-        log,
-        executionId,
-        run.id,
-        planHash,
-        loadedDecision.decisionId,
-        lease,
-      );
-    } catch (error) {
-      if (error instanceof ExecutionDispatchOwnershipError) {
-        rebuildRun(ctx, run.id);
-        return;
-      }
-      throw error;
-    }
+    if (await reconcileWave(wc)) return false;
+    if (!holdsDispatchOwnership(wc)) return false;
 
     const ready = sched.getReadyNodes();
     if (ready.length === 0) break;
@@ -2982,7 +3200,7 @@ async function runWaves(
             executionId,
             run.id,
             planHash,
-            loadedDecision.decisionId,
+            decisionId,
             lease,
           ),
           projectWorkingDirectory,
@@ -2999,7 +3217,7 @@ async function runWaves(
       outcome.status === "rejected" && outcome.reason instanceof ExecutionDispatchOwnershipError
     )) {
       rebuildRun(ctx, run.id);
-      return;
+      return false;
     }
 
     let waveFailed = false;
@@ -3017,36 +3235,30 @@ async function runWaves(
 
     if (waveFailed) {
       if (analyzeCancellation(log.read(), executionId).request !== undefined) {
-        await reconcileIfRequested();
+        await reconcileWave(wc);
       }
       rebuildRun(ctx, run.id);
-      return;
+      return false;
     }
-    if (await reconcileIfRequested()) return;
+    if (await reconcileWave(wc)) return false;
   }
+  return true;
+}
 
+/** Runs the post-wave audit pipeline (cost finalization, audit-gap record, three-layer audit) under the terminal and ownership guards; false means the run stopped. */
+async function auditCompletedWaves(
+  wc: WaveRunContext,
+  nodeResults: Map<string, { outputPath: string; modelId: string }>,
+  restoredCompleted: readonly string[],
+): Promise<boolean> {
+  const { ctx, run, log, options, executionId, decisionId, dag, decision } = wc;
   const beforeFinalize = log.read(executionId);
   if (hasEvent(beforeFinalize, "ABORTED") || hasEvent(beforeFinalize, "EXECUTION_COMPLETED")) {
     rebuildRun(ctx, run.id);
-    return;
+    return false;
   }
-  if (await reconcileIfRequested()) return;
-  try {
-    assertCurrentDispatchOwnership(
-      log,
-      executionId,
-      run.id,
-      planHash,
-      loadedDecision.decisionId,
-      lease,
-    );
-  } catch (error) {
-    if (error instanceof ExecutionDispatchOwnershipError) {
-      rebuildRun(ctx, run.id);
-      return;
-    }
-    throw error;
-  }
+  if (await reconcileWave(wc)) return false;
+  if (!holdsDispatchOwnership(wc)) return false;
   if (!hasEvent(beforeFinalize, "COST_SUMMARY")) finalizeCost(executionId, log);
   recordAuditGapForRestoredNodes(log, executionId, restoredCompleted);
   try {
@@ -3057,36 +3269,31 @@ async function runWaves(
       dag,
       nodeResults,
       decision,
-      loadedDecision.decisionId,
+      decisionId,
       options,
       ctx.outputsDir,
     );
   } catch (error) {
     if (error instanceof CancellationAdmissionBlockedError ||
         analyzeCancellation(log.read(), executionId).request !== undefined) {
-      await reconcileIfRequested();
+      await reconcileWave(wc);
       rebuildRun(ctx, run.id);
-      return;
+      return false;
     }
     throw error;
   }
-  if (await reconcileIfRequested()) return;
-  try {
-    assertCurrentDispatchOwnership(
-      log,
-      executionId,
-      run.id,
-      planHash,
-      loadedDecision.decisionId,
-      lease,
-    );
-  } catch (error) {
-    if (error instanceof ExecutionDispatchOwnershipError) {
-      rebuildRun(ctx, run.id);
-      return;
-    }
-    throw error;
-  }
+  if (await reconcileWave(wc)) return false;
+  if (!holdsDispatchOwnership(wc)) return false;
+  return true;
+}
+
+/** V1 Slice 3: runs the authorized project checks once and only for a fully completed run; false means the run stopped. */
+async function runProjectChecksStage(
+  wc: WaveRunContext,
+  sched: Scheduler,
+  projectWorkingDirectory: string,
+): Promise<boolean> {
+  const { run, log, executionId, decision } = wc;
   // V1 Slice 3: the authorized project checks run once the plan's work and its audits are done,
   // in the run's bound workspace, and are recorded apart from every verdict. They run only for a
   // run whose nodes all completed; they never change a node's audit result.
@@ -3101,8 +3308,14 @@ async function runWaves(
       checks: decision.projectChecks,
       workspace: projectWorkingDirectory,
     });
-    if (await reconcileIfRequested()) return;
+    if (await reconcileWave(wc)) return false;
   }
+  return true;
+}
+
+/** Appends EXECUTION_COMPLETED with the cost coverage and node counts unless already written, then rebuilds the run. */
+function completeExecution(wc: WaveRunContext, sched: Scheduler, startedAtMs: number): void {
+  const { ctx, run, log, executionId } = wc;
   const status = sched.getStatus();
   const terminalEvents = log.read(executionId);
   if (!hasEvent(terminalEvents, "EXECUTION_COMPLETED")) {
@@ -3120,6 +3333,44 @@ async function runWaves(
     });
   }
   rebuildRun(ctx, run.id);
+}
+
+async function runWaves(
+  ctx: ProjectContext,
+  run: RunRecord,
+  log: AuditLog,
+  options: OrchestrationRuntimeOptions,
+  lease: ExecutionLockLease,
+): Promise<void> {
+  const executionId = run.executionId as string;
+  const initialEvents = log.read(executionId);
+  if (hasEvent(initialEvents, "ABORTED") || hasEvent(initialEvents, "EXECUTION_COMPLETED")) {
+    rebuildRun(ctx, run.id);
+    return;
+  }
+  if (await reconcileCancellationIfRequested(ctx, run, log, executionId)) return;
+  const loaded = loadWaveGraphAndDecision(ctx, run, log, executionId);
+  if (loaded === undefined) return;
+  const { dag, planHash, decisionId, decision } = loaded;
+  if (!verifyPolicyAndRevalidateGraph(ctx, run, log, executionId, dag, decision)) return;
+  const projectWorkingDirectory = resolveBoundWorkspace(ctx, run, log, executionId);
+  if (projectWorkingDirectory === undefined) return;
+  const restored = restoreSchedulerOrStop(ctx, run, log, executionId, dag, decision, initialEvents);
+  if (restored === undefined) return;
+  const { sched, restoredCompleted } = restored;
+  const wc: WaveRunContext = { ctx, run, log, options, lease, executionId, planHash, decisionId, dag, decision };
+  if (!claimDispatchOrStop(wc)) return;
+  const ledger = new CostLedger(ctx.costLedgerPath);
+  const startedAtMs = Date.now();
+  // Per-node provenance captured as nodes complete, so the post-wave audit
+  // pipeline (BUG A) can read full output text — NODE_COMPLETED only carries
+  // a 200-char preview, not the full text.
+  const nodeResults = new Map<string, { outputPath: string; modelId: string }>();
+
+  if (!(await runSchedulerWaves(wc, sched, ledger, nodeResults, projectWorkingDirectory))) return;
+  if (!(await auditCompletedWaves(wc, nodeResults, restoredCompleted))) return;
+  if (!(await runProjectChecksStage(wc, sched, projectWorkingDirectory))) return;
+  completeExecution(wc, sched, startedAtMs);
 }
 
 /** PA-9 (HD-4): refusal code for a run whose project registers no usable target. */

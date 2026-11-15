@@ -854,11 +854,41 @@ export async function executeNodeForTest(params: ExecuteNodeTestParams): Promise
   return executeNodeInternal({ ...params, enforcePolicy: params.enforcePolicy === true });
 }
 
-/**
- * Resolve, spawn, measure, and log one node. Throws (after writing NODE_FAILED)
- * when the spawn fails so the caller surfaces a non-zero exit.
- */
-async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNodeResult> {
+/** Mutable per-node bookkeeping shared by the helpers below; nothing here is authority. */
+interface NodeRunState {
+  readonly capturesArtifacts: boolean;
+  artifactRoot: ArtifactRootAuthority | undefined;
+  executorType: string;
+  /** C4 evidence: the verified identity behind an enforced execution. */
+  executorVerification: Extract<ExecutorIdentityVerification, { ok: true }> | undefined;
+  /** Additive evidence for every concrete worker child call in this node. */
+  workerInvocationProvenance: Record<string, unknown>[];
+  /** F8: per-invocation tool ledger entries (record-and-display only). */
+  readonly workerToolActivity: ToolActivityInvocation[];
+  /** F8 (L4-03): every admitted governed worker call with its adapter envelope. */
+  readonly admittedWorkerEnvelopes: Map<string, ToolActivityInvocation["envelope"]>;
+  readonly admittedInvocationIds: Set<string>;
+  readonly settledInvocationIds: Set<string>;
+  nodeInvocationCallId: string;
+  nodeStarted: boolean;
+  appendNodeStarted: () => void;
+}
+
+/** The policy decision, node policy, model, harness, provider and endpoint resolved for one node. */
+interface NodeResolution {
+  enforcementDecision: PolicyDecision | undefined;
+  enforcedNp: NodePolicy | undefined;
+  modelTier: string;
+  modelSource: string;
+  concreteModel: string;
+  harness: string;
+  harnessSource: string;
+  provider: string | null | undefined;
+  endpoint: { baseUrl: string; apiKeyEnv: string } | null;
+}
+
+/** Enforced-path preconditions: reload the persisted run/plan/decision authority and refuse any mismatch. */
+function resolveAuthoritativeParams(params: ExecuteNodeParams): ExecuteNodeParams {
   if (params.enforcePolicy) {
     if (!params.projectCtx || !params.authoritativeRunId) {
       params.auditLog.append("AUDIT_FAIL", params.executionId, {
@@ -939,18 +969,16 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
       projectIdentity: params.projectCtx.projectIdentity,
     };
   }
+  return params;
+}
 
-  const { plan, nodeId, executionId, auditLog, outputsDir } = params;
-  const cfg: PolicyConfig = params.policyConfig ?? {};
-
-  const node: DAGNode | undefined = plan.nodes.find(n => n.id === nodeId);
-  if (!node) throw new Error(`execute-node: node "${nodeId}" not found in plan`);
-  ensureCoverageAnchor(auditLog, executionId, {
-    run_id: params.authoritativeRunId ?? `legacy_${executionId}`,
-    role: "task_executor",
-    node_id: node.id,
-  });
-
+/** Gate 0: resolve the enforcement decision (and, when enforcing, the granted NodePolicy) before any NODE_STARTED. */
+function resolveEnforcementPolicy(
+  params: ExecuteNodeParams,
+  plan: DAGPlan,
+  node: DAGNode,
+): { enforcementDecision: PolicyDecision | undefined; enforcedNp: NodePolicy | undefined } {
+  const { executionId, auditLog } = params;
   // 0. Policy enforcement (security fix C1/C3). Gates run BEFORE any NODE_STARTED
   //    is written. The decision (injected → persisted → re-evaluated) is also
   //    handed to the bridge so the node spawns with ONLY its approved tools.
@@ -985,12 +1013,17 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     }
     // denied/unenforced cases are handled by enforceExecutionGates which already ran
   }
+  return { enforcementDecision, enforcedNp };
+}
 
-  // 1. Resolve the model.
-  // CS-04 enforcement path: use decision's modelTier + modelId directly.
-  // Non-enforcement path: A persisted/injected PolicyDecision's hard `model`
-  // override is the PRIMARY source (fix M1). Re-derivation via resolveNodeModel
-  // (§D.4) is only a fallback for when no decision is available at all.
+/** Resolve the model tier, its source, and the concrete model id for a node. */
+function resolveModelSelection(
+  params: ExecuteNodeParams,
+  node: DAGNode,
+  cfg: PolicyConfig,
+  enforcementDecision: PolicyDecision | undefined,
+  enforcedNp: NodePolicy | undefined,
+): { modelTier: string; modelSource: string; concreteModel: string } {
   let modelTier: string;
   let modelSource: string;
   let concreteModel: string;
@@ -1032,8 +1065,16 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     const providerModelSpec = providerForModel ? resolveModelForProvider(modelTier as ModelTier, providerForModel) : null;
     concreteModel = providerModelSpec?.id ?? DEFAULT_MODEL_IDS[modelTier as keyof typeof DEFAULT_MODEL_IDS] ?? modelTier;
   }
+  return { modelTier, modelSource, concreteModel };
+}
 
-  // 2. Resolve the harness (registry + allow-list, mirroring PolicyGate).
+/** Resolve the harness, its source, and the provider (registry + allow-list, mirroring PolicyGate). */
+function resolveHarnessSelection(
+  params: ExecuteNodeParams,
+  node: DAGNode,
+  cfg: PolicyConfig,
+  enforcedNp: NodePolicy | undefined,
+): { harness: string; harnessSource: string; provider: string | null | undefined } {
   const omnigentActive = params.omnigentActive ?? (omnigentConfigFromEnv() !== null);
   let harness: string;
   let harnessSource: string;
@@ -1060,8 +1101,17 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     }
     provider = harness === "claude" ? undefined : getProviderForHarness(harness)?.id;
   }
+  return { harness, harnessSource, provider };
+}
 
-  // 1b. Provider endpoint — CS-04 §3: from decision.providerEndpoints on enforcement path.
+/** Resolve the provider endpoint from the decision on the enforced path; refuses a missing endpoint. */
+function resolveProviderEndpoint(
+  params: ExecuteNodeParams,
+  node: DAGNode,
+  enforcedNp: NodePolicy | undefined,
+  enforcementDecision: PolicyDecision | undefined,
+): { baseUrl: string; apiKeyEnv: string } | null {
+  const { executionId, auditLog } = params;
   let endpoint: { baseUrl: string; apiKeyEnv: string } | null = null;
   if (params.enforcePolicy && enforcedNp && enforcedNp.provider !== null && enforcementDecision) {
     const ep = enforcementDecision.providerEndpoints?.[enforcedNp.provider];
@@ -1083,12 +1133,16 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     }
     endpoint = ep;
   }
+  return endpoint;
+}
 
-  // 3. Build the self-contained cold-start prompt (§B.3).
-  // U044 / decision 3: every output path is scoped to THIS execution. Node
-  // outputs live at <outputsDir>/<executionId>/<nodeId>/<nodeId>.txt, so two
-  // executions sharing a node id can never name the same physical object.
-  const executionOutputsDir = executionScopedOutputsDir(outputsDir, executionId);
+/** Verify every dependency has recorded output (NODE_FAILED otherwise) and build the cold-start prompt. */
+function buildNodePrompt(
+  params: ExecuteNodeParams,
+  node: DAGNode,
+  executionOutputsDir: string,
+): string {
+  const { plan, executionId, auditLog } = params;
   // A node whose dependency has no recorded, non-empty output is not started: a hand-off that carries nothing
   // must not run as if it had carried something (the context would only say "(no output recorded)").
   const missingDependencies = (node.depends_on ?? []).filter((depId) => {
@@ -1101,479 +1155,399 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     throw new Error(`execute-node: ${error}`);
   }
   const contextPrompt = buildNodeContext(node, plan, { outputsDir: executionOutputsDir });
+  return contextPrompt;
+}
 
-  // 3b. Resolve the cwd for this node. `workspaceForNode` returns the isolated
-  //     per-node worktree for file-writing nodes only (undefined for read-only
-  //     nodes and whenever no isolated workspace is active — true today on the
-  //     real run path, which never allocates one). When that resolves to
-  //     nothing, fall back to the project's registered working directory,
-  //     which applies uniformly to every node type: research/review must see
-  //     the same directory implement/deliver operate on, not Aegis's own cwd.
-  //     We only override the bridge's executor when a cwd or a test factory is
-  //     in play, so the no-cwd path still lets the bridge pick claude/Omnigent.
-  const workspaceCwd = workspaceForNode(node, params.workspace) ?? params.projectWorkingDirectory;
-
-  // PA-8: a known v3 implement node's review is bound to its declared
-  // artifacts. The capture root is the exact root resolved for THIS worker
-  // invocation (set below, before the worker runs) — never rediscovered later
-  // from process cwd, changed project config, or audit-time state.
-  const capturesArtifacts = classifyPlanVersion(plan.planVersion) === "v3" && node.type === "implement";
-  let artifactRoot: ArtifactRootAuthority | undefined;
-  const bindArtifactRoot = (root: string): void => {
-    if (!capturesArtifacts || artifactRoot !== undefined) return;
-    let identity: IdentitySnapshot | null = null;
-    try {
-      identity = observeIdentity(root);
-    } catch {
-      identity = null;
-    }
-    artifactRoot = { root, identityBeforeInvocation: identity };
-  };
-
-  // CS-04 §3: assertExecutorIdentity BEFORE any executor is constructed.
-  if (params.enforcePolicy && enforcedNp && enforcementDecision) {
-    assertExecutorIdentity(enforcedNp, enforcementDecision, params, auditLog);
+/** Bind the artifact capture root once for this worker invocation (PA-8). */
+function bindArtifactRoot(state: NodeRunState, root: string): void {
+  if (!state.capturesArtifacts || state.artifactRoot !== undefined) return;
+  let identity: IdentitySnapshot | null = null;
+  try {
+    identity = observeIdentity(root);
+  } catch {
+    identity = null;
   }
+  state.artifactRoot = { root, identityBeforeInvocation: identity };
+}
 
-  // Track which executor (CLI or API) we end up using for logging.
-  let executorType = "unknown";
-  /** C4 evidence: the verified identity behind an enforced execution. */
-  let executorVerification: Extract<ExecutorIdentityVerification, { ok: true }> | undefined;
-  /** Additive evidence for every concrete worker child call in this node. */
-  let workerInvocationProvenance: Record<string, unknown>[] = [];
-  // F8: per-invocation tool ledger entries (record-and-display only; nothing
-  // here or downstream reads them for authority).
-  const workerToolActivity: ToolActivityInvocation[] = [];
-  // F8 (L4-03): every admitted governed worker call, with the envelope the
-  // adapter builds for it, so a call that never settled is recorded as such.
-  const admittedWorkerEnvelopes = new Map<string, ToolActivityInvocation["envelope"]>();
-  const toolActivityForWrite = (): ToolActivityInvocation[] => {
-    const seen = new Set(workerToolActivity.map((a) => a.invocation_call_id));
-    const missing: ToolActivityInvocation[] = [...admittedWorkerEnvelopes]
-      .filter(([id]) => !seen.has(id))
-      // X1-04: an admitted call that execute-node itself settled (it stopped
-      // the node while the call was in flight) has no transcript — it is
-      // not_observed, not not_settled.
-      .map(([id, envelope]) => ({ status: "unavailable", reason: settledInvocationIds.has(id) ? "not_observed" : "not_settled", invocation_call_id: id, envelope }));
-    return [...workerToolActivity, ...missing];
-  };
-  const admittedInvocationIds = new Set<string>();
-  const settledInvocationIds = new Set<string>();
-  let nodeInvocationCallId = `inv_direct_${randomUUID().replace(/-/g, "")}`;
-  // Governed workers mark NODE_STARTED only after their concrete authority has
-  // been sealed and validated. The non-governed compatibility path keeps its
-  // existing single pre-dispatch event.
-  let nodeStarted = false;
-  let appendNodeStarted: () => void = () => {};
+/** Tool-activity ledger for writing: recorded entries plus admitted-but-unsettled calls. */
+function toolActivityForWrite(state: NodeRunState): ToolActivityInvocation[] {
+  const seen = new Set(state.workerToolActivity.map((a) => a.invocation_call_id));
+  const missing: ToolActivityInvocation[] = [...state.admittedWorkerEnvelopes]
+    .filter(([id]) => !seen.has(id))
+    // X1-04: an admitted call that execute-node itself settled (it stopped
+    // the node while the call was in flight) has no transcript — it is
+    // not_observed, not not_settled.
+    .map(([id, envelope]) => ({ status: "unavailable", reason: state.settledInvocationIds.has(id) ? "not_observed" : "not_settled", invocation_call_id: id, envelope }));
+  return [...state.workerToolActivity, ...missing];
+}
 
-  let executorOverride: AgentExecutor | undefined;
-  // Codex Worker MVP: a codex node is constructed from the approved Codex
-  // identity; every other node from the approved Claude identity.
-  const workerHarness: "claude" | "codex" | "deepseek-acp" =
-    enforcedNp?.harness === "codex" ? "codex" : enforcedNp?.harness === "deepseek-acp" ? "deepseek-acp" : "claude";
-  const enforcedIdentity =
-    params.enforcePolicy && enforcementDecision
-      ? workerHarness === "codex"
-        ? (enforcementDecision as PolicyDecision & { approvedCodexExecutor?: unknown }).approvedCodexExecutor
-        : workerHarness === "deepseek-acp"
-          ? (enforcementDecision as PolicyDecision & { approvedDeepseekExecutor?: unknown }).approvedDeepseekExecutor
-          : (enforcementDecision as PolicyDecision & { approvedExecutor?: unknown }).approvedExecutor
-      : undefined;
-  if (enforcedIdentity !== undefined) {
-    // ── ENFORCED CONSTRUCTION (P0-B2 Issues 1 & 2) ──────────────────────────
-    // The executor is CONSTRUCTED from the approved identity. It is never
-    // supplied, never produced by a caller factory, and never selected from the
-    // environment or from machine state: `AEGIS_EXECUTOR` is read only at
-    // decision capture (decision-store.ts), and no `which claude` probe or API
-    // fallback exists on this path (they were removed), so
-    // an approved local CLI can no longer become an API call (A-S6) and no
-    // factory output can move the approved path.
-    //
-    // `bin` is the approved absolute path. That binds WHICH executable is
-    // launched; it does NOT re-verify its bytes immediately before the spawn —
-    // that is PKG-C4, and residual R4-LOCAL stays open until then (ADR-006).
-    const identity = validateExecutorIdentity(enforcedIdentity);
-    if (!identity.ok) {
-      // Unreachable: validateDecision and assertExecutorIdentity both refuse a
-      // decision without a valid identity. Fails closed regardless.
-      auditLog.append("NODE_FAILED", executionId, {
-        node_id: node.id,
-        node_name: node.name,
-        error: `approved executor identity is malformed: ${identity.reason}`,
-        reason: "decision_incomplete",
-      });
-      throw new Error(`execute-node: decision_incomplete — approved executor identity is malformed`);
-    }
-    const boundDecision = enforcementDecision;
-    if (!boundDecision) {
-      throw new Error("execute-node: decision_incomplete — worker decision is absent");
-    }
-    // ── C4 authority-layer gate ────────────────────────────────────────────
-    // Verify the approved executable BEFORE `NODE_STARTED` is written, so a
-    // node whose executor already fails identity never produces a start record
-    // and never reaches the spawn boundary at all. This is distinct from — and
-    // does not replace — the immediate pre-spawn revalidation inside
-    // `runClaudeCli`, which is the security-critical one and runs per spawn.
-    const preflight = verifyLocalExecutorIdentity(identity.identity);
-    if (!preflight.ok) {
-      auditLog.append("AUDIT_FAIL", executionId, {
-        node_id: node.id,
-        audit_layer: "policy_decision",
-        policy_deny_code: "executor_mismatch",
-        reason: `approved executor failed revalidation (${preflight.code}): ${preflight.reason}`,
-        remediation_action: "human_required",
-      });
-      auditLog.append("NODE_FAILED", executionId, {
-        node_id: node.id,
-        node_name: node.name,
-        error: `executor identity revalidation failed (${preflight.code}): ${preflight.reason}`,
-        reason: "executor_identity_mismatch",
-      });
-      // No fallback of any kind: not PATH, not a default binary, not the API.
-      throw new Error(
-        `execute-node: executor_identity_mismatch — ${preflight.code}: ${preflight.reason}`
+/**
+ * Enforced construction (P0-B2): build the worker executor from the approved
+ * identity, preflight it (C4), and return the closure that invokes the harness
+ * registry (with delegation endpoint and tool-activity ledger) per worker round.
+ */
+function buildEnforcedWorkerExecutor(args: {
+  params: ExecuteNodeParams;
+  plan: DAGPlan;
+  node: DAGNode;
+  workspaceCwd: string | undefined;
+  resolution: NodeResolution;
+  workerHarness: "claude" | "codex" | "deepseek-acp";
+  enforcedIdentity: unknown;
+  state: NodeRunState;
+}): AgentExecutor {
+  const { params, plan, node, workspaceCwd, resolution, workerHarness, enforcedIdentity, state } = args;
+  const { executionId, auditLog } = params;
+  const { enforcementDecision, enforcedNp } = resolution;
+  const { workerToolActivity, admittedWorkerEnvelopes, admittedInvocationIds, settledInvocationIds } = state;
+  const identity = validateExecutorIdentity(enforcedIdentity);
+  if (!identity.ok) {
+    // Unreachable: validateDecision and assertExecutorIdentity both refuse a
+    // decision without a valid identity. Fails closed regardless.
+    auditLog.append("NODE_FAILED", executionId, {
+      node_id: node.id,
+      node_name: node.name,
+      error: `approved executor identity is malformed: ${identity.reason}`,
+      reason: "decision_incomplete",
+    });
+    throw new Error(`execute-node: decision_incomplete — approved executor identity is malformed`);
+  }
+  const boundDecision = enforcementDecision;
+  if (!boundDecision) {
+    throw new Error("execute-node: decision_incomplete — worker decision is absent");
+  }
+  // ── C4 authority-layer gate ────────────────────────────────────────────
+  // Verify the approved executable BEFORE `NODE_STARTED` is written, so a
+  // node whose executor already fails identity never produces a start record
+  // and never reaches the spawn boundary at all. This is distinct from — and
+  // does not replace — the immediate pre-spawn revalidation inside
+  // `runClaudeCli`, which is the security-critical one and runs per spawn.
+  const preflight = verifyLocalExecutorIdentity(identity.identity);
+  if (!preflight.ok) {
+    auditLog.append("AUDIT_FAIL", executionId, {
+      node_id: node.id,
+      audit_layer: "policy_decision",
+      policy_deny_code: "executor_mismatch",
+      reason: `approved executor failed revalidation (${preflight.code}): ${preflight.reason}`,
+      remediation_action: "human_required",
+    });
+    auditLog.append("NODE_FAILED", executionId, {
+      node_id: node.id,
+      node_name: node.name,
+      error: `executor identity revalidation failed (${preflight.code}): ${preflight.reason}`,
+      reason: "executor_identity_mismatch",
+    });
+    // No fallback of any kind: not PATH, not a default binary, not the API.
+    throw new Error(
+      `execute-node: executor_identity_mismatch — ${preflight.code}: ${preflight.reason}`
+    );
+  }
+  state.executorVerification = preflight;
+
+  const workerDirectory = workerWorkingDirectory(workspaceCwd, params.projectIdentity!);
+  bindArtifactRoot(state, workerDirectory.cwd);
+  const workerRegistry = params.testExecutorTransport !== undefined
+    ? new HarnessAdapterRegistry({
+        claudeAdapter: new ClaudeCodeAdapter({ executor: params.testExecutorTransport }),
+      })
+    : getAlphaHarnessAdapterRegistry();
+  const workerPlanHash = computePlanHash(plan);
+  if (workerPlanHash === undefined) {
+    throw new Error("execute-node: cannot establish worker plan identity");
+  }
+  const decisionId = (enforcementDecision as PolicyDecision & { decisionId?: string }).decisionId;
+  if (!decisionId) {
+    throw new Error("execute-node: decision_incomplete — worker decisionId is absent");
+  }
+  const workerExpiresAt = new Date(Date.parse(boundDecision.decidedAt) + 24 * 60 * 60 * 1000).toISOString();
+  const canonicalWorkerEnvelope = capabilityEnvelopeForNode(node, boundDecision);
+  let workerCallCount = 0;
+  state.workerInvocationProvenance = [];
+  const executor: AgentExecutor = async (prompt, tools, model): Promise<import("./subagent-bridge.js").ExecutorResult> => {
+    if (model !== enforcedNp!.modelId) {
+      throw new AgentInvocationError(
+        "MODEL_ID_MISMATCH",
+        `worker bridge supplied model "${model}" but NodePolicy binds "${enforcedNp!.modelId}"`,
+        "",
+        "task_executor",
+        workerHarness,
+        model,
+        null,
+        false,
       );
     }
-    executorVerification = preflight;
-
-    const workerDirectory = workerWorkingDirectory(workspaceCwd, params.projectIdentity!);
-    bindArtifactRoot(workerDirectory.cwd);
-    const workerRegistry = params.testExecutorTransport !== undefined
-      ? new HarnessAdapterRegistry({
-          claudeAdapter: new ClaudeCodeAdapter({ executor: params.testExecutorTransport }),
-        })
-      : getAlphaHarnessAdapterRegistry();
-    const workerPlanHash = computePlanHash(plan);
-    if (workerPlanHash === undefined) {
-      throw new Error("execute-node: cannot establish worker plan identity");
+    workerCallCount += 1;
+    const input: WorkerInvocationInput = {
+      kind: "worker_node_round",
+      node_id: node.id,
+      node_type: node.type,
+      required_capabilities: node.required_capabilities ?? [],
+      authoritative_goal: plan.goal,
+      node_description: node.description,
+      context_prompt: prompt,
+      round_index: workerCallCount,
+    };
+    const context = createBoundedContext({
+      node_id: node.id,
+      node_type: node.type,
+      execution_id: executionId,
+      context_prompt: prompt,
+    }, WORKER_CONTEXT_MAX_BYTES);
+    const deniedTools = [...CLAUDE_SECURITY_TOOL_DENIALS]
+      .filter((tool) => !tools.includes(tool));
+    const toolEnvelope: ToolCapabilityEnvelope = createToolCapabilityEnvelope({
+      envelopeId: `aegis:worker:${node.id}:${workerCallCount}`,
+      allowedTools: tools,
+      disallowedTools: deniedTools,
+      // These fields describe the concrete filtered worker envelope, not the
+      // raw PolicyGate flags. In particular U026 may remove Bash even when
+      // allowShell is true, so metadata must not advertise an unavailable
+      // shell capability.
+      network: tools.some((tool) => tool === "WebSearch" || tool === "WebFetch") ? "node_policy" : false,
+      fileWrite: tools.some((tool) => tool === "Write" || tool === "Edit" || tool === "NotebookEdit") ? "node_policy" : false,
+      shell: tools.includes("Bash") ? "node_policy" : false,
+      gitOps: canonicalWorkerEnvelope.capabilities.gitOps ? "node_policy" : false,
+    });
+    if (!params.projectCtx || !params.authoritativeRunId || !params.projectIdentity) {
+      throw new AgentInvocationError(
+        "AUTHORITY_MISMATCH",
+        "worker dispatch has no persisted run/PlanGraph authority source",
+        "",
+        "task_executor",
+        workerHarness,
+        enforcedNp!.modelId,
+      );
     }
-    const decisionId = (enforcementDecision as PolicyDecision & { decisionId?: string }).decisionId;
-    if (!decisionId) {
-      throw new Error("execute-node: decision_incomplete — worker decisionId is absent");
-    }
-    const workerExpiresAt = new Date(Date.parse(boundDecision.decidedAt) + 24 * 60 * 60 * 1000).toISOString();
-    const canonicalWorkerEnvelope = capabilityEnvelopeForNode(node, boundDecision);
-    let workerCallCount = 0;
-    workerInvocationProvenance = [];
-    executorOverride = async (prompt, tools, model): Promise<import("./subagent-bridge.js").ExecutorResult> => {
-      if (model !== enforcedNp!.modelId) {
-        throw new AgentInvocationError(
-          "MODEL_ID_MISMATCH",
-          `worker bridge supplied model "${model}" but NodePolicy binds "${enforcedNp!.modelId}"`,
-          "",
-          "task_executor",
-          workerHarness,
-          model,
-          null,
-          false,
-        );
-      }
-      workerCallCount += 1;
-      const input: WorkerInvocationInput = {
-        kind: "worker_node_round",
+    const authoritativeProjectContext = params.projectCtx;
+    const authoritativeRunId = params.authoritativeRunId;
+    const authority = bindInvocationAuthorityFromSource({
+      run_id: authoritativeRunId,
+      execution_id: executionId,
+      role: "task_executor",
+      project_identity: workerProjectIdentityBinding(params.projectIdentity!),
+      policy_source_identity: workerPolicySourceIdentity(boundDecision.policySource),
+      catalog_identity: catalogIdentityBinding(),
+      assignment_digest: workerAssignmentDigest(enforcedNp!),
+      harness_id_bound: workerHarness,
+      model_id_bound: enforcedNp!.modelId,
+      model_tier_bound: enforcedNp!.modelTier,
+      invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
+      approved_executor: identity.identity,
+      source_binding: {
+        kind: "node_policy",
+        policy_decision_id: decisionId,
         node_id: node.id,
         node_type: node.type,
         required_capabilities: node.required_capabilities ?? [],
-        authoritative_goal: plan.goal,
-        node_description: node.description,
-        context_prompt: prompt,
-        round_index: workerCallCount,
-      };
-      const context = createBoundedContext({
-        node_id: node.id,
-        node_type: node.type,
-        execution_id: executionId,
-        context_prompt: prompt,
-      }, WORKER_CONTEXT_MAX_BYTES);
-      const deniedTools = [...CLAUDE_SECURITY_TOOL_DENIALS]
-        .filter((tool) => !tools.includes(tool));
-      const toolEnvelope: ToolCapabilityEnvelope = createToolCapabilityEnvelope({
-        envelopeId: `aegis:worker:${node.id}:${workerCallCount}`,
-        allowedTools: tools,
-        disallowedTools: deniedTools,
-        // These fields describe the concrete filtered worker envelope, not the
-        // raw PolicyGate flags. In particular U026 may remove Bash even when
-        // allowShell is true, so metadata must not advertise an unavailable
-        // shell capability.
-        network: tools.some((tool) => tool === "WebSearch" || tool === "WebFetch") ? "node_policy" : false,
-        fileWrite: tools.some((tool) => tool === "Write" || tool === "Edit" || tool === "NotebookEdit") ? "node_policy" : false,
-        shell: tools.includes("Bash") ? "node_policy" : false,
-        gitOps: canonicalWorkerEnvelope.capabilities.gitOps ? "node_policy" : false,
-      });
-      if (!params.projectCtx || !params.authoritativeRunId || !params.projectIdentity) {
-        throw new AgentInvocationError(
-          "AUTHORITY_MISMATCH",
-          "worker dispatch has no persisted run/PlanGraph authority source",
-          "",
-          "task_executor",
-          workerHarness,
-          enforcedNp!.modelId,
-        );
-      }
-      const authoritativeProjectContext = params.projectCtx;
-      const authoritativeRunId = params.authoritativeRunId;
-      const authority = bindInvocationAuthorityFromSource({
-        run_id: authoritativeRunId,
-        execution_id: executionId,
-        role: "task_executor",
-        project_identity: workerProjectIdentityBinding(params.projectIdentity!),
-        policy_source_identity: workerPolicySourceIdentity(boundDecision.policySource),
-        catalog_identity: catalogIdentityBinding(),
-        assignment_digest: workerAssignmentDigest(enforcedNp!),
-        harness_id_bound: workerHarness,
-        model_id_bound: enforcedNp!.modelId,
-        model_tier_bound: enforcedNp!.modelTier,
-        invocation_profile_id: DEFAULT_INVOCATION_PROFILE_ID,
-        approved_executor: identity.identity,
-        source_binding: {
-          kind: "node_policy",
-          policy_decision_id: decisionId,
-          node_id: node.id,
-          node_type: node.type,
-          required_capabilities: node.required_capabilities ?? [],
-          policy_capabilities: {
-            allowFileWrite: canonicalWorkerEnvelope.capabilities.fileWrite,
-            allowShell: canonicalWorkerEnvelope.capabilities.shell,
-            allowNetwork: canonicalWorkerEnvelope.capabilities.network,
-            allowGitOps: canonicalWorkerEnvelope.capabilities.gitOps,
-          },
-          plan_hash: workerPlanHash,
-          decision_id: decisionId,
-          call_index: 1,
-          max_calls: 1,
+        policy_capabilities: {
+          allowFileWrite: canonicalWorkerEnvelope.capabilities.fileWrite,
+          allowShell: canonicalWorkerEnvelope.capabilities.shell,
+          allowNetwork: canonicalWorkerEnvelope.capabilities.network,
+          allowGitOps: canonicalWorkerEnvelope.capabilities.gitOps,
         },
-        input,
-        context,
-        working_directory: workerDirectory,
-        tool_capability_envelope: toolEnvelope,
+        plan_hash: workerPlanHash,
+        decision_id: decisionId,
         call_index: 1,
         max_calls: 1,
-        expires_at: workerExpiresAt,
-        authoritative_plan: plan,
-        authoritative_decision: boundDecision,
+      },
+      input,
+      context,
+      working_directory: workerDirectory,
+      tool_capability_envelope: toolEnvelope,
+      call_index: 1,
+      max_calls: 1,
+      expires_at: workerExpiresAt,
+      authoritative_plan: plan,
+      authoritative_decision: boundDecision,
+    });
+    const request: AgentInvocation = {
+      authority,
+      input,
+      output_contract_id: "aegis.worker-output@existing",
+      bounded_context: authority.bounded_context,
+      tool_capability_envelope: authority.tool_capability_envelope,
+      working_directory_authority: authority.working_directory_authority,
+    };
+    const workerAuthority = {
+      projectContext: authoritativeProjectContext,
+      runId: authoritativeRunId,
+    } as const;
+    // Preflight the exact source that the adapter will reload. This must run
+    // before NODE_STARTED so a forged or stale direct-library authority
+    // cannot leave execution evidence before the dispatch boundary rejects it.
+    const loadedWorkerAuthority = loadAuthoritativeWorkerSource(
+      workerAuthority,
+      executionId,
+      plan,
+    );
+    if (!loadedWorkerAuthority.ok) {
+      throw new AgentInvocationError(
+        "AUTHORITY_MISMATCH",
+        `worker persisted authority refused (${loadedWorkerAuthority.code}): ${loadedWorkerAuthority.reason}`,
+        authority.invocation_authority_id,
+        authority.role,
+        authority.harness_id_bound,
+        authority.model_id_bound,
+      );
+    }
+    const workerAuthorityValidation = validateWorkerAuthorityAgainstPlan(
+      authority.source_binding,
+      authority.tool_capability_envelope,
+      plan,
+      loadedWorkerAuthority.source.decision,
+    );
+    if (!workerAuthorityValidation.ok) {
+      throw new AgentInvocationError(
+        workerAuthorityValidation.code,
+        workerAuthorityValidation.reason,
+        authority.invocation_authority_id,
+        authority.role,
+        authority.harness_id_bound,
+        authority.model_id_bound,
+      );
+    }
+    try {
+      params.beforeWorkerInvocation?.();
+      const admitted = appendInvocationAdmission(auditLog, {
+        execution_id: executionId,
+        invocation_call_id: authority.invocation_call_id,
+        role: authority.role,
+        run_id: authority.run_id,
+        node_id: node.id,
       });
-      const request: AgentInvocation = {
-        authority,
-        input,
-        output_contract_id: "aegis.worker-output@existing",
-        bounded_context: authority.bounded_context,
-        tool_capability_envelope: authority.tool_capability_envelope,
-        working_directory_authority: authority.working_directory_authority,
-      };
-      const workerAuthority = {
-        projectContext: authoritativeProjectContext,
-        runId: authoritativeRunId,
-      } as const;
-      // Preflight the exact source that the adapter will reload. This must run
-      // before NODE_STARTED so a forged or stale direct-library authority
-      // cannot leave execution evidence before the dispatch boundary rejects it.
-      const loadedWorkerAuthority = loadAuthoritativeWorkerSource(
-        workerAuthority,
-        executionId,
-        plan,
-      );
-      if (!loadedWorkerAuthority.ok) {
-        throw new AgentInvocationError(
-          "AUTHORITY_MISMATCH",
-          `worker persisted authority refused (${loadedWorkerAuthority.code}): ${loadedWorkerAuthority.reason}`,
-          authority.invocation_authority_id,
-          authority.role,
-          authority.harness_id_bound,
-          authority.model_id_bound,
-        );
+      if (admitted === null) {
+        throw new CancellationAdmissionBlockedError(executionId, authority.invocation_call_id);
       }
-      const workerAuthorityValidation = validateWorkerAuthorityAgainstPlan(
-        authority.source_binding,
-        authority.tool_capability_envelope,
-        plan,
-        loadedWorkerAuthority.source.decision,
-      );
-      if (!workerAuthorityValidation.ok) {
-        throw new AgentInvocationError(
-          workerAuthorityValidation.code,
-          workerAuthorityValidation.reason,
-          authority.invocation_authority_id,
-          authority.role,
-          authority.harness_id_bound,
-          authority.model_id_bound,
-        );
-      }
-      try {
-        params.beforeWorkerInvocation?.();
-        const admitted = appendInvocationAdmission(auditLog, {
-          execution_id: executionId,
-          invocation_call_id: authority.invocation_call_id,
-          role: authority.role,
-          run_id: authority.run_id,
-          node_id: node.id,
-        });
-        if (admitted === null) {
-          throw new CancellationAdmissionBlockedError(executionId, authority.invocation_call_id);
-        }
-        admittedInvocationIds.add(authority.invocation_call_id);
-        admittedWorkerEnvelopes.set(authority.invocation_call_id, claudeCliToolEnvelope(authority.tool_capability_envelope.allowed_tools));
-        nodeInvocationCallId = authority.invocation_call_id;
-        appendNodeStarted();
-        // V1 Slice 2: when the approved decision lets this node delegate, the parent is
-        // given the one Aegis delegation tool. The host that serves it is bound here, to
-        // this invocation, and runs inside this process: it never starts another run.
-        const delegating = delegationTargetsFor((boundDecision as { delegation?: DelegationGrant }).delegation, node.id).length > 0;
-        const delegationEndpoint = delegating
-          ? await openDelegation({
-              runId: authority.run_id,
-              executionId,
-              projectIdentity: workerProjectIdentityBinding(params.projectIdentity!),
-              policySourceIdentity: workerPolicySourceIdentity(boundDecision.policySource),
-              workerAuthority,
-              plan,
-              decision: boundDecision as ExecutableDecision,
-              decisionId,
-              planHash: workerPlanHash,
-              parent: { nodeId: node.id, nodeType: node.type, harness: workerHarness, invocationCallId: authority.invocation_call_id },
-              auditLog,
-              registry: workerRegistry,
-            }, params.delegationParentMaxTurns !== undefined ? { parentMaxTurns: params.delegationParentMaxTurns } : {})
-          : undefined;
-        let invocationResult;
-        try {
-          invocationResult = await workerRegistry.invoke(
-            request,
+      admittedInvocationIds.add(authority.invocation_call_id);
+      admittedWorkerEnvelopes.set(authority.invocation_call_id, claudeCliToolEnvelope(authority.tool_capability_envelope.allowed_tools));
+      state.nodeInvocationCallId = authority.invocation_call_id;
+      state.appendNodeStarted();
+      // V1 Slice 2: when the approved decision lets this node delegate, the parent is
+      // given the one Aegis delegation tool. The host that serves it is bound here, to
+      // this invocation, and runs inside this process: it never starts another run.
+      const delegating = delegationTargetsFor((boundDecision as { delegation?: DelegationGrant }).delegation, node.id).length > 0;
+      const delegationEndpoint = delegating
+        ? await openDelegation({
+            runId: authority.run_id,
+            executionId,
+            projectIdentity: workerProjectIdentityBinding(params.projectIdentity!),
+            policySourceIdentity: workerPolicySourceIdentity(boundDecision.policySource),
             workerAuthority,
-            delegationEndpoint !== undefined ? { delegation: delegationEndpoint.surface } : undefined,
-          );
-        } finally {
-          // Ends the endpoint and terminates any delegated child still running.
-          await delegationEndpoint?.close();
-        }
+            plan,
+            decision: boundDecision as ExecutableDecision,
+            decisionId,
+            planHash: workerPlanHash,
+            parent: { nodeId: node.id, nodeType: node.type, harness: workerHarness, invocationCallId: authority.invocation_call_id },
+            auditLog,
+            registry: workerRegistry,
+          }, params.delegationParentMaxTurns !== undefined ? { parentMaxTurns: params.delegationParentMaxTurns } : {})
+        : undefined;
+      let invocationResult;
+      try {
+        invocationResult = await workerRegistry.invoke(
+          request,
+          workerAuthority,
+          delegationEndpoint !== undefined ? { delegation: delegationEndpoint.surface } : undefined,
+        );
+      } finally {
+        // Ends the endpoint and terminates any delegated child still running.
+        await delegationEndpoint?.close();
+      }
+      appendInvocationSettlement(auditLog, {
+        execution_id: executionId,
+        invocation_call_id: authority.invocation_call_id,
+        role: authority.role,
+        run_id: authority.run_id,
+        node_id: node.id,
+        business_outcome: "completed",
+        resource_outcome: "exited_and_closed",
+        observed_by: "worker_harness_adapter",
+        process_result: { kind: "adapter_returned", ok: true },
+      });
+      settledInvocationIds.add(authority.invocation_call_id);
+      if (invocationResult.tool_activity !== undefined) workerToolActivity.push(invocationResult.tool_activity);
+      state.workerInvocationProvenance.push({
+        ...invocationProvenanceFromResult(authority, invocationResult, "completed"),
+        ...{
+          executor_identity_digest: sha256Json(canonicalExecutorIdentityMaterial(authority.approved_executor)),
+          node_id: node.id,
+        },
+      });
+      return {
+        output: invocationResult.output,
+        ...(invocationResult.token_data?.input_tokens !== undefined
+          ? { inputTokens: invocationResult.token_data.input_tokens }
+          : {}),
+        ...(invocationResult.token_data?.output_tokens !== undefined
+          ? { outputTokens: invocationResult.token_data.output_tokens }
+          : {}),
+        model: invocationResult.model_id_invoked ?? undefined,
+      };
+    } catch (error) {
+      if (admittedInvocationIds.has(authority.invocation_call_id) &&
+          !settledInvocationIds.has(authority.invocation_call_id) &&
+          !(error instanceof CancellationAdmissionBlockedError)) {
         appendInvocationSettlement(auditLog, {
           execution_id: executionId,
           invocation_call_id: authority.invocation_call_id,
           role: authority.role,
           run_id: authority.run_id,
           node_id: node.id,
-          business_outcome: "completed",
-          resource_outcome: "exited_and_closed",
+          business_outcome: "failed",
+          resource_outcome: error instanceof AgentInvocationError && error.model_id_invoked !== null
+            ? "unknown"
+            : "spawn_failed",
           observed_by: "worker_harness_adapter",
-          process_result: { kind: "adapter_returned", ok: true },
+          process_result: { kind: "adapter_error", message: error instanceof Error ? error.message : String(error) },
         });
         settledInvocationIds.add(authority.invocation_call_id);
-        if (invocationResult.tool_activity !== undefined) workerToolActivity.push(invocationResult.tool_activity);
-        workerInvocationProvenance.push({
-          ...invocationProvenanceFromResult(authority, invocationResult, "completed"),
-          ...{
-            executor_identity_digest: sha256Json(canonicalExecutorIdentityMaterial(authority.approved_executor)),
-            node_id: node.id,
-          },
-        });
-        return {
-          output: invocationResult.output,
-          ...(invocationResult.token_data?.input_tokens !== undefined
-            ? { inputTokens: invocationResult.token_data.input_tokens }
-            : {}),
-          ...(invocationResult.token_data?.output_tokens !== undefined
-            ? { outputTokens: invocationResult.token_data.output_tokens }
-            : {}),
-          model: invocationResult.model_id_invoked ?? undefined,
-        };
-      } catch (error) {
-        if (admittedInvocationIds.has(authority.invocation_call_id) &&
-            !settledInvocationIds.has(authority.invocation_call_id) &&
-            !(error instanceof CancellationAdmissionBlockedError)) {
-          appendInvocationSettlement(auditLog, {
-            execution_id: executionId,
-            invocation_call_id: authority.invocation_call_id,
-            role: authority.role,
-            run_id: authority.run_id,
-            node_id: node.id,
-            business_outcome: "failed",
-            resource_outcome: error instanceof AgentInvocationError && error.model_id_invoked !== null
-              ? "unknown"
-              : "spawn_failed",
-            observed_by: "worker_harness_adapter",
-            process_result: { kind: "adapter_error", message: error instanceof Error ? error.message : String(error) },
-          });
-          settledInvocationIds.add(authority.invocation_call_id);
-        }
-        if (!(error instanceof ExecutionDispatchOwnershipError)) {
-          workerInvocationProvenance.push(workerErrorProvenance(authority, node.id, error));
-        }
-        // F8: an admitted invocation that failed left no readable transcript;
-        // record that explicitly (never as zero calls). The envelope is the
-        // exact argv the adapter builds for this authority.
-        if (admittedInvocationIds.has(authority.invocation_call_id) &&
-            !(error instanceof CancellationAdmissionBlockedError) &&
-            !(error instanceof ExecutionDispatchOwnershipError)) {
-          // L3-04: the adapter attaches the ledger when the transcript was read
-          // before the call failed (e.g. an is_error envelope).
-          const carried = (error as { toolActivity?: ToolActivityInvocation }).toolActivity;
-          workerToolActivity.push(carried !== undefined && carried.invocation_call_id === authority.invocation_call_id
-            ? carried
-            : {
-                status: "unavailable",
-                reason: unavailableReasonForFailure(error instanceof Error ? error.message : String(error)),
-                invocation_call_id: authority.invocation_call_id,
-                envelope: claudeCliToolEnvelope(authority.tool_capability_envelope.allowed_tools),
-              });
-        }
-        throw error;
       }
-    };
-    executorType = "cli";
-  } else if (!executorOverride && params.executor) {
-    executorOverride = params.executor;
-  }
-  if (!executorOverride && enforcedIdentity === undefined && params.executorFactory) {
-    executorOverride = params.executorFactory(workspaceCwd);
-    executorType = "cli"; // executorFactory is CLI-based
-  }
-  // Fail closed: the enforced path always constructs its executor from the
-  // approved identity above, and the only ungoverned entry (executeNodeForTest)
-  // requires an injected executor or factory. There is no environment/CLI/API
-  // fallback, so reaching here without an executor is a refusal, never a spawn.
-  if (!executorOverride) {
-    auditLog.append("NODE_FAILED", executionId, {
-      node_id: node.id,
-      node_name: node.name,
-      error: "no approved or injected executor is available",
-      reason: "executor_unavailable",
-    });
-    throw new Error(`execute-node: node ${node.id} failed: no approved or injected executor is available`);
-  }
+      if (!(error instanceof ExecutionDispatchOwnershipError)) {
+        state.workerInvocationProvenance.push(workerErrorProvenance(authority, node.id, error));
+      }
+      // F8: an admitted invocation that failed left no readable transcript;
+      // record that explicitly (never as zero calls). The envelope is the
+      // exact argv the adapter builds for this authority.
+      if (admittedInvocationIds.has(authority.invocation_call_id) &&
+          !(error instanceof CancellationAdmissionBlockedError) &&
+          !(error instanceof ExecutionDispatchOwnershipError)) {
+        // L3-04: the adapter attaches the ledger when the transcript was read
+        // before the call failed (e.g. an is_error envelope).
+        const carried = (error as { toolActivity?: ToolActivityInvocation }).toolActivity;
+        workerToolActivity.push(carried !== undefined && carried.invocation_call_id === authority.invocation_call_id
+          ? carried
+          : {
+              status: "unavailable",
+              reason: unavailableReasonForFailure(error instanceof Error ? error.message : String(error)),
+              invocation_call_id: authority.invocation_call_id,
+              envelope: claudeCliToolEnvelope(authority.tool_capability_envelope.allowed_tools),
+            });
+      }
+      throw error;
+    }
+  };
+  state.executorType = "cli";
+  return executor;
+}
 
-  // 4. Spawn through the bridge. No auditLog is given to the bridge — this module
-  //    owns the NODE_STARTED / NODE_COMPLETED events so they carry harness, model
-  //    source, rationale, and cost. The bridge's default model is the resolved id,
-  //    so every spawn (single or multi) runs on the right model.
-  const bridge = new SubAgentBridge(executionId, {
-    model: concreteModel,
-    outputDir: executionOutputsDir,
-    judge: deferredJudge,
-    plan,
-    ...(params.projectCtx && params.authoritativeRunId ? {
-      authoritativeProjectContext: params.projectCtx,
-      authoritativeRunId: params.authoritativeRunId,
-    } : {}),
-    // A persisted decision is an execution authority only on the governed
-    // path, where the graph/run source was reloaded and validated above. On
-    // the explicitly ungoverned test/library path it may provide a model hint
-    // to this function, but it must not become bridge authority without that
-    // persisted source binding.
-    ...(params.enforcePolicy && enforcementDecision
-      ? { decision: decisionForBridge(enforcementDecision) }
-      : {}),
-    ...(executorOverride ? { executor: executorOverride } : {}),
-    ...(params.ledger ? { ledger: params.ledger } : {}),
-  });
-
-  // Gather plan hash for audit evidence (CS-04 §8)
-  const planHashForAudit = computePlanHash(plan);
-
-  appendNodeStarted = () => {
-    if (nodeStarted) return;
-    nodeStarted = true;
+/** Build the NODE_STARTED appender; it writes the event once with harness, model, and verified-executor evidence. */
+function createNodeStartedAppender(args: {
+  params: ExecuteNodeParams;
+  node: DAGNode;
+  resolution: NodeResolution;
+  planHashForAudit: string | undefined;
+  state: NodeRunState;
+}): () => void {
+  const { params, node, resolution, planHashForAudit, state } = args;
+  const { executionId, auditLog } = params;
+  const { enforcementDecision, enforcedNp, modelTier, modelSource, concreteModel, harness, harnessSource, provider, endpoint } = resolution;
+  return () => {
+    if (state.nodeStarted) return;
+    state.nodeStarted = true;
     auditLog.append("NODE_STARTED", executionId, {
       node_id: node.id,
-      invocation_call_id: nodeInvocationCallId,
+      invocation_call_id: state.nodeInvocationCallId,
       node_name: node.name,
       node_type: node.type,
       model: concreteModel,
@@ -1582,17 +1556,17 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
       harness,
       harness_source: harnessSource,
       ...(node.model_rationale !== undefined ? { model_rationale: node.model_rationale } : {}),
-      executor_type: executorType,
+      executor_type: state.executorType,
       ...(provider !== undefined && provider !== null ? { provider } : {}),
       // C4 §15: VERIFIED executor evidence — projected from the verification
       // result, never from a caller-set label. Present only when an enforced
       // execution actually revalidated its approved executable. Carries no
       // secret, no credential and no file content.
-      ...(executorVerification ? {
-        executor_resolved_path: executorVerification.resolvedPath,
-        executor_content_sha256: executorVerification.contentSha256,
-        executor_platform: executorVerification.platform,
-        executor_identity_verified_at: executorVerification.verifiedAt,
+      ...(state.executorVerification ? {
+        executor_resolved_path: state.executorVerification.resolvedPath,
+        executor_content_sha256: state.executorVerification.contentSha256,
+        executor_platform: state.executorVerification.platform,
+        executor_identity_verified_at: state.executorVerification.verifiedAt,
       } : {}),
       // CS-04 §8: new evidence fields
       ...(enforcementDecision ? {
@@ -1619,35 +1593,47 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
         : {}),
     });
   };
-  if (enforcedIdentity === undefined) {
-    params.beforeWorkerInvocation?.();
-    const directRunId = params.authoritativeRunId ?? `legacy_${executionId}`;
-    const admitted = appendInvocationAdmission(auditLog, {
-      execution_id: executionId,
-      invocation_call_id: nodeInvocationCallId,
-      role: "task_executor",
-      run_id: directRunId,
-      node_id: node.id,
-    });
-    if (admitted === null) throw new CancellationAdmissionBlockedError(executionId, nodeInvocationCallId);
-    admittedInvocationIds.add(nodeInvocationCallId);
-    appendNodeStarted();
-  }
+}
 
-  if (capturesArtifacts && artifactRoot === undefined) {
-    // Non-enforced compatibility path: the same resolution the worker's cwd
-    // receives (caller-resolved workspace, else this process's cwd), made
-    // once, before the worker runs.
-    const absolute = resolve(workspaceCwd ?? process.cwd());
-    let physical = absolute;
-    try {
-      physical = realpathSync(absolute);
-    } catch {
-      // capture fails closed on an unavailable root
-    }
-    bindArtifactRoot(physical);
-  }
+/** Non-governed compatibility path: admit the single direct invocation and write NODE_STARTED. */
+function admitDirectInvocation(params: ExecuteNodeParams, node: DAGNode, state: NodeRunState): void {
+  const { executionId, auditLog } = params;
+  params.beforeWorkerInvocation?.();
+  const directRunId = params.authoritativeRunId ?? `legacy_${executionId}`;
+  const admitted = appendInvocationAdmission(auditLog, {
+    execution_id: executionId,
+    invocation_call_id: state.nodeInvocationCallId,
+    role: "task_executor",
+    run_id: directRunId,
+    node_id: node.id,
+  });
+  if (admitted === null) throw new CancellationAdmissionBlockedError(executionId, state.nodeInvocationCallId);
+  state.admittedInvocationIds.add(state.nodeInvocationCallId);
+  state.appendNodeStarted();
+}
 
+/** Non-enforced compatibility path: bind the capture root to the worker's resolved cwd, once, before it runs. */
+function bindFallbackArtifactRoot(state: NodeRunState, workspaceCwd: string | undefined): void {
+  const absolute = resolve(workspaceCwd ?? process.cwd());
+  let physical = absolute;
+  try {
+    physical = realpathSync(absolute);
+  } catch {
+    // capture fails closed on an unavailable root
+  }
+  bindArtifactRoot(state, physical);
+}
+
+/** Dispatch the node through the bridge (single or multi-agent), writing NODE_FAILED/settlement on error. */
+async function dispatchNode(args: {
+  params: ExecuteNodeParams;
+  node: DAGNode;
+  bridge: SubAgentBridge;
+  contextPrompt: string;
+  state: NodeRunState;
+}): Promise<SubAgentResult> {
+  const { params, node, bridge, contextPrompt, state } = args;
+  const { executionId, auditLog } = params;
   let result: SubAgentResult;
   try {
     const nodePlan = buildNodeExecutionPlan(node);
@@ -1669,10 +1655,10 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
   } catch (err) {
     if (err instanceof ExecutionDispatchOwnershipError || err instanceof CancellationAdmissionBlockedError) throw err;
     const error = err instanceof Error ? err.message : String(err);
-    if (admittedInvocationIds.has(nodeInvocationCallId) && !settledInvocationIds.has(nodeInvocationCallId)) {
+    if (state.admittedInvocationIds.has(state.nodeInvocationCallId) && !state.settledInvocationIds.has(state.nodeInvocationCallId)) {
       appendInvocationSettlement(auditLog, {
         execution_id: executionId,
-        invocation_call_id: nodeInvocationCallId,
+        invocation_call_id: state.nodeInvocationCallId,
         role: "task_executor",
         run_id: params.authoritativeRunId ?? `legacy_${executionId}`,
         node_id: node.id,
@@ -1681,29 +1667,29 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
         observed_by: "execute_node",
         process_result: { kind: "executor_error", message: error },
       });
-      settledInvocationIds.add(nodeInvocationCallId);
+      state.settledInvocationIds.add(state.nodeInvocationCallId);
     }
     auditLog.append("NODE_FAILED", executionId, {
       node_id: node.id,
       node_name: node.name,
       error,
-      invocation_call_id: nodeInvocationCallId,
-      ...(workerInvocationProvenance.length > 0
+      invocation_call_id: state.nodeInvocationCallId,
+      ...(state.workerInvocationProvenance.length > 0
         ? {
-            invocation_provenance: workerInvocationProvenance.length === 1
-              ? workerInvocationProvenance[0]
-              : workerInvocationProvenance,
+            invocation_provenance: state.workerInvocationProvenance.length === 1
+              ? state.workerInvocationProvenance[0]
+              : state.workerInvocationProvenance,
           }
         : {}),
-      ...(admittedWorkerEnvelopes.size > 0 ? { tool_activity: toolActivityRecord(toolActivityForWrite()) } : {}),
+      ...(state.admittedWorkerEnvelopes.size > 0 ? { tool_activity: toolActivityRecord(toolActivityForWrite(state)) } : {}),
     });
     throw new Error(`execute-node: node ${node.id} failed: ${error}`);
   }
 
-  if (admittedInvocationIds.has(nodeInvocationCallId) && !settledInvocationIds.has(nodeInvocationCallId)) {
+  if (state.admittedInvocationIds.has(state.nodeInvocationCallId) && !state.settledInvocationIds.has(state.nodeInvocationCallId)) {
     appendInvocationSettlement(auditLog, {
       execution_id: executionId,
-      invocation_call_id: nodeInvocationCallId,
+      invocation_call_id: state.nodeInvocationCallId,
       role: "task_executor",
       run_id: params.authoritativeRunId ?? `legacy_${executionId}`,
       node_id: node.id,
@@ -1712,26 +1698,40 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
       observed_by: "execute_node",
       process_result: { kind: "bridge_returned", ok: true },
     });
-    settledInvocationIds.add(nodeInvocationCallId);
+    state.settledInvocationIds.add(state.nodeInvocationCallId);
   }
+  return result;
+}
 
-  // 4b. PA-8 capture: the worker has settled and its response is persisted;
-  //     capture the declared artifacts' exact bytes BEFORE the sole
-  //     NODE_COMPLETED append. Capture never fails the node: an absent,
-  //     unreadable, unsafe, oversized, or unsupported artifact is recorded as
-  //     explicit capture-failure evidence and later forces AUDIT_UNVERIFIED.
+/** PA-8 capture: persist the declared artifacts' exact bytes before the sole NODE_COMPLETED append. */
+function captureNodeArtifacts(
+  params: ExecuteNodeParams,
+  node: DAGNode,
+  workspaceCwd: string | undefined,
+  state: NodeRunState,
+): ArtifactCaptureEvidence | undefined {
+  const { outputsDir, executionId } = params;
   let artifactCapture: ArtifactCaptureEvidence | undefined;
-  if (capturesArtifacts) {
+  if (state.capturesArtifacts) {
     artifactCapture = captureDeclaredArtifacts({
-      root: artifactRoot ?? { root: resolve(workspaceCwd ?? process.cwd()), identityBeforeInvocation: null },
+      root: state.artifactRoot ?? { root: resolve(workspaceCwd ?? process.cwd()), identityBeforeInvocation: null },
       declared: node.artifacts ?? [],
       outputsDir,
       executionId,
       nodeId: node.id,
     });
   }
+  return artifactCapture;
+}
 
-  // 4c. Opt-in output contract (R3): synchronous, fail-closed, before NODE_COMPLETED.
+/** Opt-in output contract (R3): synchronous and fail-closed, before NODE_COMPLETED. */
+function enforceOutputContract(
+  params: ExecuteNodeParams,
+  node: DAGNode,
+  result: SubAgentResult,
+  state: NodeRunState,
+): void {
+  const { executionId, auditLog } = params;
   if (params.outputContract !== undefined) {
     let mismatch: string | undefined;
     try {
@@ -1747,15 +1747,28 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
         node_name: node.name,
         error,
         reason: "output_contract_mismatch",
-        invocation_call_id: nodeInvocationCallId,
+        invocation_call_id: state.nodeInvocationCallId,
         output_sha256: createHash("sha256").update(result.output, "utf8").digest("hex"),
         output_path: result.outputPath,
       });
       throw new Error(`execute-node: node ${node.id} failed: ${error}`);
     }
   }
+}
 
-  // 5. Cost from the model that actually ran, then write NODE_COMPLETED.
+/** Cost from the model that actually ran, then write NODE_COMPLETED and build the result. */
+function recordNodeCompletion(args: {
+  params: ExecuteNodeParams;
+  node: DAGNode;
+  result: SubAgentResult;
+  resolution: NodeResolution;
+  workerHarness: "claude" | "codex" | "deepseek-acp";
+  artifactCapture: ArtifactCaptureEvidence | undefined;
+  state: NodeRunState;
+}): ExecuteNodeResult {
+  const { params, node, result, resolution, workerHarness, artifactCapture, state } = args;
+  const { executionId, auditLog } = params;
+  const { enforcementDecision, enforcedNp, modelTier, modelSource, concreteModel, harness, provider, endpoint } = resolution;
   const providerForCost = (provider !== undefined && provider !== null) ? provider : undefined;
   // Codex Worker MVP: a Codex model has no Aegis price. Its cost is NOT
   // recorded (WP-2 reads the absence as cost_not_recorded, never as $0) and is
@@ -1767,7 +1780,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
 
   auditLog.append("NODE_COMPLETED", executionId, {
     node_id: node.id,
-    invocation_call_id: nodeInvocationCallId,
+    invocation_call_id: state.nodeInvocationCallId,
     node_name: node.name,
     status: "completed",
     tokens_used: result.tokensUsed,
@@ -1798,16 +1811,16 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
       approved_model_id: enforcedNp?.modelId ?? concreteModel,  // F-5
       provider_base_url: endpoint?.baseUrl ?? null,
     } : {}),
-    ...(workerInvocationProvenance.length > 0
+    ...(state.workerInvocationProvenance.length > 0
       ? {
-          invocation_provenance: workerInvocationProvenance.length === 1
-            ? workerInvocationProvenance[0]
-            : workerInvocationProvenance,
+          invocation_provenance: state.workerInvocationProvenance.length === 1
+            ? state.workerInvocationProvenance[0]
+            : state.workerInvocationProvenance,
         }
       : {}),
     // F8: the worker CLI's own transcript of its tool calls, per invocation
     // (governed worker path only). Record-and-display only.
-    ...(admittedWorkerEnvelopes.size > 0 ? { tool_activity: toolActivityRecord(toolActivityForWrite()) } : {}),
+    ...(state.admittedWorkerEnvelopes.size > 0 ? { tool_activity: toolActivityRecord(toolActivityForWrite(state)) } : {}),
   });
 
   return {
@@ -1825,6 +1838,156 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     tokens_estimated: result.tokensEstimated,
   };
 }
+
+/**
+ * Resolve, spawn, measure, and log one node. Throws (after writing NODE_FAILED)
+ * when the spawn fails so the caller surfaces a non-zero exit.
+ */
+async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNodeResult> {
+  if (params.enforcePolicy) params = resolveAuthoritativeParams(params);
+
+  const { plan, nodeId, executionId, auditLog, outputsDir } = params;
+  const cfg: PolicyConfig = params.policyConfig ?? {};
+
+  const node: DAGNode | undefined = plan.nodes.find(n => n.id === nodeId);
+  if (!node) throw new Error(`execute-node: node "${nodeId}" not found in plan`);
+  ensureCoverageAnchor(auditLog, executionId, {
+    run_id: params.authoritativeRunId ?? `legacy_${executionId}`,
+    role: "task_executor",
+    node_id: node.id,
+  });
+
+  // 0. Policy enforcement, then 1/2/1b. model, harness, and provider endpoint resolution.
+  const { enforcementDecision, enforcedNp } = resolveEnforcementPolicy(params, plan, node);
+  const model = resolveModelSelection(params, node, cfg, enforcementDecision, enforcedNp);
+  const harnessSel = resolveHarnessSelection(params, node, cfg, enforcedNp);
+  const endpoint = resolveProviderEndpoint(params, node, enforcedNp, enforcementDecision);
+  const resolution: NodeResolution = { enforcementDecision, enforcedNp, ...model, ...harnessSel, endpoint };
+
+  // 3. Build the self-contained cold-start prompt (§B.3).
+  // U044 / decision 3: every output path is scoped to THIS execution. Node
+  // outputs live at <outputsDir>/<executionId>/<nodeId>/<nodeId>.txt, so two
+  // executions sharing a node id can never name the same physical object.
+  const executionOutputsDir = executionScopedOutputsDir(outputsDir, executionId);
+  const contextPrompt = buildNodePrompt(params, node, executionOutputsDir);
+
+  // 3b. Resolve the cwd for this node. `workspaceForNode` returns the isolated
+  //     per-node worktree for file-writing nodes only (undefined for read-only
+  //     nodes and whenever no isolated workspace is active — true today on the
+  //     real run path, which never allocates one). When that resolves to
+  //     nothing, fall back to the project's registered working directory,
+  //     which applies uniformly to every node type: research/review must see
+  //     the same directory implement/deliver operate on, not Aegis's own cwd.
+  //     We only override the bridge's executor when a cwd or a test factory is
+  //     in play, so the no-cwd path still lets the bridge pick claude/Omnigent.
+  const workspaceCwd = workspaceForNode(node, params.workspace) ?? params.projectWorkingDirectory;
+
+  // PA-8: a known v3 implement node's review is bound to its declared
+  // artifacts. The capture root is the exact root resolved for THIS worker
+  // invocation (set below, before the worker runs) — never rediscovered later
+  // from process cwd, changed project config, or audit-time state.
+  const state: NodeRunState = {
+    capturesArtifacts: classifyPlanVersion(plan.planVersion) === "v3" && node.type === "implement",
+    artifactRoot: undefined,
+    executorType: "unknown",
+    executorVerification: undefined,
+    workerInvocationProvenance: [],
+    workerToolActivity: [],
+    admittedWorkerEnvelopes: new Map(),
+    admittedInvocationIds: new Set(),
+    settledInvocationIds: new Set(),
+    nodeInvocationCallId: `inv_direct_${randomUUID().replace(/-/g, "")}`,
+    // Governed workers mark NODE_STARTED only after their concrete authority has
+    // been sealed and validated. The non-governed compatibility path keeps its
+    // existing single pre-dispatch event.
+    nodeStarted: false,
+    appendNodeStarted: () => {},
+  };
+
+  // CS-04 §3: assertExecutorIdentity BEFORE any executor is constructed.
+  if (params.enforcePolicy && enforcedNp && enforcementDecision) {
+    assertExecutorIdentity(enforcedNp, enforcementDecision, params, auditLog);
+  }
+
+  let executorOverride: AgentExecutor | undefined;
+  // Codex Worker MVP: a codex node is constructed from the approved Codex
+  // identity; every other node from the approved Claude identity.
+  const workerHarness: "claude" | "codex" | "deepseek-acp" =
+    enforcedNp?.harness === "codex" ? "codex" : enforcedNp?.harness === "deepseek-acp" ? "deepseek-acp" : "claude";
+  const enforcedIdentity =
+    params.enforcePolicy && enforcementDecision
+      ? workerHarness === "codex"
+        ? (enforcementDecision as PolicyDecision & { approvedCodexExecutor?: unknown }).approvedCodexExecutor
+        : workerHarness === "deepseek-acp"
+          ? (enforcementDecision as PolicyDecision & { approvedDeepseekExecutor?: unknown }).approvedDeepseekExecutor
+          : (enforcementDecision as PolicyDecision & { approvedExecutor?: unknown }).approvedExecutor
+      : undefined;
+  if (enforcedIdentity !== undefined) {
+    executorOverride = buildEnforcedWorkerExecutor({
+      params, plan, node, workspaceCwd, resolution, workerHarness, enforcedIdentity, state,
+    });
+  } else if (!executorOverride && params.executor) {
+    executorOverride = params.executor;
+  }
+  if (!executorOverride && enforcedIdentity === undefined && params.executorFactory) {
+    executorOverride = params.executorFactory(workspaceCwd);
+    state.executorType = "cli"; // executorFactory is CLI-based
+  }
+  // Fail closed: the enforced path always constructs its executor from the
+  // approved identity above, and the only ungoverned entry (executeNodeForTest)
+  // requires an injected executor or factory. There is no environment/CLI/API
+  // fallback, so reaching here without an executor is a refusal, never a spawn.
+  if (!executorOverride) {
+    auditLog.append("NODE_FAILED", executionId, {
+      node_id: node.id,
+      node_name: node.name,
+      error: "no approved or injected executor is available",
+      reason: "executor_unavailable",
+    });
+    throw new Error(`execute-node: node ${node.id} failed: no approved or injected executor is available`);
+  }
+
+  // 4. Spawn through the bridge. No auditLog is given to the bridge — this module
+  //    owns the NODE_STARTED / NODE_COMPLETED events so they carry harness, model
+  //    source, rationale, and cost. The bridge's default model is the resolved id,
+  //    so every spawn (single or multi) runs on the right model.
+  const bridge = new SubAgentBridge(executionId, {
+    model: resolution.concreteModel,
+    outputDir: executionOutputsDir,
+    judge: deferredJudge,
+    plan,
+    ...(params.projectCtx && params.authoritativeRunId ? {
+      authoritativeProjectContext: params.projectCtx,
+      authoritativeRunId: params.authoritativeRunId,
+    } : {}),
+    // A persisted decision is an execution authority only on the governed
+    // path, where the graph/run source was reloaded and validated above. On
+    // the explicitly ungoverned test/library path it may provide a model hint
+    // to this function, but it must not become bridge authority without that
+    // persisted source binding.
+    ...(params.enforcePolicy && enforcementDecision
+      ? { decision: decisionForBridge(enforcementDecision) }
+      : {}),
+    ...(executorOverride ? { executor: executorOverride } : {}),
+    ...(params.ledger ? { ledger: params.ledger } : {}),
+  });
+
+  // Gather plan hash for audit evidence (CS-04 §8)
+  const planHashForAudit = computePlanHash(plan);
+
+  state.appendNodeStarted = createNodeStartedAppender({ params, node, resolution, planHashForAudit, state });
+  if (enforcedIdentity === undefined) admitDirectInvocation(params, node, state);
+
+  if (state.capturesArtifacts && state.artifactRoot === undefined) bindFallbackArtifactRoot(state, workspaceCwd);
+
+  const result = await dispatchNode({ params, node, bridge, contextPrompt, state });
+
+  // 4b. PA-8 capture, 4c. output contract (R3), 5. cost and NODE_COMPLETED.
+  const artifactCapture = captureNodeArtifacts(params, node, workspaceCwd, state);
+  enforceOutputContract(params, node, result, state);
+  return recordNodeCompletion({ params, node, result, resolution, workerHarness, artifactCapture, state });
+}
+
 
 /**
  * Roll up every NODE_COMPLETED for an execution into a CostSummaryFields

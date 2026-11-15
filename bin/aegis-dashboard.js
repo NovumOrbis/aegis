@@ -2829,24 +2829,67 @@ function createExecutionCheckpointApi({ engine, AuditLog, auditLogPath, resolveE
   };
 }
 
+/** Bind the dashboard server to the first free port in the configured range; exit(1) with a diagnostic when none is free. */
+async function bindServerOrExit(server) {
+  let port;
+  try {
+    port = await startServer(server, DEFAULT_PORT);
+  } catch (err) {
+    process.stderr.write(`aegis-dashboard: could not bind to any port in range ${DEFAULT_PORT}–${DEFAULT_PORT + MAX_PORT_ATTEMPTS - 1}: ${err?.message ?? err}\n`);
+    process.exit(1);
+  }
+  return port;
+}
+
+/** Install the SIGINT/SIGTERM handlers that route into a mode's shutdown function. */
+function installShutdownSignalHandlers(shutdown) {
+  function onSignal() {
+    process.stderr.write("\n[aegis-dashboard] Received shutdown signal.\n");
+    shutdown("signal");
+  }
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+}
+
+/** Terminal 404 text response shared by both request handlers. */
+function respondNotFoundText(res) {
+  res.writeHead(404, { "Content-Type": "text/plain" });
+  res.end("Not found");
+}
+
 // ─── DETAIL mode (v3.1, unchanged behaviour) ─────────────────────────────────
+
+/** Detail mode entry: runtime, tailer, heartbeat, HTTP server, startup announcement, signal handlers. */
 async function runDetailMode(engine) {
-  const {
-    buildDashboardState,
-    toSseMessages,
-    AuditLog,
-    scoreExecution,
-    loadPlanFromYaml,
-    assessPlanApprovalGate,
-    checkPlanApprovalAdmission,
-    checkPlanApprovalGatedConfirmation,
-    resolvePlanApprovalBinding,
-    recordPlanApproval,
-    projectGovernanceView,
-    dashboardAttribution,
-    safeAttributionProjection,
-    resolveProject,
-  } = engine;
+  const rt = createDetailRuntime(engine);
+
+  // ── Log tailer ──
+  rt.tailer = new LogTailer(AUDIT_LOG_PATH, executionId, (newEvents) => detailOnNewEvents(rt, newEvents));
+  rt.tailer.start();
+
+  // ── Heartbeat to keep SSE connections alive through proxies ──
+  rt.heartbeatTimer = startDetailHeartbeat(rt);
+
+  const server = http.createServer((req, res) => {
+    const parsedUrl = new URL(req.url, `http://127.0.0.1`);
+    const pathname = parsedUrl.pathname;
+    const method = req.method?.toUpperCase() ?? "GET";
+
+    // PA-9: refuse unsupported hidden write routes before any other handling.
+    if (denyIfUnsupportedSurface(res, method, pathname)) return;
+
+    handleDetailRoutes(rt, req, res, parsedUrl, pathname, method);
+  });
+  rt.server = server;
+
+  const port = await bindServerOrExit(server);
+  announceDetailStartup(rt, port);
+  installShutdownSignalHandlers((reason) => detailShutdown(rt, reason));
+}
+
+/** Detail mode: build the runtime object holding the bound execution's stores, APIs and mutable state. */
+function createDetailRuntime(engine) {
+  const { buildDashboardState, AuditLog, resolveProject } = engine;
   /** ADR-007 G1: the stores the shared approval primitive reads and writes in detail mode. */
   const detailProject = resolveProject({});
   const PLAN_APPROVAL_STORES = {
@@ -2865,60 +2908,48 @@ async function runDetailMode(engine) {
   const settingsApi = createProviderSettingsApi(engine);
   const graphApi = createGraphApi(engine);
 
-  // ── State ──
-  /** @type {import('../dist/dashboard-state.js').DashboardState} */
-  let state = buildDashboardState([], { executionId });
-  /** @type {Array<object>} All events seen for this execution */
-  let events = [];
-  /** @type {import('../dist/dashboard-state.js').ApprovalRecord|null} */
-  let approval = null;
-  /** @type {import('../dist/dashboard-state.js').PlanSummary|null} */
-  let plan = null;
-  /** @type {object|null} Policy decision */
-  let policy = null;
-  /** @type {string[][]|null} Computed execution waves */
-  let waves = null;
-  /** @type {import('../dist/dashboard-state.js').QualityBadgeState|null} */
-  let badge = null;
-  /** @type {number|null} The plan file's mtime (reported as the plan version; the editor that used it as a lock token was removed) */
-  let planVersion = null;
-
-  function currentGovernance() {
-    return projectGovernanceView(detailProject, executionId);
-  }
+  const rt = {
+    engine, detailProject, PLAN_APPROVAL_STORES, runApi, operatorBindingStore, operatorSessionApi,
+    acceptanceApi, specReplyApi, settingsApi, graphApi,
+    // ── State ──
+    /** @type {import('../dist/dashboard-state.js').DashboardState} */
+    state: buildDashboardState([], { executionId }),
+    /** @type {Array<object>} All events seen for this execution */
+    events: [],
+    /** @type {import('../dist/dashboard-state.js').ApprovalRecord|null} */
+    approval: null,
+    /** @type {import('../dist/dashboard-state.js').PlanSummary|null} */
+    plan: null,
+    /** @type {object|null} Policy decision */
+    policy: null,
+    /** @type {string[][]|null} Computed execution waves */
+    waves: null,
+    /** @type {import('../dist/dashboard-state.js').QualityBadgeState|null} */
+    badge: null,
+    /** @type {number|null} The plan file's mtime (reported as the plan version; the editor that used it as a lock token was removed) */
+    planVersion: null,
+    auditLog: null,
+    replayMode: false,
+    /** @type {Set<http.ServerResponse>} */
+    clients: new Set(),
+    // v4.5: per-node output stream subscribers, keyed by node_id (GET /api/node/:id/output).
+    /** @type {Map<string, Set<http.ServerResponse>>} */
+    nodeOutputClients: new Map(),
+    browserIdleTimer: null,
+    lingerTimer: null,
+    isShuttingDown: false,
+    tailer: null,
+    heartbeatTimer: null,
+    server: null,
+    handleExecutionCheckpointApi: null,
+  };
 
   // Try to load the plan upfront (may not exist yet)
-  function tryLoadPlan() {
-    if (fs.existsSync(PLAN_PATH)) {
-      try {
-        const dagPlan = loadPlanFromYaml(PLAN_PATH);
-        // Convert DAGPlan → PlanSummary
-        plan = {
-          goal: dagPlan.goal,
-          riskLevel: dagPlan.risk_level ?? "L1",
-          nodeCount: dagPlan.nodes.length,
-          nodes: dagPlan.nodes.map((n) => ({
-            id: n.id,
-            name: n.name,
-            description: n.description,
-            type: n.type,
-            dependsOn: n.depends_on,
-            riskLevel: n.risk_level,
-            estimatedTokens: n.estimated_tokens,
-          })),
-        };
-        planVersion = fs.statSync(PLAN_PATH).mtimeMs;
-      } catch (err) {
-        process.stderr.write(`[aegis-dashboard] Could not load plan: ${err?.message ?? err}\n`);
-      }
-    }
-  }
-  tryLoadPlan();
+  detailTryLoadPlan(rt);
 
   // ── AuditLog instance (for scoreExecution) ──
-  let auditLog = null;
   try {
-    auditLog = new AuditLog(AUDIT_LOG_PATH);
+    rt.auditLog = new AuditLog(AUDIT_LOG_PATH);
   } catch {
     // May fail if keyfile creation fails; non-fatal for read-only scoring
   }
@@ -2927,251 +2958,258 @@ async function runDetailMode(engine) {
   // Detected once, up front: was this execution already terminal before we
   // started tailing? If so this is a replay session and must not auto-shut-down
   // on a linger timer the way a live monitoring session does.
-  let replayMode = detectReplayMode(AUDIT_LOG_PATH, executionId);
-
-  // ── SSE clients ──
-  /** @type {Set<http.ServerResponse>} */
-  const clients = new Set();
-  // v4.5: per-node output stream subscribers, keyed by node_id (GET /api/node/:id/output).
-  /** @type {Map<string, Set<http.ServerResponse>>} */
-  const nodeOutputClients = new Map();
-  let browserIdleTimer = null;
-  let lingerTimer = null;
-  let isShuttingDown = false;
-
-  // ── v4.5 real-time node control + output helpers ──
-
-  /**
-   * Collect a node's output chunks from the events seen so far. Output text is
-   * carried by `output` (full) or `output_preview` (first 200 chars) fields, and
-   * a NODE_FAILED event contributes its error as a terminal chunk.
-   */
-  function collectNodeOutput(nodeId) {
-    return outputChunksForNode(events, nodeId);
-  }
-
-  function broadcastNodeOutput(nodeId, msg) {
-    writeSseToSet(nodeOutputClients.get(nodeId), msg);
-  }
-
-
-  // ── Rebuild state from current events array ──
-  function rebuildState() {
-    state = buildDashboardState(events, {
-      invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH),
-      plan: plan ?? undefined,
-      policy: policy ?? undefined,
-      approval: approval ?? undefined,
-      waves: waves ?? undefined,
-      badge: badge ?? undefined,
-      executionId,
-      planVersion: planVersion ?? undefined,
-    });
-  }
-
-  // ── Broadcast a list of SseMessages to all SSE clients ──
-  function broadcast(messages, seq) {
-    if (clients.size === 0) return;
-    for (const msg of messages) {
-      const frame = formatSseMessage(msg, seq);
-      for (const client of clients) {
-        try {
-          client.write(frame);
-        } catch {
-          clients.delete(client);
-        }
-      }
-    }
-  }
-
-  // ── Broadcast a single arbitrary message (no seq id) ──
-  function broadcastRaw(msg) {
-    broadcast([msg], undefined);
-  }
-
-  // ── Handle browser-idle grace period ──
-  // --no-open signals headless/programmatic driving (no browser will ever
-  // connect), so the caller owns lifecycle in that mode: never arm the timer.
-  // --stay-open suppresses idle shutdown so the process lives until explicit
-  // termination regardless of whether any browser client is connected.
-  function checkBrowserIdle() {
-    if (noOpen) return;
-    if (stayOpen) return;
-    if (clients.size === 0 && (state.phase === "review" || state.phase === "complete")) {
-      if (!browserIdleTimer) {
-        browserIdleTimer = setTimeout(() => {
-          process.stderr.write("[aegis-dashboard] No browser clients; shutting down after idle grace.\n");
-          shutdown("signal");
-        }, BROWSER_IDLE_GRACE_MS);
-      }
-    } else {
-      if (browserIdleTimer) {
-        clearTimeout(browserIdleTimer);
-        browserIdleTimer = null;
-      }
-    }
-  }
-
-  // ── Graceful shutdown ──
-  function shutdown(reason) {
-    if (isShuttingDown) return;
-    isShuttingDown = true;
-
-    // Notify all SSE clients
-    broadcastRaw({ type: "shutdown", reason });
-    for (const client of clients) {
-      try { client.end(); } catch { /* ignore */ }
-    }
-    clients.clear();
-    for (const set of nodeOutputClients.values()) {
-      for (const client of set) { try { client.end(); } catch { /* ignore */ } }
-      set.clear();
-    }
-    nodeOutputClients.clear();
-
-    if (browserIdleTimer) { clearTimeout(browserIdleTimer); browserIdleTimer = null; }
-    if (lingerTimer) { clearTimeout(lingerTimer); lingerTimer = null; }
-    if (heartbeatTimer) { clearInterval(heartbeatTimer); }
-
-    tailer.stop();
-    server.close(() => process.exit(0));
-    server.closeIdleConnections?.();
-    server.closeAllConnections?.();
-  }
-
-  // ── Handle EXECUTION_COMPLETED ──
-  async function handleExecutionCompleted() {
-    // Score the execution
-    if (auditLog) {
-      try {
-        const qualityScore = scoreExecution(executionId, auditLog);
-        badge = {
-          badge: qualityScore.badge,
-          score: qualityScore.score,
-          auditPassRate: qualityScore.auditPassRate,
-          rawAuditPassRate: qualityScore.rawAuditPassRate,
-          simulatedAuditEvents: qualityScore.simulatedAuditEvents,
-          remediationCount: qualityScore.remediationCount,
-          humanInterventions: qualityScore.humanInterventions,
-          costVariance: qualityScore.costVariance,
-        };
-        rebuildState();
-        broadcastRaw({ type: "quality", badge });
-      } catch (err) {
-        process.stderr.write(`[aegis-dashboard] scoreExecution error: ${err?.message ?? err}\n`);
-      }
-    }
-    // Live sessions linger briefly after the execution wraps up, then exit.
-    // Replay sessions were started specifically to view a finished execution,
-    // so they stay up (governed by the browser-idle grace period) instead.
-    // --stay-open suppresses both the shutdown SSE and the linger timer so
-    // the operator can inspect the completed run until explicit termination.
-    if (!replayMode && !stayOpen) {
-      broadcastRaw({ type: "shutdown", reason: "completed" });
-      lingerTimer = setTimeout(() => shutdown("completed"), LINGER_MS);
-    }
-  }
-
-  // ── Process incoming event batches from LogTailer ──
-  function onNewEvents(newEvents) {
-    for (const event of newEvents) {
-      const prevState = state;
-
-      // Extract policy from POLICY_DECISION event
-      if (event.event === "POLICY_DECISION") {
-        try {
-          if (typeof event.policy === "string") {
-            policy = JSON.parse(event.policy);
-          } else if (event.policy && typeof event.policy === "object") {
-            policy = event.policy;
-          }
-        } catch { /* ignore parse errors */ }
-      }
-
-      events.push(event);
-      rebuildState();
-
-      // Produce SSE messages for this event.
-      // With --stay-open the server is not actually terminating on completion,
-      // so suppress the state-machine's shutdown message — the client must not
-      // receive a server-termination event for a server that is staying alive.
-      let sseMessages = toSseMessages(event, prevState, state);
-      if (stayOpen) sseMessages = sseMessages.filter((m) => m.type !== "shutdown");
-      broadcast(sseMessages, event.seq);
-
-      // v4.5: fan new output out to any per-node stream subscribers.
-      if (event.node_id && nodeOutputClients.has(event.node_id)) {
-        const chunk = eventOutputChunk(event);
-        const node = state.nodes[event.node_id];
-        broadcastNodeOutput(event.node_id, {
-          type: "node-output",
-          nodeId: event.node_id,
-          event: event.event,
-          chunk,
-          status: node ? node.status : "UNKNOWN",
-          paused: node ? node.paused : false,
-        });
-      }
-
-      // Handle terminal states
-      if (event.event === "EXECUTION_COMPLETED") {
-        handleExecutionCompleted();
-      } else if (event.event === "ABORTED") {
-        if (!replayMode && !stayOpen) {
-          lingerTimer = setTimeout(() => shutdown("aborted"), LINGER_MS);
-        }
-      }
-    }
-    checkBrowserIdle();
-  }
+  rt.replayMode = detectReplayMode(AUDIT_LOG_PATH, executionId);
 
   // ── v4.6: execution-level checkpoint listing + resume (detail mode is bound
   // to one execution, so only that id resolves). ──
-  const handleExecutionCheckpointApi = createExecutionCheckpointApi({
+  rt.handleExecutionCheckpointApi = createExecutionCheckpointApi({
     engine,
     AuditLog,
     auditLogPath: AUDIT_LOG_PATH,
     resolveExecution: (decodedId) => (decodedId === executionId
-      ? { executionId, checkpointList: state.checkpointList }
+      ? { executionId, checkpointList: rt.state.checkpointList }
       : null),
     notFoundBody: () => ({ error: "execution_not_found" }),
   });
+  return rt;
+}
 
-  // ── v4.9: GET /api/plan (internal diagnostic): the plan and its file mtime.
-  // The former DAG-editor writes (POST /api/plan, POST /api/plan/validate) are
-  // refused with 410 by denyIfUnsupportedSurface; their handlers were removed. ──
-  function handlePlanApi(req, res, method, sub) {
-    if (method === "GET" && !sub) {
-      if (denyIfCrossOrigin(req, res)) return;
-      if (!fs.existsSync(PLAN_PATH)) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "plan_not_found" }));
-        return;
-      }
-      let dagPlan;
+/** Detail mode: the governance projection for the bound execution. */
+function detailCurrentGovernance(rt) {
+  const { detailProject, engine } = rt;
+  const { projectGovernanceView } = engine;
+  return projectGovernanceView(detailProject, executionId);
+}
+
+/** Detail mode: load the run plan into a PlanSummary when the plan file exists. */
+// Try to load the plan upfront (may not exist yet)
+function detailTryLoadPlan(rt) {
+  const { engine } = rt;
+  const { loadPlanFromYaml } = engine;
+  if (fs.existsSync(PLAN_PATH)) {
+    try {
+      const dagPlan = loadPlanFromYaml(PLAN_PATH);
+      // Convert DAGPlan → PlanSummary
+      rt.plan = {
+        goal: dagPlan.goal,
+        riskLevel: dagPlan.risk_level ?? "L1",
+        nodeCount: dagPlan.nodes.length,
+        nodes: dagPlan.nodes.map((n) => ({
+          id: n.id,
+          name: n.name,
+          description: n.description,
+          type: n.type,
+          dependsOn: n.depends_on,
+          riskLevel: n.risk_level,
+          estimatedTokens: n.estimated_tokens,
+        })),
+      };
+      rt.planVersion = fs.statSync(PLAN_PATH).mtimeMs;
+    } catch (err) {
+      process.stderr.write(`[aegis-dashboard] Could not load plan: ${err?.message ?? err}\n`);
+    }
+  }
+}
+
+/**
+ * Collect a node's output chunks from the events seen so far. Output text is
+ * carried by `output` (full) or `output_preview` (first 200 chars) fields, and
+ * a NODE_FAILED event contributes its error as a terminal chunk.
+ */
+function detailCollectNodeOutput(rt, nodeId) {
+  const { events } = rt;
+  return outputChunksForNode(events, nodeId);
+}
+
+/** Detail mode: push one message to a node's output subscribers. */
+function detailBroadcastNodeOutput(rt, nodeId, msg) {
+  const { nodeOutputClients } = rt;
+  writeSseToSet(nodeOutputClients.get(nodeId), msg);
+}
+
+/** Detail mode: rebuild the dashboard state from the events seen so far. */
+function detailRebuildState(rt) {
+  const { engine, events } = rt;
+  const { buildDashboardState } = engine;
+  rt.state = buildDashboardState(events, {
+    invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH),
+    plan: rt.plan ?? undefined,
+    policy: rt.policy ?? undefined,
+    approval: rt.approval ?? undefined,
+    waves: rt.waves ?? undefined,
+    badge: rt.badge ?? undefined,
+    executionId,
+    planVersion: rt.planVersion ?? undefined,
+  });
+}
+
+/** Detail mode: fan SSE messages out to every connected client. */
+function detailBroadcast(rt, messages, seq) {
+  const { clients } = rt;
+  if (clients.size === 0) return;
+  for (const msg of messages) {
+    const frame = formatSseMessage(msg, seq);
+    for (const client of clients) {
       try {
-        dagPlan = loadPlanFromYaml(PLAN_PATH);
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "plan_load_failed", message: err?.message ?? String(err) }));
-        return;
+        client.write(frame);
+      } catch {
+        clients.delete(client);
       }
-      const version = fs.statSync(PLAN_PATH).mtimeMs;
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ plan: dagPlan, version }));
-      return;
+    }
+  }
+}
+
+/** Detail mode: broadcast a single message without a seq id. */
+function detailBroadcastRaw(rt, msg) {
+  detailBroadcast(rt, [msg], undefined);
+}
+
+/** Detail mode: arm or clear the browser-idle shutdown timer. */
+// --no-open signals headless/programmatic driving (no browser will ever
+// connect), so the caller owns lifecycle in that mode: never arm the timer.
+// --stay-open suppresses idle shutdown so the process lives until explicit
+// termination regardless of whether any browser client is connected.
+function detailCheckBrowserIdle(rt) {
+  const { clients } = rt;
+  if (noOpen) return;
+  if (stayOpen) return;
+  if (clients.size === 0 && (rt.state.phase === "review" || rt.state.phase === "complete")) {
+    if (!rt.browserIdleTimer) {
+      rt.browserIdleTimer = setTimeout(() => {
+        process.stderr.write("[aegis-dashboard] No browser clients; shutting down after idle grace.\n");
+        detailShutdown(rt, "signal");
+      }, BROWSER_IDLE_GRACE_MS);
+    }
+  } else {
+    if (rt.browserIdleTimer) {
+      clearTimeout(rt.browserIdleTimer);
+      rt.browserIdleTimer = null;
+    }
+  }
+}
+
+/** Detail mode: graceful shutdown (close SSE clients, timers, tailer, server). */
+function detailShutdown(rt, reason) {
+  const { clients, nodeOutputClients } = rt;
+  if (rt.isShuttingDown) return;
+  rt.isShuttingDown = true;
+
+  // Notify all SSE clients
+  detailBroadcastRaw(rt, { type: "shutdown", reason });
+  for (const client of clients) {
+    try { client.end(); } catch { /* ignore */ }
+  }
+  clients.clear();
+  for (const set of nodeOutputClients.values()) {
+    for (const client of set) { try { client.end(); } catch { /* ignore */ } }
+    set.clear();
+  }
+  nodeOutputClients.clear();
+
+  if (rt.browserIdleTimer) { clearTimeout(rt.browserIdleTimer); rt.browserIdleTimer = null; }
+  if (rt.lingerTimer) { clearTimeout(rt.lingerTimer); rt.lingerTimer = null; }
+  if (rt.heartbeatTimer) { clearInterval(rt.heartbeatTimer); }
+
+  rt.tailer.stop();
+  rt.server.close(() => process.exit(0));
+  rt.server.closeIdleConnections?.();
+  rt.server.closeAllConnections?.();
+}
+
+/** Detail mode: score a completed execution and arm the linger shutdown. */
+async function detailHandleExecutionCompleted(rt) {
+  const { replayMode, engine } = rt;
+  const { scoreExecution } = engine;
+  // Score the execution
+  if (rt.auditLog) {
+    try {
+      const qualityScore = scoreExecution(executionId, rt.auditLog);
+      rt.badge = {
+        badge: qualityScore.badge,
+        score: qualityScore.score,
+        auditPassRate: qualityScore.auditPassRate,
+        rawAuditPassRate: qualityScore.rawAuditPassRate,
+        simulatedAuditEvents: qualityScore.simulatedAuditEvents,
+        remediationCount: qualityScore.remediationCount,
+        humanInterventions: qualityScore.humanInterventions,
+        costVariance: qualityScore.costVariance,
+      };
+      detailRebuildState(rt);
+      detailBroadcastRaw(rt, { type: "quality", badge: rt.badge });
+    } catch (err) {
+      process.stderr.write(`[aegis-dashboard] scoreExecution error: ${err?.message ?? err}\n`);
+    }
+  }
+  // Live sessions linger briefly after the execution wraps up, then exit.
+  // Replay sessions were started specifically to view a finished execution,
+  // so they stay up (governed by the browser-idle grace period) instead.
+  // --stay-open suppresses both the shutdown SSE and the linger timer so
+  // the operator can inspect the completed run until explicit termination.
+  if (!replayMode && !stayOpen) {
+    detailBroadcastRaw(rt, { type: "shutdown", reason: "completed" });
+    rt.lingerTimer = setTimeout(() => detailShutdown(rt, "completed"), LINGER_MS);
+  }
+}
+
+/** Detail mode: fold tailed audit events into state and broadcast them. */
+function detailOnNewEvents(rt, newEvents) {
+  const { events, nodeOutputClients, replayMode, engine } = rt;
+  const { toSseMessages } = engine;
+  for (const event of newEvents) {
+    const prevState = rt.state;
+
+    // Extract policy from POLICY_DECISION event
+    if (event.event === "POLICY_DECISION") {
+      try {
+        if (typeof event.policy === "string") {
+          rt.policy = JSON.parse(event.policy);
+        } else if (event.policy && typeof event.policy === "object") {
+          rt.policy = event.policy;
+        }
+      } catch { /* ignore parse errors */ }
     }
 
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "not_found" }));
+    events.push(event);
+    detailRebuildState(rt);
+
+    // Produce SSE messages for this event.
+    // With --stay-open the server is not actually terminating on completion,
+    // so suppress the state-machine's shutdown message — the client must not
+    // receive a server-termination event for a server that is staying alive.
+    let sseMessages = toSseMessages(event, prevState, rt.state);
+    if (stayOpen) sseMessages = sseMessages.filter((m) => m.type !== "shutdown");
+    detailBroadcast(rt, sseMessages, event.seq);
+
+    // v4.5: fan new output out to any per-node stream subscribers.
+    if (event.node_id && nodeOutputClients.has(event.node_id)) {
+      const chunk = eventOutputChunk(event);
+      const node = rt.state.nodes[event.node_id];
+      detailBroadcastNodeOutput(rt, event.node_id, {
+        type: "node-output",
+        nodeId: event.node_id,
+        event: event.event,
+        chunk,
+        status: node ? node.status : "UNKNOWN",
+        paused: node ? node.paused : false,
+      });
+    }
+
+    // Handle terminal states
+    if (event.event === "EXECUTION_COMPLETED") {
+      detailHandleExecutionCompleted(rt);
+    } else if (event.event === "ABORTED") {
+      if (!replayMode && !stayOpen) {
+        rt.lingerTimer = setTimeout(() => detailShutdown(rt, "aborted"), LINGER_MS);
+      }
+    }
   }
+  detailCheckBrowserIdle(rt);
+}
 
-  // ── Log tailer ──
-  const tailer = new LogTailer(AUDIT_LOG_PATH, executionId, onNewEvents);
-  tailer.start();
-
-  // ── Heartbeat to keep SSE connections alive through proxies ──
-  const heartbeatTimer = setInterval(() => {
+/** Detail mode: keep SSE connections alive through proxies with periodic comment frames. */
+function startDetailHeartbeat(rt) {
+  const { clients } = rt;
+  return setInterval(() => {
     for (const client of clients) {
       try {
         client.write(": keepalive\n\n");
@@ -3180,469 +3218,564 @@ async function runDetailMode(engine) {
       }
     }
   }, HEARTBEAT_INTERVAL_MS);
+}
 
-  // ─── HTTP request handler ─────────────────────────────────────────────────
-  const server = http.createServer((req, res) => {
-    const parsedUrl = new URL(req.url, `http://127.0.0.1`);
-    const pathname = parsedUrl.pathname;
-    const method = req.method?.toUpperCase() ?? "GET";
-
-    // PA-9: refuse unsupported hidden write routes before any other handling.
-    if (denyIfUnsupportedSurface(res, method, pathname)) return;
-
-    if (pathname === "/api/operator-session") {
-      const selectDetail = () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH });
-      if (operatorSessionApi.handle(req, res, method, selectDetail)) return;
-    }
-
-    // ── GET / → serve dashboard.html ──
-    if (method === "GET" && pathname === "/") {
-      serveHtml(req, res);
-      return;
-    }
-
-    // ── GET /api/capabilities → frozen demo capability profile ──
-    if (method === "GET" && pathname === "/api/capabilities") {
-      handleCapabilitiesApi(engine, req, res);
-      return;
-    }
-
-    // ── GET /events → SSE stream ──
-    if (method === "GET" && pathname === "/events") {
-      if (denyIfCrossOrigin(req, res)) return;
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-        "X-Accel-Buffering": "no",
-      });
-      res.flushHeaders?.();
-
-      // Handle Last-Event-ID for reconnect replay
-      const lastEventIdHeader = req.headers["last-event-id"];
-      const lastEventId = lastEventIdHeader ? parseInt(lastEventIdHeader, 10) : -1;
-
-      if (!isNaN(lastEventId) && lastEventId >= 0) {
-        // Replay events with seq > lastEventId
-        const toReplay = events.filter((e) => e.seq > lastEventId);
-        if (toReplay.length > 0) {
-          let replayState = buildDashboardState([], { executionId });
-          for (const event of toReplay) {
-            const prevReplay = replayState;
-            const allSoFar = events.slice(0, events.indexOf(event) + 1);
-            replayState = buildDashboardState(allSoFar, {
-              invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH),
-              plan: plan ?? undefined,
-              policy: policy ?? undefined,
-              approval: approval ?? undefined,
-              waves: waves ?? undefined,
-              badge: badge ?? undefined,
-              executionId,
-            });
-            const msgs = toSseMessages(event, prevReplay, replayState);
-            for (const msg of msgs) {
-              res.write(formatSseMessage(msg, event.seq));
-            }
-          }
-        }
-      } else {
-        // New client: send snapshot of current state, then replay the full
-        // event history as `event` messages so the timeline is populated even
-        // in replay mode (where no live events will ever stream in).
-        res.write(formatSseMessage({ type: "snapshot", state: { ...state, governance: currentGovernance() } }, undefined));
-        for (const event of events) {
-          res.write(formatSseMessage({ type: "event", event }, event.seq));
-        }
-      }
-
-      clients.add(res);
-      checkBrowserIdle();
-
-      req.on("close", () => {
-        clients.delete(res);
-        checkBrowserIdle();
-      });
-      return;
-    }
-
-    // ── GET /state → current state as JSON ──
-    if (method === "GET" && pathname === "/state") {
-      if (denyIfCrossOrigin(req, res)) return;
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ...state, governance: currentGovernance() }, null, 2));
-      return;
-    }
-
-    // ── GET /api/execution/:id/governance → read-only G3 control projection ──
-    const governanceMatch = pathname.match(/^\/api\/execution\/([^/]+)\/governance$/);
-    if (method === "GET" && governanceMatch) {
-      if (denyIfCrossOrigin(req, res)) return;
-      const requested = decodePathSegment(governanceMatch[1]);
-      if (!isValidDashboardExecutionId(requested) || requested !== executionId) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "execution_not_found" }));
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ governance: currentGovernance() }));
-      return;
-    }
-
-    // ── GET /api/execution/:id/spec, POST /api/execution/:id/(spec-reply|spec-confirm) ──
-    const specRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(spec|spec-reply|spec-confirm)$/);
-    if (specRouteMatch && (specRouteMatch[2] === "spec" ? method === "GET" : method === "POST")) {
-      let requested;
-      try { requested = decodeURIComponent(specRouteMatch[1]); }
-      catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
-      if (requested !== executionId) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "execution_not_found" }));
-        return;
-      }
-      const selectDetail = () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH });
-      if (specRouteMatch[2] === "spec") specReplyApi.handleGetSpec(req, res, requested, selectDetail);
-      else if (specRouteMatch[2] === "spec-confirm") specReplyApi.handleSpecConfirm(req, res, requested, selectDetail);
-      else specReplyApi.handleSpecReply(req, res, requested, selectDetail);
-      return;
-    }
-
-    const humanRoute = pathname.match(/^\/api\/execution\/([^/]+)\/(feedback|owner-signoff)$/);
-    if (method === "POST" && humanRoute) {
-      let requested;
-      try { requested = decodeURIComponent(humanRoute[1]); }
-      catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
-      if (requested !== executionId) { res.writeHead(404); res.end(); return; }
-      handleHumanGovernance(engine, operatorBindingStore, req, res, requested, humanRoute[2], () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH }));
-      return;
-    }
-
-    // ── G7-A: POST /api/execution/:id/acceptance ──
-    // The route carries only evaluator intent plus the exact reviewed-target
-    // assertion. The domain writer derives and verifies all authoritative
-    // acceptance fields before appending anything.
-    const acceptanceRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/acceptance$/);
-    if (method === "POST" && acceptanceRouteMatch) {
-      let requested;
-      try {
-        requested = decodeURIComponent(acceptanceRouteMatch[1]);
-      } catch {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_execution_id" }));
-        return;
-      }
-      if (requested !== executionId) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "execution_not_found" }));
-        return;
-      }
-      acceptanceApi.handleRecordAcceptance(req, res, requested, () => ({
-        name: detailProject.name,
-        ctx: detailProject,
-        auditLogPath: AUDIT_LOG_PATH,
-      }));
-      return;
-    }
-
-    // ── v4.6: GET /api/execution/:id/checkpoints, POST /api/execution/:id/resume ──
-    const execApiMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(checkpoints|resume)$/);
-    if (execApiMatch) {
-      handleExecutionCheckpointApi(req, res, method, execApiMatch[1], execApiMatch[2]);
-      return;
-    }
-
-    // ── GET /api/execution/:id/plan → the run-scoped canonical plan ──
-    // Declared before the generic /api/execution/:id route below, which would
-    // otherwise consume "<id>/plan" as an execution id.
-    if (method === "GET" && /^\/api\/execution\/[^/]+\/plan$/.test(pathname)) {
-      if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
-    }
-
-    // ── v4.9: GET /api/plan (POST routes disabled by PA-9, refused above) ──
-    const planApiMatch = pathname.match(/^\/api\/plan(?:\/(validate))?$/);
-    if (planApiMatch) {
-      handlePlanApi(req, res, method, planApiMatch[1]);
-      return;
-    }
-
-    // ── Dashboard Productization PR 2: provider settings (GET only; PUT and
-    // probe are disabled by PA-9 and refused above) ──
-    if (dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, parsedUrl)) return;
-
-    // ── Dashboard Productization PR 3: graph API (GET only; writes are
-    // disabled by PA-9 and refused above) ──
-    if (dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl)) return;
-
-    // ── POST /api/runs → New run is a canvas-mode surface; a detail-mode
-    // server is bound to one execution and cannot open another ──
-    if (method === "POST" && pathname === "/api/runs") {
-      if (denyIfMutationBoundaryFails(req, res)) return;
+/** Detail mode: GET /api/plan diagnostic (plan and its file mtime). */
+// The former DAG-editor writes (POST /api/plan, POST /api/plan/validate) are
+// refused with 410 by denyIfUnsupportedSurface; their handlers were removed. ──
+function detailPlanApiRoute(rt, req, res, method, sub) {
+  const { engine } = rt;
+  const { loadPlanFromYaml } = engine;
+  if (method === "GET" && !sub) {
+    if (denyIfCrossOrigin(req, res)) return;
+    if (!fs.existsSync(PLAN_PATH)) {
       res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "run_creation_requires_canvas_mode" }));
+      res.end(JSON.stringify({ error: "plan_not_found" }));
       return;
     }
-
-    // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
-    if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
-
-    // ── GET /healthz → health check ──
-    if (method === "GET" && pathname === "/healthz") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, mode: "detail", phase: state.phase, clients: clients.size }));
+    let dagPlan;
+    try {
+      dagPlan = loadPlanFromYaml(PLAN_PATH);
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "plan_load_failed", message: err?.message ?? String(err) }));
       return;
     }
-
-    // ── CS-07: POST /challenge → issue one-time approval challenge ──
-    if (method === "POST" && pathname === "/challenge") {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-      readBodyCapped(req, res, (body) => {
-        let parsed;
-        try { parsed = JSON.parse(body); } catch {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_json" }));
-          return;
-        }
-        const { action } = parsed;
-        const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
-        if (expectedBinding === null) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_expected_binding" }));
-          return;
-        }
-        if (action !== "go" && action !== "abort") {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_action", allowed: ["go", "abort"] }));
-          return;
-        }
-        // ADR-007 G1: the challenge captures the binding the core primitive admits.
-        const admission = checkPlanApprovalAdmission(PLAN_APPROVAL_STORES, executionId, expectedBinding);
-        if (!admission.ok) {
-          sendPlanApprovalDenial(res, admission, { phase: state.phase }, safeAttributionProjection);
-          return;
-        }
-        let challenge;
-        try {
-          challenge = issueApprovalChallenge(
-            executionId, admission.binding.planHash, admission.binding.decisionId, action, PROJECT_NAME
-          );
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_issuance_failed", message: err?.message ?? String(err) }));
-          return;
-        }
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ challengeId: challenge.challengeId }));
-      });
-      return;
-    }
-
-    // ── POST /approve → record approval (CS-07 challenge; ADR-007 G1 core primitive) ──
-    if (method === "POST" && pathname === "/approve") {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-      readBodyCapped(req, res, (body) => {
-        let parsed;
-        try {
-          parsed = JSON.parse(body);
-        } catch {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_json" }));
-          return;
-        }
-
-        const { executionId: reqExecId, decision, challengeId } = parsed;
-        const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
-        if (expectedBinding === null) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_expected_binding" }));
-          return;
-        }
-        const confirmedGated = parseConfirmedGatedTaskIds(parsed.confirmedGatedTaskIds);
-        if (!confirmedGated.ok) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_gated_task_confirmation" }));
-          return;
-        }
-
-        // Validate executionId: must match the execution this dashboard instance owns.
-        if (reqExecId !== executionId) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "wrong_execution_id", expected: executionId }));
-          return;
-        }
-
-        // Validate decision
-        if (decision !== "go" && decision !== "abort") {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_decision", allowed: ["go", "abort"] }));
-          return;
-        }
-
-        // Gate liveness + finality come from the core primitive, not the projection.
-        const gate = assessPlanApprovalGate(PLAN_APPROVAL_STORES, executionId);
-        if (!gate.ok) {
-          sendPlanApprovalDenial(res, gate, { phase: state.phase }, safeAttributionProjection);
-          return;
-        }
-
-        // CS-07: require a valid challenge token.
-        if (!isValidChallengeId(challengeId)) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "missing_challenge", hint: "obtain a challengeId via POST /challenge first" }));
-          return;
-        }
-
-        const challenge = loadChallenge(challengeId);
-        if (!challenge) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_not_found" }));
-          return;
-        }
-
-        if (challenge.sessionFingerprint !== SESSION_FINGERPRINT) {
-          res.writeHead(403, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_session_mismatch" }));
-          return;
-        }
-
-        if (challenge.action !== decision) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_action_mismatch" }));
-          return;
-        }
-
-        if (challenge.execId !== executionId) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_exec_mismatch" }));
-          return;
-        }
-
-        if (expectedBinding !== undefined && !sameApprovalBinding(expectedBinding, challenge)) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_stale" }));
-          return;
-        }
-
-        if (Date.now() - new Date(challenge.issuedAt).getTime() > CHALLENGE_TTL_MS) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_expired" }));
-          return;
-        }
-
-        if (isChallengeUsed(challengeId)) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_already_used" }));
-          return;
-        }
-
-        const challengeBinding = { planHash: challenge.planHash, decisionId: challenge.decisionId };
-        const binding = checkPlanApprovalAdmission(PLAN_APPROVAL_STORES, executionId, challengeBinding);
-        if (!binding.ok) {
-          sendPlanApprovalDenial(res, binding, {}, safeAttributionProjection);
-          return;
-        }
-        // PA-2: check the gated-task confirmation BEFORE the one-time challenge
-        // is consumed, so a refused confirmation changes nothing.
-        if (decision === "go") {
-          const gatedCheck = checkPlanApprovalGatedConfirmation(
-            PLAN_APPROVAL_STORES, executionId, challengeBinding, confirmedGated.ids,
-          );
-          if (!gatedCheck.ok) {
-            sendPlanApprovalDenial(res, gatedCheck, {}, safeAttributionProjection);
-            return;
-          }
-        }
-
-        markChallengeUsed(challengeId);
-
-        let result;
-        try {
-          result = recordPlanApproval(PLAN_APPROVAL_STORES, {
-            executionId, decision, source: "dashboard", expectedBinding: challengeBinding,
-            decidedBy: dashboardAttribution(dashboardAuthenticationMethod(req)),
-            ...(confirmedGated.ids !== undefined ? { confirmedGatedTaskIds: confirmedGated.ids } : {}),
-          });
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "write_failed", message: err?.message ?? String(err) }));
-          return;
-        }
-
-        if (result.kind === "denied") {
-          sendPlanApprovalDenial(res, result.denial, { phase: state.phase }, safeAttributionProjection);
-          return;
-        }
-        const browserApproval = browserApprovalRecord(result.record, safeAttributionProjection);
-
-        // R2 P1-A: same runtime hand-back as canvas mode and `aegis await-approval`.
-        // An execution with no RunRecord (CLI or fixture driven) reports
-        // `no_run_for_execution` — it does not claim a resume that did not occur.
-        runApi.resumePlanGate(undefined, executionId).then((resume) => {
-          approval = browserApproval;
-          rebuildState();
-          broadcastRaw({ type: "approval", approval: browserApproval });
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            accepted: true, decision: result.record.decision,
-            source: result.record.source, runtime: resume,
-          }));
-        }).catch((err) => {
-          approval = browserApproval;
-          rebuildState();
-          broadcastRaw({ type: "approval", approval: browserApproval });
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            accepted: true, decision: result.record.decision, source: result.record.source,
-            runtime: { resumed: false, reason: "resume_threw", message: err?.message ?? String(err) },
-          }));
-        });
-      });
-      return;
-    }
-
-    // ── GET /api/node/:id/output → per-node output SSE stream (v4.5) ──
-    if (method === "GET" && pathname.startsWith("/api/node/") && pathname.endsWith("/output")) {
-      if (denyIfCrossOrigin(req, res)) return;
-      const nodeId = decodePathSegment(pathname.slice("/api/node/".length, -"/output".length));
-      if (nodeId === null) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_node_id" }));
-        return;
-      }
-      openNodeOutputStream(req, res, {
-        nodeId,
-        node: state.nodes[nodeId],
-        chunks: collectNodeOutput(nodeId),
-        clientsMap: nodeOutputClients,
-        key: nodeId,
-      });
-      return;
-    }
-
-    // ADR-007 G0: there is no node pause/resume route. The former v4.5 control
-    // appended NODE_PAUSED/NODE_RESUMED that no runtime path consumed, so it
-    // claimed a pause that never happened. It falls through to 404.
-
-    // ── 404 fallthrough ──
-    res.writeHead(404, { "Content-Type": "text/plain" });
-    res.end("Not found");
-  });
-
-  // ─── Start listening ──────────────────────────────────────────────────────
-  let port;
-  try {
-    port = await startServer(server, DEFAULT_PORT);
-  } catch (err) {
-    process.stderr.write(`aegis-dashboard: could not bind to any port in range ${DEFAULT_PORT}–${DEFAULT_PORT + MAX_PORT_ATTEMPTS - 1}: ${err?.message ?? err}\n`);
-    process.exit(1);
+    const version = fs.statSync(PLAN_PATH).mtimeMs;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ plan: dagPlan, version }));
+    return;
   }
 
-  // ─── Announce startup ─────────────────────────────────────────────────────
+  res.writeHead(404, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ error: "not_found" }));
+}
+
+/** Detail mode: GET /events SSE stream with snapshot or Last-Event-ID replay. */
+function detailEventsRoute(rt, req, res) {
+  const { engine, events, clients } = rt;
+  const { buildDashboardState, toSseMessages } = engine;
+  if (denyIfCrossOrigin(req, res)) return;
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  res.flushHeaders?.();
+
+  // Handle Last-Event-ID for reconnect replay
+  const lastEventIdHeader = req.headers["last-event-id"];
+  const lastEventId = lastEventIdHeader ? parseInt(lastEventIdHeader, 10) : -1;
+
+  if (!isNaN(lastEventId) && lastEventId >= 0) {
+    // Replay events with seq > lastEventId
+    const toReplay = events.filter((e) => e.seq > lastEventId);
+    if (toReplay.length > 0) {
+      let replayState = buildDashboardState([], { executionId });
+      for (const event of toReplay) {
+        const prevReplay = replayState;
+        const allSoFar = events.slice(0, events.indexOf(event) + 1);
+        replayState = buildDashboardState(allSoFar, {
+          invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH),
+          plan: rt.plan ?? undefined,
+          policy: rt.policy ?? undefined,
+          approval: rt.approval ?? undefined,
+          waves: rt.waves ?? undefined,
+          badge: rt.badge ?? undefined,
+          executionId,
+        });
+        const msgs = toSseMessages(event, prevReplay, replayState);
+        for (const msg of msgs) {
+          res.write(formatSseMessage(msg, event.seq));
+        }
+      }
+    }
+  } else {
+    // New client: send snapshot of current state, then replay the full
+    // event history as `event` messages so the timeline is populated even
+    // in replay mode (where no live events will ever stream in).
+    res.write(formatSseMessage({ type: "snapshot", state: { ...rt.state, governance: detailCurrentGovernance(rt) } }, undefined));
+    for (const event of events) {
+      res.write(formatSseMessage({ type: "event", event }, event.seq));
+    }
+  }
+
+  clients.add(res);
+  detailCheckBrowserIdle(rt);
+
+  req.on("close", () => {
+    clients.delete(res);
+    detailCheckBrowserIdle(rt);
+  });
+  return;
+}
+
+/** Detail mode: GET /state current state JSON. */
+function detailStateRoute(rt, req, res) {
+  if (denyIfCrossOrigin(req, res)) return;
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ ...rt.state, governance: detailCurrentGovernance(rt) }, null, 2));
+  return;
+}
+
+/** Detail mode: GET /api/execution/:id/governance read-only projection. */
+function detailGovernanceRoute(rt, req, res, governanceMatch) {
+  if (denyIfCrossOrigin(req, res)) return;
+  const requested = decodePathSegment(governanceMatch[1]);
+  if (!isValidDashboardExecutionId(requested) || requested !== executionId) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "execution_not_found" }));
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ governance: detailCurrentGovernance(rt) }));
+  return;
+}
+
+/** Detail mode: spec read, spec-reply and spec-confirm routes bound to the one execution. */
+function detailSpecRoute(rt, req, res, specRouteMatch) {
+  const { detailProject, specReplyApi } = rt;
+  let requested;
+  try { requested = decodeURIComponent(specRouteMatch[1]); }
+  catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
+  if (requested !== executionId) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "execution_not_found" }));
+    return;
+  }
+  const selectDetail = () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH });
+  if (specRouteMatch[2] === "spec") specReplyApi.handleGetSpec(req, res, requested, selectDetail);
+  else if (specRouteMatch[2] === "spec-confirm") specReplyApi.handleSpecConfirm(req, res, requested, selectDetail);
+  else specReplyApi.handleSpecReply(req, res, requested, selectDetail);
+  return;
+}
+
+/** Detail mode: POST feedback / owner-signoff routes. */
+function detailHumanGovernanceRoute(rt, req, res, humanRoute) {
+  const { engine, detailProject, operatorBindingStore } = rt;
+  let requested;
+  try { requested = decodeURIComponent(humanRoute[1]); }
+  catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
+  if (requested !== executionId) { res.writeHead(404); res.end(); return; }
+  handleHumanGovernance(engine, operatorBindingStore, req, res, requested, humanRoute[2], () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH }));
+  return;
+}
+
+/** Detail mode: POST /api/execution/:id/acceptance. */
+function detailAcceptanceRoute(rt, req, res, acceptanceRouteMatch) {
+  const { detailProject, acceptanceApi } = rt;
+  let requested;
+  try {
+    requested = decodeURIComponent(acceptanceRouteMatch[1]);
+  } catch {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid_execution_id" }));
+    return;
+  }
+  if (requested !== executionId) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "execution_not_found" }));
+    return;
+  }
+  acceptanceApi.handleRecordAcceptance(req, res, requested, () => ({
+    name: detailProject.name,
+    ctx: detailProject,
+    auditLogPath: AUDIT_LOG_PATH,
+  }));
+  return;
+}
+
+/** Detail mode: operator-session route; true when the operator-session API handled the request. */
+function detailOperatorSessionRoute(rt, req, res, method) {
+  const { detailProject, operatorSessionApi } = rt;
+  const selectDetail = () => ({ name: detailProject.name, ctx: detailProject, auditLogPath: AUDIT_LOG_PATH });
+  return operatorSessionApi.handle(req, res, method, selectDetail);
+}
+
+/** Detail mode: POST /api/runs is refused (new runs need canvas mode). */
+function detailRunCreationRefusalRoute(rt, req, res) {
+  if (denyIfMutationBoundaryFails(req, res)) return;
+  res.writeHead(404, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ error: "run_creation_requires_canvas_mode" }));
+  return;
+}
+
+/** Detail mode: GET /healthz. */
+function detailHealthRoute(rt, req, res) {
+  const { clients } = rt;
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ ok: true, mode: "detail", phase: rt.state.phase, clients: clients.size }));
+  return;
+}
+
+/** Detail mode: POST /challenge issues a one-time approval challenge for the bound execution. */
+function detailChallengeRoute(rt, req, res) {
+  const { PLAN_APPROVAL_STORES, engine } = rt;
+  const { checkPlanApprovalAdmission, safeAttributionProjection } = engine;
+  if (denyIfMutationBoundaryFails(req, res)) return;
+  readBodyCapped(req, res, (body) => {
+    let parsed;
+    try { parsed = JSON.parse(body); } catch {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_json" }));
+      return;
+    }
+    const { action } = parsed;
+    const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
+    if (expectedBinding === null) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_expected_binding" }));
+      return;
+    }
+    if (action !== "go" && action !== "abort") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_action", allowed: ["go", "abort"] }));
+      return;
+    }
+    // ADR-007 G1: the challenge captures the binding the core primitive admits.
+    const admission = checkPlanApprovalAdmission(PLAN_APPROVAL_STORES, executionId, expectedBinding);
+    if (!admission.ok) {
+      sendPlanApprovalDenial(res, admission, { phase: rt.state.phase }, safeAttributionProjection);
+      return;
+    }
+    let challenge;
+    try {
+      challenge = issueApprovalChallenge(
+        executionId, admission.binding.planHash, admission.binding.decisionId, action, PROJECT_NAME
+      );
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_issuance_failed", message: err?.message ?? String(err) }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ challengeId: challenge.challengeId }));
+  });
+  return;
+}
+
+/** Detail mode: POST /approve records the plan approval for the bound execution (challenge required). */
+function detailApproveRoute(rt, req, res) {
+  const { PLAN_APPROVAL_STORES, runApi, engine } = rt;
+  const { assessPlanApprovalGate, checkPlanApprovalAdmission, checkPlanApprovalGatedConfirmation, recordPlanApproval, dashboardAttribution, safeAttributionProjection } = engine;
+  if (denyIfMutationBoundaryFails(req, res)) return;
+  readBodyCapped(req, res, (body) => {
+    let parsed;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_json" }));
+      return;
+    }
+
+    const { executionId: reqExecId, decision, challengeId } = parsed;
+    const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
+    if (expectedBinding === null) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_expected_binding" }));
+      return;
+    }
+    const confirmedGated = parseConfirmedGatedTaskIds(parsed.confirmedGatedTaskIds);
+    if (!confirmedGated.ok) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_gated_task_confirmation" }));
+      return;
+    }
+
+    // Validate executionId: must match the execution this dashboard instance owns.
+    if (reqExecId !== executionId) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "wrong_execution_id", expected: executionId }));
+      return;
+    }
+
+    // Validate decision
+    if (decision !== "go" && decision !== "abort") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_decision", allowed: ["go", "abort"] }));
+      return;
+    }
+
+    // Gate liveness + finality come from the core primitive, not the projection.
+    const gate = assessPlanApprovalGate(PLAN_APPROVAL_STORES, executionId);
+    if (!gate.ok) {
+      sendPlanApprovalDenial(res, gate, { phase: rt.state.phase }, safeAttributionProjection);
+      return;
+    }
+
+    // CS-07: require a valid challenge token.
+    if (!isValidChallengeId(challengeId)) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "missing_challenge", hint: "obtain a challengeId via POST /challenge first" }));
+      return;
+    }
+
+    const challenge = loadChallenge(challengeId);
+    if (!challenge) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_not_found" }));
+      return;
+    }
+
+    if (challenge.sessionFingerprint !== SESSION_FINGERPRINT) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_session_mismatch" }));
+      return;
+    }
+
+    if (challenge.action !== decision) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_action_mismatch" }));
+      return;
+    }
+
+    if (challenge.execId !== executionId) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_exec_mismatch" }));
+      return;
+    }
+
+    if (expectedBinding !== undefined && !sameApprovalBinding(expectedBinding, challenge)) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_stale" }));
+      return;
+    }
+
+    if (Date.now() - new Date(challenge.issuedAt).getTime() > CHALLENGE_TTL_MS) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_expired" }));
+      return;
+    }
+
+    if (isChallengeUsed(challengeId)) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_already_used" }));
+      return;
+    }
+
+    const challengeBinding = { planHash: challenge.planHash, decisionId: challenge.decisionId };
+    const binding = checkPlanApprovalAdmission(PLAN_APPROVAL_STORES, executionId, challengeBinding);
+    if (!binding.ok) {
+      sendPlanApprovalDenial(res, binding, {}, safeAttributionProjection);
+      return;
+    }
+    // PA-2: check the gated-task confirmation BEFORE the one-time challenge
+    // is consumed, so a refused confirmation changes nothing.
+    if (decision === "go") {
+      const gatedCheck = checkPlanApprovalGatedConfirmation(
+        PLAN_APPROVAL_STORES, executionId, challengeBinding, confirmedGated.ids,
+      );
+      if (!gatedCheck.ok) {
+        sendPlanApprovalDenial(res, gatedCheck, {}, safeAttributionProjection);
+        return;
+      }
+    }
+
+    markChallengeUsed(challengeId);
+
+    let result;
+    try {
+      result = recordPlanApproval(PLAN_APPROVAL_STORES, {
+        executionId, decision, source: "dashboard", expectedBinding: challengeBinding,
+        decidedBy: dashboardAttribution(dashboardAuthenticationMethod(req)),
+        ...(confirmedGated.ids !== undefined ? { confirmedGatedTaskIds: confirmedGated.ids } : {}),
+      });
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "write_failed", message: err?.message ?? String(err) }));
+      return;
+    }
+
+    if (result.kind === "denied") {
+      sendPlanApprovalDenial(res, result.denial, { phase: rt.state.phase }, safeAttributionProjection);
+      return;
+    }
+    const browserApproval = browserApprovalRecord(result.record, safeAttributionProjection);
+
+    // R2 P1-A: same runtime hand-back as canvas mode and `aegis await-approval`.
+    // An execution with no RunRecord (CLI or fixture driven) reports
+    // `no_run_for_execution` — it does not claim a resume that did not occur.
+    runApi.resumePlanGate(undefined, executionId).then((resume) => {
+      rt.approval = browserApproval;
+      detailRebuildState(rt);
+      detailBroadcastRaw(rt, { type: "approval", approval: browserApproval });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        accepted: true, decision: result.record.decision,
+        source: result.record.source, runtime: resume,
+      }));
+    }).catch((err) => {
+      rt.approval = browserApproval;
+      detailRebuildState(rt);
+      detailBroadcastRaw(rt, { type: "approval", approval: browserApproval });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        accepted: true, decision: result.record.decision, source: result.record.source,
+        runtime: { resumed: false, reason: "resume_threw", message: err?.message ?? String(err) },
+      }));
+    });
+  });
+  return;
+}
+
+/** Detail mode: GET /api/node/:id/output per-node output stream. */
+function detailNodeOutputRoute(rt, req, res, pathname) {
+  const { nodeOutputClients } = rt;
+  if (denyIfCrossOrigin(req, res)) return;
+  const nodeId = decodePathSegment(pathname.slice("/api/node/".length, -"/output".length));
+  if (nodeId === null) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid_node_id" }));
+    return;
+  }
+  openNodeOutputStream(req, res, {
+    nodeId,
+    node: rt.state.nodes[nodeId],
+    chunks: detailCollectNodeOutput(rt, nodeId),
+    clientsMap: nodeOutputClients,
+    key: nodeId,
+  });
+  return;
+}
+
+/** Detail mode: route dispatch after the PA-9 guard; route checks run in a fixed order. */
+function handleDetailRoutes(rt, req, res, parsedUrl, pathname, method) {
+  if (pathname === "/api/operator-session" && detailOperatorSessionRoute(rt, req, res, method)) return;
+
+  // ── GET / → serve dashboard.html ──
+  if (method === "GET" && pathname === "/") {
+    serveHtml(req, res);
+    return;
+  }
+
+  // ── GET /api/capabilities → frozen demo capability profile ──
+  if (method === "GET" && pathname === "/api/capabilities") {
+    handleCapabilitiesApi(rt.engine, req, res);
+    return;
+  }
+
+  // ── GET /events → SSE stream ──
+  if (method === "GET" && pathname === "/events") {
+    detailEventsRoute(rt, req, res);
+    return;
+  }
+
+  // ── GET /state → current state as JSON ──
+  if (method === "GET" && pathname === "/state") {
+    detailStateRoute(rt, req, res);
+    return;
+  }
+
+  // ── GET /api/execution/:id/governance → read-only G3 control projection ──
+  const governanceMatch = pathname.match(/^\/api\/execution\/([^/]+)\/governance$/);
+  if (method === "GET" && governanceMatch) {
+    detailGovernanceRoute(rt, req, res, governanceMatch);
+    return;
+  }
+
+  // ── GET /api/execution/:id/spec, POST /api/execution/:id/(spec-reply|spec-confirm) ──
+  const specRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(spec|spec-reply|spec-confirm)$/);
+  if (specRouteMatch && (specRouteMatch[2] === "spec" ? method === "GET" : method === "POST")) {
+    detailSpecRoute(rt, req, res, specRouteMatch);
+    return;
+  }
+
+  const humanRoute = pathname.match(/^\/api\/execution\/([^/]+)\/(feedback|owner-signoff)$/);
+  if (method === "POST" && humanRoute) {
+    detailHumanGovernanceRoute(rt, req, res, humanRoute);
+    return;
+  }
+
+  // ── G7-A: POST /api/execution/:id/acceptance ──
+  const acceptanceRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/acceptance$/);
+  if (method === "POST" && acceptanceRouteMatch) {
+    detailAcceptanceRoute(rt, req, res, acceptanceRouteMatch);
+    return;
+  }
+
+  // ── v4.6: GET /api/execution/:id/checkpoints, POST /api/execution/:id/resume ──
+  const execApiMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(checkpoints|resume)$/);
+  if (execApiMatch) {
+    rt.handleExecutionCheckpointApi(req, res, method, execApiMatch[1], execApiMatch[2]);
+    return;
+  }
+
+  // ── GET /api/execution/:id/plan → the run-scoped canonical plan ──
+  // Declared before the generic /api/execution/:id route below, which would
+  // otherwise consume "<id>/plan" as an execution id.
+  if (method === "GET" && /^\/api\/execution\/[^/]+\/plan$/.test(pathname)) {
+    if (dispatchRunApi(rt.runApi, req, res, method, pathname, parsedUrl)) return;
+  }
+
+  // ── v4.9: GET /api/plan (POST routes disabled by PA-9, refused above) ──
+  const planApiMatch = pathname.match(/^\/api\/plan(?:\/(validate))?$/);
+  if (planApiMatch) {
+    detailPlanApiRoute(rt, req, res, method, planApiMatch[1]);
+    return;
+  }
+
+  // ── Dashboard Productization PR 2: provider settings (GET only; PUT and
+  // probe are disabled by PA-9 and refused above) ──
+  if (dispatchProviderSettingsApi(rt.settingsApi, req, res, method, pathname, parsedUrl)) return;
+
+  // ── Dashboard Productization PR 3: graph API (GET only; writes are
+  // disabled by PA-9 and refused above) ──
+  if (dispatchGraphApi(rt.graphApi, req, res, method, pathname, parsedUrl)) return;
+
+  // ── POST /api/runs → New run is a canvas-mode surface; a detail-mode
+  // server is bound to one execution and cannot open another ──
+  if (method === "POST" && pathname === "/api/runs") {
+    detailRunCreationRefusalRoute(rt, req, res);
+    return;
+  }
+
+  // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
+  if (dispatchRunApi(rt.runApi, req, res, method, pathname, parsedUrl)) return;
+
+  // ── GET /healthz → health check ──
+  if (method === "GET" && pathname === "/healthz") {
+    detailHealthRoute(rt, req, res);
+    return;
+  }
+
+  // ── CS-07: POST /challenge → issue one-time approval challenge ──
+  if (method === "POST" && pathname === "/challenge") {
+    detailChallengeRoute(rt, req, res);
+    return;
+  }
+
+  // ── POST /approve → record approval (CS-07 challenge; ADR-007 G1 core primitive) ──
+  if (method === "POST" && pathname === "/approve") {
+    detailApproveRoute(rt, req, res);
+    return;
+  }
+
+  // ── GET /api/node/:id/output → per-node output SSE stream (v4.5) ──
+  if (method === "GET" && pathname.startsWith("/api/node/") && pathname.endsWith("/output")) {
+    detailNodeOutputRoute(rt, req, res, pathname);
+    return;
+  }
+
+  // ADR-007 G0: there is no node pause/resume route. The former v4.5 control
+  // appended NODE_PAUSED/NODE_RESUMED that no runtime path consumed, so it
+  // claimed a pause that never happened. It falls through to 404.
+
+  // ── 404 fallthrough ──
+  respondNotFoundText(res);
+}
+
+/** Detail mode: print the startup banner, optionally open the browser, and write the URL file. */
+function announceDetailStartup(rt, port) {
+  const { replayMode } = rt;
   const url = `http://127.0.0.1:${port}`;
   const displayUrl = `http://localhost:${port}`;
   const startupInfo = { url, port, executionId, mode: "detail" };
   process.stdout.write(JSON.stringify(startupInfo) + "\n");
 
   const modeLine = replayMode
-    ? `Mode: replay (execution ${state.phase === "aborted" ? "aborted" : "completed"})`
+    ? `Mode: replay (execution ${rt.state.phase === "aborted" ? "aborted" : "completed"})`
     : "Mode: live";
   process.stdout.write(
     [
@@ -3667,37 +3800,39 @@ async function runDetailMode(engine) {
   } catch (err) {
     process.stderr.write(`[aegis-dashboard] Could not write URL file: ${err?.message ?? err}\n`);
   }
-
-  // ─── Signal handling ──────────────────────────────────────────────────────
-  function onSignal() {
-    process.stderr.write("\n[aegis-dashboard] Received shutdown signal.\n");
-    shutdown("signal");
-  }
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
 }
 
 // ─── CANVAS mode (v4.1) ───────────────────────────────────────────────────────
+
+/** Canvas mode entry: runtime, tailer, heartbeat, HTTP server, startup announcement, signal handlers. */
 async function runCanvasMode(engine) {
-  const {
-    buildDashboardState,
-    toSseMessages,
-    buildCanvasState,
-    AuditLog,
-    loadPlanFromYaml,
-    resolveProject,
-    validateProjectName,
-    isLegacyLayout,
-    getAegisRoot,
-    assessPlanApprovalGate,
-    checkPlanApprovalAdmission,
-    checkPlanApprovalGatedConfirmation,
-    resolvePlanApprovalBinding,
-    recordPlanApproval,
-    projectGovernanceView,
-    dashboardAttribution,
-    safeAttributionProjection,
-  } = engine;
+  const rt = createCanvasRuntime(engine);
+
+  rt.tailer = new LogTailer(AUDIT_LOG_PATH, undefined, (newEvents) => canvasOnNewEvents(rt, newEvents));
+  rt.tailer.start();
+
+  rt.heartbeatTimer = startCanvasHeartbeat(rt);
+
+  const server = http.createServer((req, res) => {
+    const parsedUrl = new URL(req.url, `http://127.0.0.1`);
+    const pathname = parsedUrl.pathname;
+    const method = req.method?.toUpperCase() ?? "GET";
+
+    // PA-9: refuse unsupported hidden write routes before any other handling.
+    if (denyIfUnsupportedSurface(res, method, pathname)) return;
+
+    handleCanvasRoutes(rt, req, res, parsedUrl, pathname, method);
+  });
+  rt.server = server;
+
+  const port = await bindServerOrExit(server);
+  announceCanvasStartup(rt, port);
+  installShutdownSignalHandlers((reason) => canvasShutdown(rt, reason));
+}
+
+/** Canvas mode: build the runtime object holding the project-wide execution maps, SSE client sets and APIs. */
+function createCanvasRuntime(engine) {
+  const { buildDashboardState } = engine;
   const runApi = createRunApi(engine);
   const operatorBindingStore = createOperatorBindingStore(engine);
   const operatorSessionApi = createOperatorSessionApi(operatorBindingStore);
@@ -3721,280 +3856,12 @@ async function runCanvasMode(engine) {
   /** @type {Map<string, Set<http.ServerResponse>>} */
   const nodeOutputClients = new Map();
 
-  const outKey = (execId, nodeId) => `${execId}\0${nodeId}`;
-
-  function collectNodeOutput(execId, nodeId) {
-    return outputChunksForNode(executionsMap.get(execId) ?? [], nodeId);
-  }
-
-  /** Display-only phase for a denial body. Never an authority input (ADR-007 R2). */
-  function displayPhase(selection, execId, execEvents) {
-    const ds = selection.active
-      ? detailState.get(execId) ?? buildDashboardState(execEvents, { executionId: execId })
-      : buildDashboardState(execEvents, { executionId: execId });
-    return ds ? ds.phase : "unknown";
-  }
-
-  function broadcastNodeOutput(execId, nodeId, msg) {
-    writeSseToSet(nodeOutputClients.get(outKey(execId, nodeId)), msg);
-  }
-
-  let browserIdleTimer = null;
-  let isShuttingDown = false;
-
-  function totalClientCount() {
-    let n = canvasClients.size;
-    for (const set of detailClients.values()) n += set.size;
-    return n;
-  }
-
-  function buildCanvas() {
-    const allEvents = [];
-    for (const evs of executionsMap.values()) allEvents.push(...evs);
-    return buildCanvasState(allEvents, PROJECT_NAME);
-  }
-
-  function broadcastCanvas(msg) {
-    if (canvasClients.size === 0) return;
-    const frame = formatSseMessage({ project: PROJECT_NAME, ...msg }, undefined);
-    for (const client of canvasClients) {
-      try {
-        client.write(frame);
-      } catch {
-        canvasClients.delete(client);
-      }
-    }
-  }
-
-  function broadcastDetail(execId, messages, seq) {
-    const set = detailClients.get(execId);
-    if (!set || set.size === 0) return;
-    for (const msg of messages) {
-      const frame = formatSseMessage({ project: PROJECT_NAME, ...msg }, seq);
-      for (const client of set) {
-        try {
-          client.write(frame);
-        } catch {
-          set.delete(client);
-        }
-      }
-    }
-  }
-
-  // --no-open signals headless/programmatic driving (no browser will ever
-  // connect), so the caller owns lifecycle in that mode: never arm the timer.
-  // --stay-open suppresses idle shutdown so the process lives until explicit
-  // termination regardless of whether any browser client is connected.
-  function checkBrowserIdle() {
-    if (noOpen) return;
-    if (stayOpen) return;
-    if (totalClientCount() === 0) {
-      if (!browserIdleTimer) {
-        browserIdleTimer = setTimeout(() => {
-          process.stderr.write("[aegis-dashboard] No browser clients; shutting down after idle grace.\n");
-          shutdown("signal");
-        }, BROWSER_IDLE_GRACE_MS);
-      }
-    } else if (browserIdleTimer) {
-      clearTimeout(browserIdleTimer);
-      browserIdleTimer = null;
-    }
-  }
-
-  /**
-   * Do two paths name the same audit log?
-   *
-   * `path.resolve` is lexical, so it calls one file two different things
-   * whenever a symlinked ancestor is involved — `/var/...` vs `/private/var/...`
-   * on macOS, and any deployment whose root is reached through a link. That
-   * answer decides `selection.active`, and an inactive selection is never added
-   * to `detailClients`: the browser gets its opening snapshot and then never
-   * another frame, while the header still says "Live". Comparing the real paths
-   * when both exist makes identity a property of the file rather than of the
-   * spelling. `path.resolve` remains the answer when a path does not exist yet.
-   */
-  function samePath(a, b) {
-    const canonical = (p) => {
-      const resolved = path.resolve(p);
-      try { return fs.realpathSync(resolved); } catch { return resolved; }
-    };
-    return canonical(a) === canonical(b);
-  }
-
-  /**
-   * The project a request is acting on.
-   *
-   * R2 P1-B: this now also carries `approvalsDir` / `decisionsDir`, because the
-   * governance MUTATION surfaces (challenge, approve) must resolve their
-   * objects from the request's project — not from the process's startup
-   * configuration. Read surfaces already resolved per-request; mutation did
-   * not, which is why selecting Beta in the UI produced Beta reads and Alpha
-   * writes.
-   *
-   * When the request names the project this server was started on (`active`),
-   * the startup directories are kept, so an explicitly configured deployment
-   * (AEGIS_APPROVALS_DIR / AEGIS_DECISIONS_DIR) keeps working exactly as
-   * before. `aegis dashboard` sets those from the startup project's own
-   * context, so the two agree in the shipped product.
-   */
-  function resolveCanvasProject(parsedUrl, res) {
-    const projectName = projectQueryValue(parsedUrl);
-    if (projectName !== undefined) {
-      const validation = validateProjectName(projectName);
-      if (!validation.valid) {
-        if (res) invalidProjectResponse(res, validation.reason);
-        return null;
-      }
-    }
-    if (projectName === undefined) {
-      const ctx = resolveProject({});
-      return {
-        name: PROJECT_NAME,
-        ctx,
-        auditLogPath: AUDIT_LOG_PATH,
-        approvalsDir: APPROVALS_DIR,
-        decisionsDir: DECISIONS_DIR,
-        canonicalRoot: ctx.projectIdentity.canonicalRoot,
-        projectParam: undefined,
-        active: true,
-      };
-    }
-    const legacyDefault = projectName === "default" && isLegacyLayout(getAegisRoot());
-    const ctx = legacyDefault ? resolveProject({}) : resolveProject({ project: projectName });
-    const active = samePath(ctx.auditLogPath, AUDIT_LOG_PATH);
-    return {
-      name: ctx.name,
-      ctx,
-      auditLogPath: active ? AUDIT_LOG_PATH : ctx.auditLogPath,
-      approvalsDir: active ? APPROVALS_DIR : ctx.approvalsDir,
-      decisionsDir: active ? DECISIONS_DIR : ctx.decisionsDir,
-      canonicalRoot: ctx.projectIdentity.canonicalRoot,
-      projectParam: legacyDefault ? undefined : projectName,
-      active,
-    };
-  }
-
-  function executionEventsForProject(selection, execId) {
-    if (selection.active) return executionsMap.get(execId) ?? [];
-    return new AuditLog(selection.auditLogPath).read(execId);
-  }
-
-  function shutdown(reason) {
-    if (isShuttingDown) return;
-    isShuttingDown = true;
-
-    for (const client of canvasClients) {
-      try { client.end(); } catch { /* ignore */ }
-    }
-    canvasClients.clear();
-    for (const set of detailClients.values()) {
-      for (const client of set) {
-        try { client.end(); } catch { /* ignore */ }
-      }
-      set.clear();
-    }
-    for (const set of nodeOutputClients.values()) {
-      for (const client of set) { try { client.end(); } catch { /* ignore */ } }
-      set.clear();
-    }
-    nodeOutputClients.clear();
-
-    if (browserIdleTimer) { clearTimeout(browserIdleTimer); browserIdleTimer = null; }
-    if (heartbeatTimer) clearInterval(heartbeatTimer);
-
-    tailer.stop();
-    server.close(() => process.exit(0));
-    server.closeIdleConnections?.();
-    server.closeAllConnections?.();
-    void reason;
-  }
-
-  // ── Process incoming event batches from the (unfiltered) LogTailer ──
-  function onNewEvents(newEvents) {
-    for (const event of newEvents) {
-      const execId = event.execution_id;
-      // Audit-log maintenance records (torn-tail recovery) belong to no run.
-      if (!execId || execId === engine.AUDIT_MAINTENANCE_EXECUTION_ID) continue;
-
-      const isNewExecution = !knownExecIds.has(execId);
-      knownExecIds.add(execId);
-
-      const group = executionsMap.get(execId);
-      if (group) {
-        group.push(event);
-      } else {
-        executionsMap.set(execId, [event]);
-      }
-
-      // ── Detail channel: scoped DashboardState diffing for this execId ──
-      if (detailClients.has(execId)) {
-        const prevDetail = detailState.get(execId) ?? buildDashboardState([], { executionId: execId });
-        const nextDetail = buildDashboardState(executionsMap.get(execId), { executionId: execId, invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH) });
-        detailState.set(execId, nextDetail);
-        // `shutdown` is DETAIL mode's "this server is going away after the
-        // linger" notice. Canvas mode serves every execution and never shuts
-        // down when one of them completes, so forwarding it told an open page
-        // it had gone Offline at the exact moment the run reached its terminal
-        // state — a false claim about a stream that is still attached and
-        // still delivering. Canvas mode reports the run's state and says
-        // nothing about a shutdown that is not happening.
-        const msgs = toSseMessages(event, prevDetail, nextDetail).filter((m) => m.type !== "shutdown");
-        broadcastDetail(execId, msgs, event.seq);
-        // v4.5: fan node output out to per-node subscribers for this execution.
-        if (event.node_id && nodeOutputClients.has(outKey(execId, event.node_id))) {
-          const node = nextDetail.nodes[event.node_id];
-          broadcastNodeOutput(execId, event.node_id, {
-            type: "node-output",
-            nodeId: event.node_id,
-            event: event.event,
-            chunk: eventOutputChunk(event),
-            status: node ? node.status : "UNKNOWN",
-            paused: node ? node.paused : false,
-          });
-        }
-      } else {
-        // Keep detailState fresh even with no subscribers yet, so the first
-        // subscriber's snapshot is immediately consistent.
-        detailState.set(execId, buildDashboardState(executionsMap.get(execId), { executionId: execId, invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH) }));
-      }
-
-      // ── Canvas channel: rebuild and announce the affected card ──
-      const canvas = buildCanvas();
-      const summary = canvas.executions.find((e) => e.executionId === execId);
-      if (summary) {
-        broadcastCanvas({
-          type: isNewExecution ? "execution-added" : "execution-updated",
-          summary,
-        });
-      }
-      broadcastCanvas({
-        type: "aggregates",
-        // WP-2 D1: the same project cost figures /api/canvas returns. The
-        // client replaces its aggregates with this object, so omitting a
-        // field here would erase it (a recorded subtotal became "$0.00").
-        state: {
-          totalTokens: canvas.totalTokens,
-          totalCost: canvas.totalCost,
-          recordedCost: canvas.recordedCost,
-          recordedTokens: canvas.recordedTokens,
-          knownTotalCost: canvas.knownTotalCost,
-          costSemantics: canvas.costSemantics,
-          avgQuality: canvas.avgQuality,
-          bestQuality: canvas.executions.reduce((m, e) => Math.max(m, e.qualityScore), 0),
-          patternsLearned: canvas.patternsLearned,
-          activeExecutionId: canvas.activeExecutionId,
-        },
-      });
-    }
-    checkBrowserIdle();
-  }
-
   // ── v4.6: execution-level checkpoint listing + resume, scoped by the :id
   // path segment (canvas mode serves many executions, so there is no implicit
   // execution id). ──
   const handleExecutionCheckpointApi = createExecutionCheckpointApi({
     engine,
-    AuditLog,
+    AuditLog: engine.AuditLog,
     auditLogPath: AUDIT_LOG_PATH,
     resolveExecution: (execId) => {
       const group = executionsMap.get(execId);
@@ -4005,10 +3872,315 @@ async function runCanvasMode(engine) {
     notFoundBody: (execId) => ({ error: "execution_not_found", executionId: execId }),
   });
 
-  const tailer = new LogTailer(AUDIT_LOG_PATH, undefined, onNewEvents);
-  tailer.start();
+  return {
+    engine, runApi, operatorBindingStore, operatorSessionApi, acceptanceApi, specReplyApi, settingsApi, graphApi,
+    executionsMap, knownExecIds, detailState, canvasClients, detailClients, nodeOutputClients,
+    handleExecutionCheckpointApi,
+    browserIdleTimer: null,
+    isShuttingDown: false,
+    tailer: null,
+    heartbeatTimer: null,
+    server: null,
+  };
+}
 
-  const heartbeatTimer = setInterval(() => {
+/** Canvas mode: the key for a node's output subscriber set (execution id plus node id). */
+function canvasOutKey(execId, nodeId) {
+  return `${execId}\0${nodeId}`;
+}
+
+/** Canvas mode: the output chunks seen so far for one node of one execution. */
+function canvasCollectNodeOutput(rt, execId, nodeId) {
+  const { executionsMap } = rt;
+  return outputChunksForNode(executionsMap.get(execId) ?? [], nodeId);
+}
+
+/** Display-only phase for a denial body. Never an authority input (ADR-007 R2). */
+function canvasDisplayPhase(rt, selection, execId, execEvents) {
+  const { detailState, engine } = rt;
+  const { buildDashboardState } = engine;
+  const ds = selection.active
+    ? detailState.get(execId) ?? buildDashboardState(execEvents, { executionId: execId })
+    : buildDashboardState(execEvents, { executionId: execId });
+  return ds ? ds.phase : "unknown";
+}
+
+/** Canvas mode: push one message to a node's output subscribers. */
+function canvasBroadcastNodeOutput(rt, execId, nodeId, msg) {
+  const { nodeOutputClients } = rt;
+  writeSseToSet(nodeOutputClients.get(canvasOutKey(execId, nodeId)), msg);
+}
+
+/** Canvas mode: count of connected canvas and detail SSE clients. */
+function canvasTotalClientCount(rt) {
+  const { canvasClients, detailClients } = rt;
+  let n = canvasClients.size;
+  for (const set of detailClients.values()) n += set.size;
+  return n;
+}
+
+/** Canvas mode: project-wide canvas state built from every tracked execution. */
+function canvasBuildState(rt) {
+  const { executionsMap, engine } = rt;
+  const { buildCanvasState } = engine;
+  const allEvents = [];
+  for (const evs of executionsMap.values()) allEvents.push(...evs);
+  return buildCanvasState(allEvents, PROJECT_NAME);
+}
+
+/** Canvas mode: send a message to every canvas-channel client. */
+function canvasBroadcast(rt, msg) {
+  const { canvasClients } = rt;
+  if (canvasClients.size === 0) return;
+  const frame = formatSseMessage({ project: PROJECT_NAME, ...msg }, undefined);
+  for (const client of canvasClients) {
+    try {
+      client.write(frame);
+    } catch {
+      canvasClients.delete(client);
+    }
+  }
+}
+
+/** Canvas mode: send messages to the detail-channel clients of one execution. */
+function canvasBroadcastDetail(rt, execId, messages, seq) {
+  const { detailClients } = rt;
+  const set = detailClients.get(execId);
+  if (!set || set.size === 0) return;
+  for (const msg of messages) {
+    const frame = formatSseMessage({ project: PROJECT_NAME, ...msg }, seq);
+    for (const client of set) {
+      try {
+        client.write(frame);
+      } catch {
+        set.delete(client);
+      }
+    }
+  }
+}
+
+/** Canvas mode: arm or clear the browser-idle shutdown timer. */
+// --no-open signals headless/programmatic driving (no browser will ever
+// connect), so the caller owns lifecycle in that mode: never arm the timer.
+// --stay-open suppresses idle shutdown so the process lives until explicit
+// termination regardless of whether any browser client is connected.
+function canvasCheckBrowserIdle(rt) {
+  if (noOpen) return;
+  if (stayOpen) return;
+  if (canvasTotalClientCount(rt) === 0) {
+    if (!rt.browserIdleTimer) {
+      rt.browserIdleTimer = setTimeout(() => {
+        process.stderr.write("[aegis-dashboard] No browser clients; shutting down after idle grace.\n");
+        canvasShutdown(rt, "signal");
+      }, BROWSER_IDLE_GRACE_MS);
+    }
+  } else if (rt.browserIdleTimer) {
+    clearTimeout(rt.browserIdleTimer);
+    rt.browserIdleTimer = null;
+  }
+}
+
+/**
+ * Do two paths name the same audit log?
+ *
+ * `path.resolve` is lexical, so it calls one file two different things
+ * whenever a symlinked ancestor is involved — `/var/...` vs `/private/var/...`
+ * on macOS, and any deployment whose root is reached through a link. That
+ * answer decides `selection.active`, and an inactive selection is never added
+ * to `detailClients`: the browser gets its opening snapshot and then never
+ * another frame, while the header still says "Live". Comparing the real paths
+ * when both exist makes identity a property of the file rather than of the
+ * spelling. `path.resolve` remains the answer when a path does not exist yet.
+ */
+function canvasSamePath(a, b) {
+  const canonical = (p) => {
+    const resolved = path.resolve(p);
+    try { return fs.realpathSync(resolved); } catch { return resolved; }
+  };
+  return canonical(a) === canonical(b);
+}
+
+/**
+ * The project a request is acting on.
+ *
+ * R2 P1-B: this now also carries `approvalsDir` / `decisionsDir`, because the
+ * governance MUTATION surfaces (challenge, approve) must resolve their
+ * objects from the request's project — not from the process's startup
+ * configuration. Read surfaces already resolved per-request; mutation did
+ * not, which is why selecting Beta in the UI produced Beta reads and Alpha
+ * writes.
+ *
+ * When the request names the project this server was started on (`active`),
+ * the startup directories are kept, so an explicitly configured deployment
+ * (AEGIS_APPROVALS_DIR / AEGIS_DECISIONS_DIR) keeps working exactly as
+ * before. `aegis dashboard` sets those from the startup project's own
+ * context, so the two agree in the shipped product.
+ */
+function resolveCanvasProject(rt, parsedUrl, res) {
+  const { engine } = rt;
+  const { resolveProject, validateProjectName, isLegacyLayout, getAegisRoot } = engine;
+  const projectName = projectQueryValue(parsedUrl);
+  if (projectName !== undefined) {
+    const validation = validateProjectName(projectName);
+    if (!validation.valid) {
+      if (res) invalidProjectResponse(res, validation.reason);
+      return null;
+    }
+  }
+  if (projectName === undefined) {
+    const ctx = resolveProject({});
+    return {
+      name: PROJECT_NAME,
+      ctx,
+      auditLogPath: AUDIT_LOG_PATH,
+      approvalsDir: APPROVALS_DIR,
+      decisionsDir: DECISIONS_DIR,
+      canonicalRoot: ctx.projectIdentity.canonicalRoot,
+      projectParam: undefined,
+      active: true,
+    };
+  }
+  const legacyDefault = projectName === "default" && isLegacyLayout(getAegisRoot());
+  const ctx = legacyDefault ? resolveProject({}) : resolveProject({ project: projectName });
+  const active = canvasSamePath(ctx.auditLogPath, AUDIT_LOG_PATH);
+  return {
+    name: ctx.name,
+    ctx,
+    auditLogPath: active ? AUDIT_LOG_PATH : ctx.auditLogPath,
+    approvalsDir: active ? APPROVALS_DIR : ctx.approvalsDir,
+    decisionsDir: active ? DECISIONS_DIR : ctx.decisionsDir,
+    canonicalRoot: ctx.projectIdentity.canonicalRoot,
+    projectParam: legacyDefault ? undefined : projectName,
+    active,
+  };
+}
+
+/** Canvas mode: the events of one execution in the selected project. */
+function canvasExecutionEvents(rt, selection, execId) {
+  const { executionsMap, engine } = rt;
+  const { AuditLog } = engine;
+  if (selection.active) return executionsMap.get(execId) ?? [];
+  return new AuditLog(selection.auditLogPath).read(execId);
+}
+
+/** Canvas mode: graceful shutdown (close SSE clients, timers, tailer, server). */
+function canvasShutdown(rt, reason) {
+  const { canvasClients, detailClients, nodeOutputClients } = rt;
+  if (rt.isShuttingDown) return;
+  rt.isShuttingDown = true;
+
+  for (const client of canvasClients) {
+    try { client.end(); } catch { /* ignore */ }
+  }
+  canvasClients.clear();
+  for (const set of detailClients.values()) {
+    for (const client of set) {
+      try { client.end(); } catch { /* ignore */ }
+    }
+    set.clear();
+  }
+  for (const set of nodeOutputClients.values()) {
+    for (const client of set) { try { client.end(); } catch { /* ignore */ } }
+    set.clear();
+  }
+  nodeOutputClients.clear();
+
+  if (rt.browserIdleTimer) { clearTimeout(rt.browserIdleTimer); rt.browserIdleTimer = null; }
+  if (rt.heartbeatTimer) clearInterval(rt.heartbeatTimer);
+
+  rt.tailer.stop();
+  rt.server.close(() => process.exit(0));
+  rt.server.closeIdleConnections?.();
+  rt.server.closeAllConnections?.();
+  void reason;
+}
+
+/** Canvas mode: fold tailed audit events into the maps and broadcast them. */
+function canvasOnNewEvents(rt, newEvents) {
+  const { engine, executionsMap, knownExecIds, detailState, detailClients, nodeOutputClients } = rt;
+  const { buildDashboardState, toSseMessages } = engine;
+  for (const event of newEvents) {
+    const execId = event.execution_id;
+    // Audit-log maintenance records (torn-tail recovery) belong to no run.
+    if (!execId || execId === engine.AUDIT_MAINTENANCE_EXECUTION_ID) continue;
+
+    const isNewExecution = !knownExecIds.has(execId);
+    knownExecIds.add(execId);
+
+    const group = executionsMap.get(execId);
+    if (group) {
+      group.push(event);
+    } else {
+      executionsMap.set(execId, [event]);
+    }
+
+    // ── Detail channel: scoped DashboardState diffing for this execId ──
+    if (detailClients.has(execId)) {
+      const prevDetail = detailState.get(execId) ?? buildDashboardState([], { executionId: execId });
+      const nextDetail = buildDashboardState(executionsMap.get(execId), { executionId: execId, invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH) });
+      detailState.set(execId, nextDetail);
+      // `shutdown` is DETAIL mode's "this server is going away after the
+      // linger" notice. Canvas mode serves every execution and never shuts
+      // down when one of them completes, so forwarding it told an open page
+      // it had gone Offline at the exact moment the run reached its terminal
+      // state — a false claim about a stream that is still attached and
+      // still delivering. Canvas mode reports the run's state and says
+      // nothing about a shutdown that is not happening.
+      const msgs = toSseMessages(event, prevDetail, nextDetail).filter((m) => m.type !== "shutdown");
+      canvasBroadcastDetail(rt, execId, msgs, event.seq);
+      // v4.5: fan node output out to per-node subscribers for this execution.
+      if (event.node_id && nodeOutputClients.has(canvasOutKey(execId, event.node_id))) {
+        const node = nextDetail.nodes[event.node_id];
+        canvasBroadcastNodeOutput(rt, execId, event.node_id, {
+          type: "node-output",
+          nodeId: event.node_id,
+          event: event.event,
+          chunk: eventOutputChunk(event),
+          status: node ? node.status : "UNKNOWN",
+          paused: node ? node.paused : false,
+        });
+      }
+    } else {
+      // Keep detailState fresh even with no subscribers yet, so the first
+      // subscriber's snapshot is immediately consistent.
+      detailState.set(execId, buildDashboardState(executionsMap.get(execId), { executionId: execId, invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH) }));
+    }
+
+    // ── Canvas channel: rebuild and announce the affected card ──
+    const canvas = canvasBuildState(rt);
+    const summary = canvas.executions.find((e) => e.executionId === execId);
+    if (summary) {
+      canvasBroadcast(rt, {
+        type: isNewExecution ? "execution-added" : "execution-updated",
+        summary,
+      });
+    }
+    canvasBroadcast(rt, {
+      type: "aggregates",
+      // WP-2 D1: the same project cost figures /api/canvas returns. The
+      // client replaces its aggregates with this object, so omitting a
+      // field here would erase it (a recorded subtotal became "$0.00").
+      state: {
+        totalTokens: canvas.totalTokens,
+        totalCost: canvas.totalCost,
+        recordedCost: canvas.recordedCost,
+        recordedTokens: canvas.recordedTokens,
+        knownTotalCost: canvas.knownTotalCost,
+        costSemantics: canvas.costSemantics,
+        avgQuality: canvas.avgQuality,
+        bestQuality: canvas.executions.reduce((m, e) => Math.max(m, e.qualityScore), 0),
+        patternsLearned: canvas.patternsLearned,
+        activeExecutionId: canvas.activeExecutionId,
+      },
+    });
+  }
+  canvasCheckBrowserIdle(rt);
+}
+
+/** Canvas mode: keep SSE connections alive through proxies with periodic comment frames. */
+function startCanvasHeartbeat(rt) {
+  const { canvasClients, detailClients } = rt;
+  return setInterval(() => {
     for (const client of canvasClients) {
       try { client.write(": keepalive\n\n"); } catch { canvasClients.delete(client); }
     }
@@ -4018,586 +4190,674 @@ async function runCanvasMode(engine) {
       }
     }
   }, HEARTBEAT_INTERVAL_MS);
+}
 
-  // ─── HTTP request handler ─────────────────────────────────────────────────
-  const server = http.createServer((req, res) => {
-    const parsedUrl = new URL(req.url, `http://127.0.0.1`);
-    const pathname = parsedUrl.pathname;
-    const method = req.method?.toUpperCase() ?? "GET";
+/** Canvas mode: operator-session route; true when the operator-session API handled the request. */
+function canvasOperatorSessionRoute(rt, req, res, parsedUrl, method) {
+  const { operatorSessionApi } = rt;
+  const selectCanvas = () => resolveCanvasProject(rt, parsedUrl, res);
+  return operatorSessionApi.handle(req, res, method, selectCanvas);
+}
 
-    // PA-9: refuse unsupported hidden write routes before any other handling.
-    if (denyIfUnsupportedSurface(res, method, pathname)) return;
+/** Canvas mode: GET /api/canvas CanvasState JSON. */
+function canvasStateRoute(rt, req, res, parsedUrl) {
+  const { engine } = rt;
+  const { buildCanvasState, AuditLog } = engine;
+  if (denyIfCrossOrigin(req, res)) return;
+  const selection = resolveCanvasProject(rt, parsedUrl, res);
+  if (!selection) return;
+  res.writeHead(200, { "Content-Type": "application/json" });
+  if (selection.active) {
+    res.end(JSON.stringify(canvasBuildState(rt), null, 2));
+  } else {
+    const events = new AuditLog(selection.auditLogPath).read();
+    res.end(JSON.stringify(buildCanvasState(events, selection.name), null, 2));
+  }
+  return;
+}
 
-    if (pathname === "/api/operator-session") {
-      const selectCanvas = () => resolveCanvasProject(parsedUrl, res);
-      if (operatorSessionApi.handle(req, res, method, selectCanvas)) return;
-    }
-
-    // ── GET / → serve dashboard.html ──
-    if (method === "GET" && pathname === "/") {
-      serveHtml(req, res);
-      return;
-    }
-
-    // ── GET /api/capabilities → frozen demo capability profile ──
-    if (method === "GET" && pathname === "/api/capabilities") {
-      handleCapabilitiesApi(engine, req, res);
-      return;
-    }
-
-    // ── GET /api/canvas → CanvasState JSON ──
-    if (method === "GET" && pathname === "/api/canvas") {
-      if (denyIfCrossOrigin(req, res)) return;
-      const selection = resolveCanvasProject(parsedUrl, res);
-      if (!selection) return;
-      res.writeHead(200, { "Content-Type": "application/json" });
-      if (selection.active) {
-        res.end(JSON.stringify(buildCanvas(), null, 2));
-      } else {
-        const events = new AuditLog(selection.auditLogPath).read();
-        res.end(JSON.stringify(buildCanvasState(events, selection.name), null, 2));
-      }
-      return;
-    }
-
-    // ── GET /api/plan → returns { plan, version } or 404 ──
-    if (method === "GET" && pathname === "/api/plan") {
-      if (denyIfCrossOrigin(req, res)) return;
-      if (!fs.existsSync(PLAN_PATH)) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "plan_not_found" }));
-        return;
-      }
-      try {
-        const plan = loadPlanFromYaml(PLAN_PATH);
-        const stat = fs.statSync(PLAN_PATH);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ plan, version: stat.mtimeMs }));
-      } catch (err) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "plan_parse_failed", message: err?.message ?? String(err) }));
-      }
-      return;
-    }
-
-    // ── v4.6: GET /api/execution/:id/checkpoints, POST /api/execution/:id/resume ──
-    const execApiMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(checkpoints|resume)$/);
-    if (execApiMatch) {
-      handleExecutionCheckpointApi(req, res, method, execApiMatch[1], execApiMatch[2]);
-      return;
-    }
-
-    // ── GET /api/execution/:id/plan → the run-scoped canonical plan ──
-    // Declared before the generic /api/execution/:id route below, which would
-    // otherwise consume "<id>/plan" as an execution id.
-    if (method === "GET" && /^\/api\/execution\/[^/]+\/plan$/.test(pathname)) {
-      if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
-    }
-
-    // ── GET /api/execution/:id/governance → read-only G3 control projection ──
-    // This must precede the generic execution route below, which otherwise
-    // treats the suffix as part of the execution id.
-    const governanceRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/governance$/);
-    if (method === "GET" && governanceRouteMatch) {
-      if (denyIfCrossOrigin(req, res)) return;
-      const execId = decodePathSegment(governanceRouteMatch[1]);
-      if (!isValidDashboardExecutionId(execId)) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_execution_id" }));
-        return;
-      }
-      const selection = resolveCanvasProject(parsedUrl, res);
-      if (!selection) return;
-      const group = executionEventsForProject(selection, execId);
-      if (group.length === 0) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "execution_not_found", executionId: execId, project: selection.name }));
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ governance: projectGovernanceView(selection.ctx, execId) }));
-      return;
-    }
-
-    // ── GET /api/execution/:id/spec, POST /api/execution/:id/(spec-reply|spec-confirm) ──
-    const specRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(spec|spec-reply|spec-confirm)$/);
-    if (specRouteMatch && (specRouteMatch[2] === "spec" ? method === "GET" : method === "POST")) {
-      let requested;
-      try { requested = decodeURIComponent(specRouteMatch[1]); }
-      catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
-      const selectCanvas = () => resolveCanvasProject(parsedUrl, res);
-      if (specRouteMatch[2] === "spec") specReplyApi.handleGetSpec(req, res, requested, selectCanvas);
-      else if (specRouteMatch[2] === "spec-confirm") specReplyApi.handleSpecConfirm(req, res, requested, selectCanvas);
-      else specReplyApi.handleSpecReply(req, res, requested, selectCanvas);
-      return;
-    }
-
-    const humanRoute = pathname.match(/^\/api\/execution\/([^/]+)\/(feedback|owner-signoff)$/);
-    if (method === "POST" && humanRoute) {
-      let requested;
-      try { requested = decodeURIComponent(humanRoute[1]); }
-      catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
-
-      handleHumanGovernance(engine, operatorBindingStore, req, res, requested, humanRoute[2], () => resolveCanvasProject(parsedUrl, res));
-      return;
-    }
-
-    // ── G7-A: POST /api/execution/:id/acceptance ──
-    const acceptanceRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/acceptance$/);
-    if (method === "POST" && acceptanceRouteMatch) {
-      let requested;
-      try {
-        requested = decodeURIComponent(acceptanceRouteMatch[1]);
-      } catch {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_execution_id" }));
-        return;
-      }
-      acceptanceApi.handleRecordAcceptance(req, res, requested, () => {
-        const selection = resolveCanvasProject(parsedUrl, res);
-        if (!selection) return null;
-        return selection;
-      });
-      return;
-    }
-
-    // ── GET /api/execution/:id → DashboardState JSON for one execution ──
-    if (method === "GET" && pathname.startsWith("/api/execution/")) {
-      if (denyIfCrossOrigin(req, res)) return;
-      const id = decodePathSegment(pathname.slice("/api/execution/".length));
-      if (id === null) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_execution_id" }));
-        return;
-      }
-      const selection = resolveCanvasProject(parsedUrl, res);
-      if (!selection) return;
-      const group = executionEventsForProject(selection, id);
-      if (group.length === 0) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "execution_not_found", executionId: id, project: selection.name }));
-        return;
-      }
-      const ds = buildDashboardState(group, { executionId: id, invocationIndex: invocationIndexForLog(engine, selection.auditLogPath ?? AUDIT_LOG_PATH) });
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ project: selection.name, ...ds, governance: projectGovernanceView(selection.ctx, id) }, null, 2));
-      return;
-    }
-
-    // ── GET /events[?exec=<id>] → canvas or detail SSE channel ──
-    if (method === "GET" && pathname === "/events") {
-      if (denyIfCrossOrigin(req, res)) return;
-      const execParam = parsedUrl.searchParams.get("exec");
-      const selection = resolveCanvasProject(parsedUrl, res);
-      if (!selection) return;
-      if (execParam) {
-        const group = executionEventsForProject(selection, execParam);
-        if (group.length === 0) {
-          res.writeHead(404, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "execution_not_found", executionId: execParam, project: selection.name }));
-          return;
-        }
-      }
-
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-        "X-Accel-Buffering": "no",
-      });
-      res.flushHeaders?.();
-
-      if (execParam) {
-        // Detail channel, scoped to one execution.
-        const group = executionEventsForProject(selection, execParam);
-        const ds = selection.active
-          ? detailState.get(execParam) ?? buildDashboardState(group, { executionId: execParam, invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH) })
-          : buildDashboardState(group, { executionId: execParam, invocationIndex: invocationIndexForLog(engine, selection.auditLogPath ?? AUDIT_LOG_PATH) });
-        let set;
-        if (selection.active) {
-          set = detailClients.get(execParam);
-          if (!set) {
-            set = new Set();
-            detailClients.set(execParam, set);
-          }
-          set.add(res);
-        }
-        const onClose = () => {
-          if (set) set.delete(res);
-          checkBrowserIdle();
-        };
-        req.on("close", onClose);
-        res.on("close", onClose);
-
-        res.write(formatSseMessage({
-          type: "snapshot",
-          project: selection.name,
-          state: { ...ds, governance: projectGovernanceView(selection.ctx, execParam) },
-        }, undefined));
-        for (const event of group) {
-          res.write(formatSseMessage({ type: "event", project: selection.name, event }, event.seq));
-        }
-        checkBrowserIdle();
-      } else {
-        // Canvas channel, project-wide.
-        const canvas = selection.active
-          ? buildCanvas()
-          : buildCanvasState(new AuditLog(selection.auditLogPath).read(), selection.name);
-        if (selection.active) canvasClients.add(res);
-        const onClose = () => {
-          canvasClients.delete(res);
-          checkBrowserIdle();
-        };
-        req.on("close", onClose);
-        res.on("close", onClose);
-
-        res.write(formatSseMessage({ type: "canvas-snapshot", project: canvas.projectName, state: canvas }, undefined));
-        checkBrowserIdle();
-      }
-      return;
-    }
-
-    // ── Dashboard Productization PR 2: provider settings (GET only; PUT and
-    // probe are disabled by PA-9 and refused above) ──
-    if (dispatchProviderSettingsApi(settingsApi, req, res, method, pathname, parsedUrl)) return;
-
-    // ── Dashboard Productization PR 3: graph API (GET only; writes are
-    // disabled by PA-9 and refused above) ──
-    if (dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl)) return;
-
-    // ── POST /api/runs → Dashboard New run { goal, submission_id } ──
-    if (method === "POST" && pathname === "/api/runs") {
-      runApi.handleDashboardCreateRun(req, res, () => resolveCanvasProject(parsedUrl, res));
-      return;
-    }
-
-    // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
-    if (dispatchRunApi(runApi, req, res, method, pathname, parsedUrl)) return;
-
-    // ── GET /healthz → health check ──
-    if (method === "GET" && pathname === "/healthz") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, mode: "canvas", executions: executionsMap.size, clients: totalClientCount() }));
-      return;
-    }
-
-    // ── CS-07: POST /api/execution/:id/challenge → issue one-time approval challenge ──
-    const challengeRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/challenge$/);
-    if (method === "POST" && challengeRouteMatch) {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-      const execId = challengeRouteMatch[1];
-      if (!isValidDashboardExecutionId(execId)) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_execution_id" }));
-        return;
-      }
-      // R2 P1-B: resolve the execution in the project the operator is VIEWING.
-      // `executionsMap` only ever holds the startup project's executions, so it
-      // answered 404 for every other project the UI can select.
-      const chSel = resolveCanvasProject(parsedUrl, res);
-      if (!chSel) return;
-      const chExecEvents = executionEventsForProject(chSel, execId);
-      if (chExecEvents.length === 0) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "execution_not_found", executionId: execId, project: chSel.name }));
-        return;
-      }
-      // ADR-007 G1: gate liveness + finality come from the core primitive.
-      const chStores = {
-        approvalsDir: chSel.approvalsDir,
-        decisionsDir: chSel.decisionsDir,
-        auditLogPath: chSel.auditLogPath,
-        canonicalRoot: chSel.canonicalRoot,
-        projectContext: chSel.ctx,
-      };
-      const chGate = assessPlanApprovalGate(chStores, execId);
-      if (!chGate.ok) {
-        sendPlanApprovalDenial(res, chGate, { phase: displayPhase(chSel, execId, chExecEvents) }, safeAttributionProjection);
-        return;
-      }
-      readBodyCapped(req, res, (body) => {
-        let parsed;
-        try { parsed = JSON.parse(body); } catch {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_json" }));
-          return;
-        }
-        const { action } = parsed;
-        const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
-        if (expectedBinding === null) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_expected_binding" }));
-          return;
-        }
-        if (action !== "go" && action !== "abort") {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_action", allowed: ["go", "abort"] }));
-          return;
-        }
-        const chBinding = checkPlanApprovalAdmission(chStores, execId, expectedBinding);
-        if (!chBinding.ok) {
-          sendPlanApprovalDenial(res, chBinding, { executionId: execId, project: chSel.name }, safeAttributionProjection);
-          return;
-        }
-        let challenge;
-        try {
-          challenge = issueApprovalChallenge(
-            execId, chBinding.binding.planHash, chBinding.binding.decisionId, action, chSel.name
-          );
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_issuance_failed", message: err?.message ?? String(err) }));
-          return;
-        }
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ challengeId: challenge.challengeId }));
-      });
-      return;
-    }
-
-    // ── POST /approve → write approval for a given executionId (CS-07: requires challenge) ──
-    if (method === "POST" && pathname === "/approve") {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-      readBodyCapped(req, res, (body) => {
-        let parsed;
-        try {
-          parsed = JSON.parse(body);
-        } catch {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_json" }));
-          return;
-        }
-
-        const { executionId: reqExecId, decision, challengeId } = parsed;
-        const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
-        if (expectedBinding === null) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_expected_binding" }));
-          return;
-        }
-        const confirmedGated = parseConfirmedGatedTaskIds(parsed.confirmedGatedTaskIds);
-        if (!confirmedGated.ok) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_gated_task_confirmation" }));
-          return;
-        }
-
-        if (typeof reqExecId !== "string" || reqExecId.length === 0) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "missing_execution_id" }));
-          return;
-        }
-
-        if (!isValidDashboardExecutionId(reqExecId)) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_execution_id" }));
-          return;
-        }
-
-        // R2 P1-B: the approval acts on the project the operator is VIEWING.
-        const apSel = resolveCanvasProject(parsedUrl, res);
-        if (!apSel) return;
-
-        // CS-07: execution must exist — in that project.
-        const execEvents = executionEventsForProject(apSel, reqExecId);
-        if (execEvents.length === 0) {
-          res.writeHead(404, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "execution_not_found", executionId: reqExecId, project: apSel.name }));
-          return;
-        }
-
-        // ADR-007 G1: gate liveness + finality come from the core primitive.
-        const apStores = {
-          approvalsDir: apSel.approvalsDir,
-          decisionsDir: apSel.decisionsDir,
-          auditLogPath: apSel.auditLogPath,
-          canonicalRoot: apSel.canonicalRoot,
-          projectContext: apSel.ctx,
-        };
-        const apGate = assessPlanApprovalGate(apStores, reqExecId);
-        if (!apGate.ok) {
-          sendPlanApprovalDenial(res, apGate, { phase: displayPhase(apSel, reqExecId, execEvents) }, safeAttributionProjection);
-          return;
-        }
-
-        if (decision !== "go" && decision !== "abort") {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_decision", allowed: ["go", "abort"] }));
-          return;
-        }
-
-        // CS-07: require a valid challenge token.
-        if (!isValidChallengeId(challengeId)) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "missing_challenge", hint: "obtain a challengeId via POST /api/execution/:id/challenge first" }));
-          return;
-        }
-
-        const challenge = loadChallenge(challengeId);
-        if (!challenge) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_not_found" }));
-          return;
-        }
-
-        if (challenge.sessionFingerprint !== SESSION_FINGERPRINT) {
-          res.writeHead(403, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_session_mismatch" }));
-          return;
-        }
-
-        if (challenge.action !== decision) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_action_mismatch" }));
-          return;
-        }
-
-        if (challenge.execId !== reqExecId) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_exec_mismatch" }));
-          return;
-        }
-
-        if (expectedBinding !== undefined && !sameApprovalBinding(expectedBinding, challenge)) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_stale" }));
-          return;
-        }
-
-        // R2 P1-B: an execution id is unique within a project, not across them.
-        // A challenge issued while viewing one project may never be redeemed
-        // against another, even when both carry the same execution id.
-        if ((challenge.project ?? PROJECT_NAME) !== apSel.name) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_project_mismatch" }));
-          return;
-        }
-
-        if (Date.now() - new Date(challenge.issuedAt).getTime() > CHALLENGE_TTL_MS) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_expired" }));
-          return;
-        }
-
-        if (isChallengeUsed(challengeId)) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "challenge_already_used" }));
-          return;
-        }
-
-        const challengeBinding = { planHash: challenge.planHash, decisionId: challenge.decisionId };
-        const apBinding = checkPlanApprovalAdmission(apStores, reqExecId, challengeBinding);
-        if (!apBinding.ok) {
-          sendPlanApprovalDenial(res, apBinding, { executionId: reqExecId, project: apSel.name }, safeAttributionProjection);
-          return;
-        }
-        // PA-2: check the gated-task confirmation BEFORE the one-time challenge
-        // is consumed, so a refused confirmation changes nothing.
-        if (decision === "go") {
-          const gatedCheck = checkPlanApprovalGatedConfirmation(
-            apStores, reqExecId, challengeBinding, confirmedGated.ids,
-          );
-          if (!gatedCheck.ok) {
-            sendPlanApprovalDenial(res, gatedCheck, { executionId: reqExecId, project: apSel.name }, safeAttributionProjection);
-            return;
-          }
-        }
-
-        markChallengeUsed(challengeId);
-
-        let result;
-        try {
-          result = recordPlanApproval(apStores, {
-            executionId: reqExecId, decision, source: "dashboard", expectedBinding: challengeBinding,
-            decidedBy: dashboardAttribution(dashboardAuthenticationMethod(req)),
-            ...(confirmedGated.ids !== undefined ? { confirmedGatedTaskIds: confirmedGated.ids } : {}),
-          });
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "write_failed", message: err?.message ?? String(err) }));
-          return;
-        }
-
-        if (result.kind === "denied") {
-          sendPlanApprovalDenial(res, result.denial, { project: apSel.name }, safeAttributionProjection);
-          return;
-        }
-        const browserApproval = browserApprovalRecord(result.record, safeAttributionProjection);
-
-        // R2 P1-A: writing the broker file is not resuming the runtime. Hand
-        // the decision back to the orchestration runtime, which re-validates
-        // the binding and emits the authoritative SCHEDULE_DECISION /
-        // EXECUTION_STARTED. Both GO and DECLINE go through here.
-        runApi.resumePlanGate(apSel.projectParam, reqExecId).then((resume) => {
-          broadcastDetail(reqExecId, [{ type: "approval", approval: browserApproval }], undefined);
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            accepted: true,
-            decision: result.record.decision,
-            source: result.record.source,
-            project: apSel.name,
-            runtime: resume,
-          }));
-        }).catch((err) => {
-          broadcastDetail(reqExecId, [{ type: "approval", approval: browserApproval }], undefined);
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            accepted: true,
-            decision: result.record.decision,
-            source: result.record.source,
-            project: apSel.name,
-            runtime: { resumed: false, reason: "resume_threw", message: err?.message ?? String(err) },
-          }));
-        });
-      });
-      return;
-    }
-
-    // ── GET /api/node/:id/output?exec=<id> → per-node output SSE (v4.5) ──
-    if (method === "GET" && pathname.startsWith("/api/node/") && pathname.endsWith("/output")) {
-      if (denyIfCrossOrigin(req, res)) return;
-      const nodeId = decodePathSegment(pathname.slice("/api/node/".length, -"/output".length));
-      if (nodeId === null) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "invalid_node_id" }));
-        return;
-      }
-      const execId = parsedUrl.searchParams.get("exec");
-      if (!execId) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "missing_exec", hint: "append ?exec=<execution_id>" }));
-        return;
-      }
-      const ds = detailState.get(execId);
-      openNodeOutputStream(req, res, {
-        nodeId,
-        node: ds ? ds.nodes[nodeId] : undefined,
-        chunks: collectNodeOutput(execId, nodeId),
-        clientsMap: nodeOutputClients,
-        key: outKey(execId, nodeId),
-      });
-      return;
-    }
-
-    // ADR-007 G0: there is no node pause/resume route. The former v4.5 control
-    // appended NODE_PAUSED/NODE_RESUMED that no runtime path consumed, so it
-    // claimed a pause that never happened. It falls through to 404.
-
-    // ── 404 fallthrough ──
-    res.writeHead(404, { "Content-Type": "text/plain" });
-    res.end("Not found");
-  });
-
-  // ─── Start listening ──────────────────────────────────────────────────────
-  let port;
+/** Canvas mode: GET /api/plan (plan and its file mtime). */
+function canvasPlanRoute(rt, req, res) {
+  const { engine } = rt;
+  const { loadPlanFromYaml } = engine;
+  if (denyIfCrossOrigin(req, res)) return;
+  if (!fs.existsSync(PLAN_PATH)) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "plan_not_found" }));
+    return;
+  }
   try {
-    port = await startServer(server, DEFAULT_PORT);
+    const plan = loadPlanFromYaml(PLAN_PATH);
+    const stat = fs.statSync(PLAN_PATH);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ plan, version: stat.mtimeMs }));
   } catch (err) {
-    process.stderr.write(`aegis-dashboard: could not bind to any port in range ${DEFAULT_PORT}–${DEFAULT_PORT + MAX_PORT_ATTEMPTS - 1}: ${err?.message ?? err}\n`);
-    process.exit(1);
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "plan_parse_failed", message: err?.message ?? String(err) }));
+  }
+  return;
+}
+
+/** Canvas mode: GET /api/execution/:id/governance read-only projection. */
+function canvasGovernanceRoute(rt, req, res, parsedUrl, governanceRouteMatch) {
+  const { engine } = rt;
+  const { projectGovernanceView } = engine;
+  if (denyIfCrossOrigin(req, res)) return;
+  const execId = decodePathSegment(governanceRouteMatch[1]);
+  if (!isValidDashboardExecutionId(execId)) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid_execution_id" }));
+    return;
+  }
+  const selection = resolveCanvasProject(rt, parsedUrl, res);
+  if (!selection) return;
+  const group = canvasExecutionEvents(rt, selection, execId);
+  if (group.length === 0) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "execution_not_found", executionId: execId, project: selection.name }));
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ governance: projectGovernanceView(selection.ctx, execId) }));
+  return;
+}
+
+/** Canvas mode: spec read, spec-reply and spec-confirm routes. */
+function canvasSpecRoute(rt, req, res, parsedUrl, specRouteMatch) {
+  const { specReplyApi } = rt;
+  let requested;
+  try { requested = decodeURIComponent(specRouteMatch[1]); }
+  catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
+  const selectCanvas = () => resolveCanvasProject(rt, parsedUrl, res);
+  if (specRouteMatch[2] === "spec") specReplyApi.handleGetSpec(req, res, requested, selectCanvas);
+  else if (specRouteMatch[2] === "spec-confirm") specReplyApi.handleSpecConfirm(req, res, requested, selectCanvas);
+  else specReplyApi.handleSpecReply(req, res, requested, selectCanvas);
+  return;
+}
+
+/** Canvas mode: POST feedback / owner-signoff routes. */
+function canvasHumanGovernanceRoute(rt, req, res, parsedUrl, humanRoute) {
+  const { engine, operatorBindingStore } = rt;
+  let requested;
+  try { requested = decodeURIComponent(humanRoute[1]); }
+  catch { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "invalid_execution_id" })); return; }
+
+  handleHumanGovernance(engine, operatorBindingStore, req, res, requested, humanRoute[2], () => resolveCanvasProject(rt, parsedUrl, res));
+  return;
+}
+
+/** Canvas mode: POST /api/execution/:id/acceptance. */
+function canvasAcceptanceRoute(rt, req, res, parsedUrl, acceptanceRouteMatch) {
+  const { acceptanceApi } = rt;
+  let requested;
+  try {
+    requested = decodeURIComponent(acceptanceRouteMatch[1]);
+  } catch {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid_execution_id" }));
+    return;
+  }
+  acceptanceApi.handleRecordAcceptance(req, res, requested, () => {
+    const selection = resolveCanvasProject(rt, parsedUrl, res);
+    if (!selection) return null;
+    return selection;
+  });
+  return;
+}
+
+/** Canvas mode: GET /api/execution/:id DashboardState JSON. */
+function canvasExecutionStateRoute(rt, req, res, parsedUrl, pathname) {
+  const { engine } = rt;
+  const { buildDashboardState, projectGovernanceView } = engine;
+  if (denyIfCrossOrigin(req, res)) return;
+  const id = decodePathSegment(pathname.slice("/api/execution/".length));
+  if (id === null) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid_execution_id" }));
+    return;
+  }
+  const selection = resolveCanvasProject(rt, parsedUrl, res);
+  if (!selection) return;
+  const group = canvasExecutionEvents(rt, selection, id);
+  if (group.length === 0) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "execution_not_found", executionId: id, project: selection.name }));
+    return;
+  }
+  const ds = buildDashboardState(group, { executionId: id, invocationIndex: invocationIndexForLog(engine, selection.auditLogPath ?? AUDIT_LOG_PATH) });
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ project: selection.name, ...ds, governance: projectGovernanceView(selection.ctx, id) }, null, 2));
+  return;
+}
+
+/** Canvas mode: GET /events canvas or per-execution SSE channel. */
+function canvasEventsRoute(rt, req, res, parsedUrl) {
+  const { engine, detailState, canvasClients, detailClients } = rt;
+  const { buildDashboardState, buildCanvasState, AuditLog, projectGovernanceView } = engine;
+  if (denyIfCrossOrigin(req, res)) return;
+  const execParam = parsedUrl.searchParams.get("exec");
+  const selection = resolveCanvasProject(rt, parsedUrl, res);
+  if (!selection) return;
+  if (execParam) {
+    const group = canvasExecutionEvents(rt, selection, execParam);
+    if (group.length === 0) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "execution_not_found", executionId: execParam, project: selection.name }));
+      return;
+    }
   }
 
-  // ─── Announce startup ─────────────────────────────────────────────────────
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  res.flushHeaders?.();
+
+  if (execParam) {
+    // Detail channel, scoped to one execution.
+    const group = canvasExecutionEvents(rt, selection, execParam);
+    const ds = selection.active
+      ? detailState.get(execParam) ?? buildDashboardState(group, { executionId: execParam, invocationIndex: invocationIndexForLog(engine, AUDIT_LOG_PATH) })
+      : buildDashboardState(group, { executionId: execParam, invocationIndex: invocationIndexForLog(engine, selection.auditLogPath ?? AUDIT_LOG_PATH) });
+    let set;
+    if (selection.active) {
+      set = detailClients.get(execParam);
+      if (!set) {
+        set = new Set();
+        detailClients.set(execParam, set);
+      }
+      set.add(res);
+    }
+    const onClose = () => {
+      if (set) set.delete(res);
+      canvasCheckBrowserIdle(rt);
+    };
+    req.on("close", onClose);
+    res.on("close", onClose);
+
+    res.write(formatSseMessage({
+      type: "snapshot",
+      project: selection.name,
+      state: { ...ds, governance: projectGovernanceView(selection.ctx, execParam) },
+    }, undefined));
+    for (const event of group) {
+      res.write(formatSseMessage({ type: "event", project: selection.name, event }, event.seq));
+    }
+    canvasCheckBrowserIdle(rt);
+  } else {
+    // Canvas channel, project-wide.
+    const canvas = selection.active
+      ? canvasBuildState(rt)
+      : buildCanvasState(new AuditLog(selection.auditLogPath).read(), selection.name);
+    if (selection.active) canvasClients.add(res);
+    const onClose = () => {
+      canvasClients.delete(res);
+      canvasCheckBrowserIdle(rt);
+    };
+    req.on("close", onClose);
+    res.on("close", onClose);
+
+    res.write(formatSseMessage({ type: "canvas-snapshot", project: canvas.projectName, state: canvas }, undefined));
+    canvasCheckBrowserIdle(rt);
+  }
+  return;
+}
+
+/** Canvas mode: POST /api/runs dashboard New run. */
+function canvasCreateRunRoute(rt, req, res, parsedUrl) {
+  const { runApi } = rt;
+  runApi.handleDashboardCreateRun(req, res, () => resolveCanvasProject(rt, parsedUrl, res));
+  return;
+}
+
+/** Canvas mode: GET /healthz. */
+function canvasHealthRoute(rt, req, res) {
+  const { executionsMap } = rt;
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ ok: true, mode: "canvas", executions: executionsMap.size, clients: canvasTotalClientCount(rt) }));
+  return;
+}
+
+/** Canvas mode: POST /api/execution/:id/challenge issues a one-time approval challenge in the viewed project. */
+function canvasChallengeRoute(rt, req, res, parsedUrl, challengeRouteMatch) {
+  const { engine } = rt;
+  const { assessPlanApprovalGate, checkPlanApprovalAdmission, safeAttributionProjection } = engine;
+  if (denyIfMutationBoundaryFails(req, res)) return;
+  const execId = challengeRouteMatch[1];
+  if (!isValidDashboardExecutionId(execId)) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid_execution_id" }));
+    return;
+  }
+  // R2 P1-B: resolve the execution in the project the operator is VIEWING.
+  // `executionsMap` only ever holds the startup project's executions, so it
+  // answered 404 for every other project the UI can select.
+  const chSel = resolveCanvasProject(rt, parsedUrl, res);
+  if (!chSel) return;
+  const chExecEvents = canvasExecutionEvents(rt, chSel, execId);
+  if (chExecEvents.length === 0) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "execution_not_found", executionId: execId, project: chSel.name }));
+    return;
+  }
+  // ADR-007 G1: gate liveness + finality come from the core primitive.
+  const chStores = {
+    approvalsDir: chSel.approvalsDir,
+    decisionsDir: chSel.decisionsDir,
+    auditLogPath: chSel.auditLogPath,
+    canonicalRoot: chSel.canonicalRoot,
+    projectContext: chSel.ctx,
+  };
+  const chGate = assessPlanApprovalGate(chStores, execId);
+  if (!chGate.ok) {
+    sendPlanApprovalDenial(res, chGate, { phase: canvasDisplayPhase(rt, chSel, execId, chExecEvents) }, safeAttributionProjection);
+    return;
+  }
+  readBodyCapped(req, res, (body) => {
+    let parsed;
+    try { parsed = JSON.parse(body); } catch {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_json" }));
+      return;
+    }
+    const { action } = parsed;
+    const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
+    if (expectedBinding === null) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_expected_binding" }));
+      return;
+    }
+    if (action !== "go" && action !== "abort") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_action", allowed: ["go", "abort"] }));
+      return;
+    }
+    const chBinding = checkPlanApprovalAdmission(chStores, execId, expectedBinding);
+    if (!chBinding.ok) {
+      sendPlanApprovalDenial(res, chBinding, { executionId: execId, project: chSel.name }, safeAttributionProjection);
+      return;
+    }
+    let challenge;
+    try {
+      challenge = issueApprovalChallenge(
+        execId, chBinding.binding.planHash, chBinding.binding.decisionId, action, chSel.name
+      );
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_issuance_failed", message: err?.message ?? String(err) }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ challengeId: challenge.challengeId }));
+  });
+  return;
+}
+
+/** Canvas mode: POST /approve records a plan approval in the viewed project (challenge required). */
+function canvasApproveRoute(rt, req, res, parsedUrl) {
+  const { runApi, engine } = rt;
+  const { assessPlanApprovalGate, checkPlanApprovalAdmission, checkPlanApprovalGatedConfirmation, recordPlanApproval, dashboardAttribution, safeAttributionProjection } = engine;
+  if (denyIfMutationBoundaryFails(req, res)) return;
+  readBodyCapped(req, res, (body) => {
+    let parsed;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_json" }));
+      return;
+    }
+
+    const { executionId: reqExecId, decision, challengeId } = parsed;
+    const expectedBinding = parseExpectedBinding(parsed.expectedBinding);
+    if (expectedBinding === null) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_expected_binding" }));
+      return;
+    }
+    const confirmedGated = parseConfirmedGatedTaskIds(parsed.confirmedGatedTaskIds);
+    if (!confirmedGated.ok) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_gated_task_confirmation" }));
+      return;
+    }
+
+    if (typeof reqExecId !== "string" || reqExecId.length === 0) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "missing_execution_id" }));
+      return;
+    }
+
+    if (!isValidDashboardExecutionId(reqExecId)) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_execution_id" }));
+      return;
+    }
+
+    // R2 P1-B: the approval acts on the project the operator is VIEWING.
+    const apSel = resolveCanvasProject(rt, parsedUrl, res);
+    if (!apSel) return;
+
+    // CS-07: execution must exist — in that project.
+    const execEvents = canvasExecutionEvents(rt, apSel, reqExecId);
+    if (execEvents.length === 0) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "execution_not_found", executionId: reqExecId, project: apSel.name }));
+      return;
+    }
+
+    // ADR-007 G1: gate liveness + finality come from the core primitive.
+    const apStores = {
+      approvalsDir: apSel.approvalsDir,
+      decisionsDir: apSel.decisionsDir,
+      auditLogPath: apSel.auditLogPath,
+      canonicalRoot: apSel.canonicalRoot,
+      projectContext: apSel.ctx,
+    };
+    const apGate = assessPlanApprovalGate(apStores, reqExecId);
+    if (!apGate.ok) {
+      sendPlanApprovalDenial(res, apGate, { phase: canvasDisplayPhase(rt, apSel, reqExecId, execEvents) }, safeAttributionProjection);
+      return;
+    }
+
+    if (decision !== "go" && decision !== "abort") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_decision", allowed: ["go", "abort"] }));
+      return;
+    }
+
+    // CS-07: require a valid challenge token.
+    if (!isValidChallengeId(challengeId)) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "missing_challenge", hint: "obtain a challengeId via POST /api/execution/:id/challenge first" }));
+      return;
+    }
+
+    const challenge = loadChallenge(challengeId);
+    if (!challenge) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_not_found" }));
+      return;
+    }
+
+    if (challenge.sessionFingerprint !== SESSION_FINGERPRINT) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_session_mismatch" }));
+      return;
+    }
+
+    if (challenge.action !== decision) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_action_mismatch" }));
+      return;
+    }
+
+    if (challenge.execId !== reqExecId) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_exec_mismatch" }));
+      return;
+    }
+
+    if (expectedBinding !== undefined && !sameApprovalBinding(expectedBinding, challenge)) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_stale" }));
+      return;
+    }
+
+    // R2 P1-B: an execution id is unique within a project, not across them.
+    // A challenge issued while viewing one project may never be redeemed
+    // against another, even when both carry the same execution id.
+    if ((challenge.project ?? PROJECT_NAME) !== apSel.name) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_project_mismatch" }));
+      return;
+    }
+
+    if (Date.now() - new Date(challenge.issuedAt).getTime() > CHALLENGE_TTL_MS) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_expired" }));
+      return;
+    }
+
+    if (isChallengeUsed(challengeId)) {
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "challenge_already_used" }));
+      return;
+    }
+
+    const challengeBinding = { planHash: challenge.planHash, decisionId: challenge.decisionId };
+    const apBinding = checkPlanApprovalAdmission(apStores, reqExecId, challengeBinding);
+    if (!apBinding.ok) {
+      sendPlanApprovalDenial(res, apBinding, { executionId: reqExecId, project: apSel.name }, safeAttributionProjection);
+      return;
+    }
+    // PA-2: check the gated-task confirmation BEFORE the one-time challenge
+    // is consumed, so a refused confirmation changes nothing.
+    if (decision === "go") {
+      const gatedCheck = checkPlanApprovalGatedConfirmation(
+        apStores, reqExecId, challengeBinding, confirmedGated.ids,
+      );
+      if (!gatedCheck.ok) {
+        sendPlanApprovalDenial(res, gatedCheck, { executionId: reqExecId, project: apSel.name }, safeAttributionProjection);
+        return;
+      }
+    }
+
+    markChallengeUsed(challengeId);
+
+    let result;
+    try {
+      result = recordPlanApproval(apStores, {
+        executionId: reqExecId, decision, source: "dashboard", expectedBinding: challengeBinding,
+        decidedBy: dashboardAttribution(dashboardAuthenticationMethod(req)),
+        ...(confirmedGated.ids !== undefined ? { confirmedGatedTaskIds: confirmedGated.ids } : {}),
+      });
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "write_failed", message: err?.message ?? String(err) }));
+      return;
+    }
+
+    if (result.kind === "denied") {
+      sendPlanApprovalDenial(res, result.denial, { project: apSel.name }, safeAttributionProjection);
+      return;
+    }
+    const browserApproval = browserApprovalRecord(result.record, safeAttributionProjection);
+
+    // R2 P1-A: writing the broker file is not resuming the runtime. Hand
+    // the decision back to the orchestration runtime, which re-validates
+    // the binding and emits the authoritative SCHEDULE_DECISION /
+    // EXECUTION_STARTED. Both GO and DECLINE go through here.
+    runApi.resumePlanGate(apSel.projectParam, reqExecId).then((resume) => {
+      canvasBroadcastDetail(rt, reqExecId, [{ type: "approval", approval: browserApproval }], undefined);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        accepted: true,
+        decision: result.record.decision,
+        source: result.record.source,
+        project: apSel.name,
+        runtime: resume,
+      }));
+    }).catch((err) => {
+      canvasBroadcastDetail(rt, reqExecId, [{ type: "approval", approval: browserApproval }], undefined);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        accepted: true,
+        decision: result.record.decision,
+        source: result.record.source,
+        project: apSel.name,
+        runtime: { resumed: false, reason: "resume_threw", message: err?.message ?? String(err) },
+      }));
+    });
+  });
+  return;
+}
+
+/** Canvas mode: GET /api/node/:id/output per-node output stream. */
+function canvasNodeOutputRoute(rt, req, res, parsedUrl, pathname) {
+  const { detailState, nodeOutputClients } = rt;
+  if (denyIfCrossOrigin(req, res)) return;
+  const nodeId = decodePathSegment(pathname.slice("/api/node/".length, -"/output".length));
+  if (nodeId === null) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid_node_id" }));
+    return;
+  }
+  const execId = parsedUrl.searchParams.get("exec");
+  if (!execId) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "missing_exec", hint: "append ?exec=<execution_id>" }));
+    return;
+  }
+  const ds = detailState.get(execId);
+  openNodeOutputStream(req, res, {
+    nodeId,
+    node: ds ? ds.nodes[nodeId] : undefined,
+    chunks: canvasCollectNodeOutput(rt, execId, nodeId),
+    clientsMap: nodeOutputClients,
+    key: canvasOutKey(execId, nodeId),
+  });
+  return;
+}
+
+/** Canvas mode: route dispatch after the PA-9 guard; route checks run in a fixed order. */
+function handleCanvasRoutes(rt, req, res, parsedUrl, pathname, method) {
+  if (pathname === "/api/operator-session" && canvasOperatorSessionRoute(rt, req, res, parsedUrl, method)) return;
+
+  // ── GET / → serve dashboard.html ──
+  if (method === "GET" && pathname === "/") {
+    serveHtml(req, res);
+    return;
+  }
+
+  // ── GET /api/capabilities → frozen demo capability profile ──
+  if (method === "GET" && pathname === "/api/capabilities") {
+    handleCapabilitiesApi(rt.engine, req, res);
+    return;
+  }
+
+  // ── GET /api/canvas → CanvasState JSON ──
+  if (method === "GET" && pathname === "/api/canvas") {
+    canvasStateRoute(rt, req, res, parsedUrl);
+    return;
+  }
+
+  // ── GET /api/plan → returns { plan, version } or 404 ──
+  if (method === "GET" && pathname === "/api/plan") {
+    canvasPlanRoute(rt, req, res);
+    return;
+  }
+
+  // ── v4.6: GET /api/execution/:id/checkpoints, POST /api/execution/:id/resume ──
+  const execApiMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(checkpoints|resume)$/);
+  if (execApiMatch) {
+    rt.handleExecutionCheckpointApi(req, res, method, execApiMatch[1], execApiMatch[2]);
+    return;
+  }
+
+  // ── GET /api/execution/:id/plan → the run-scoped canonical plan ──
+  // Declared before the generic /api/execution/:id route below, which would
+  // otherwise consume "<id>/plan" as an execution id.
+  if (method === "GET" && /^\/api\/execution\/[^/]+\/plan$/.test(pathname)) {
+    if (dispatchRunApi(rt.runApi, req, res, method, pathname, parsedUrl)) return;
+  }
+
+  // ── GET /api/execution/:id/governance → read-only G3 control projection ──
+  // This must precede the generic execution route below, which otherwise
+  // treats the suffix as part of the execution id.
+  const governanceRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/governance$/);
+  if (method === "GET" && governanceRouteMatch) {
+    canvasGovernanceRoute(rt, req, res, parsedUrl, governanceRouteMatch);
+    return;
+  }
+
+  // ── GET /api/execution/:id/spec, POST /api/execution/:id/(spec-reply|spec-confirm) ──
+  const specRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/(spec|spec-reply|spec-confirm)$/);
+  if (specRouteMatch && (specRouteMatch[2] === "spec" ? method === "GET" : method === "POST")) {
+    canvasSpecRoute(rt, req, res, parsedUrl, specRouteMatch);
+    return;
+  }
+
+  const humanRoute = pathname.match(/^\/api\/execution\/([^/]+)\/(feedback|owner-signoff)$/);
+  if (method === "POST" && humanRoute) {
+    canvasHumanGovernanceRoute(rt, req, res, parsedUrl, humanRoute);
+    return;
+  }
+
+  // ── G7-A: POST /api/execution/:id/acceptance ──
+  const acceptanceRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/acceptance$/);
+  if (method === "POST" && acceptanceRouteMatch) {
+    canvasAcceptanceRoute(rt, req, res, parsedUrl, acceptanceRouteMatch);
+    return;
+  }
+
+  // ── GET /api/execution/:id → DashboardState JSON for one execution ──
+  if (method === "GET" && pathname.startsWith("/api/execution/")) {
+    canvasExecutionStateRoute(rt, req, res, parsedUrl, pathname);
+    return;
+  }
+
+  // ── GET /events[?exec=<id>] → canvas or detail SSE channel ──
+  if (method === "GET" && pathname === "/events") {
+    canvasEventsRoute(rt, req, res, parsedUrl);
+    return;
+  }
+
+  // ── Dashboard Productization PR 2: provider settings (GET only; PUT and
+  // probe are disabled by PA-9 and refused above) ──
+  if (dispatchProviderSettingsApi(rt.settingsApi, req, res, method, pathname, parsedUrl)) return;
+
+  // ── Dashboard Productization PR 3: graph API (GET only; writes are
+  // disabled by PA-9 and refused above) ──
+  if (dispatchGraphApi(rt.graphApi, req, res, method, pathname, parsedUrl)) return;
+
+  // ── POST /api/runs → Dashboard New run { goal, submission_id } ──
+  if (method === "POST" && pathname === "/api/runs") {
+    canvasCreateRunRoute(rt, req, res, parsedUrl);
+    return;
+  }
+
+  // ── Phase 4 (v0.4.1): /api/run... run-lifecycle endpoints ──
+  if (dispatchRunApi(rt.runApi, req, res, method, pathname, parsedUrl)) return;
+
+  // ── GET /healthz → health check ──
+  if (method === "GET" && pathname === "/healthz") {
+    canvasHealthRoute(rt, req, res);
+    return;
+  }
+
+  // ── CS-07: POST /api/execution/:id/challenge → issue one-time approval challenge ──
+  const challengeRouteMatch = pathname.match(/^\/api\/execution\/([^/]+)\/challenge$/);
+  if (method === "POST" && challengeRouteMatch) {
+    canvasChallengeRoute(rt, req, res, parsedUrl, challengeRouteMatch);
+    return;
+  }
+
+  // ── POST /approve → write approval for a given executionId (CS-07: requires challenge) ──
+  if (method === "POST" && pathname === "/approve") {
+    canvasApproveRoute(rt, req, res, parsedUrl);
+    return;
+  }
+
+  // ── GET /api/node/:id/output?exec=<id> → per-node output SSE (v4.5) ──
+  if (method === "GET" && pathname.startsWith("/api/node/") && pathname.endsWith("/output")) {
+    canvasNodeOutputRoute(rt, req, res, parsedUrl, pathname);
+    return;
+  }
+
+  // ADR-007 G0: there is no node pause/resume route. The former v4.5 control
+  // appended NODE_PAUSED/NODE_RESUMED that no runtime path consumed, so it
+  // claimed a pause that never happened. It falls through to 404.
+
+  // ── 404 fallthrough ──
+  respondNotFoundText(res);
+}
+
+/** Canvas mode: print the startup banner, optionally open the browser, and write the URL file. */
+function announceCanvasStartup(rt, port) {
+  const { executionsMap } = rt;
   const url = `http://127.0.0.1:${port}`;
   const displayUrl = `http://localhost:${port}`;
   const startupInfo = { url, port, project: PROJECT_NAME, mode: "canvas" };
@@ -4624,13 +4884,6 @@ async function runCanvasMode(engine) {
   } catch (err) {
     process.stderr.write(`[aegis-dashboard] Could not write URL file: ${err?.message ?? err}\n`);
   }
-
-  function onSignal() {
-    process.stderr.write("\n[aegis-dashboard] Received shutdown signal.\n");
-    shutdown("signal");
-  }
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
 }
 
 // ─── Bootstrap ────────────────────────────────────────────────────────────────
