@@ -1074,7 +1074,6 @@ function resolveHarnessSelection(
   cfg: PolicyConfig,
   enforcedNp: NodePolicy | undefined,
 ): { harness: string; harnessSource: string; provider: string | null | undefined } {
-  const omnigentActive = params.omnigentActive ?? (omnigentConfigFromEnv() !== null);
   let harness: string;
   let harnessSource: string;
   let provider: string | null | undefined; // null for native claude, undefined for unenforced path
@@ -1090,6 +1089,8 @@ function resolveHarnessSelection(
       harnessSource = "policy";
     } else {
       const hint = node.harness_hint ?? cfg.harnessPreferences?.[node.type] ?? cfg.harnessPreferences?.["default"];
+      // Read only on this ungoverned test path; the enforced path takes the harness from the decision.
+      const omnigentActive = params.omnigentActive ?? (omnigentConfigFromEnv() !== null);
       const hres = resolveHarnessWithFallback(hint, omnigentActive);
       harness = hres.harness;
       harnessSource = hres.source;

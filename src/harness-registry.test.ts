@@ -9,7 +9,6 @@ import {
   getHarnessProfile,
   isHarnessAvailable,
   resolveHarnessWithFallback,
-  getExecutorForHarness,
   DEFAULT_HARNESS,
 } from "./harness-registry.js";
 
@@ -161,21 +160,5 @@ describe("resolveHarnessWithFallback (provider-backed harnesses)", () => {
   it("honors a provider-backed hint once its API key is set", () => {
     process.env.OPENAI_API_KEY = "sk-test";
     expect(resolveHarnessWithFallback("openai", false)).toEqual({ harness: "openai", source: "hint" });
-  });
-});
-
-describe("getExecutorForHarness", () => {
-  it("returns a claude executor for the claude harness", async () => {
-    const executor = await getExecutorForHarness("claude", "claude-sonnet-4-6", null);
-    expect(typeof executor).toBe("function");
-  });
-
-  it("returns an openai-compat executor for a provider-backed harness", async () => {
-    const executor = await getExecutorForHarness("deepseek", "deepseek-chat", null);
-    expect(typeof executor).toBe("function");
-  });
-
-  it("throws for an unknown harness with no backing provider", async () => {
-    await expect(getExecutorForHarness("nonsense", "model", null)).rejects.toThrow(/no provider/);
   });
 });

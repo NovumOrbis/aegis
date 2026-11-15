@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, rmSync } from "fs";
 import { join } from "path";
-import { contextForProject } from "./project-context.js";
 import { AuditLog, type AuditEvent, type AuditLog as AuditLogType } from "./audit-log.js";
 import {
   createRun,
@@ -11,9 +10,8 @@ import {
   type RunConfig,
 } from "./run-store.js";
 import { startRun, resolveGate } from "./orchestration-runtime.js";
-import { planGraphFromDAG, type PlanGraph } from "./plan-graph.js";
+import { planGraphFromDAG } from "./plan-graph.js";
 import type { AgentExecutor } from "./subagent-bridge.js";
-import { SubAgentBridge } from "./subagent-bridge.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import type { DAGPlan } from "./decomposer.js";
 import {
@@ -23,7 +21,7 @@ import {
   loadDecision,
   saveDecision,
 } from "./decision-store.js";
-import { evaluatePolicyWithConfig, type PolicyDecision } from "./policy-gate.js";
+import { evaluatePolicyWithConfig } from "./policy-gate.js";
 import { scoreExecution } from "./quality-scorer.js";
 import { buildCanvasState } from "./canvas-state.js";
 import { buildDashboardState } from "./dashboard-state.js";
@@ -32,23 +30,8 @@ import {
   isLearningEligible,
   type VerificationEvidence,
 } from "./verification-state.js";
-import { persistTestAuthority, cleanupTestAuthorities } from "./test-authority-fixtures.js";
-import type { NodeCheckpoint } from "./checkpoint-store.js";
+import { cleanupTestAuthorities } from "./test-authority-fixtures.js";
 import { boundTestContext } from "./test-support/test-target.js";
-
-// The production Alpha capability is hard-disabled. This test-only module
-// substitution reaches the resume implementation to prove its authority guard;
-// it does not change the production capability profile.
-vi.mock("./capability-profile.js", async () => {
-  const actual = await vi.importActual<typeof import("./capability-profile.js")>("./capability-profile.js");
-  return {
-    ...actual,
-    assertCapabilityEnabled: (name: Parameters<typeof actual.assertCapabilityEnabled>[0], site: string) => {
-      if (name === "checkpointResume") return;
-      actual.assertCapabilityEnabled(name, site);
-    },
-  };
-});
 
 const ROOT = ".aegis/test-semantic-integrity-round2";
 const EXECUTION_ID = "exec_round2_goal";
@@ -205,123 +188,6 @@ describe("D0 semantic integrity Round 2 — global run/graph binding", () => {
 
     expect(getRun(projectContext, run.id)?.status).toBe("completed");
     expect(executor).toHaveBeenCalledTimes(2);
-  });
-});
-
-function resumeCheckpoint(executionId: string): NodeCheckpoint {
-  return {
-    version: 1,
-    nodeId: "n1",
-    executionId,
-    strategy: "sequential-pipeline",
-    completedRounds: [
-      { round: 1, role: "drafter", output: "draft", tokensUsed: 1, completedAt: new Date().toISOString() },
-    ],
-    completedSubAgents: [],
-    nextRound: 2,
-    pendingSubAgents: [{ subId: "n1.r2", scope: [], role: "reviser", description: "revise the draft" }],
-    tokensBudget: 10,
-    tokensUsed: 1,
-    savedAt: new Date().toISOString(),
-    reason: "budget_exhausted",
-  };
-}
-
-function authorityDecision(executionId: string): PolicyDecision {
-  return {
-    executionId,
-    riskLevel: "L2",
-    autoExecute: true,
-    maxConcurrency: 1,
-    requireExecutionApproval: false,
-    executor: "claude",
-    rationale: "round2 test",
-    decidedAt: new Date().toISOString(),
-    projectIdentity: { name: "round2-authority", canonicalRoot: "/tmp/round2-authority" },
-    policySource: { present: false, path: "/tmp/round2-authority/policy.json", signature: "absent", sha256: null },
-    providerEndpoints: {},
-    nodes: {
-      n1: {
-        nodeId: "n1",
-        nodeType: "research",
-        effectiveRisk: "L1",
-        allowFileWrite: false,
-        allowShell: false,
-        allowNetwork: true,
-        allowGitOps: false,
-        requireHumanApproval: false,
-        modelTier: "sonnet",
-        model: "sonnet",
-        harness: "claude",
-        provider: null,
-        modelId: "claude-sonnet-4-6",
-        provenance: {},
-        reviewerAssignment: {
-          role: "audit_judge",
-          modelId: "claude-sonnet-4-6",
-          modelTier: "sonnet",
-          runtimeClass: "claude",
-          invocationProfileId: "aegis:invocation-profile:default@v1",
-        },
-      },
-    },
-    decisionId: "decision-round2",
-  } as PolicyDecision;
-}
-
-describe("D0 semantic integrity Round 2 — checkpoint authority", () => {
-  it("G6: rejects resume before worker execution when the persisted graph diverges", async () => {
-    const { projectContext, run } = divergentRun("running");
-    const executor = vi.fn(async () => "must not run") as unknown as AgentExecutor;
-    const append = vi.fn();
-    const bridge = new SubAgentBridge(EXECUTION_ID, {
-      executor,
-      auditLog: { append } as unknown as AuditLogType,
-      outputDir: join(ROOT, "outputs"),
-      authoritativeProjectContext: projectContext,
-      authoritativeRunId: run.id,
-    });
-
-    await expect(bridge.resumeFromCheckpoint(resumeCheckpoint(EXECUTION_ID), 100)).rejects.toThrow(
-      /run_graph_goal_mismatch/,
-    );
-    expect(executor).not.toHaveBeenCalled();
-    expect(append).not.toHaveBeenCalled();
-  });
-
-  it("G8: matching persisted graph resume remains reachable", async () => {
-    const executionPlan: DAGPlan = {
-      goal: "matching resume goal",
-      risk_level: "L2",
-      nodes: [{
-        id: "n1",
-        name: "research",
-        description: "resume the approved task",
-        type: "research",
-        depends_on: [],
-        risk_level: "L1",
-        estimated_tokens: 10,
-        required_capabilities: ["fileRead"],
-      }],
-    };
-    const authority = persistTestAuthority(
-      authorityDecision("exec_round2_resume"),
-      executionPlan,
-      "aegis-round2-resume-",
-    );
-    const executor = vi.fn(async () => "resumed output") as unknown as AgentExecutor;
-    const bridge = new SubAgentBridge("exec_round2_resume", {
-      executor,
-      outputDir: join(authority.root, "outputs"),
-      authoritativeProjectContext: authority.projectContext,
-      authoritativeRunId: authority.runId,
-    });
-
-    const result = await bridge.resumeFromCheckpoint(resumeCheckpoint("exec_round2_resume"), 100);
-
-    expect(result.completed).toBe(true);
-    expect(result.output).toBe("resumed output");
-    expect(executor).toHaveBeenCalled();
   });
 });
 

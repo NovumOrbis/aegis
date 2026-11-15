@@ -9,7 +9,7 @@
  */
 
 import { StreamTranscriptCollector, resultFieldsWellTyped, type ParsedStreamTranscript, type ToolActivityObservation } from "./tool-activity.js";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { appendFileSync } from "fs";
 import { basename, join, resolve } from "path";
 import { OutputScope, executionScopedOutputsDir } from "./output-paths.js";
 import { assertValidExecutionId } from "./execution-id.js";
@@ -37,14 +37,12 @@ import { remediate, type RemediationDecision } from "./remediation.js";
 import { CostLedger } from "./cost-ledger.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
 import { resolveModel } from "./model-selection.js";
-import { assertCapabilityEnabled } from "./capability-profile.js";
 import type { NodeType, DAGPlan, DAGNode } from "./decomposer.js";
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
 import {
   CLAUDE_EXPLICIT_DENIAL_TOOLS,
   CLAUDE_READ_ONLY_BUILTIN_TOOLS,
   DELEGATION_SURFACE_TOOLS,
-  GOVERNED_NODE_TYPES,
   isGovernedNodeType,
   staticToolsForNodeType,
 } from "./node-capability-authority.js";
@@ -56,16 +54,6 @@ import {
   type NodePolicyResolution,
 } from "./policy-decision-guard.js";
 import { capabilityEnvelopeForNode, validateExecutionCapabilityFeasibility } from "./planner-feasibility.js";
-import {
-  type SubTaskSpec,
-  type SubAgentRole,
-  type RoundHandoff,
-} from "./node-execution-plan.js";
-import {
-  CheckpointStore,
-  type NodeCheckpoint,
-  type CheckpointCompletedRound,
-} from "./checkpoint-store.js";
 import type { ProjectContext } from "./project-context.js";
 import {
   CancellationAdmissionBlockedError,
@@ -246,11 +234,6 @@ export interface BridgeOptions {
   /** Persisted RunRecord identity required for any governed worker dispatch. */
   authoritativeRunId?: string;
   /**
-   * Checkpoint store for v3.2.x budget-exhaustion checkpoint/resume (design §14).
-   * When omitted, a default store rooted at `.aegis/checkpoints` is used.
-   */
-  checkpointStore?: CheckpointStore;
-  /**
    * Optional Omnigent backend (design §15). When set and `executorMode` permits,
    * sub-agents dispatch through this executor instead of `claudeCliExecutor`.
    * It satisfies the identical AgentExecutor signature, so nothing above the
@@ -265,26 +248,6 @@ export interface BridgeOptions {
    */
   executorMode?: "claude" | "omnigent" | "auto";
 }
-
-/** Outcome of resuming a checkpointed node (§14). */
-export interface ResumeResult {
-  nodeId: string;
-  executionId: string;
-  output: string;
-  tokensUsed: number;
-  /** False when the additional budget still wasn't enough — a new checkpoint was saved. */
-  completed: boolean;
-  /** Present only when `completed` is false. */
-  checkpointPath?: string | undefined;
-}
-
-/**
- * Union of every node type's static allowlist. A resumed checkpoint has no
- * stored node type (§14's NodeCheckpoint schema is type-agnostic), so resume
- * falls back to this superset — PolicyGate's `filterTools` still narrows it to
- * exactly what the node's grant allows (P1: never widens beyond policy).
- */
-const ALL_TOOLS: string[] = Array.from(new Set(GOVERNED_NODE_TYPES.flatMap(staticToolsForNodeType)));
 
 const execFileAsync = promisify(execFile);
 
@@ -960,17 +923,6 @@ function resolveTokens(raw: string | ExecutorResult): ResolvedTokens {
   return { output, inputTokens: 0, outputTokens: estimated, tokensUsed: estimated, tokensEstimated: true };
 }
 
-/** One round's result; only the reserved, flag-gated checkpoint resume path produces these. */
-interface SubAgentRunOutput {
-  subId: string;
-  role: SubAgentRole;
-  output: string;
-  inputTokens: number;
-  outputTokens: number;
-  tokensUsed: number;
-  tokensEstimated: boolean;
-}
-
 // ─── Bridge ──────────────────────────────────────────────────────────────────
 
 export class SubAgentBridge {
@@ -986,7 +938,6 @@ export class SubAgentBridge {
   private decision: PolicyDecision | undefined;
   private readonly authoritativeProjectContext: ProjectContext | undefined;
   private readonly authoritativeRunId: string | undefined;
-  private readonly checkpointStore: CheckpointStore;
   private readonly omnigentExecutor: AgentExecutor | undefined;
   private readonly executorMode: "claude" | "omnigent" | "auto";
   /** Outputs of nodes that have already completed — fed to the consistency layer. */
@@ -1012,7 +963,6 @@ export class SubAgentBridge {
     this.decision = options.decision;
     this.authoritativeProjectContext = options.authoritativeProjectContext;
     this.authoritativeRunId = options.authoritativeRunId;
-    this.checkpointStore = options.checkpointStore ?? new CheckpointStore();
     this.omnigentExecutor = options.omnigentExecutor;
     this.executorMode = options.executorMode ?? "auto";
     this.judge = options.judge ?? this.buildDefaultJudge();
@@ -1371,242 +1321,6 @@ export class SubAgentBridge {
       audit,
       remediation: audit.remediation,
     };
-  }
-
-  // ── Round helpers (reserved checkpoint resume only) ─────────────────────────
-
-  /**
-   * Dispatch one round through the injectable executor, bracketed by
-   * NODE_ROUND_STARTED / NODE_ROUND_COMPLETED audit events.
-   */
-  private async dispatchRound(
-    nodeId: string,
-    nodeType: string,
-    sub: SubTaskSpec,
-    round: number,
-    totalRounds: number,
-    prompt: string,
-    tools: string[],
-    model: string,
-    executor: AgentExecutor,
-    executionId: string,
-    proposerModel?: string
-  ): Promise<SubAgentRunOutput> {
-    // R-5/F-6: assert model identity before dispatch using the real nodeType.
-    if (this.decision) {
-      const res = resolveNodePolicy(this.decision, nodeId, nodeType);
-      if (res.status === "granted" && res.policy.modelId && model !== res.policy.modelId) {
-        throw new Error(`model_identity_mismatch: approved "${res.policy.modelId}", invoked "${model}" in NODE_ROUND_STARTED`);
-      }
-    }
-
-    const invocationCallId = this.admitInvocation(executionId, nodeId, "task_executor");
-    this.auditLog?.append("NODE_ROUND_STARTED", executionId, {
-      node_id: nodeId,
-      ...(invocationCallId !== undefined ? { invocation_call_id: invocationCallId } : {}),
-      round,
-      total_rounds: totalRounds,
-      role: sub.role,
-      executor_type: this.executorTypeOf(executor),
-      ...(proposerModel !== undefined ? { proposer_model: proposerModel } : {}),
-      // F-6: add decision_id and approved_model_id
-      ...(this.decision ? {
-        decision_id: (this.decision as PolicyDecision & { decisionId?: string }).decisionId,
-        approved_model_id: (() => {
-          const res = resolveNodePolicy(this.decision!, nodeId, nodeType);
-          return res.status === "granted" ? res.policy.modelId : model;
-        })(),
-      } : {}),
-    });
-
-    let raw: string | ExecutorResult;
-    try {
-      raw = await executor(prompt, tools, model);
-    } catch (error) {
-      if (!(error instanceof CancellationAdmissionBlockedError)) {
-        this.settleInvocation(
-          executionId,
-          invocationCallId,
-          nodeId,
-          "failed",
-          "spawn_failed",
-          { kind: "executor_error", message: error instanceof Error ? error.message : String(error) },
-        );
-      }
-      throw error;
-    }
-    const t = resolveTokens(raw);
-    this.settleInvocation(
-      executionId,
-      invocationCallId,
-      nodeId,
-      "completed",
-      "exited_and_closed",
-      { kind: "executor_returned", ok: true },
-    );
-
-    this.auditLog?.append("NODE_ROUND_COMPLETED", executionId, {
-      node_id: nodeId,
-      ...(invocationCallId !== undefined ? { invocation_call_id: invocationCallId } : {}),
-      round,
-      output_size: t.output.length,
-      tokens_used: t.tokensUsed,
-    });
-
-    return {
-      subId: sub.subId,
-      role: sub.role,
-      output: t.output,
-      inputTokens: t.inputTokens,
-      outputTokens: t.outputTokens,
-      tokensUsed: t.tokensUsed,
-      tokensEstimated: t.tokensEstimated,
-    };
-  }
-
-  /**
-   * Resume a checkpointed node (§14): replay its completed rounds, then dispatch
-   * the remaining round specs against `checkpoint.tokensBudget + additionalBudget`.
-   * Completed rounds are reused as-is — P3 ("fresh reviewer on re-audit") applies
-   * to retries, not to resuming already-approved planned work. If the additional
-   * budget still isn't enough to finish, a new checkpoint is saved (same as the
-   * original §12 behavior) rather than failing.
-   */
-  async resumeFromCheckpoint(checkpoint: NodeCheckpoint, additionalBudget: number): Promise<ResumeResult> {
-    assertCapabilityEnabled("checkpointResume", "SubAgentBridge.resumeFromCheckpoint");
-
-    const { nodeId, executionId } = checkpoint;
-    if (executionId !== this.executionId) {
-      throw new Error(
-        `checkpoint resume authority refused: checkpoint execution "${executionId}" differs from bridge execution "${this.executionId}"`,
-      );
-    }
-    if (!this.authoritativeProjectContext || !this.authoritativeRunId) {
-      throw new Error(
-        "checkpoint resume requires a persisted RunRecord/PlanGraph authority source",
-      );
-    }
-    const source = loadAuthoritativeWorkerSource(
-      { projectContext: this.authoritativeProjectContext, runId: this.authoritativeRunId },
-      executionId,
-    );
-    if (!source.ok) {
-      throw new Error(
-        `checkpoint resume authority refused (${source.code}): ${source.reason}`,
-      );
-    }
-    if (!source.source.plan.nodes.some(node => node.id === nodeId)) {
-      throw new Error(
-        `checkpoint resume authority refused: node "${nodeId}" is absent from the authoritative PlanGraph`,
-      );
-    }
-    this.plan = source.source.plan;
-    this.decision = source.source.decision;
-
-    this.auditLog?.append("CHECKPOINT_RESUMED", executionId, {
-      node_id: nodeId,
-      execution_id: executionId,
-      resumed_from_round: checkpoint.nextRound,
-      previous_tokens_used: checkpoint.tokensUsed,
-      additional_budget: additionalBudget,
-    });
-
-    // NodeCheckpoint carries no node type; "unknown" only shapes the DENY_ALL
-    // floor's metadata, never a grant.
-    const resolution = this.resolvePolicy(nodeId, "unknown");
-    const nodePolicy = effectiveNodePolicy(resolution);
-    const tools = filterToolsByResolution(ALL_TOOLS, resolution);
-    const { model } = this.resolveNodeModel(nodeId, "unknown", undefined);
-    const executor = this.resolveExecutor(nodePolicy);
-    const newBudget = checkpoint.tokensBudget + additionalBudget;
-
-    const outputs: SubAgentRunOutput[] = checkpoint.completedRounds.map((r) => ({
-      subId: `${nodeId}.r${r.round}`,
-      role: r.role,
-      output: r.output,
-      inputTokens: 0,
-      outputTokens: r.tokensUsed,
-      tokensUsed: r.tokensUsed,
-      tokensEstimated: false,
-    }));
-    let usedTokens = checkpoint.tokensUsed;
-
-    const remaining = [...checkpoint.pendingSubAgents];
-    const totalRounds = checkpoint.nextRound - 1 + remaining.length;
-    let stillPending: SubTaskSpec[] = [];
-
-    for (let i = 0; i < remaining.length; i++) {
-      if (usedTokens >= newBudget && outputs.length > 0) {
-        stillPending = remaining.slice(i);
-        break;
-      }
-      const sub = remaining[i]!;
-      const round = checkpoint.nextRound + i;
-      const prev = outputs[outputs.length - 1];
-      const prompt = prev
-        ? `${this.buildHandoff(prev, "structured_summary")}\n\nNow, as the ${sub.role}: ${sub.description}`
-        : sub.description;
-
-      // NodeCheckpoint carries no node type; "unknown" is safe here — resolveNodePolicy
-      // uses nodeId as the lookup key; nodeType only shapes DENY_ALL-floor metadata.
-      const out = await this.dispatchRound(nodeId, "unknown", sub, round, totalRounds, prompt, tools, model, executor, executionId);
-      usedTokens += out.tokensUsed;
-      outputs.push(out);
-    }
-
-    const merged = outputs.length > 0 ? outputs[outputs.length - 1]!.output : "";
-
-    if (stillPending.length > 0) {
-      const completedRounds: CheckpointCompletedRound[] = outputs.map((o, i) => ({
-        round: i + 1,
-        role: o.role,
-        output: o.output,
-        tokensUsed: o.tokensUsed,
-        completedAt: new Date().toISOString(),
-      }));
-      const reCheckpoint: NodeCheckpoint = {
-        version: 1,
-        nodeId,
-        executionId,
-        strategy: checkpoint.strategy,
-        completedRounds,
-        completedSubAgents: [],
-        nextRound: outputs.length + 1,
-        pendingSubAgents: stillPending,
-        tokensBudget: newBudget,
-        tokensUsed: usedTokens,
-        savedAt: new Date().toISOString(),
-        reason: "budget_exhausted",
-      };
-      this.checkpointStore.saveCheckpoint(reCheckpoint);
-      const checkpointPath = this.checkpointStore.pathFor(executionId, nodeId);
-
-      this.auditLog?.append("CHECKPOINT_SAVED", executionId, {
-        node_id: nodeId,
-        execution_id: executionId,
-        reason: "budget_exhausted",
-        completed_rounds: completedRounds.length,
-        pending_rounds: stillPending.length,
-        checkpoint_path: checkpointPath,
-      });
-
-      return { nodeId, executionId, output: merged, tokensUsed: usedTokens, completed: false, checkpointPath };
-    }
-
-    this.checkpointStore.deleteCheckpoint(executionId, nodeId);
-    return { nodeId, executionId, output: merged, tokensUsed: usedTokens, completed: true };
-  }
-
-  /** Compose the context a round hands to the next, per the plan's handoff mode. */
-  private buildHandoff(prev: SubAgentRunOutput, handoff: RoundHandoff): string {
-    const body = handoff === "structured_summary" ? this.summarize(prev.output) : prev.output;
-    return `Previous round (${prev.role}) produced:\n${body}`;
-  }
-
-  /** Compact a long prior output so a handoff survives the context budget. */
-  private summarize(text: string): string {
-    const MAX = 1200;
-    return text.length <= MAX ? text : `${text.slice(0, MAX)}\n…[summarized: ${text.length} chars total]`;
   }
 
   /**

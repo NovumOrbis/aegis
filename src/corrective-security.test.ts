@@ -33,7 +33,6 @@ import { join, isAbsolute } from "path";
 
 import { AuditLog, type AuditEvent } from "./audit-log.js";
 import { SubAgentBridge, type AgentExecutor, type BridgeOptions } from "./subagent-bridge.js";
-import { makeOpenAICompatExecutor } from "./openai-executor.js";
 import { executeNode as governedExecuteNode } from "./execute-node.js";
 import {
   evaluatePolicy,
@@ -395,55 +394,6 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
     const completed = events.find(e => e.event === "NODE_COMPLETED") as Record<string, unknown> | undefined;
     expect(completed).toBeDefined();
     expect(completed!["approved_model_id"]).toBe(approvedModelId);
-  });
-
-  it("CF5-11: makeOpenAICompatExecutor passes the call-time model to the API (model identity is enforced by the bridge, not the executor)", async () => {
-    // The executor is a generic HTTP adapter — it does NOT enforce model identity.
-    // Model identity (F-5) is enforced at the bridge level (resolveNodeModel).
-    // The executor always sends whatever model string it receives from the bridge.
-    let sentModel = "";
-    const spyFetch: typeof fetch = async (_url, init) => {
-      sentModel = JSON.parse(String(init?.body ?? "{}")).model as string;
-      // Return a well-formed SSE stream so the executor doesn't throw on parse.
-      const body = new ReadableStream<Uint8Array>({
-        start(c) {
-          const enc = new TextEncoder();
-          c.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'));
-          c.enqueue(enc.encode("data: [DONE]\n\n"));
-          c.close();
-        },
-      });
-      return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
-    };
-
-    const executor = await makeOpenAICompatExecutor({
-      baseUrl: "https://api.deepseek.invalid",
-      apiKey: "sk-test",
-      model: "deepseek-chat",    // factory default
-      fetchImpl: spyFetch,
-    });
-
-    // The bridge always supplies the approved modelId; executor forwards it unchanged.
-    await executor("hello", [], "claude-sonnet-4-6");
-    expect(sentModel).toBe("claude-sonnet-4-6");  // call-time model wins, factory default is irrelevant
-  });
-
-  it("CF5-12: makeOpenAICompatExecutor throws before any fetch when model is empty", async () => {
-    const fetchCalls: unknown[] = [];
-    const spyFetch: typeof fetch = async (...args) => {
-      fetchCalls.push(args);
-      return new Response("{}", { status: 200 });
-    };
-
-    const executor = await makeOpenAICompatExecutor({
-      baseUrl: "https://api.test.invalid",
-      apiKey: "sk-test",
-      model: "deepseek-chat",
-      fetchImpl: spyFetch,
-    });
-
-    await expect(executor("hello", [], "")).rejects.toThrow("decision_incomplete");
-    expect(fetchCalls).toHaveLength(0);
   });
 
   it("CF5-13: anthropic-native positive control — approved modelId invoked unchanged", async () => {

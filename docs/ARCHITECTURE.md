@@ -84,7 +84,7 @@ or `bin/` ever sets them, and `waiting_for_human_edit` is only read, never set
   L4 one, L3 two; `src/policy-gate.ts,428-433,1421`). The orchestrator passes no isolated
   workspace to `executeNode`, so each worker's cwd is the project's registered
   target directory (`src/orchestration-runtime.ts`,
-  `src/execute-node.ts:1899-1908`). Concurrent writers can overwrite each
+  `src/execute-node.ts:1900-1909`). Concurrent writers can overwrite each
   other; Aegis does not coordinate file-level edits. The standalone
   `aegis workspace` commands are not used by `aegis run`.
 - **Crash recovery fails closed.** If a restart finds a node that has a
@@ -97,7 +97,7 @@ or `bin/` ever sets them, and `waiting_for_human_edit` is only read, never set
 - **Compile-time disabled capabilities.** `moa`, `checkpointResume`,
   `executionResume` and `learnedPatternReuse` are `false` in a frozen
   constant with no runtime configuration path (`src/capability-profile.ts:1-17`).
-  `aegis resume` only lists checkpoint evidence (`bin/aegis.js:2124`; its
+  `aegis resume` only lists checkpoint evidence (`bin/aegis.js:2092`; its
   `--budget` path answers `capability_disabled`); the dashboard resume route
   answers HTTP 501 `capability_disabled` (`bin/aegis-dashboard.js:2778-2783,3981-3986`).
 
@@ -122,15 +122,13 @@ or `bin/` ever sets them, and `waiting_for_human_edit` is only read, never set
 | Run store | `src/run-store.ts` | RunRecord persistence and rebuild |
 | Plan graph | `src/plan-graph.ts` | PlanGraph type, DAGPlan conversion, validation |
 | Governance view | `src/governance-view.ts` | Read-only governance projection (`governance-status`, dashboard) |
-| Claude API executor | `src/claude-api-executor.ts` | Direct HTTP to Anthropic; no production importer since 15 November 2026 (kept with its unit test; not available) |
-| OpenAI executor | `src/openai-executor.ts` | OpenAI-compatible HTTP; unreachable on the enforced path (not available) |
 | Memory agent | `src/memory-agent.ts` | Learning extraction for the legacy `aegis memory` commands; `aegis run` does not read memory |
 | Dashboard provider settings | `src/dashboard-provider-settings.ts` | Provider preference storage; write routes answer HTTP 410 (not available) |
 
 ## Where state lives
 
 Aegis state is under `./.aegis` of the directory you run `aegis` from, or
-`AEGIS_ROOT` when set (`bin/aegis.js:2126-2132`). Per project, under
+`AEGIS_ROOT` when set (`bin/aegis.js:2094-2100`). Per project, under
 `projects/<name>/` (`src/project-context.ts:240-257`):
 `project.json` (including the registered `workingDirectory`,
 `src/project-context.ts:329-335`), `audit-log.jsonl`, `keyfile`, `policy.json`
@@ -145,7 +143,7 @@ current-plan implementation tasks are under that directory's `artifacts/`
 ## Dashboard HTTP surface
 
 `bin/aegis-dashboard.js`, started by `aegis dashboard` (default: the project-wide
-canvas; `--exec <id>` for one execution, `bin/aegis.js:715-734`), listens on
+canvas; `--exec <id>` for one execution, `bin/aegis.js:714-733`), listens on
 `127.0.0.1` only (`:861`). Mutating requests pass four checks: same origin,
 per-process session token, JSON content type, and an `X-Aegis-Request: 1`
 header (`:194-202,276-314`; the token is printed once or supplied as
@@ -209,7 +207,7 @@ a project's target after creation. Git cleanliness is not checked.
 process, never inline in the orchestrator (the implicit split and debate rules
 were removed on 2026-11-15). Token usage is what the Claude Code
 CLI reports, and is flagged `tokens_estimated` when it reports none
-(`src/execute-node.ts:1806-1814`).
+(`src/execute-node.ts:1807-1815`).
 
 **Verification subject.** For an implementation task in a planVersion 3 plan,
 the files the approved plan declared for that task are captured, byte for byte,
@@ -236,7 +234,7 @@ final fragment, keeping it as authenticated evidence.
 `manual`, `src/autonomy.ts`) is engaged only when `policy.json` carries an
 `autonomy` block (`src/policy-gate.ts,1666-1682`). Governed
 `aegis run --goal` refuses `--autonomy` and `--strategy`
-(`bin/aegis.js:1602-1604`); the flags exist only on the planning/legacy
+(`bin/aegis.js:1570-1572`); the flags exist only on the planning/legacy
 `schedule` and `batch-approve` commands. The hard floor
 (`production_deploy`, `credential_access`, `src/autonomy.ts:67-70`) is compiled
 in, not configurable, and the execution path requires explicit approval for
@@ -257,7 +255,7 @@ experimental workers, the Codex executable and the DeepSeek interpreter plus
 pinned `dsh` entry) is resolved and hashed once at approval. On the enforced
 path the executor is constructed from that captured identity; PATH
 re-resolution, `AEGIS_EXECUTOR` lookup and the API fallback are unreachable
-there (`src/execute-node.ts:1189-1194`), and the identity is revalidated
+there (`src/execute-node.ts:1190-1195`), and the identity is revalidated
 immediately before each spawn (`src/subagent-bridge.ts`). Revalidation
 opens the path with `O_NOFOLLOW`, checks path, size and digest on the opened
 object (`src/executor-identity.ts:332-400`), but Node has no `fexecve`, so the

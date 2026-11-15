@@ -3,11 +3,11 @@
 > It records a design as proposed at the time. It is not a description of the current code, not a roadmap, and not a claim that the current snapshot was verified against it. Version numbers and future work named in it are plans of that time, none of which is a commitment. Aegis is an experimental reference implementation whose active development has stopped.
 >
 > **Differences from the current tree** (checked against the source on 2026-11-11, by reading code, not by running it):
-> - The local half exists under other names. `ApprovedExecutorIdentity` is `LocalExecutorIdentity` (`kind: "local_cli"`, `src/executor-identity.ts:115-126`) and is stored on the decision as `approvedExecutor`; the descriptor fields listed in §5 are present. `buildApprovedExecutor` and `verifyApprovedExecutorImage` do not appear by name: construction is inline in `src/execute-node.ts:1236-1256` and the pre-spawn check is `verifyLocalExecutorIdentity` (`src/executor-identity.ts:770`), called before the spawn with the approved absolute path (`src/subagent-bridge.ts:513-528`).
+> - The local half exists under other names. `ApprovedExecutorIdentity` is `LocalExecutorIdentity` (`kind: "local_cli"`, `src/executor-identity.ts:115-126`) and is stored on the decision as `approvedExecutor`; the descriptor fields listed in §5 are present. `buildApprovedExecutor` and `verifyApprovedExecutorImage` do not appear by name: construction is inline in `src/execute-node.ts:1237-1257` and the pre-spawn check is `verifyLocalExecutorIdentity` (`src/executor-identity.ts:770`), called before the spawn with the approved absolute path (`src/subagent-bridge.ts:476-491`).
 > - X1 and X2 hold: caller-supplied `executor`, `executorFactory` and `executorAvailabilityCheck` are refused under enforcement (`src/execute-node.ts:525-560`), and the runtime option became a below-authority `testExecutorTransport` (`src/orchestration-runtime.ts:216-223`). X4 holds: the identity is covered by the decision id and is mandatory (`src/policy-decision-guard.ts:200-230`, `:419-424`). `resolveExecutor` still exists (`src/execute-node.ts:672`) but is unreachable on the enforced path (`:1242-1246`).
 > - X8 differs in kind: the child environment is built from the approved environment by dropping forbidden authority variables and inheriting the rest, not from an allowlist (`src/executor-identity.ts:374-431`).
 > - X11 and R4-REMOTE were not built. Remote or provider-bound executors are refused when a decision is made executable (`src/decision-store.ts:121-132`). The `remoteExecutors: false` profile entry recommended in §8 is not in `DEMO_CAPABILITIES` (`src/capability-profile.ts:7-12`).
-> - R4-LOCAL remains open by construction (Node has no `fexecve`), and source comments still call its ratification pending (`src/subagent-bridge.ts:507-508`). The ratification record, ADR-006, is a private-process act that this repository does not evidence. Whether the Codex and DeepSeek spawn paths run the same pre-spawn check was not checked.
+> - R4-LOCAL remains open by construction (Node has no `fexecve`), and source comments still call its ratification pending (`src/subagent-bridge.ts:470-471`). The ratification record, ADR-006, is a private-process act that this repository does not evidence. Whether the Codex and DeepSeek spawn paths run the same pre-spawn check was not checked.
 > - §2 describes the code as it was before the change; its file and line references are stale. The adversarial matrix, the PKG-C* work packages, the SECURITY-PRESERVATION.md file and the P6 review are private and not in this repository.
 >
 > **Design status today:** The local executor-identity binding is implemented in substance; the remote half and several named controls differ or were not built. The bounded-residual reasoning stands as a record of the decision; Aegis makes no claim of exact-image execution guarantees.
@@ -68,7 +68,7 @@ from injected parameters, a caller factory, the harness registry, or
 `resolveExecutor` (`:366-408`), which reads `AEGIS_EXECUTOR`, a `which claude`
 probe, `ANTHROPIC_API_KEY`, and `AEGIS_ANTHROPIC_BASE_URL`/`ANTHROPIC_BASE_URL`.
 The spawn is `spawn(opts.bin ?? "claude", args, …)`
-(`src/subagent-bridge.ts:302`) with the full inherited environment.
+(`src/subagent-bridge.ts:265`) with the full inherited environment.
 
 **Consequence:** what is approved is a kind; what executes is whatever the
 spawn-time `PATH` resolves, under whatever environment the process inherits.

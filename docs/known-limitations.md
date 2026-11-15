@@ -36,7 +36,7 @@ statements were checked by reading the source, not by running live agents.
   see [`harnesses.md`](harnesses.md). Those workers have no write, shell,
   network or git authority and require an operator record. There is no
   direct HTTP-API execution on the governed path
-  (`src/execute-node.ts:1189-1194`), no OpenAI-compatible server (`aegis serve`
+  (`src/execute-node.ts:1190-1195`), no OpenAI-compatible server (`aegis serve`
   is a fail-closed stub, `bin/aegis.js` `cmdServe`; `bin/aegis-serve.js` does not
   exist), and no remote execution. Other provider names in the model catalog are
   metadata, not support.
@@ -56,7 +56,7 @@ statements were checked by reading the source, not by running live agents.
   concurrently (default ceiling 3, lower for L3/L4 plans) with the project's
   registered target as their working directory; Aegis makes no copy, no
   isolated workspace, no per-worker snapshot and does not coordinate file-level
-  edits (`src/orchestration-runtime.ts`, `src/execute-node.ts:1899-1908`,
+  edits (`src/orchestration-runtime.ts`, `src/execute-node.ts:1900-1909`,
   `src/policy-gate.ts`). Each approved node is one worker process; the
   implicit split and debate rules were removed on 2026-11-15. The standalone `aegis workspace` commands are
   not used by `aegis run`.
@@ -67,7 +67,7 @@ statements were checked by reading the source, not by running live agents.
   figures are client estimates from a static price catalog and the token counts
   the CLI reports. When a call reports no usage its tokens are marked
   estimated, and the cost summary records the coverage of measured usage
-  (`src/execute-node.ts:1806-1814`, `bin/aegis.js:388-427`).
+  (`src/execute-node.ts:1807-1815`, `bin/aegis.js:387-426`).
 - **Tool activity of non-Claude workers is not observed.** For Codex and
   DeepSeek nodes the ledger records `unavailable: not_observed`; their
   text-only status rests on the launch confinement, not on an observed
@@ -92,7 +92,7 @@ statements were checked by reading the source, not by running live agents.
   (`src/capability-profile.ts:1-17`). Bounded `aegis_delegate` is the only
   delegation, at depth 1.
 - **No resume and no retry.** Checkpoints may be listed as evidence;
-  `aegis resume` continues nothing (`bin/aegis.js:2124`) and the dashboard resume
+  `aegis resume` continues nothing (`bin/aegis.js:2092`) and the dashboard resume
   route answers HTTP 501. There is no automatic retry. `aegis run <run_id>`
   advances an existing run to its next gate, and a run that stopped before
   dispatch continues from its first incomplete durable phase; a restart that
@@ -207,8 +207,8 @@ statements were checked by reading the source, not by running live agents.
   grouped separately in `aegis --help`, and are not part of the supported
   workflow. Planning-only commands (`decompose`, `spec`, `spec-advance`,
   `policy-eval`, `schedule`) never create execution authority
-  (`bin/aegis.js:2070-2124`). Three commands, `audit-append`, `execute-node`
-  and `finalize-cost`, refuse to run (`bin/aegis.js:2155-2168`).
+  (`bin/aegis.js:2038-2092`). Three commands, `audit-append`, `execute-node`
+  and `finalize-cost`, refuse to run (`bin/aegis.js:2123-2136`).
 - **Formats may change.** Nothing here is a stable API, CLI or persisted-format
   guarantee.
 - **Operator identity records are local bookkeeping.** See
@@ -221,7 +221,7 @@ statements were checked by reading the source, not by running live agents.
 - When a call reports no usage, its tokens are estimated, and the cost summary
   records the coverage of measured usage; an execution total is reported as
   UNKNOWN unless every model invocation has measured usage
-  (`bin/aegis.js:388-427`).
+  (`bin/aegis.js:387-426`).
 
 ## Status
 

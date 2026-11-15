@@ -1452,25 +1452,6 @@
       }
     },
     {
-      "file": "src/checkpoint-resume.test.ts",
-      "cases": 6,
-      "scope": "HISTORICAL_EXPERIMENT",
-      "scope_rule": "retired interface or unqualified research feature",
-      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
-      "safety_sensitive": true,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "70522eb295a9057f21f465799376468746a63a823422e3f296ad2664820228b1",
-      "stage2_2_attempt": {
-        "not_started": 6
-      },
-      "stage2_3_fresh": {},
-      "remediation_full_run": {
-        "passed": 6,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
       "file": "src/checkpoint-store.test.ts",
       "cases": 13,
       "scope": "CORE_COMPONENT",
@@ -1485,25 +1466,6 @@
       "stage2_3_fresh": {},
       "remediation_full_run": {
         "passed": 13,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
-      "file": "src/claude-api-executor.test.ts",
-      "cases": 19,
-      "scope": "HISTORICAL_EXPERIMENT",
-      "scope_rule": "legacy direct-API experiment with mocked HTTP, not governed-run authentication",
-      "scope_evidence": "reviewed test header/imports; README unsupported-feature and evidence limits",
-      "safety_sensitive": true,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "8b5498fbfbe78d95f900a3cef3999abb9c3542146ca1ab8a54e9858746168c4c",
-      "stage2_2_attempt": {
-        "not_started": 19
-      },
-      "stage2_3_fresh": {},
-      "remediation_full_run": {
-        "passed": 19,
         "failed": 0,
         "skipped": 0
       }
@@ -1611,7 +1573,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "c40229619a61b43b92cce7fa1a94c273dc7075f78719dac66460ff52eed7fb88",
+      "sha256": "c4a9e976f615ec020af6d441b82aeba7433584be26251443e65991e78796cea0",
       "stage2_2_attempt": {
         "passed": 35
       },
@@ -2917,7 +2879,7 @@
       "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "c64d8caa73359375adc964760abaacb7d755ce5a4d3a0490223b907c4e242529",
+      "sha256": "18121e2552ef6ade1cd64866ec5c3b047d7ae7381f896269f746ab5d2e310f83",
       "stage2_2_attempt": {
         "not_started": 23
       },
@@ -3287,25 +3249,6 @@
       "stage2_3_fresh": {},
       "remediation_full_run": {
         "passed": 19,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
-      "file": "src/openai-executor.test.ts",
-      "cases": 12,
-      "scope": "HISTORICAL_EXPERIMENT",
-      "scope_rule": "legacy general multi-provider HTTP experiment with mocked streams",
-      "scope_evidence": "reviewed test header/imports; README unsupported-feature and evidence limits",
-      "safety_sensitive": true,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "1b1a6656e52d38410f5a9e6f19726dbe99146849906f0b09b66ed5eae559de95",
-      "stage2_2_attempt": {
-        "not_started": 12
-      },
-      "stage2_3_fresh": {},
-      "remediation_full_run": {
-        "passed": 12,
         "failed": 0,
         "skipped": 0
       }
@@ -4588,7 +4531,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "1f3bc728b199f9b7294e5c85f487553a4adc0488294b011c65780a7b89035a95",
+      "sha256": "6cafd1c659a7be3b6872aae385561b55d5965eb03508e13dee8298f071ca2bce",
       "stage2_2_attempt": {
         "not_started": 8
       },
@@ -5138,5 +5081,6 @@
   "public_text_cleanup_note": "Public text clean-up, November 2026: 13 test files had comment-only edits that removed references to private documents, branches and one commit (no assertion, fixture or test name changed). Their sha256 values above were updated to the published bytes. stage2_*, stage2_3_fresh and remediation_full_run results were recorded before these comment edits; pre_remediation_sha256, where present, still names the file as it was before the November 2026 fixes.",
   "d3_removal_note": "Removal of the unused D3 modules, November 2026: bin/dashboard.html no longer embeds d3-selection, d3-dispatch and d3-drag, which it had not called since August 2026. Six dashboard test files select the dashboard's inline script by position; with the D3 script gone it is the first script rather than the second, so their index changed from [1] to [0] (no assertion, fixture or test name changed). Their sha256 values above were updated to the published bytes; results recorded in stage2_*, stage2_3_fresh and remediation_full_run predate this edit.",
   "consolidation_note": "15 November 2026 remediation port and consolidation: removed files src/approval-gate.test.ts, src/serve-handler-cs01.test.ts, src/serve-handler.test.ts, src/subagent-bridge-learning.test.ts, src/subagent-bridge-strategy.test.ts (their only subjects, serve-handler, approval-gate and SubAgentBridge.startExecution/completeExecution, were removed as unreachable from production); the historical-serve group was removed with them. Rows added for test files that did not exist when the matrix was generated: src/audit-log-torn-tail-recovery.test.ts, src/state-projection-parity.test.ts, src/subagent-bridge-moa-model-tables.test.ts. sha256 values were updated for 19 edited test files; results recorded in stage2_*, stage2_3_fresh and remediation_full_run predate these edits.",
-  "final_cleanup_note": "15 November 2026 final cleanup: removed with the multi-worker strategy implementations: src/alignment-scorer.test.ts, src/merge-agent.test.ts, src/scope-validator.test.ts, src/subagent-bridge-moa-model-tables.test.ts, src/subagent-bridge-multiagent.test.ts, src/subagent-bridge-split-pattern.test.ts. sha256 values updated for src/bin-dashboard-idle-shutdown.test.ts, src/checkpoint-resume.test.ts, src/corrective-security.test.ts, src/execute-node-enforcement.test.ts, src/execute-node.test.ts, src/moa-node.test.ts, src/node-execution-plan.test.ts, src/orchestration-runtime.test.ts, src/p4-authority-closure.test.ts, src/p4-learning-eligibility.test.ts, src/state-projection-parity.test.ts, src/subagent-bridge-policy.test.ts; recorded results predate these edits."
+  "final_cleanup_note": "15 November 2026 final cleanup: removed with the multi-worker strategy implementations: src/alignment-scorer.test.ts, src/merge-agent.test.ts, src/scope-validator.test.ts, src/subagent-bridge-moa-model-tables.test.ts, src/subagent-bridge-multiagent.test.ts, src/subagent-bridge-split-pattern.test.ts. sha256 values updated for src/bin-dashboard-idle-shutdown.test.ts, src/checkpoint-resume.test.ts, src/corrective-security.test.ts, src/execute-node-enforcement.test.ts, src/execute-node.test.ts, src/moa-node.test.ts, src/node-execution-plan.test.ts, src/orchestration-runtime.test.ts, src/p4-authority-closure.test.ts, src/p4-learning-eligibility.test.ts, src/state-projection-parity.test.ts, src/subagent-bridge-policy.test.ts; recorded results predate these edits.",
+  "legacy_cleanup_note": "16 November 2026 legacy cleanup: removed with their only subjects (the unused Claude API and OpenAI-compatible HTTP executors, and the compile-time-disabled SubAgentBridge.resumeFromCheckpoint): src/checkpoint-resume.test.ts, src/claude-api-executor.test.ts, src/openai-executor.test.ts. sha256 values updated for src/corrective-security.test.ts, src/harness-registry.test.ts, src/semantic-integrity-round2.test.ts (cases for the removed code deleted); recorded results predate these edits."
 }

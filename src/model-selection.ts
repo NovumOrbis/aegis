@@ -60,17 +60,3 @@ export function resolveModel(
   }
   return { model: bridgeDefault, source: "default" };
 }
-
-/** The gate's resolution strategy, expressed as an interface for injection/testing. */
-export interface ModelSelectionStrategy {
-  resolve(
-    node: ResolvableNode,
-    nodePolicy: ResolvableNodePolicy | undefined,
-    bridgeDefault: string,
-    tierMap?: Partial<Record<ModelTier, string>>
-  ): ModelResolution;
-}
-
-export const defaultModelSelectionStrategy: ModelSelectionStrategy = {
-  resolve: resolveModel,
-};

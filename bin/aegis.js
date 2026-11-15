@@ -18,7 +18,7 @@ import { randomUUID } from "crypto";
 
 async function loadEngine() {
   try {
-    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, omnigentExecutor, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile, doctor, plannerFeasibility, planApproval, cancellation, operatorAttribution, governanceView, specReply, executionGates] = await Promise.all([
+    const [decomposer, scheduler, auditLog, patternStore, replay, qualityScorer, strategyAdapter, policyGate, modelSelection, checkpointStore, subagentBridge, projectContext, projectCommands, executeNode, costLedger, costSummary, worktreeManager, autonomy, autonomyConfig, approvalLedger, batchApproval, specState, specTrigger, specAgent, decisionStore, memoryStore, memoryAgent, memoryContext, orchestrationRuntime, runStore, planGraph, executionIdMod, platformCapabilities, capabilityProfile, doctor, plannerFeasibility, planApproval, cancellation, operatorAttribution, governanceView, specReply, executionGates] = await Promise.all([
       import("../dist/decomposer.js"),
       import("../dist/scheduler.js"),
       import("../dist/audit-log.js"),
@@ -30,7 +30,6 @@ async function loadEngine() {
       import("../dist/model-selection.js"),
       import("../dist/checkpoint-store.js"),
       import("../dist/subagent-bridge.js"),
-      import("../dist/omnigent-executor.js"),
       import("../dist/project-context.js"),
       import("../dist/project-commands.js"),
       import("../dist/execute-node.js"),
@@ -67,7 +66,7 @@ async function loadEngine() {
       ...executionIdMod,
       ...decomposer, ...scheduler, ...auditLog, ...patternStore, ...replay,
       ...qualityScorer, ...strategyAdapter, ...policyGate, ...modelSelection,
-      ...checkpointStore, ...subagentBridge, ...omnigentExecutor,
+      ...checkpointStore, ...subagentBridge,
       ...projectContext, ...projectCommands, ...executeNode, ...costLedger,
       ...costSummary, ...worktreeManager,
       ...autonomy, ...autonomyConfig, ...approvalLedger, ...batchApproval,
@@ -1128,11 +1127,10 @@ async function cmdGovernanceStatus(engine, args, ctx) {
  * resume <execution_id> [--budget N] — list checkpoint evidence; continuation
  * is capability-disabled in Public Alpha (§14).
  *
- * Without --budget, lists every checkpoint for the execution (node, strategy,
- * completed/pending rounds, tokens used, reason, age, staleness). With
- * --budget N, resumes each checkpointed node with N additional tokens of
- * budget via SubAgentBridge.resumeFromCheckpoint, which itself appends the
- * CHECKPOINT_RESUMED audit event and deletes the checkpoint on completion.
+ * Lists every checkpoint for the execution (node, strategy, completed/pending
+ * rounds, tokens used, reason, age, staleness). There is no continuation code:
+ * --budget N is validated and then refused with capability_disabled (exit 2)
+ * before any checkpoint is read.
  */
 async function cmdResume(engine, args, ctx) {
   const executionId = args[0];
@@ -1145,7 +1143,7 @@ async function cmdResume(engine, args, ctx) {
     if (!Number.isFinite(budget) || budget <= 0) fail("--budget must be a positive number");
   }
 
-  if (budget !== undefined && !engine.isCapabilityEnabled("checkpointResume")) {
+  if (budget !== undefined) {
     process.stderr.write('aegis: capability "checkpointResume" is disabled in this build\n');
     out({ error: "capability_disabled", capability: "checkpointResume" });
     process.exitCode = 2;
@@ -1173,37 +1171,7 @@ async function cmdResume(engine, args, ctx) {
     stale: store.isStale(cp),
   }));
 
-  if (budget === undefined) {
-    out({ execution_id: executionId, checkpoints: summaries });
-    return;
-  }
-
-  const logPath = process.env.AEGIS_AUDIT_LOG ?? ctx.auditLogPath;
-  const log = new engine.AuditLog(logPath);
-
-  // §15.9 activation: route sub-agents through Omnigent only when a server URL
-  // is configured. Absent that, bridgeOptions stays exactly as before.
-  const bridgeOptions = { auditLog: log, checkpointStore: store };
-  const omnigentConfig = engine.omnigentConfigFromEnv();
-  if (omnigentConfig) {
-    bridgeOptions.omnigentExecutor = engine.createOmnigentExecutor(omnigentConfig);
-    bridgeOptions.executorMode = "auto";
-  }
-  const bridge = new engine.SubAgentBridge(executionId, bridgeOptions);
-
-  const resumed = [];
-  for (const cp of checkpoints) {
-    const result = await bridge.resumeFromCheckpoint(cp, budget);
-    resumed.push({
-      node_id: result.nodeId,
-      completed: result.completed,
-      tokens_used: result.tokensUsed,
-      output_preview: result.output.slice(0, 200),
-      checkpoint_path: result.checkpointPath ?? null,
-    });
-  }
-
-  out({ execution_id: executionId, resumed });
+  out({ execution_id: executionId, checkpoints: summaries });
 }
 
 // ─── Spec refinement (v4.3) ─────────────────────────────────────────────────

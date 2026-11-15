@@ -18,11 +18,6 @@ import {
   getProviderForHarness,
   detectAvailableProviders,
 } from "./provider-registry.js";
-import {
-  makeClaudeCliExecutor,
-  type AgentExecutor,
-} from "./subagent-bridge.js";
-import { makeOpenAICompatExecutor } from "./openai-executor.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -157,36 +152,4 @@ export function resolveHarnessWithFallback(
     warn(`harness "${hint}" requires its provider to be configured (missing API key or unreachable) — falling back to ${DEFAULT_HARNESS}`);
   }
   return { harness: DEFAULT_HARNESS, source: "fallback" };
-}
-
-/**
- * Build the `AgentExecutor` that actually drives a node for the given harness (CS-04 §4).
- *
- * `claude` → the existing `claude -p` CLI executor.
- * Any other harness → OpenAI-compatible HTTP executor using the endpoint
- * captured in the `PolicyDecision` at decision time.
- *
- * The `endpoint` parameter carries `{ baseUrl, apiKeyEnv }` from
- * `decision.providerEndpoints[provider]`. The API key is still read from
- * `process.env[endpoint.apiKeyEnv]` at invocation — the *secret* lives in
- * the environment; the *name of the variable* and the *destination host* are
- * now captured at decision time (CS-04 §4), not re-read from policy at execution time.
- */
-export async function getExecutorForHarness(
-  harnessId: string,
-  model: string,
-  endpoint: { baseUrl: string; apiKeyEnv: string } | null
-): Promise<AgentExecutor> {
-  if (harnessId === "claude") {
-    return makeClaudeCliExecutor();
-  }
-  const provider = getProviderForHarness(harnessId);
-  if (!provider) {
-    throw new Error(`harness-registry: no provider found for harness "${harnessId}"`);
-  }
-  // CS-04 §4: endpoint is always from the decision, never re-read from policy
-  const baseUrl = endpoint?.baseUrl ?? provider.baseUrl;
-  const apiKeyEnv = endpoint?.apiKeyEnv ?? provider.authEnvVar ?? "";
-  const apiKey = apiKeyEnv ? process.env[apiKeyEnv] ?? "" : "";
-  return makeOpenAICompatExecutor({ baseUrl, apiKey, model });
 }

@@ -44,7 +44,7 @@
 
 **Cost.** Each harness has its own process model, configuration, transcript format and permission scheme, and each needs an adapter, a profile and tests. Aegis controls less: tool use is known only from the harness's own transcript.
 
-**Outcome.** Claude Code carries every role. Codex and DeepSeek are text-only experimental workers. The early direct-API executors remain in the tree but are not reachable from `aegis run`. Evidence: [../harnesses.md](../harnesses.md).
+**Outcome.** Claude Code carries every role. Codex and DeepSeek are text-only experimental workers. The early direct-API executors were never reachable from `aegis run` and were removed on 16 November 2026. Evidence: [../harnesses.md](../harnesses.md).
 
 ## R-5 Review by a different model
 
