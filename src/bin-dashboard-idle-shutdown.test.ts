@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "fs";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, spawn } from "child_process";
@@ -154,7 +154,14 @@ describe("aegis-dashboard idle-shutdown timer (F2)", () => {
   it("canvas WITH --open: original idle-shutdown behavior is preserved (shuts down after grace with zero clients)", async () => {
     // Auto-open is now opt-in (--open). Pass --open so checkBrowserIdle() arms
     // the timer, then confirm the idle-shutdown behavior still holds.
-    server = await spawnDashboard(["--canvas", "--open"], []);
+    // The platform opener is replaced by a stand-in that records the URL, so
+    // no real browser tab can connect and keep the server alive (that made
+    // this case depend on the host's desktop session).
+    const stubDir = mkdtempSync(join(tmpdir(), "aegis-opener-"));
+    const openerLog = join(stubDir, "opened.txt");
+    const opener = join(stubDir, "opener");
+    writeFileSync(opener, `#!/bin/sh\nprintf '%s\\n' "$1" >> ${JSON.stringify(openerLog)}\n`, { mode: 0o755 });
+    server = await spawnDashboard(["--canvas", "--open"], [], { AEGIS_BROWSER_OPENER: opener });
     // checkBrowserIdle() only runs off SSE connect/disconnect or log-tail
     // activity — it is never invoked spontaneously. Open-then-close one SSE
     // connection to prime it (mirrors how a real browser tab disconnecting
@@ -171,6 +178,13 @@ describe("aegis-dashboard idle-shutdown timer (F2)", () => {
       sleep(GRACE_MS * 8).then(() => "timeout" as const),
     ]);
     expect(code).not.toBe("timeout");
+    // --open did ask for the dashboard URL to be opened, once, on loopback.
+    // The stand-in runs asynchronously to the server, so wait (bounded) for it.
+    for (let i = 0; i < 40 && !existsSync(openerLog); i++) await sleep(50);
+    const opened = readFileSync(openerLog, "utf8").trim().split("\n");
+    expect(opened).toHaveLength(1);
+    expect(opened[0]).toMatch(/^http:\/\/(127\.0\.0\.1|localhost):\d+/);
+    rmSync(stubDir, { recursive: true, force: true });
   });
 
   it("detail mode (replay, terminal phase) + --no-open: does not shut down with zero clients past the idle grace period", async () => {

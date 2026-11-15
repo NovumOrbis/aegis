@@ -91,15 +91,15 @@ export type EventType =
   // ── v4.2 measured cost accounting (design §C) ──
   | "COST_SUMMARY"          // execution-level token/cost rollup, written by finalize-cost
   // ── v3.2 multi-agent intra-node execution ──
-  | "NODE_ROUND_STARTED"      // a deliberate round (pipeline/debate) began
+  | "NODE_ROUND_STARTED"      // a round began (reserved checkpoint-resume path; historical pipeline/debate logs)
   | "NODE_ROUND_COMPLETED"    // a deliberate round finished
   | "NODE_RETRY"              // failure-driven re-execution of a whole node
-  | "BUDGET_EXCEEDED"         // node passed its tokenBudget mid-run → stop + merge
+  | "BUDGET_EXCEEDED"         // historical (no producer): node passed its tokenBudget mid-run → stop + merge
   // ── v3.2.x checkpoint & resume (design §14) ──
   | "CHECKPOINT_SAVED"        // a node's partial state was persisted for later resume
   | "CHECKPOINT_RESUMED"      // a saved checkpoint was loaded and execution continued
   // ── v3.2.x SplitPattern learning (design §13) ──
-  | "SPLIT_PATTERN_SAVED"     // a high-quality, well-aligned parallel-split was learned
+  | "SPLIT_PATTERN_SAVED"     // historical (no producer): a well-aligned parallel-split was learned
   // ── v4.3 git-worktree isolation (external-project execution) ──
   | "WORKSPACE_CREATED"       // an isolated worktree/dir was created for this execution
   | "WORKSPACE_CLEANED"       // that workspace was removed

@@ -3,21 +3,15 @@
  *
  * 1. provider-registry's anthropic entries derive from the static catalog.
  * 2. One tier-inference helper (catalog.inferModelTier) replaces the private
- *    copies in dashboard-state / canvas-state / decomposer; the reference
+ *    copies in dashboard-state / canvas-state (the decomposer's MoA copy was
+ *    removed with the MoA proposer rotation); the reference
  *    functions below are verbatim copies of the removed implementations.
  * 3. canvas/dashboard badges come from quality-scorer's badgeFromScore.
  * 4. CLI outcome, canvas card and dashboard badge agree when a planned node
  *    never ran.
  */
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
-// MoA is hard-disabled in Public Alpha, which makes decomposer's tier-hint path
-// unreachable. This test-only substitution enables just that capability so the
-// helper's behaviour is exercised; the production profile is unchanged.
-vi.mock("./capability-profile.js", async () => {
-  const actual = await vi.importActual<typeof import("./capability-profile.js")>("./capability-profile.js");
-  return { ...actual, isCapabilityEnabled: (name: Parameters<typeof actual.isCapabilityEnabled>[0]) => name === "moa" ? true : actual.isCapabilityEnabled(name) };
-});
 import {
   CANONICAL_DEFAULT_MODEL_IDS,
   CANONICAL_MODEL_PRICING,
@@ -29,7 +23,6 @@ import { badgeFromScore, BADGE_THRESHOLDS } from "./quality-scorer.js";
 import { deriveExecutionVerification, type VerificationEvidence, type VerificationState } from "./verification-state.js";
 import { buildCanvasState } from "./canvas-state.js";
 import { buildDashboardState, type QualityBadgeState } from "./dashboard-state.js";
-import { validateDAG, type DAGPlan } from "./decomposer.js";
 import { AUDIT_MAINTENANCE_EXECUTION_ID, type AuditEvent } from "./audit-log.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -110,26 +103,6 @@ describe("canvas/dashboard tier consumers keep their outputs", () => {
     const nodes = buildDashboardState(events, {}).nodes;
     expect(nodes["a"]!.modelTier).toBe("haiku");
     expect(nodes["b"]!.modelTier).toBe("sonnet"); // unrecognised id keeps the node default
-  });
-
-  it("decomposer hint matching stays case-sensitive with MoA rotation fallback", () => {
-    const mk = (hints: string[]): DAGPlan => ({
-      goal: "g", risk_level: "L1",
-      nodes: [{
-        id: "m", name: "m", description: "m", type: "implement", depends_on: [], risk_level: "L1", estimated_tokens: 100,
-        executionPlan: { strategy: "moa", tokenBudget: 100000,
-          subTasks: hints.map((h, i) => ({ id: `s${i}`, description: "d", model_hint: h })) },
-      } as unknown as DAGPlan["nodes"][number]],
-    });
-    const spans = (hints: string[]) =>
-      validateDAG(mk(hints)).errors.some((e) => e.includes("no P6-clean aggregator tier"));
-    // Three distinct tier hints span all tiers.
-    expect(spans(["opus", "sonnet", "haiku"])).toBe(true);
-    expect(spans(["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5-20251001"])).toBe(true);
-    // Mixed-case hints are not tier matches: "Opus" falls to rotation (sonnet at index 0).
-    expect(spans(["Opus", "sonnet", "haiku"])).toBe(false);
-    // No hints at all: rotation sonnet/haiku/sonnet spans two tiers.
-    expect(spans([undefined as unknown as string, undefined as unknown as string, undefined as unknown as string])).toBe(false);
   });
 });
 

@@ -1,14 +1,18 @@
 /**
- * Aegis NodeExecutionPlan — v3.2 multi-agent intra-node execution (P2)
+ * Aegis NodeExecutionPlan vocabulary.
  *
- * Describes HOW a single DAG node runs internally: as one agent (today's
- * behavior), as N parallel slice-owners, as a refinement pipeline, or as an
- * adversarial debate. Strategy selection is **deterministic and layered**
- * (most-specific-wins), so it is fully auditable and a user annotation always
- * overrides the model's guess — no LLM call is made to pick a strategy (P2).
+ * A governed run executes exactly one worker process per approved task, so the
+ * only executable strategy is "single". The multi-worker strategy names
+ * (parallel-split, sequential-pipeline, debate, moa) survive here only as
+ * vocabulary: historical plans, checkpoints and learned patterns carry them,
+ * and a node that still names one is refused at execute-node
+ * (`decision_incomplete`) before any worker is admitted. The planner contract
+ * rejects an `executionPlan` annotation before approval. The multi-worker
+ * implementations (split, pipeline, debate, mixture-of-agents, merge agent)
+ * are preserved in Git history and docs/history/.
  */
 
-import type { DAGNode, RiskLevel } from "./decomposer.js";
+import type { DAGNode } from "./decomposer.js";
 import { assertCapabilityEnabled } from "./capability-profile.js";
 
 // ─── Strategy / role / merge vocab ────────────────────────────────────────────
@@ -75,177 +79,21 @@ export interface NodeExecutionPlan {
   tokenBudget: number;
 }
 
-// ─── Trigger thresholds (deterministic, P2) ───────────────────────────────────
-
-const RISK_ORDER: Record<RiskLevel, number> = { L1: 1, L2: 2, L3: 3, L4: 4 };
-
-/** True when `level` is at least `min` on the L1<L2<L3<L4 scale. */
-export function riskAtLeast(level: RiskLevel, min: RiskLevel): boolean {
-  return (RISK_ORDER[level] ?? 0) >= (RISK_ORDER[min] ?? 0);
-}
-
 // ─── Strategy resolver ─────────────────────────────────────────────────────────
 
 /**
  * Resolve the intra-node strategy for a node — deterministic, no LLM (P2).
  *
- *   1. explicit annotation (`node.executionPlan.strategy`) wins
+ *   1. an explicit annotation (`node.executionPlan.strategy`) is reported as-is
  *   2. otherwise → single
  *
- * A1 (2026-11-15 remediation): earlier builds also turned an implement node
- * with `estimated_tokens > 8000` into a two-worker `parallel-split` and a
- * review node at L3+ into a three-round `debate`. Neither was visible in the
- * approved decision, counted against `maxConcurrency` or passed through the
- * risk cap, so extra write-capable workers ran without explicit authority.
- * Multi-agent strategies now run only when explicitly annotated, and a
- * governed bridge refuses any non-single plan (`SubAgentBridge.executePlan`).
- * The removed heuristic is preserved in Git history and
- * `docs/known-limitations.md`.
+ * `moa` is hard-disabled and throws CapabilityDisabledError here. The result
+ * is only ever used to REFUSE: execute-node fails closed on any value other
+ * than "single" (A1, 2026-11-15 remediation). No implicit
+ * heuristic selects a multi-worker strategy any more.
  */
 export function resolveStrategy(node: DAGNode): IntraNodeStrategy {
   const annotated = node.executionPlan?.strategy;
-  if (annotated) {
-    if (annotated === "moa") {
-      assertCapabilityEnabled("moa", "resolveStrategy");
-    }
-    return annotated;
-  }
-  return "single";
-}
-
-// ─── Plan builder ──────────────────────────────────────────────────────────────
-
-/** Default round counts per strategy when no explicit annotation is given. */
-function defaultRounds(strategy: IntraNodeStrategy): number {
-  switch (strategy) {
-    case "sequential-pipeline": return 2;  // drafter → reviser
-    case "debate":              return 3;  // propose → critique → defend
-    case "single":
-    case "parallel-split":
-    case "moa":                 return 1;
-  }
-}
-
-/** Default merge strategy per intra-node strategy. */
-function defaultMerge(strategy: IntraNodeStrategy): MergeStrategy {
-  switch (strategy) {
-    case "parallel-split":      return "concat";      // disjoint slices join cleanly
-    case "debate":              return "synthesize";  // one artifact absorbs critique
-    case "sequential-pipeline": return "concat";      // the final round IS the output
-    case "single":              return "concat";
-    case "moa":                 return "synthesize";  // aggregator fuses proposer outputs
-  }
-}
-
-/**
- * Build a complete, deterministic NodeExecutionPlan from a DAG node (P2).
- *
- * Honors an explicit `node.executionPlan` annotation (strategy / rounds /
- * mergeStrategy / subTasks) and fills any gaps with rule-based defaults. The
- * LLM only *proposes* the annotation at decompose time; this builder is pure.
- */
-export function buildNodeExecutionPlan(node: DAGNode): NodeExecutionPlan {
-  const annotation = node.executionPlan;
-  const strategy = resolveStrategy(node);
-  if (strategy === "moa") {
-    assertCapabilityEnabled("moa", "buildNodeExecutionPlan");
-  }
-  const rounds = annotation?.rounds && annotation.rounds >= 1
-    ? annotation.rounds
-    : defaultRounds(strategy);
-  const mergeStrategy = annotation?.mergeStrategy ?? defaultMerge(strategy);
-  const tokenBudget = node.estimated_tokens;
-
-  // Sub-tasks: prefer an explicit split annotation; otherwise derive a sensible
-  // default for the resolved strategy.
-  const subTasks: SubTaskSpec[] =
-    annotation?.subTasks && annotation.subTasks.length > 0
-      ? annotation.subTasks
-      : defaultSubTasks(node, strategy, rounds);
-
-  const maxConcurrency =
-    annotation?.maxConcurrency && annotation.maxConcurrency >= 1
-      ? annotation.maxConcurrency
-      : (strategy === "parallel-split" || strategy === "moa")
-        ? Math.max(1, subTasks.length)
-        : 1;
-
-  return {
-    strategy,
-    subTasks,
-    rounds,
-    mergeStrategy,
-    handoff: annotation?.handoff ?? "structured_summary",
-    maxConcurrency,
-    tokenBudget,
-  };
-}
-
-/** Derive default sub-tasks when the node carries no explicit split annotation. */
-function defaultSubTasks(
-  node: DAGNode,
-  strategy: IntraNodeStrategy,
-  rounds: number
-): SubTaskSpec[] {
-  switch (strategy) {
-    case "single":
-      return [{ subId: `${node.id}.a`, scope: [], role: "worker", description: node.description }];
-
-    case "parallel-split":
-      // No semantic split was proposed — fall back to an even two-way split with
-      // unrestricted scope; the bridge's scope validator still enforces disjointness
-      // when real scopes are present.
-      return [
-        { subId: `${node.id}.a`, scope: [], role: "worker", description: `${node.description} (part 1)` },
-        { subId: `${node.id}.b`, scope: [], role: "worker", description: `${node.description} (part 2)` },
-      ];
-
-    case "sequential-pipeline": {
-      const roles: SubAgentRole[] = ["drafter", "reviser", "reviser", "reviser"];
-      return Array.from({ length: rounds }, (_, i) => ({
-        subId: `${node.id}.r${i + 1}`,
-        scope: [],
-        role: roles[i] ?? "reviser",
-        description: i === 0
-          ? `Draft: ${node.description}`
-          : `Revise round ${i + 1}: ${node.description}`,
-      }));
-    }
-
-    case "debate": {
-      const roles: SubAgentRole[] = ["defender", "critic", "defender"];
-      return Array.from({ length: rounds }, (_, i) => ({
-        subId: `${node.id}.r${i + 1}`,
-        scope: [],
-        role: roles[i] ?? (i % 2 === 1 ? "critic" : "defender"),
-        description: i === 0
-          ? `Propose: ${node.description}`
-          : roles[i] === "critic" || i % 2 === 1
-            ? `Critique the round-${i} proposal for: ${node.description}`
-            : `Defend and revise for: ${node.description}`,
-      }));
-    }
-
-    case "moa":
-      // Default N=3 proposers; identical task, empty scope, distinct models assigned at runtime.
-      return Array.from({ length: 3 }, (_, k) => ({
-        subId: `${node.id}.p${k + 1}`,
-        scope: [],
-        role: "proposer" as SubAgentRole,
-        description: node.description,
-      }));
-  }
-}
-
-/** Convenience: a trivial single-strategy plan (the v3.1 execute() path). */
-export function singleStrategyPlan(node: DAGNode): NodeExecutionPlan {
-  return {
-    strategy: "single",
-    subTasks: [{ subId: `${node.id}.a`, scope: [], role: "worker", description: node.description }],
-    rounds: 1,
-    mergeStrategy: "concat",
-    handoff: "structured_summary",
-    maxConcurrency: 1,
-    tokenBudget: node.estimated_tokens,
-  };
+  if (annotated === "moa") assertCapabilityEnabled("moa", "resolveStrategy");
+  return annotated ?? "single";
 }

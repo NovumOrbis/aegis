@@ -12,12 +12,8 @@ import {
 import { extractMemoryFromExecution } from "./memory-agent.js";
 import { extractPattern, isPatternExtractionEligible } from "./pattern-extractor.js";
 import { PatternStore } from "./pattern-store.js";
-import { scoreExecution } from "./quality-scorer.js";
-import { JudgeApiError } from "./llm-judge.js";
-import { SubAgentBridge, type AgentExecutor } from "./subagent-bridge.js";
-import { buildNodeExecutionPlan } from "./node-execution-plan.js";
 import { isLearningEligible, type VerificationState } from "./verification-state.js";
-import type { DAGPlan, DAGNode } from "./decomposer.js";
+import type { DAGPlan } from "./decomposer.js";
 
 const ROOT = ".aegis/test-p4-learning-eligibility";
 
@@ -167,120 +163,6 @@ describe("P4-H Authority-1 learning eligibility matrix", () => {
     const executionId = `exec_canvas_${state.toLowerCase()}`;
     const canvas = buildCanvasState(learningEvents(state, executionId), "p4-learning");
     expect(canvas.patternsLearned).toBe(expected);
-  });
-});
-
-describe("P4-H split-pattern learning admission", () => {
-  function splitNode(): DAGNode {
-    return {
-      id: "n1",
-      name: "Implement API",
-      description: "implement authentication login session",
-      type: "implement",
-      depends_on: [],
-      risk_level: "L2",
-      estimated_tokens: 20000,
-      executionPlan: {
-        strategy: "parallel-split",
-        subTasks: [
-          { subId: "n1.a", scope: ["src/auth/login.ts"], role: "worker", description: "Build login" },
-          { subId: "n1.b", scope: ["src/auth/session.ts"], role: "worker", description: "Build session" },
-        ],
-      },
-    };
-  }
-
-  it("rejects an UNVERIFIED Gold-range split from durable split-pattern learning", async () => {
-    const executionId = newExecutionId();
-    const auditPath = join(ROOT, `${executionId}.audit.jsonl`);
-    const patternPath = join(ROOT, `${executionId}.patterns.jsonl`);
-    const auditLog = new AuditLog(auditPath, "p4-learning-secret");
-    const patternStore = new PatternStore(patternPath);
-    const plan: DAGPlan = { ...PLAN, nodes: [splitNode()] };
-    const outputBodies = [
-      "// file: src/auth/login.ts\nexport function login() { return true; } // enough output for the static audit.",
-      "// file: src/auth/session.ts\nexport function createSession() { return {}; } // enough output for the static audit.",
-    ];
-    let outputIndex = 0;
-    const executor: AgentExecutor = async () => outputBodies[outputIndex++] ?? outputBodies[0]!;
-    const bridge = new SubAgentBridge(executionId, {
-      outputDir: join(ROOT, "outputs", executionId),
-      executor,
-      auditLog,
-      patternStore,
-      plan,
-      judge: async () => {
-        throw new JudgeApiError(403, "reviewer forbidden");
-      },
-    });
-
-    const node = splitNode();
-    const result = await bridge.executePlan(node, buildNodeExecutionPlan(node), executionId);
-
-    expect(result.auditPassed).toBe(true);
-    expect(scoreExecution(executionId, auditLog).verificationState).toBe("UNVERIFIED");
-    expect(patternStore.listSplitPatterns()).toEqual([]);
-  });
-
-  it.each([
-    ["VERIFIED", "AUDIT_PASS", "verified_pass"],
-    ["SKIPPED", "AUDIT_SKIPPED", "policy_layer2_not_required"],
-  ] as const)("admits %s split-pattern learning when existing gates pass", (state, layer2Event, reason) => {
-    const executionId = newExecutionId();
-    const auditLog = new AuditLog(join(ROOT, `${executionId}.audit.jsonl`), "p4-learning-secret");
-    auditLog.append("AUDIT_PASS", executionId, { node_id: "n1", audit_layer: "static" });
-    auditLog.append(layer2Event, executionId, {
-      node_id: "n1",
-      audit_layer: "llm_judge",
-      verification_state: state,
-      reason_code: reason,
-      required_layers: ["static", "llm_judge"],
-      layers_run: ["static", "llm_judge"],
-    });
-    const patternStore = new PatternStore(join(ROOT, `${executionId}.patterns.jsonl`));
-    const bridge = new SubAgentBridge(executionId, {
-      outputDir: join(ROOT, "outputs", executionId),
-      executor: async () => "unused",
-      auditLog,
-      patternStore,
-      plan: { ...PLAN, nodes: [splitNode()] },
-    });
-    type SplitTestOutput = {
-      subId: string;
-      role: string;
-      output: string;
-      tokensUsed: number;
-    };
-    const outputs: SplitTestOutput[] = [
-      {
-        subId: "n1.a",
-        role: "worker",
-        output: "Implement authentication login flow with a session boundary.",
-        tokensUsed: 10,
-      },
-      {
-        subId: "n1.b",
-        role: "worker",
-        output: "Implement authentication session storage and login handoff.",
-        tokensUsed: 10,
-      },
-    ];
-    const internal = bridge as unknown as {
-      maybeSaveSplitPattern: (
-        node: DAGNode,
-        plan: ReturnType<typeof buildNodeExecutionPlan>,
-        outputs: SplitTestOutput[],
-        id: string,
-      ) => void;
-    };
-    internal.maybeSaveSplitPattern(
-      splitNode(),
-      buildNodeExecutionPlan(splitNode()),
-      outputs,
-      executionId,
-    );
-
-    expect(patternStore.listSplitPatterns()).toHaveLength(1);
   });
 });
 

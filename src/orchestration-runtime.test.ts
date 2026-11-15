@@ -13,6 +13,8 @@ import {
   createOrchestrationRuntime,
   sanitizeFailureMessage,
   completedRunExitCode,
+  runExitCode,
+  FAILED_RUN_EXIT_CODE,
   COMPLETED_UNVERIFIED_EXIT_CODE,
   type OrchestrationRuntimeOptions,
 } from "./orchestration-runtime.js";
@@ -1176,6 +1178,23 @@ describe("A3 — run outcome separates execution, verification and acceptance", 
     const state = getRunState(c, run.id);
     expect(state.outcome).toBeUndefined();
     expect(completedRunExitCode(state)).toBe(0);
+    expect(runExitCode(state)).toBe(0);
+  });
+
+  it("a failed run exits non-zero; a completed run keeps the completed-run status", async () => {
+    const c = ctx();
+    const failed = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    await startWithPlanApproval(c, failed, optionsFor(failed.goal, failingExecutor("alpha")));
+    const failedState = getRunState(c, failed.id);
+    expect(failedState.run.status).toBe("failed");
+    expect(FAILED_RUN_EXIT_CODE).not.toBe(0);
+    expect(runExitCode(failedState)).toBe(FAILED_RUN_EXIT_CODE);
+
+    const done = createRun(c, null, defaultConfig({ skipSpec: true }), "Build a REST API");
+    await startWithPlanApproval(c, done, { ...optionsFor(done.goal, qualityExecutor()), judge: rejectedJudge as never });
+    const doneState = getRunState(c, done.id);
+    expect(doneState.run.status).toBe("completed");
+    expect(runExitCode(doneState)).toBe(completedRunExitCode(doneState));
   });
 });
 

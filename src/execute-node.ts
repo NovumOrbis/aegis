@@ -17,8 +17,7 @@
  *
  * The executor is injected (tests pass a stub returning canned token counts);
  * `bin/aegis.js` wires the real `claudeCliExecutor` (the bridge default) only at
- * runtime. The bridge's execute()/executePlan() signatures are untouched — this
- * module wraps them.
+ * runtime. The bridge's execute() signature is untouched — this module wraps it.
  */
 
 import {
@@ -32,7 +31,7 @@ import {
 import { ClaudeCodeAdapter, roleContextManifestDigest } from "./claude-code-adapter.js";
 import { getAlphaHarnessAdapterRegistry, HarnessAdapterRegistry } from "./harness-adapter.js";
 import { workspaceForNode } from "./worktree-manager.js";
-import { buildNodeExecutionPlan } from "./node-execution-plan.js";
+import { resolveStrategy } from "./node-execution-plan.js";
 import { resolveNodeModel } from "./model-tiering.js";
 import { resolveHarnessWithFallback } from "./harness-registry.js";
 import { getProviderForHarness, resolveModelForProvider, type ModelTier } from "./provider-registry.js";
@@ -1186,6 +1185,13 @@ function toolActivityForWrite(state: NodeRunState): ToolActivityInvocation[] {
  * Enforced construction (P0-B2): build the worker executor from the approved
  * identity, preflight it (C4), and return the closure that invokes the harness
  * registry (with delegation endpoint and tool-activity ledger) per worker round.
+ *
+ * The executor is constructed from the approved identity only. It is never
+ * supplied by the caller, never produced by a caller factory, and never chosen
+ * from the environment or machine state: `AEGIS_EXECUTOR` is read only at
+ * decision capture (decision-store.ts), and this path has no `which claude`
+ * probe and no API fallback, so an approved local CLI cannot become an API
+ * call (A-S6) and no factory output can move the approved path.
  */
 function buildEnforcedWorkerExecutor(args: {
   params: ExecuteNodeParams;
@@ -1624,7 +1630,34 @@ function bindFallbackArtifactRoot(state: NodeRunState, workspaceCwd: string | un
   bindArtifactRoot(state, physical);
 }
 
-/** Dispatch the node through the bridge (single or multi-agent), writing NODE_FAILED/settlement on error. */
+/**
+ * A run executes exactly one worker process per approved task. A node that
+ * carries a non-single strategy is refused before any worker is admitted or
+ * spawned: NODE_FAILED is written (same fields as a dispatch failure) and the
+ * node throws. There is no multi-worker execution path to fall back to.
+ */
+function refuseMultiWorkerStrategy(params: ExecuteNodeParams, node: DAGNode, state: NodeRunState): void {
+  let error: string;
+  try {
+    const strategy = resolveStrategy(node);
+    if (strategy === "single") return;
+    error =
+      `decision_incomplete: strategy "${strategy}" cannot execute under policy enforcement — ` +
+      "the approved decision authorizes exactly one worker per node";
+  } catch (err) {
+    // moa is hard-disabled (capability_disabled): record that refusal as-is.
+    error = err instanceof Error ? err.message : String(err);
+  }
+  params.auditLog.append("NODE_FAILED", params.executionId, {
+    node_id: node.id,
+    node_name: node.name,
+    error,
+    invocation_call_id: state.nodeInvocationCallId,
+  });
+  throw new Error(`execute-node: node ${node.id} failed: ${error}`);
+}
+
+/** Dispatch the node through the bridge (exactly one worker), writing NODE_FAILED/settlement on error. */
 async function dispatchNode(args: {
   params: ExecuteNodeParams;
   node: DAGNode;
@@ -1636,22 +1669,14 @@ async function dispatchNode(args: {
   const { executionId, auditLog } = params;
   let result: SubAgentResult;
   try {
-    const nodePlan = buildNodeExecutionPlan(node);
-    if (nodePlan.strategy === "single") {
-      const spec: SubAgentSpec = {
-        nodeId: node.id,
-        nodeName: node.name,
-        nodeType: node.type,
-        contextPrompt,
-        description: contextPrompt,
-      };
-      result = await bridge.execute(spec, executionId);
-    } else {
-      // Multi-agent node (parallel-split / pipeline / debate): inject the cold
-      // context at the node level; sub-tasks keep their own slice prompts.
-      const nodeForPlan: DAGNode = { ...node, description: contextPrompt };
-      result = await bridge.executePlan(nodeForPlan, nodePlan, executionId);
-    }
+    const spec: SubAgentSpec = {
+      nodeId: node.id,
+      nodeName: node.name,
+      nodeType: node.type,
+      contextPrompt,
+      description: contextPrompt,
+    };
+    result = await bridge.execute(spec, executionId);
   } catch (err) {
     if (err instanceof ExecutionDispatchOwnershipError || err instanceof CancellationAdmissionBlockedError) throw err;
     const error = err instanceof Error ? err.message : String(err);
@@ -1904,6 +1929,10 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     appendNodeStarted: () => {},
   };
 
+  // One worker per approved task: refuse a non-single strategy before any
+  // executor is constructed, any invocation is admitted, or anything spawns.
+  refuseMultiWorkerStrategy(params, node, state);
+
   // CS-04 §3: assertExecutorIdentity BEFORE any executor is constructed.
   if (params.enforcePolicy && enforcedNp && enforcementDecision) {
     assertExecutorIdentity(enforcedNp, enforcementDecision, params, auditLog);
@@ -1950,7 +1979,7 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
   // 4. Spawn through the bridge. No auditLog is given to the bridge — this module
   //    owns the NODE_STARTED / NODE_COMPLETED events so they carry harness, model
   //    source, rationale, and cost. The bridge's default model is the resolved id,
-  //    so every spawn (single or multi) runs on the right model.
+  //    so the single spawn runs on the right model.
   const bridge = new SubAgentBridge(executionId, {
     model: resolution.concreteModel,
     outputDir: executionOutputsDir,

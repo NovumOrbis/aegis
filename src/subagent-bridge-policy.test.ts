@@ -5,7 +5,6 @@ import { SubAgentBridge, type AgentExecutor, type BridgeOptions } from "./subage
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
 import type { DAGPlan } from "./decomposer.js";
 import type { PlannerCapability } from "./node-capability-authority.js";
-import { buildNodeExecutionPlan } from "./node-execution-plan.js";
 import { cleanupTestAuthorities, persistTestAuthority } from "./test-authority-fixtures.js";
 
 const EXEC_ID = "exec_policytest";
@@ -182,48 +181,6 @@ describe("SubAgentBridge — policy-driven model resolution", () => {
 
     expect(usedTools).not.toContain("WebSearch");
     expect(usedTools).toContain("Read");
-  });
-
-  it("refuses a governed parallel-split before any sub-agent is spawned (A1)", async () => {
-    const delegatedTools: string[][] = [];
-    const executor: AgentExecutor = async (_prompt, tools) => {
-      delegatedTools.push([...tools]);
-      return "Implemented src/a.ts and src/b.ts; all changes are complete and reviewed.";
-    };
-    const decision = decisionWith({
-      n1: nodePolicy({ allowFileWrite: true, allowShell: false, allowNetwork: false, allowGitOps: false }),
-    });
-    const node = {
-      id: "n1",
-      name: "parallel implementation",
-      description: "implement disjoint files",
-      type: "implement" as const,
-      depends_on: [],
-      risk_level: "L2" as const,
-      estimated_tokens: 1000,
-      required_capabilities: ["fileRead", "fileWrite"] as const,
-      executionPlan: {
-        strategy: "parallel-split" as const,
-        subTasks: [
-          { subId: "n1.a", scope: ["src/a.ts"], role: "worker" as const, description: "implement src/a.ts" },
-          { subId: "n1.b", scope: ["src/b.ts"], role: "worker" as const, description: "implement src/b.ts" },
-        ],
-      },
-    };
-    const plan: DAGPlan = {
-      goal: "bridge authority test",
-      risk_level: "L2",
-      nodes: [node],
-    };
-    const bridge = governedBridge(decision, plan, { executor });
-
-    // A1: a governed node may not fan out into several write-capable workers;
-    // the bridge refuses before any sub-agent is spawned, so no tool envelope
-    // is ever issued.
-    await expect(bridge.executePlan(node, buildNodeExecutionPlan(node), EXEC_ID))
-      .rejects.toThrow(/exactly one worker per node/);
-    expect(delegatedTools).toHaveLength(0);
-    expect(delegatedTools.flat()).not.toContain("ToolSearch");
   });
 
   it("fails closed to an output-only tool envelope when no decision is supplied", async () => {

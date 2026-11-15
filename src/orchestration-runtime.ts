@@ -252,6 +252,19 @@ export const COMPLETED_UNVERIFIED_EXIT_CODE = 3;
  * VERIFIED and SKIPPED (policy said review was not owed) exit 0; UNVERIFIED and
  * UNKNOWN_LEGACY exit COMPLETED_UNVERIFIED_EXIT_CODE.
  */
+/** Exit status of `aegis run` for a run that ended in `failed`. */
+export const FAILED_RUN_EXIT_CODE = 1;
+
+/**
+ * The exit status `aegis run` reports for the state it printed: 1 for a
+ * failed run, the completed-run status below for a completed one, and 0
+ * otherwise (a run paused at a gate, or cancelled as the operator asked).
+ */
+export function runExitCode(state: RunState): number {
+  if (state.run.status === "failed") return FAILED_RUN_EXIT_CODE;
+  return completedRunExitCode(state);
+}
+
 export function completedRunExitCode(state: RunState): number {
   if (state.run.status !== "completed" || state.outcome === undefined) return 0;
   const verification = state.outcome.verification.state;
@@ -1633,8 +1646,9 @@ async function decomposeAndPolicy(
   // A1: a governed plan cannot request a multi-worker strategy. The planner
   // contract (additionalProperties: false on nodes) rejects `executionPlan`
   // before this DAG exists, i.e. before approval is requested — pinned by the
-  // A1 test in orchestration-runtime.test.ts — and SubAgentBridge.executePlan
-  // refuses any non-single plan at dispatch. No third check is kept here.
+  // A1 test in orchestration-runtime.test.ts — and execute-node refuses any
+  // node that still carries a non-single strategy before a worker is admitted.
+  // No third check is kept here.
 
   const decision = evaluatePolicyWithConfig(dag, policyConfig, undefined, {
     projectIdentity: ctx.projectIdentity,

@@ -840,10 +840,22 @@ function detectReplayMode(filePath, targetExecId) {
 }
 
 // ─── Browser auto-open ────────────────────────────────────────────────────────
+// Test-only override (not a documented CLI/user-facing knob), like
+// AEGIS_BROWSER_IDLE_GRACE_MS: an absolute path to an executable that is run
+// instead of the platform opener, so tests of --open never open a real browser
+// tab on the host. Ignored unless absolute; worker processes never see AEGIS_*
+// variables (they are stripped from the child environment).
+const BROWSER_OPENER_OVERRIDE = (() => {
+  const raw = process.env.AEGIS_BROWSER_OPENER;
+  return typeof raw === "string" && path.isAbsolute(raw) ? raw : undefined;
+})();
+
 /** Best-effort browser launch. Never throws — a failure here must not crash the server. */
 function openBrowser(url) {
   try {
-    if (process.platform === "darwin") {
+    if (BROWSER_OPENER_OVERRIDE !== undefined) {
+      execFile(BROWSER_OPENER_OVERRIDE, [url], { shell: false }, () => {});
+    } else if (process.platform === "darwin") {
       execFile("/usr/bin/open", [url], { shell: false }, () => {});
     } else if (process.platform === "linux") {
       execFile("/usr/bin/xdg-open", [url], { shell: false }, () => {});
@@ -2981,8 +2993,7 @@ function detailCurrentGovernance(rt) {
   return projectGovernanceView(detailProject, executionId);
 }
 
-/** Detail mode: load the run plan into a PlanSummary when the plan file exists. */
-// Try to load the plan upfront (may not exist yet)
+/** Detail mode: load the run plan into a PlanSummary when the plan file exists (it may not yet). */
 function detailTryLoadPlan(rt) {
   const { engine } = rt;
   const { loadPlanFromYaml } = engine;
@@ -3222,7 +3233,7 @@ function startDetailHeartbeat(rt) {
 
 /** Detail mode: GET /api/plan diagnostic (plan and its file mtime). */
 // The former DAG-editor writes (POST /api/plan, POST /api/plan/validate) are
-// refused with 410 by denyIfUnsupportedSurface; their handlers were removed. ──
+// refused with 410 by denyIfUnsupportedSurface; their handlers were removed.
 function detailPlanApiRoute(rt, req, res, method, sub) {
   const { engine } = rt;
   const { loadPlanFromYaml } = engine;

@@ -36,10 +36,7 @@ import {
 import { remediate, type RemediationDecision } from "./remediation.js";
 import { CostLedger } from "./cost-ledger.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
-import { scoreExecution, BADGE_THRESHOLDS } from "./quality-scorer.js";
-import { PatternStore, extractKeywords, type SplitPattern } from "./pattern-store.js";
-import { isLearningEligible } from "./verification-state.js";
-import { scoreAlignment } from "./alignment-scorer.js";
+import { resolveModel } from "./model-selection.js";
 import { assertCapabilityEnabled } from "./capability-profile.js";
 import type { NodeType, DAGPlan, DAGNode } from "./decomposer.js";
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
@@ -59,16 +56,11 @@ import {
   type NodePolicyResolution,
 } from "./policy-decision-guard.js";
 import { capabilityEnvelopeForNode, validateExecutionCapabilityFeasibility } from "./planner-feasibility.js";
-import { resolveModel, DEFAULT_MODEL_IDS } from "./model-selection.js";
 import {
-  type NodeExecutionPlan,
   type SubTaskSpec,
   type SubAgentRole,
   type RoundHandoff,
-  buildNodeExecutionPlan,
 } from "./node-execution-plan.js";
-import { verifyDisjointScopes } from "./scope-validator.js";
-import { mergeOutputs, type SubAgentOutput, type CandidateScorer } from "./merge-agent.js";
 import {
   CheckpointStore,
   type NodeCheckpoint,
@@ -242,11 +234,6 @@ export interface BridgeOptions {
    * are still tracked on SubAgentResult but not persisted to a ledger.
    */
   ledger?: CostLedger;
-  /**
-   * Pattern store for split-pattern learning (maybeSaveSplitPattern). When
-   * omitted, no learning occurs.
-   */
-  patternStore?: PatternStore;
   /**
    * PolicyGate decision for this execution. When present, execute() filters
    * TOOL_ALLOWLIST per node grants and resolves the model from the persisted
@@ -973,56 +960,7 @@ function resolveTokens(raw: string | ExecutorResult): ResolvedTokens {
   return { output, inputTokens: 0, outputTokens: estimated, tokensUsed: estimated, tokensEstimated: true };
 }
 
-// ─── MoA tier helpers (v5.7) ─────────────────────────────────────────────────
-
-/** Ordered tiers, highest first — defines aggregator precedence. */
-const MODEL_TIERS: ReadonlyArray<"opus" | "sonnet" | "haiku"> = ["opus", "sonnet", "haiku"];
-
-/** Map a concrete model id to its abstract tier name. */
-export function tierOf(model: string): "opus" | "sonnet" | "haiku" {
-  if (model.includes("opus"))   return "opus";
-  if (model.includes("haiku"))  return "haiku";
-  return "sonnet";
-}
-
-/**
- * Resolve the concrete model for one MoA proposer (deterministic, P2).
- * model_hint wins (floored/clamped by existing resolveModel/policy path);
- * otherwise rotate ["sonnet","haiku"][index%2].
- */
-export function resolveProposerModel(
-  sub: SubTaskSpec,
-  index: number,
-  nodePolicy: NodePolicy | undefined,
-  bridgeModel: string
-): string {
-  if (sub.model_hint !== undefined) {
-    const { model } = resolveModel({ preferredModel: sub.model_hint }, nodePolicy, bridgeModel);
-    return model;
-  }
-  return index % 2 === 0 ? DEFAULT_MODEL_IDS.sonnet : DEFAULT_MODEL_IDS.haiku;
-}
-
-/**
- * Pick the aggregator model for MoA (P6: aggregator tier ∉ proposer tiers).
- * Returns the first tier in ["opus","sonnet","haiku"] not present in proposerModels.
- * Throws when all tiers are covered — plan validation should have caught this first.
- */
-export function resolveAggregatorModel(
-  proposerModels: string[],
-  tierMap?: Partial<Record<"opus" | "sonnet" | "haiku", string>>
-): string {
-  const usedTiers = new Set(proposerModels.map(tierOf));
-  for (const tier of MODEL_TIERS) {
-    if (!usedTiers.has(tier)) {
-      return tierMap?.[tier] ?? DEFAULT_MODEL_IDS[tier];
-    }
-  }
-  // Defense-in-depth: plan validation already rejects this case at build time.
-  throw new Error("moa: no P6-clean aggregator tier — proposers span all model tiers");
-}
-
-/** One intra-node sub-agent's result (a slice or a round) before merging. */
+/** One round's result; only the reserved, flag-gated checkpoint resume path produces these. */
 interface SubAgentRunOutput {
   subId: string;
   role: SubAgentRole;
@@ -1045,7 +983,6 @@ export class SubAgentBridge {
   private readonly judge: AuditJudge | undefined;
   private plan: DAGPlan | undefined;
   private readonly ledger: CostLedger | undefined;
-  private readonly patternStore: PatternStore | undefined;
   private decision: PolicyDecision | undefined;
   private readonly authoritativeProjectContext: ProjectContext | undefined;
   private readonly authoritativeRunId: string | undefined;
@@ -1072,7 +1009,6 @@ export class SubAgentBridge {
     this.auditLog = options.auditLog;
     this.plan = options.plan;
     this.ledger = options.ledger;
-    this.patternStore = options.patternStore;
     this.decision = options.decision;
     this.authoritativeProjectContext = options.authoritativeProjectContext;
     this.authoritativeRunId = options.authoritativeRunId;
@@ -1437,412 +1373,10 @@ export class SubAgentBridge {
     };
   }
 
-  /**
-   * v3.2 multi-agent entry point: run a node per its NodeExecutionPlan, merge the
-   * sub-agent outputs into ONE output, then run the EXISTING three-layer audit
-   * pipeline on the merged result (intermediate rounds/slices are never audited).
-   *
-   * For `strategy: "single"` this delegates straight to execute(), so the v3.1
-   * path and its tests are completely unaffected (backward compatible).
-   */
-  async executePlan(node: DAGNode, plan: NodeExecutionPlan, executionId: string): Promise<SubAgentResult> {
-    const authoritativeNode = this.authoritativeWorkerNode(node.id, node.type);
-    const effectiveNode = authoritativeNode ?? node;
-    if (this.decision && effectiveNode.executionPlan?.strategy === "moa") {
-      throw new Error("decision_incomplete: MoA strategy cannot execute under policy enforcement — no approved per-sub-task model identity");
-    }
-    // A governed multi-agent call is rebuilt from the persisted graph node.
-    // The caller's plan is only an expected-value carrier at this boundary.
-    const effectivePlan = authoritativeNode && this.decision
-      ? buildNodeExecutionPlan(authoritativeNode)
-      : plan;
-
-    // F-5: MoA has no per-sub-task approved model — reject with authority error.
-    if (this.decision && effectivePlan.strategy === "moa") {
-      throw new Error("decision_incomplete: MoA strategy cannot execute under policy enforcement — no approved per-sub-task model identity");
-    }
-
-    const authoritativeNodeType = effectiveNode.type;
-
-    // SEC-1B-2: preserve the accepted F-5 authority rejection above, then
-    // refuse direct-library MoA calls before any plan-dependent work or I/O.
-    if (effectivePlan.strategy === "moa") {
-      assertCapabilityEnabled("moa", "SubAgentBridge.executePlan");
-    }
-
-    // A1 (2026-11-15 remediation): the approved decision authorizes exactly
-    // one worker process per node. Any other strategy would start workers the
-    // approval never named, so a governed dispatch of one is refused here,
-    // before any spawn or I/O. Independent DAG nodes are unaffected: they still
-    // run in parallel waves up to the decision's concurrency ceiling.
-    if (this.decision && effectivePlan.strategy !== "single") {
-      throw new Error(
-        `decision_incomplete: strategy "${effectivePlan.strategy}" cannot execute under policy enforcement — ` +
-          "the approved decision authorizes exactly one worker per node"
-      );
-    }
-
-    // CS-04 §5: when a PolicyDecision is present, the decision's pinned modelId
-    // is the authority — do not let node.preferredModel compete with it.
-    const spec: SubAgentSpec = {
-      nodeId: effectiveNode.id,
-      nodeName: effectiveNode.name,
-      nodeType: authoritativeNodeType,
-      contextPrompt: node.description,
-      description: effectiveNode.description,
-      ...(effectiveNode.preferredModel !== undefined && !this.decision ? { model: effectiveNode.preferredModel } : {}),
-    };
-
-    // Single strategy is exactly today's behavior.
-    if (effectivePlan.strategy === "single") {
-      return this.execute(spec, executionId);
-    }
-
-    // Grant inheritance (§1.6): every sub-agent of this node shares the node's
-    // PolicyGate-filtered tools and resolved model — no sub-agent can widen them.
-    const resolution = this.resolvePolicy(node.id, authoritativeNodeType);
-    const nodePolicy = effectiveNodePolicy(resolution);
-    const tools = authoritativeNode && this.decision
-      ? [...capabilityEnvelopeForNode(authoritativeNode, this.decision).allowedTools]
-      : this.decision
-        ? filterToolsByResolution(resolveAllowlist(authoritativeNodeType), resolution)
-        : [];
-    const { model } = this.resolveNodeModel(node.id, authoritativeNodeType, spec.model);
-    const executor = this.resolveExecutor(nodePolicy);
-
-    // Authority before I/O — same rule as the single-node path, and it matters
-    // more here because a multi-agent node spawns several sub-agents.
-    this.assertOutputAuthority(node.id);
-    const g2AuditLog = this.g2AuditEnabled() ? this.auditLog : undefined;
-    if (g2AuditLog !== undefined) {
-      ensureCoverageAnchor(g2AuditLog, executionId, {
-        run_id: this.bridgeRunId(),
-        role: "task_executor",
-        node_id: node.id,
-      });
-    }
-
-    const startMs = Date.now();
-
-    let outputs: SubAgentRunOutput[];
-    try {
-      switch (effectivePlan.strategy) {
-        case "parallel-split":
-          outputs = await this.runParallelSplit(effectiveNode, effectivePlan, tools, model, executor, executionId);
-          break;
-        case "sequential-pipeline":
-          outputs = await this.runSequentialPipeline(effectiveNode, effectivePlan, tools, model, executor, executionId);
-          break;
-        case "debate":
-          outputs = await this.runDebate(effectiveNode, effectivePlan, tools, model, executor, executionId);
-          break;
-        case "moa":
-          outputs = await this.runMoA(effectiveNode, effectivePlan, tools, model, executor, executionId);
-          break;
-        default: {
-          // Exhaustiveness guard — unreachable for a valid strategy.
-          const never: never = effectivePlan.strategy;
-          throw new Error(`Unknown intra-node strategy: ${String(never)}`);
-        }
-      }
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      // runMoA already appended NODE_FAILED with quorum details; avoid double-append.
-      if (!(err instanceof Error && err.message.includes("moa quorum not met"))) {
-        this.auditLog?.append("NODE_FAILED", executionId, {
-          node_id: effectiveNode.id,
-          node_name: effectiveNode.name,
-          error,
-        });
-      }
-      throw new Error(`Node ${effectiveNode.id} failed: ${error}`);
-    }
-
-    // For MoA, resolve the aggregator model (P6: ∉ proposer tiers).
-    const aggregatorModel = effectivePlan.strategy === "moa"
-      ? resolveAggregatorModel(outputs.map(o => {
-          // Look up the proposer model from the subTask's resolved model; fall back to bridge model.
-          const subIdx = effectivePlan.subTasks.findIndex(s => s.subId === o.subId);
-          const nodePolicy = effectiveNodePolicy(this.resolvePolicy(effectiveNode.id, effectiveNode.type));
-          return subIdx >= 0
-            ? resolveProposerModel(effectivePlan.subTasks[subIdx]!, subIdx, nodePolicy, this.model)
-            : this.model;
-          }))
-      : undefined;
-
-    // Merge the sub-agent outputs into the node's single output.
-    const merged = await this.mergeNodeOutputs(outputs, effectivePlan, spec, tools, model, executor, aggregatorModel);
-
-    // Token accounting: sum of all sub-agent rounds/slices.
-    const inputTokens = outputs.reduce((s, o) => s + o.inputTokens, 0);
-    const outputTokens = outputs.reduce((s, o) => s + o.outputTokens, 0);
-    const tokensUsed = outputs.reduce((s, o) => s + o.tokensUsed, 0);
-    const tokensEstimated = outputs.some(o => o.tokensEstimated);
-
-    const durationMs = Date.now() - startMs;
-    const outputPath = this.saveOutput(effectiveNode.id, merged);
-
-    this.auditLog?.append("NODE_COMPLETED", executionId, {
-      node_id: effectiveNode.id,
-      node_name: effectiveNode.name,
-      tokens_used: tokensUsed,
-      input_tokens: inputTokens,
-      output_tokens: outputTokens,
-      tokens_estimated: tokensEstimated,
-      duration_seconds: Math.round(durationMs / 1000),
-      // Artifact evidence (C16, C18) — see the single-node path above.
-      output_path: outputPath,
-      output_sha256: createHash("sha256").update(merged, "utf8").digest("hex"),
-      output_bytes: Buffer.byteLength(merged, "utf8"),
-      output_preview: merged.slice(0, 200),
-      strategy: effectivePlan.strategy,
-      sub_agent_count: outputs.length,
-      ...(effectivePlan.strategy === "moa" ? {
-        proposer_count: effectivePlan.subTasks.length,
-        proposers_succeeded: outputs.length,
-        aggregator_model: aggregatorModel,
-      } : {}),
-    });
-
-    this.ledger?.record({
-      nodeId: effectiveNode.id,
-      nodeType: effectiveNode.type,
-      tokensUsed,
-      durationMs,
-      timestamp: new Date().toISOString(),
-    });
-
-    // The three-layer audit runs ONCE, on the merged output (unchanged pipeline).
-    const audit = await this.runAuditPipeline(spec, merged, executionId);
-    this.completedOutputs.push({ nodeId: effectiveNode.id, output: merged });
-
-    if (effectivePlan.strategy === "parallel-split" && audit.passed) {
-      this.maybeSaveSplitPattern(effectiveNode, effectivePlan, outputs, executionId);
-    }
-
-    return {
-      nodeId: effectiveNode.id,
-      output: merged,
-      durationMs,
-      outputPath,
-      auditPassed: audit.passed,
-      auditFailures: audit.static.checks_failed,
-      inputTokens,
-      outputTokens,
-      tokensUsed,
-      tokensEstimated,
-      audit,
-      remediation: audit.remediation,
-    };
-  }
-
-  // ── Intra-node strategy runners (v3.2) ──────────────────────────────────────
+  // ── Round helpers (reserved checkpoint resume only) ─────────────────────────
 
   /**
-   * parallel-split: N disjoint-scope sub-agents run concurrently (bounded by
-   * plan.maxConcurrency). Scopes are verified non-overlapping BEFORE dispatch
-   * (P1) so two agents never write the same file under a shared write grant.
-   */
-  private async runParallelSplit(
-    node: DAGNode,
-    plan: NodeExecutionPlan,
-    tools: string[],
-    model: string,
-    executor: AgentExecutor,
-    executionId: string
-  ): Promise<SubAgentRunOutput[]> {
-    const scopeCheck = verifyDisjointScopes(plan.subTasks);
-    if (!scopeCheck.valid) {
-      throw new Error(`parallel-split scopes overlap: ${scopeCheck.conflicts.join("; ")}`);
-    }
-
-    const subs = plan.subTasks;
-    const total = subs.length;
-    const limit = Math.max(1, Math.min(plan.maxConcurrency, total));
-    const results: SubAgentRunOutput[] = new Array(total);
-    let next = 0;
-
-    const worker = async (): Promise<void> => {
-      for (;;) {
-        const i = next++;
-        if (i >= total) break;
-        const sub = subs[i]!;
-        results[i] = await this.dispatchRound(
-          node.id, node.type, sub, i + 1, total, sub.description, tools, model, executor, executionId
-        );
-      }
-    };
-
-    await Promise.all(Array.from({ length: limit }, () => worker()));
-    return results;
-  }
-
-  /**
-   * sequential-pipeline: each round refines the previous via a RoundHandoff.
-   * Before every round the cumulative token usage is checked against the plan's
-   * budget; on overrun the loop stops and the completed rounds are merged (§12).
-   */
-  private async runSequentialPipeline(
-    node: DAGNode,
-    plan: NodeExecutionPlan,
-    tools: string[],
-    model: string,
-    executor: AgentExecutor,
-    executionId: string
-  ): Promise<SubAgentRunOutput[]> {
-    const outputs: SubAgentRunOutput[] = [];
-    let usedTokens = 0;
-
-    for (let r = 1; r <= plan.rounds; r++) {
-      if (this.budgetExceeded(node, plan, usedTokens, outputs.length, executionId)) {
-        this.checkpointOnBudgetExceeded(node, plan, outputs, usedTokens, executionId, (rr) =>
-          this.sequentialRoundSpec(node, plan, rr)
-        );
-        break;
-      }
-
-      const sub = this.sequentialRoundSpec(node, plan, r);
-      const prev = outputs[outputs.length - 1];
-      const prompt = prev
-        ? `${this.buildHandoff(prev, plan.handoff)}\n\nNow, as the ${sub.role}: ${sub.description}`
-        : sub.description;
-
-      const out = await this.dispatchRound(node.id, node.type, sub, r, plan.rounds, prompt, tools, model, executor, executionId);
-      usedTokens += out.tokensUsed;
-      outputs.push(out);
-    }
-
-    return outputs;
-  }
-
-  /** The sub-task for sequential-pipeline round `r` — explicit annotation, or a drafter/reviser default. */
-  private sequentialRoundSpec(node: DAGNode, plan: NodeExecutionPlan, r: number): SubTaskSpec {
-    return plan.subTasks[r - 1] ?? {
-      subId: `${node.id}.r${r}`,
-      scope: [],
-      role: (r === 1 ? "drafter" : "reviser") as SubAgentRole,
-      description: node.description,
-    };
-  }
-
-  /**
-   * debate: adversarial rounds (propose → critique → defend). The critic is a
-   * distinct declarative role; its executable model is the node model already
-   * resolved by the governing path. The terminal synthesizer is the merge step
-   * (mergeStrategy), not a round.
-   */
-  private async runDebate(
-    node: DAGNode,
-    plan: NodeExecutionPlan,
-    tools: string[],
-    model: string,
-    executor: AgentExecutor,
-    executionId: string
-  ): Promise<SubAgentRunOutput[]> {
-    const outputs: SubAgentRunOutput[] = [];
-    let usedTokens = 0;
-
-    for (let r = 1; r <= plan.rounds; r++) {
-      if (this.budgetExceeded(node, plan, usedTokens, outputs.length, executionId)) {
-        this.checkpointOnBudgetExceeded(node, plan, outputs, usedTokens, executionId, (rr) =>
-          this.debateRoundSpec(node, plan, rr)
-        );
-        break;
-      }
-
-      const sub = this.debateRoundSpec(node, plan, r);
-      const prev = outputs[outputs.length - 1];
-      const prompt = prev
-        ? `${this.buildHandoff(prev, plan.handoff)}\n\nAs the ${sub.role}: ${sub.description}`
-        : sub.description;
-
-      // P6's independent-critic preference is a declarative plan signal only.
-      // The executable identity remains the model already resolved for this
-      // node. A critic must never derive a second model after PolicyGate.
-      const roundModel = model;
-
-      const out = await this.dispatchRound(node.id, node.type, sub, r, plan.rounds, prompt, tools, roundModel, executor, executionId);
-      usedTokens += out.tokensUsed;
-      outputs.push(out);
-    }
-
-    return outputs;
-  }
-
-  /** The sub-task for debate round `r` — explicit annotation, or a defender/critic default. */
-  private debateRoundSpec(node: DAGNode, plan: NodeExecutionPlan, r: number): SubTaskSpec {
-    return plan.subTasks[r - 1] ?? {
-      subId: `${node.id}.r${r}`,
-      scope: [],
-      role: (r % 2 === 0 ? "critic" : "defender") as SubAgentRole,
-      description: node.description,
-    };
-  }
-
-  /**
-   * moa: N proposers run the SAME task on DIFFERENT models concurrently.
-   * Quorum: ≥2 of N must succeed; below quorum → NODE_FAILED (reason "moa_quorum").
-   * P6 (writer≠reviewer): each proposer gets a distinct model via rotation;
-   * the aggregator model is resolved separately in executePlan via resolveAggregatorModel.
-   */
-  private async runMoA(
-    node: DAGNode,
-    plan: NodeExecutionPlan,
-    tools: string[],
-    _model: string,
-    executor: AgentExecutor,
-    executionId: string
-  ): Promise<SubAgentRunOutput[]> {
-    const nodePolicy = effectiveNodePolicy(this.resolvePolicy(node.id, node.type));
-    const total = plan.subTasks.length;
-
-    // Resolve per-proposer models (deterministic, P2).
-    const proposerModels = plan.subTasks.map((sub, i) =>
-      resolveProposerModel(sub, i, nodePolicy, this.model)
-    );
-
-    // Dispatch all proposers concurrently; use allSettled so one failure doesn't abort the rest.
-    const settled = await Promise.allSettled(
-      plan.subTasks.map((sub, i) =>
-        this.dispatchRound(
-          node.id,
-          node.type,
-          sub,
-          i + 1,
-          total,
-          sub.description,
-          tools,
-          proposerModels[i]!,
-          executor,
-          executionId,
-          proposerModels[i]
-        )
-      )
-    );
-
-    const fulfilled = settled
-      .filter((r): r is PromiseFulfilledResult<SubAgentRunOutput> => r.status === "fulfilled")
-      .map(r => r.value);
-
-    if (fulfilled.length < 2) {
-      this.auditLog?.append("NODE_FAILED", executionId, {
-        node_id: node.id,
-        node_name: node.name,
-        error: `moa quorum not met (${fulfilled.length} of ${total} proposers succeeded)`,
-        reason: "moa_quorum",
-        proposers_succeeded: fulfilled.length,
-        proposer_count: total,
-      });
-      throw new Error(`Node ${node.id} failed: moa quorum not met (${fulfilled.length}/${total})`);
-    }
-
-    return fulfilled;
-  }
-
-  // ── Intra-node helpers (v3.2) ───────────────────────────────────────────────
-
-  /**
-   * Dispatch one round/slice through the injectable executor, bracketed by
+   * Dispatch one round through the injectable executor, bracketed by
    * NODE_ROUND_STARTED / NODE_ROUND_COMPLETED audit events.
    */
   private async dispatchRound(
@@ -1928,85 +1462,6 @@ export class SubAgentBridge {
       tokensUsed: t.tokensUsed,
       tokensEstimated: t.tokensEstimated,
     };
-  }
-
-  /**
-   * Budget guard (§12): when cumulative usage has reached the plan's tokenBudget
-   * and at least one round has completed, write BUDGET_EXCEEDED and signal the
-   * caller to stop adding rounds and merge what completed. Never an immediate
-   * fail — the completed rounds still merge and get audited.
-   */
-  private budgetExceeded(
-    node: DAGNode,
-    plan: NodeExecutionPlan,
-    usedTokens: number,
-    completedRounds: number,
-    executionId: string
-  ): boolean {
-    if (plan.tokenBudget <= 0) return false;
-    if (usedTokens < plan.tokenBudget) return false;
-    if (completedRounds === 0) return false; // always run at least one round
-    this.auditLog?.append("BUDGET_EXCEEDED", executionId, {
-      node_id: node.id,
-      budget_tokens: plan.tokenBudget,
-      used_tokens: usedTokens,
-      completed_rounds: completedRounds,
-      planned_rounds: plan.rounds,
-      action: "merge_and_continue",
-    });
-    return true;
-  }
-
-  /**
-   * Checkpoint & resume (§14): in addition to the unchanged §12 merge-and-continue
-   * behavior, persist the completed rounds and the remaining round specs so a
-   * future session can pick up exactly where this one stopped.
-   */
-  private checkpointOnBudgetExceeded(
-    node: DAGNode,
-    plan: NodeExecutionPlan,
-    outputs: SubAgentRunOutput[],
-    usedTokens: number,
-    executionId: string,
-    roundSpec: (round: number) => SubTaskSpec
-  ): void {
-    const completedRounds: CheckpointCompletedRound[] = outputs.map((o, i) => ({
-      round: i + 1,
-      role: o.role,
-      output: o.output,
-      tokensUsed: o.tokensUsed,
-      completedAt: new Date().toISOString(),
-    }));
-    const pendingSubAgents: SubTaskSpec[] = [];
-    for (let r = outputs.length + 1; r <= plan.rounds; r++) {
-      pendingSubAgents.push(roundSpec(r));
-    }
-
-    const checkpoint: NodeCheckpoint = {
-      version: 1,
-      nodeId: node.id,
-      executionId,
-      strategy: plan.strategy,
-      completedRounds,
-      completedSubAgents: [],
-      nextRound: outputs.length + 1,
-      pendingSubAgents,
-      tokensBudget: plan.tokenBudget,
-      tokensUsed: usedTokens,
-      savedAt: new Date().toISOString(),
-      reason: "budget_exhausted",
-    };
-    this.checkpointStore.saveCheckpoint(checkpoint);
-    const checkpointPath = this.checkpointStore.pathFor(executionId, node.id);
-
-    this.auditLog?.append("CHECKPOINT_SAVED", executionId, {
-      node_id: node.id,
-      execution_id: executionId,
-      reason: "budget_exhausted",
-      completed_rounds: completedRounds.length,
-      pending_rounds: pendingSubAgents.length,
-      checkpoint_path: checkpointPath,
-    });
   }
 
   /**
@@ -2172,120 +1627,6 @@ export class SubAgentBridge {
   /** Audit tag for which backend an executor is (§15 — logged on NODE_STARTED). */
   private executorTypeOf(executor: AgentExecutor): "claude" | "omnigent" {
     return executor === this.omnigentExecutor ? "omnigent" : "claude";
-  }
-
-  /**
-   * Merge sub-agent outputs into one node output. For a sequential-pipeline with
-   * `concat`, the final round IS the output (§1.3); otherwise delegate to the
-   * merge-agent (concat / synthesize / vote).
-   */
-  private async mergeNodeOutputs(
-    outputs: SubAgentRunOutput[],
-    plan: NodeExecutionPlan,
-    spec: SubAgentSpec,
-    tools: string[],
-    model: string,
-    executor: AgentExecutor,
-    aggregatorModel?: string
-  ): Promise<string> {
-    if (outputs.length === 0) return "";
-    if (outputs.length === 1) return outputs[0]!.output;
-
-    if (plan.strategy === "sequential-pipeline" && plan.mergeStrategy === "concat") {
-      return outputs[outputs.length - 1]!.output;
-    }
-
-    const inputs: SubAgentOutput[] = outputs.map(o => ({
-      subId: o.subId,
-      output: o.output,
-      role: o.role,
-      tokensUsed: o.tokensUsed,
-    }));
-
-    // MoA (P6): use the aggregator model (∉ proposer tiers); otherwise the node model.
-    const mergeModel = plan.strategy === "moa" && aggregatorModel !== undefined
-      ? aggregatorModel
-      : model;
-
-    const scorer = this.buildVoteScorer(spec);
-    return mergeOutputs(inputs, plan.mergeStrategy, {
-      executor,
-      ...(scorer !== undefined ? { scorer } : {}),
-      nodeType: spec.nodeType,
-      taskDescription: spec.description,
-      model: mergeModel,
-      tools,
-    });
-  }
-
-  /**
-   * The audit judge is not a candidate selector. No implicit adapter is
-   * allowed: vote therefore receives no scorer unless an authorized scorer is
-   * supplied through the merge contract itself, and merge-agent fails closed.
-   */
-  private buildVoteScorer(_spec: SubAgentSpec): CandidateScorer | undefined {
-    return undefined;
-  }
-
-  /**
-   * SplitPattern learning (design §13.3): after a `parallel-split` node passes
-   * its audit, check whether the split was both well-aligned (§13.2) and
-   * high-quality (Gold-or-better, reusing the same BADGE_THRESHOLDS.Gold gate as
-   * the whole-DAG P4 learner). Only then is the partition worth remembering —
-   * a Gold run with misaligned parts, or a well-aligned but sub-Gold run, never
-   * pollutes the pattern store.
-   */
-  private maybeSaveSplitPattern(
-    node: DAGNode,
-    plan: NodeExecutionPlan,
-    outputs: SubAgentRunOutput[],
-    executionId: string
-  ): void {
-    if (!this.patternStore || !this.auditLog) return;
-
-    const subAgentOutputs: SubAgentOutput[] = outputs.map(o => ({
-      subId: o.subId,
-      output: o.output,
-      role: o.role,
-      tokensUsed: o.tokensUsed,
-    }));
-    const alignment = scoreAlignment(subAgentOutputs);
-    const quality = scoreExecution(executionId, this.auditLog);
-
-    if (
-      alignment.score < 80 ||
-      quality.score < BADGE_THRESHOLDS.Gold ||
-      !isLearningEligible(quality.verificationState)
-    ) return;
-
-    const pattern: SplitPattern = {
-      type: "split_pattern",
-      id: `split_${executionId}_${node.id}`,
-      taskType: node.type,
-      goalFingerprint: extractKeywords(node.description),
-      splitStrategy: plan.subTasks.map(t => ({
-        subId: t.subId,
-        scope: t.scope,
-        role: t.role,
-        description: t.description,
-      })),
-      alignmentScore: alignment.score,
-      qualityScore: quality.score,
-      tokenCost: outputs.reduce((s, o) => s + o.tokensUsed, 0),
-      reuseCount: 0,
-      extractedAt: new Date().toISOString(),
-      executionId,
-    };
-
-    this.patternStore.saveSplitPattern(pattern);
-    this.auditLog.append("SPLIT_PATTERN_SAVED", executionId, {
-      pattern_id: pattern.id,
-      alignment_score: pattern.alignmentScore,
-      quality_score: pattern.qualityScore,
-      task_type: pattern.taskType,
-      sub_agent_count: outputs.length,
-      execution_id: executionId,
-    });
   }
 
   /**

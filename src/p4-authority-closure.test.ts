@@ -79,7 +79,7 @@ function governedBridge(
 }
 
 describe("P4-E duplicate authority closure", () => {
-  it("a caller-supplied debate plan cannot add workers: one call, on the already-resolved node identity", async () => {
+  it("a governed bridge runs one worker on the already-resolved node identity, not the writer default", async () => {
     const calls: string[] = [];
     const executor: AgentExecutor = async (_prompt, _tools, model) => {
       calls.push(model);
@@ -99,21 +99,9 @@ describe("P4-E duplicate authority closure", () => {
       authoritativePlan,
       { executor, model: "writer-default-must-not-win" },
     );
-    const node = {
-      id: "n1", name: "Review", description: "review auth", type: "review" as const,
-      depends_on: [], risk_level: "L3" as const, estimated_tokens: 100000,
-      required_capabilities: ["fileRead" as const],
-      executionPlan: { strategy: "debate" as const, rounds: 2, mergeStrategy: "synthesize" as const },
-    };
-    const plan = {
-      strategy: "debate" as const, rounds: 2, mergeStrategy: "synthesize" as const,
-      subTasks: [], handoff: "structured_summary" as const, maxConcurrency: 1, tokenBudget: 100000,
-    };
-
-    await bridge.executePlan(node, plan, EXEC_ID);
-    // A1: under a decision the plan is rebuilt from the persisted node, which
-    // carries no strategy, so the caller's debate plan cannot add workers. The
-    // single worker still uses the already-resolved node identity.
+    await bridge.execute({
+      nodeId: "n1", nodeName: "Review", nodeType: "review", description: "review auth",
+    }, EXEC_ID);
     expect(calls).toHaveLength(1);
     expect(calls.every(model => model === "claude-sonnet-4-6")).toBe(true);
   });

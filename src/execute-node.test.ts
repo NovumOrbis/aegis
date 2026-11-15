@@ -336,10 +336,10 @@ describe("executeNode — dependency context flow", () => {
   });
 });
 
-// ─── Multi-agent (parallel-split) ─────────────────────────────────────────────
+// ─── Multi-worker strategies are refused (one worker per approved task) ──────
 
-describe("executeNode — parallel-split node", () => {
-  it("uses executePlan and sums tokens across sub-agents", async () => {
+describe("executeNode — non-single strategy is refused", () => {
+  it("refuses a parallel-split node before any admission or spawn", async () => {
     const calls: Call[] = [];
     const n = node({
       estimated_tokens: 16000,
@@ -351,15 +351,16 @@ describe("executeNode — parallel-split node", () => {
         ],
       },
     });
-    const r = await executeNode({
+    await expect(executeNode({
       plan: plan([n]), nodeId: "n2", executionId: EXEC,
       auditLog, outputsDir, executor: stubExecutor(calls, 5000, 3000), omnigentActive: false,
-    });
-    // Two disjoint slices spawned → tokens summed.
-    expect(calls.length).toBe(2);
-    expect(r.input_tokens).toBe(10000);
-    expect(r.output_tokens).toBe(6000);
-    expect(r.status).toBe("completed");
+    })).rejects.toThrow(/decision_incomplete: strategy "parallel-split".*exactly one worker per node/);
+    expect(calls).toHaveLength(0);
+    const names = events().map(e => e.event);
+    expect(names.filter(e => e === "NODE_FAILED")).toHaveLength(1);
+    for (const absent of ["NODE_STARTED", "NODE_COMPLETED", "INVOCATION_ADMITTED", "NODE_ROUND_STARTED"]) {
+      expect(names).not.toContain(absent);
+    }
   });
 });
 

@@ -759,24 +759,38 @@ describe("A1 — governed nodes run exactly one worker", () => {
     expect(events().filter(e => e.event === "NODE_COMPLETED")).toHaveLength(1);
   });
 
-  it("refuses an explicitly annotated multi-agent strategy under a decision before any spawn", async () => {
+  // Multi-worker execution is not a supported feature: a node that still
+  // carries a non-single strategy is refused before any worker is admitted or
+  // spawned, and the refusal is recorded as NODE_FAILED.
+  const subTasks = [
+    { subId: "n2.a", scope: ["a.ts"], role: "worker" as const, description: "part a" },
+    { subId: "n2.b", scope: ["b.ts"], role: "worker" as const, description: "part b" },
+  ];
+  it.each([
+    ["parallel-split", { strategy: "parallel-split" as const, subTasks }, /decision_incomplete: strategy "parallel-split" cannot execute under policy enforcement.*exactly one worker per node/],
+    ["sequential-pipeline", { strategy: "sequential-pipeline" as const, rounds: 2 }, /decision_incomplete: strategy "sequential-pipeline".*exactly one worker per node/],
+    ["debate", { strategy: "debate" as const, rounds: 3 }, /decision_incomplete: strategy "debate".*exactly one worker per node/],
+    ["moa", { strategy: "moa" as const }, /moa/],
+  ])("refuses an annotated %s strategy under a decision before any spawn or admission", async (_name, annotation, message) => {
     const calls: Call[] = [];
     const n = node({
       estimated_tokens: 9000,
       required_capabilities: ["fileRead", "fileWrite"],
-      executionPlan: {
-        strategy: "parallel-split",
-        subTasks: [
-          { subId: "n2.a", scope: ["a.ts"], role: "worker", description: "part a" },
-          { subId: "n2.b", scope: ["b.ts"], role: "worker", description: "part b" },
-        ],
-      },
+      executionPlan: annotation,
     });
     const executionPlan = plan(n);
     persist(executionPlan, decision(nodePolicy({ allowFileWrite: true })));
-    await expect(runPersisted(executionPlan, calls)).rejects.toThrow(/exactly one worker per node/);
+    await expect(runPersisted(executionPlan, calls)).rejects.toThrow(message);
     expect(calls).toHaveLength(0);
-    expect(events().some(e => e.event === "NODE_FAILED")).toBe(true);
-    expect(events().some(e => e.event === "NODE_COMPLETED")).toBe(false);
+    const log = events();
+    const failed = log.filter(e => e.event === "NODE_FAILED");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ node_id: "n2", node_name: "Implement API" });
+    expect(String(failed[0]!["error"])).toMatch(message);
+    expect(typeof failed[0]!["invocation_call_id"]).toBe("string");
+    // Nothing was admitted, started, completed or settled for the refused node.
+    for (const name of ["NODE_STARTED", "NODE_COMPLETED", "INVOCATION_ADMITTED", "INVOCATION_SETTLED", "NODE_ROUND_STARTED"]) {
+      expect(log.some(e => e.event === name)).toBe(false);
+    }
   });
 });

@@ -1642,10 +1642,18 @@ async function cmdRun(engine, args, ctx) {
         `Register your target repository with: aegis project init ${ctx.name} --working-dir <existing-target-directory>`
     );
   }
+  // A run that ended in "failed" exits 1, so a script cannot read it as
+  // success. The dashboard runner treats a non-zero exit as a failure only for
+  // a non-terminal run, so this adds no second failure record there.
+  if (state.run.status === "failed") {
+    console.error(`aegis: run ${runId} failed${state.run.failureReason ? `: ${state.run.failureReason}` : ""}.`);
+    process.exitCode = engine.runExitCode(state);
+    return;
+  }
   // A3: "completed" means the execution finished. A completed run whose
   // verification is not VERIFIED (or SKIPPED by policy) exits non-zero so a
   // script cannot read a failed or unconcluded review as success.
-  const exitCode = engine.completedRunExitCode(state);
+  const exitCode = engine.runExitCode(state);
   if (exitCode !== 0) {
     const v = state.outcome.verification;
     console.error(

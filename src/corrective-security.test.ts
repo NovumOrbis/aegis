@@ -492,28 +492,6 @@ describe("CF5 — concrete model authority: recordingExecutor sees the approved 
       expect(np.modelId).toBeTruthy();
     }
   });
-
-  it("CF5-16: MoA strategy under policy enforcement → decision_incomplete before any executor call", async () => {
-    const log = realAuditLog(dir);
-    const { executor, calls } = recordingExecutor();
-    const decision = makeDecision(nodePolicy());
-    const plan = minPlan(node({ executionPlan: { strategy: "moa" as const } }));
-    const bridge = governedBridge(decision, plan, { executor, auditLog: log });
-
-    // executePlan with strategy:"moa" under a decision must fail before dispatch.
-    const moaPlan: NodeExecutionPlan = {
-      strategy: "moa", subTasks: [], rounds: 1,
-      mergeStrategy: "concat", handoff: "structured_summary", maxConcurrency: 1, tokenBudget: 1000,
-    };
-    const dagNode = node();
-
-    await expect(
-      bridge.executePlan(dagNode, moaPlan, EXEC)
-    ).rejects.toThrow("decision_incomplete");
-
-    // A2: zero calls — the recording executor was never reached
-    expect(calls).toHaveLength(0);
-  });
 });
 
 // ─── CF5 — SubAgentBridge direct: resolveNodeModel uses decision's modelId ───

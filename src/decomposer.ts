@@ -5,7 +5,6 @@
  * After that first call, all scheduling is deterministic (P2 principle).
  */
 
-import { inferModelTier } from "./model-intelligence/catalog.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname } from "path";
 import type { NodeExecutionPlan, SubTaskSpec, SubAgentRole } from "./node-execution-plan.js";
@@ -48,10 +47,11 @@ export const RISK_SEVERITY: Record<RiskLevel, number> = { L1: 1, L2: 2, L3: 3, L
 
 /**
  * Optional intra-node execution annotation (v3.2). A user or the decomposer LLM
- * may set just `strategy` (and optionally rounds / split / mergeStrategy); the
- * rule-based `buildNodeExecutionPlan` fills the rest deterministically (P2). It
- * is a Partial because a node hint is inherently partial — naming a strategy
- * must not force the author to specify tokenBudget, handoff, etc.
+ * may set just `strategy` (and optionally rounds / split / mergeStrategy). It
+ * is a Partial because a node hint is inherently partial. The planner contract
+ * rejects the annotation before approval and execute-node refuses any non-single
+ * strategy, so it is read only to validate or refuse historical/hand-written
+ * plans; nothing executes it.
  */
 export type NodeExecutionAnnotation = Partial<NodeExecutionPlan>;
 
@@ -191,42 +191,7 @@ function validateExecutionPlan(nodeId: string, plan: NodeExecutionAnnotation): s
   if (plan.strategy === "parallel-split" && (!Array.isArray(plan.subTasks) || plan.subTasks.length === 0)) {
     errors.push(`Node ${nodeId} executionPlan: parallel-split requires a non-empty subTasks array`);
   }
-  // moa: proposer count in [2,5] and must leave at least one free aggregator tier (P6).
-  if (plan.strategy === "moa") {
-    const count = Array.isArray(plan.subTasks) ? plan.subTasks.length : 0;
-    if (count < 2 || count > 5) {
-      errors.push(`Node ${nodeId} executionPlan: moa requires 2–5 proposers, got ${count}`);
-    }
-    if (Array.isArray(plan.subTasks) && plan.subTasks.length >= 2) {
-      const proposerTiers = new Set(
-        plan.subTasks.map((s, i) => tierOfHint(s.model_hint, i))
-      );
-      if (proposerTiers.size >= 3) {
-        errors.push(`Node ${nodeId} executionPlan: moa: no P6-clean aggregator tier (proposers span all tiers)`);
-      }
-    }
-    if (
-      plan.tokenBudget !== undefined &&
-      Array.isArray(plan.subTasks) &&
-      plan.subTasks.length > 0 &&
-      plan.tokenBudget < plan.subTasks.length * 1000
-    ) {
-      warnHint(`Node ${nodeId} executionPlan: moa token budget ${plan.tokenBudget} may be too low for ${plan.subTasks.length} proposers`);
-    }
-  }
   return errors;
-}
-
-/** Map a model hint string to a tier name (for moa P6 validation). */
-function tierOfHint(hint: string | undefined, index: number): "opus" | "sonnet" | "haiku" {
-  // Hints were always matched case-sensitively; keep that (a mixed-case hint
-  // is not a tier match and falls through to the MoA rotation).
-  if (hint !== undefined && hint === hint.toLowerCase()) {
-    const tier = inferModelTier(hint);
-    if (tier !== undefined) return tier;
-  }
-  // Default MoA rotation matches the runtime: ["sonnet","haiku"][index%2]
-  return index % 2 === 0 ? "sonnet" : "haiku";
 }
 
 /** Emit a non-fatal validation warning (§D.1 — unknown hints warn, don't fail). */
