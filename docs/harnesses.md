@@ -176,7 +176,7 @@ hint naming any harness that `allowedHarnesses` does not list is assigned to
 `claude` instead. This clamp is **silent**: PolicyGate writes no warning, and
 the assigned harness is visible only in the persisted policy decision that you
 approve (`src/policy-gate.ts`). An unknown hint produces a decomposer
-warning only (`src/decomposer.ts:315-316`).
+warning only (`src/decomposer.ts:282-283`).
 
 Optional delegation (absent means no delegation exists):
 
@@ -234,9 +234,9 @@ aegis cost-summary <exec_id>
 aegis replay <exec_id>
 ```
 
-Every command above appears in `aegis --help` (`bin/aegis.js:2005-2052`).
+Every command above appears in `aegis --help` (`bin/aegis.js:2070-2118`).
 Per node, `NODE_COMPLETED` records harness, requested model id, output path
-and `output_sha256` (`src/execute-node.ts:1842-1861`); with delegation,
+and `output_sha256` (`src/execute-node.ts:1806-1825`); with delegation,
 `DELEGATION_*` events record source, target, model, profile and the task/result
 hashes (`src/delegation.ts:199,360,459`). Approval is a file/CLI action that
 records a source label, not an authenticated person.

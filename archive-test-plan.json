@@ -2,7 +2,6 @@
   "format": 1,
   "groups": {
     "core": [
-      "src/approval-gate.test.ts",
       "src/approval-ledger.test.ts",
       "src/audit-child-contracts.test.ts",
       "src/audit-log-concurrent-append.test.ts",
@@ -35,7 +34,6 @@
       "src/wp2-cost-truthfulness.test.ts"
     ],
     "boundaries": [
-      "src/approval-gate.test.ts",
       "src/approval-ledger.test.ts",
       "src/audit-child-contracts.test.ts",
       "src/audit-log-concurrent-append.test.ts",
@@ -64,12 +62,8 @@
       "src/gated-task-approval.test.ts",
       "src/pa9-runtime-surface.test.ts",
       "src/run-lifecycle-integration.test.ts",
-      "src/serve-handler.test.ts",
       "src/spec-reply.test.ts",
       "src/workspace-approval-binding.test.ts"
-    ],
-    "historical-serve": [
-      "src/serve-handler.test.ts"
     ],
     "entry": [
       "src/executor-authority-binding.test.ts"
@@ -85,7 +79,6 @@
       "src/gated-task-approval.test.ts",
       "src/pa9-runtime-surface.test.ts",
       "src/run-lifecycle-integration.test.ts",
-      "src/serve-handler.test.ts",
       "src/spec-reply.test.ts",
       "src/workspace-approval-binding.test.ts"
     ]
@@ -173,25 +166,6 @@
       }
     },
     {
-      "file": "src/alignment-scorer.test.ts",
-      "cases": 11,
-      "scope": "HISTORICAL_EXPERIMENT",
-      "scope_rule": "merge/MoA experiment, not completed general multi-agent capability",
-      "scope_evidence": "reviewed test header/imports; README unsupported-feature and evidence limits",
-      "safety_sensitive": false,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "80474b575e96f6893d8f091bd88b46954740e0d3fa25f91da0c41c96d0365138",
-      "stage2_2_attempt": {
-        "not_started": 11
-      },
-      "stage2_3_fresh": {},
-      "remediation_full_run": {
-        "passed": 11,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
       "file": "src/anchor-alias-policy.test.ts",
       "cases": 27,
       "scope": "SPECIAL_ENV",
@@ -225,27 +199,6 @@
       "stage2_3_fresh": {},
       "remediation_full_run": {
         "passed": 5,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
-      "file": "src/approval-gate.test.ts",
-      "cases": 19,
-      "scope": "CORE_SELECTED",
-      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
-      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
-      "safety_sensitive": true,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "9edf17fdf95ecb8e02d5c50e981fabc08fc645764a02386b434b36b802c705f4",
-      "stage2_2_attempt": {
-        "not_started": 19
-      },
-      "stage2_3_fresh": {
-        "passed": 19
-      },
-      "remediation_full_run": {
-        "passed": 19,
         "failed": 0,
         "skipped": 0
       }
@@ -462,6 +415,12 @@
         "failed": 0,
         "skipped": 0
       }
+    },
+    {
+      "file": "src/audit-log-torn-tail-recovery.test.ts",
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "added after matrix generation (15 November 2026)",
+      "sha256": "826633f14db3f19432a1f254fb114ea065f17528caafbec6ee23c54db67f7d33"
     },
     {
       "file": "src/audit-log.test.ts",
@@ -912,7 +871,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "e1647a39013c67b6110b718db5df36edff81b5cc7b271211544f55bfe2f9c8e3",
+      "sha256": "9ff76af620bea65f4484bca140dd63a0bf6183255f9e31c8dd05826e14143224",
       "stage2_2_attempt": {
         "not_started": 4
       },
@@ -1500,7 +1459,7 @@
       "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "18e370bb3c1da5b2883daf5de0966304dda93013ee2075a35033fd4917ad6e8d",
+      "sha256": "70522eb295a9057f21f465799376468746a63a823422e3f296ad2664820228b1",
       "stage2_2_attempt": {
         "not_started": 6
       },
@@ -1652,7 +1611,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "906ec9d1da965985ca76c93735f59608feba518400a5202513af800d895dc4d2",
+      "sha256": "c40229619a61b43b92cce7fa1a94c273dc7075f78719dac66460ff52eed7fb88",
       "stage2_2_attempt": {
         "passed": 35
       },
@@ -1709,7 +1668,7 @@
       "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "f52f94f88674f3465e42dab2c5d38953c07836588fdcc5968856db31e36dbbce",
+      "sha256": "6cbbae9e5703f8c67d54ef77a328d10c62df6fe363fabd96d9f8d0a5ca6bf735",
       "stage2_2_attempt": {
         "passed": 21
       },
@@ -2148,7 +2107,7 @@
       "scope_evidence": "Stage 3 independent review; KNOWN_LIMITATIONS.md",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "affde28498d2cdca66aedff07f9f4155a4a966f868b3d0ac1b0341bec5c19518",
+      "sha256": "dfa051b23ed5d68e377b23c1928543e361e72375e49bed683a89be3b98089196",
       "stage2_2_attempt": {
         "passed": 52
       },
@@ -2206,7 +2165,7 @@
       "scope_evidence": "reviewed test header/imports; README unsupported-feature and evidence limits",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "27361fde02e4f5cd26d3a64e7381a38532812b25bc0c2c44de8799566b8c1cfa",
+      "sha256": "95dfe1e8858b7e184229a10baad2d73a4f96448befb05c5f03ac4424ff717638",
       "stage2_2_attempt": {
         "passed": 31
       },
@@ -2244,7 +2203,7 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "2690b70b62d4853505342b75eaef5b253171c727a70db8c95db04896692579b8",
+      "sha256": "ac3e26fb742aa72a685b5648a1d0a38c66617dd7be9c8d49aff0c7b8cf5c4275",
       "stage2_2_attempt": {
         "passed": 40
       },
@@ -2284,7 +2243,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "e7e3cf6a4ebc32994fce0c6462ca7d6271b2edc5a9441b74c31835e226d993f3",
+      "sha256": "40e04bbb5abb834aea0b10d3d076b61915c94b1586a2d5688dba51979b14bf30",
       "stage2_2_attempt": {
         "passed": 45
       },
@@ -2589,7 +2548,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "5f6fb04a7965789d03afa4062353a8d2b5491a5f7d8e8b9d6799ef31623142d4",
+      "sha256": "fca7b21e544af6d030cea7197659fd5b6b2a516820f16009912ae0585fbf39d8",
       "stage2_2_attempt": {
         "passed": 122,
         "skipped": 1
@@ -3162,25 +3121,6 @@
       }
     },
     {
-      "file": "src/merge-agent.test.ts",
-      "cases": 16,
-      "scope": "HISTORICAL_EXPERIMENT",
-      "scope_rule": "retired interface or unqualified research feature",
-      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
-      "safety_sensitive": true,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "02d8af5bcaa823bebec9a4332d9c8049beee038842da6db96c3b0ceb5cc4575e",
-      "stage2_2_attempt": {
-        "not_started": 16
-      },
-      "stage2_3_fresh": {},
-      "remediation_full_run": {
-        "passed": 16,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
       "file": "src/moa-node.test.ts",
       "cases": 6,
       "scope": "HISTORICAL_EXPERIMENT",
@@ -3188,7 +3128,7 @@
       "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "777d93c6328e41930bc95cb8ead1c70067ddd231e1c5b780f759ea9c74256d40",
+      "sha256": "b5442287c4048579fc08e8c5de907024b7931bf1ca9bb12b18735cdc46326d66",
       "stage2_2_attempt": {
         "not_started": 6
       },
@@ -3321,7 +3261,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "b42cd7722d2f68fea32b98ea56fce275ff3708d3e5de9e8442efa8fe7efe5eaa",
+      "sha256": "b2b7b3d598c027293d9eee822d9487a47a474c6fba528edb0cf2bc5fdc627e3f",
       "stage2_2_attempt": {
         "not_started": 28
       },
@@ -3397,7 +3337,7 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "8c6c52324ade5b6f10b63d9ee452ef8c3984549dc1efecc5caf19531e7d659c1",
+      "sha256": "f58e98d3ad6202abe45ab6d9d72cced8013fc27ffb1c4e8cf1b8926c6680372d",
       "stage2_2_attempt": {
         "failed": 28,
         "passed": 15
@@ -3455,7 +3395,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "700edaefa0e543208a1599e6ea253faea298be1fafaf0af2ed6c4bc9e5296049",
+      "sha256": "fec60d326a6b1e0c95c636bdfa159a7ea081e72e2d38e9ca4e3989c384bd4d1c",
       "stage2_2_attempt": {
         "not_started": 3
       },
@@ -3512,7 +3452,7 @@
       "scope_evidence": "reviewed test header/imports; README unsupported-feature and evidence limits",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "d1b635e7d74447026351eb78c760af16ce856c5ba6b9e6f0eb18d49c3e1a46a7",
+      "sha256": "f77bcd66601466adb4b58f0e5d3a64a5214bd683db43e00fb845da60713f7e41",
       "stage2_2_attempt": {
         "not_started": 22
       },
@@ -3594,7 +3534,7 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "2600c691e90cb38bf196b3f081facac48b0e6910372765e739c0cef9aec9b707",
+      "sha256": "c7362345d17cf970f2e430a19ecbda751312c62770e5258f8ab33aeb9f489bea",
       "stage2_2_attempt": {
         "passed": 23
       },
@@ -4303,7 +4243,7 @@
       "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "aa39e15acd9f7d28aa9323fe9cea911e84193dfea99e45325371c0f3963db382",
+      "sha256": "a17624a432fa139b1a278d83f08ddcceaa9d4a7986f24b83e010250dc0db3a2a",
       "stage2_2_attempt": {
         "not_started": 24
       },
@@ -4569,7 +4509,7 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "7de928d80fb586dcb8014d8c6b31737a6567b517c2fda01cc6505e70df8a4937",
+      "sha256": "ae1a8db684a1a7f45e287069449e500bdadc604867d12e10f96447d40efff3a9",
       "stage2_2_attempt": {
         "passed": 9,
         "failed": 3
@@ -4641,25 +4581,6 @@
       }
     },
     {
-      "file": "src/scope-validator.test.ts",
-      "cases": 12,
-      "scope": "CORE_COMPONENT",
-      "scope_rule": "retained local workflow/inspection/evidence/component regression",
-      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
-      "safety_sensitive": false,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "7f6f0b49f6d918613595c18cac65f6de5c197d88565f8700eda557be47024eec",
-      "stage2_2_attempt": {
-        "not_started": 12
-      },
-      "stage2_3_fresh": {},
-      "remediation_full_run": {
-        "passed": 12,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
       "file": "src/semantic-integrity-round2.test.ts",
       "cases": 8,
       "scope": "CORE_COMPONENT",
@@ -4674,47 +4595,6 @@
       "stage2_3_fresh": {},
       "remediation_full_run": {
         "passed": 8,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
-      "file": "src/serve-handler-cs01.test.ts",
-      "cases": 15,
-      "scope": "HISTORICAL_EXPERIMENT",
-      "scope_rule": "retired interface or unqualified research feature",
-      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
-      "safety_sensitive": true,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "ef231bb62de79915adb653f8dc89aeb54e631fb1522e30a84747f96b48fe5421",
-      "stage2_2_attempt": {
-        "not_started": 15
-      },
-      "stage2_3_fresh": {},
-      "remediation_full_run": {
-        "passed": 15,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
-      "file": "src/serve-handler.test.ts",
-      "cases": 38,
-      "scope": "HISTORICAL_EXPERIMENT",
-      "scope_rule": "retired interface or unqualified research feature",
-      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
-      "safety_sensitive": true,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "9f558d9d946e40f645b7c9df3f7b18d06b2db73baba0584356681b704b4115ef",
-      "stage2_2_attempt": {
-        "failed": 14,
-        "passed": 24
-      },
-      "stage2_3_fresh": {
-        "passed": 38
-      },
-      "remediation_full_run": {
-        "passed": 38,
         "failed": 0,
         "skipped": 0
       }
@@ -4858,6 +4738,12 @@
       }
     },
     {
+      "file": "src/state-projection-parity.test.ts",
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "added after matrix generation (15 November 2026)",
+      "sha256": "177331569ffe0d6aade8cc53af9c0eb7db6a8e59b77102a97d4b3bff39f05131"
+    },
+    {
       "file": "src/static-audit-corrective.test.ts",
       "cases": 13,
       "scope": "CORE_COMPONENT",
@@ -4922,51 +4808,13 @@
       "scope_evidence": "reviewed test header/imports/assertion subjects; retained local workflow contract",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "ab60966672e7f67fc564eb6ec834f1c0aba0a20c479ac581c73c4dd140a2a3ec",
+      "sha256": "4e88a498f338472447bb3b2e4fe33ef58529e9a4f9f094730e458f288129d936",
       "stage2_2_attempt": {
         "not_started": 25
       },
       "stage2_3_fresh": {},
       "remediation_full_run": {
         "passed": 25,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
-      "file": "src/subagent-bridge-learning.test.ts",
-      "cases": 6,
-      "scope": "HISTORICAL_EXPERIMENT",
-      "scope_rule": "retired interface or unqualified research feature",
-      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
-      "safety_sensitive": true,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "f48b899969d2f547fb866b719f7169ba99ae9262f216101ca10ed8c7a947e8c6",
-      "stage2_2_attempt": {
-        "not_started": 6
-      },
-      "stage2_3_fresh": {},
-      "remediation_full_run": {
-        "passed": 6,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
-      "file": "src/subagent-bridge-multiagent.test.ts",
-      "cases": 15,
-      "scope": "HISTORICAL_EXPERIMENT",
-      "scope_rule": "retired interface or unqualified research feature",
-      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
-      "safety_sensitive": true,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "55b6c8741b41adff4918b4b5ac0cc676742ba09c0bf7ac77fcbfa19de16de51b",
-      "stage2_2_attempt": {
-        "passed": 15
-      },
-      "stage2_3_fresh": {},
-      "remediation_full_run": {
-        "passed": 15,
         "failed": 0,
         "skipped": 0
       }
@@ -5017,51 +4865,13 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "56515fd2707e6e3389182063a6d60d335127db00a03a8725bf17af28894337e8",
+      "sha256": "8d0d0695b67ae6c31b50636f780ebf705afe2e775de21fa8b7f527c4d8ad3cc9",
       "stage2_2_attempt": {
         "not_started": 13
       },
       "stage2_3_fresh": {},
       "remediation_full_run": {
         "passed": 13,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
-      "file": "src/subagent-bridge-split-pattern.test.ts",
-      "cases": 5,
-      "scope": "CORE_COMPONENT",
-      "scope_rule": "retained local workflow/inspection/evidence/component regression",
-      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
-      "safety_sensitive": false,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "527cba4a53f858e7e87b98b673058d9c429c1d313c5156ec2fdfe5f5bcb6b82e",
-      "stage2_2_attempt": {
-        "not_started": 5
-      },
-      "stage2_3_fresh": {},
-      "remediation_full_run": {
-        "passed": 5,
-        "failed": 0,
-        "skipped": 0
-      }
-    },
-    {
-      "file": "src/subagent-bridge-strategy.test.ts",
-      "cases": 4,
-      "scope": "HISTORICAL_EXPERIMENT",
-      "scope_rule": "retired interface or unqualified research feature",
-      "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
-      "safety_sensitive": false,
-      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "5a1fc54b4b2ac0d58464192c0b0dc6251982203abe5b3f13174831e74976f8e9",
-      "stage2_2_attempt": {
-        "not_started": 4
-      },
-      "stage2_3_fresh": {},
-      "remediation_full_run": {
-        "passed": 4,
         "failed": 0,
         "skipped": 0
       }
@@ -5112,7 +4922,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "b588ab3bcadf72d0738c1e40b8bed53ba3aab79b95a9aff6fc284b24814f00a2",
+      "sha256": "7b1aef77c02c1d0dd4ed79d959d71554eaa710b693a52798381874515dbfdbb6",
       "stage2_2_attempt": {
         "not_started": 17
       },
@@ -5150,7 +4960,7 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "f522d6e44fd0f16816ad9d83fc4a4cecbf65011288bd0f922291ddf43b01db18",
+      "sha256": "f6379096c3be50bd4a9050a5aa67e66924f64e872d50d702593efc335f839a0b",
       "stage2_2_attempt": {
         "not_started": 29
       },
@@ -5326,5 +5136,7 @@
   "stage3_1_note": "Execution counts retain their named historical provenance; changed hashes/scope do not create new passes.",
   "remediation_note": "remediation_full_run records, per file, the complete isolated offline run of November 2026 on the remediated tree (stand-ins for every harness, planner and reviewer). stage2_* fields are unchanged historical provenance.",
   "public_text_cleanup_note": "Public text clean-up, November 2026: 13 test files had comment-only edits that removed references to private documents, branches and one commit (no assertion, fixture or test name changed). Their sha256 values above were updated to the published bytes. stage2_*, stage2_3_fresh and remediation_full_run results were recorded before these comment edits; pre_remediation_sha256, where present, still names the file as it was before the November 2026 fixes.",
-  "d3_removal_note": "Removal of the unused D3 modules, November 2026: bin/dashboard.html no longer embeds d3-selection, d3-dispatch and d3-drag, which it had not called since August 2026. Six dashboard test files select the dashboard's inline script by position; with the D3 script gone it is the first script rather than the second, so their index changed from [1] to [0] (no assertion, fixture or test name changed). Their sha256 values above were updated to the published bytes; results recorded in stage2_*, stage2_3_fresh and remediation_full_run predate this edit."
+  "d3_removal_note": "Removal of the unused D3 modules, November 2026: bin/dashboard.html no longer embeds d3-selection, d3-dispatch and d3-drag, which it had not called since August 2026. Six dashboard test files select the dashboard's inline script by position; with the D3 script gone it is the first script rather than the second, so their index changed from [1] to [0] (no assertion, fixture or test name changed). Their sha256 values above were updated to the published bytes; results recorded in stage2_*, stage2_3_fresh and remediation_full_run predate this edit.",
+  "consolidation_note": "15 November 2026 remediation port and consolidation: removed files src/approval-gate.test.ts, src/serve-handler-cs01.test.ts, src/serve-handler.test.ts, src/subagent-bridge-learning.test.ts, src/subagent-bridge-strategy.test.ts (their only subjects, serve-handler, approval-gate and SubAgentBridge.startExecution/completeExecution, were removed as unreachable from production); the historical-serve group was removed with them. Rows added for test files that did not exist when the matrix was generated: src/audit-log-torn-tail-recovery.test.ts, src/state-projection-parity.test.ts, src/subagent-bridge-moa-model-tables.test.ts. sha256 values were updated for 19 edited test files; results recorded in stage2_*, stage2_3_fresh and remediation_full_run predate these edits.",
+  "final_cleanup_note": "15 November 2026 final cleanup: removed with the multi-worker strategy implementations: src/alignment-scorer.test.ts, src/merge-agent.test.ts, src/scope-validator.test.ts, src/subagent-bridge-moa-model-tables.test.ts, src/subagent-bridge-multiagent.test.ts, src/subagent-bridge-split-pattern.test.ts. sha256 values updated for src/bin-dashboard-idle-shutdown.test.ts, src/checkpoint-resume.test.ts, src/corrective-security.test.ts, src/execute-node-enforcement.test.ts, src/execute-node.test.ts, src/moa-node.test.ts, src/node-execution-plan.test.ts, src/orchestration-runtime.test.ts, src/p4-authority-closure.test.ts, src/p4-learning-eligibility.test.ts, src/state-projection-parity.test.ts, src/subagent-bridge-policy.test.ts; recorded results predate these edits."
 }

@@ -13,6 +13,10 @@ The sections after this one are the record of the earlier preparation rounds (St
 | After removing the unused D3 modules | 266 | 5,678 | 5,676 | 0 | 2 |
 | After removing the unreachable dashboard write handlers | 266 | 5,678 | 5,676 | 0 | 2 |
 
+**15 November 2026 port and consolidation.** Five test files listed in the per-file rows below no longer exist: `src/approval-gate.test.ts`, `src/serve-handler.test.ts`, `src/serve-handler-cs01.test.ts`, `src/subagent-bridge-learning.test.ts` and `src/subagent-bridge-strategy.test.ts`. Their only subjects (the unused approval gate, the serve handler and two SubAgentBridge methods with no production caller) were removed; the `historical-serve` recipe went with them. Three test files were added and 19 edited; `archive-test-plan.json` carries their current hashes and a `consolidation_note`. The rows below are kept as the record of their time; the totals for the consolidated tree are in BUILD.md.
+
+**15 November 2026 final cleanup.** Six more test files listed below were removed with the multi-worker strategy implementations (split, pipeline, debate, mixture of agents) whose only subject they were: `src/merge-agent.test.ts`, `src/alignment-scorer.test.ts`, `src/scope-validator.test.ts`, `src/subagent-bridge-multiagent.test.ts`, `src/subagent-bridge-split-pattern.test.ts` and `src/subagent-bridge-moa-model-tables.test.ts`; `archive-test-plan.json` records them in `final_cleanup_note`.
+
 - The suite now has 270 test files and 5,717 registered cases (previously 266 and 5,682): four regression files (10 cases) and 25 further cases in existing files were added; none was removed or skipped. Four existing assertions were changed because the contract they pinned was changed on purpose; HISTORY.md describes the document-contract changes; the commits of the November audit in this repository's history explain the others.
 - The four browser files (39 cases) are not part of the isolated run. In one unplanned run during the November work they executed against a local Chrome: 33 cases passed and 6 timed out (the first three cases of `browser-live-convergence` and of `f8-rendered-task-panel`). That observation was not repeated and has no before-the-fixes comparison, so browser behaviour remains unqualified.
 - The selected core group of `scripts/archive-tests.mjs` now holds 803 cases (previously 802) because one regression case was added to a file in that group.
@@ -98,7 +102,6 @@ Additional bounded recipes:
 node scripts/archive-tests.mjs entry
 node scripts/archive-tests.mjs boundaries
 node scripts/archive-tests.mjs failure-context
-node scripts/archive-tests.mjs historical-serve
 node scripts/archive-tests.mjs pending-dashboard
 node scripts/archive-tests.mjs pending-transcript
 node scripts/archive-tests.mjs counterfactual --script-blocker

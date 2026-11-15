@@ -8,7 +8,7 @@ HMAC integrity depends on the key staying secret; it is not provider attestation
 
 Specific limits of the local controls:
 
-- `verify-chain` does not detect removal of the newest audit entries or of the whole log, and by default the HMAC key file is stored in the same directory as the log.
+- `verify-chain` does not detect removal of the newest audit entries or of the whole log, and by default the HMAC key file is stored in the same directory as the log. `verify-chain --recover-torn-tail` removes only an unterminated, unparsable final fragment and does not change this.
 - The target directory is bound to the run record, not to the approval evidence or the hashed decision.
 - The dashboard sets its session cookie for any browser that loads its page from a loopback host name. It cannot tell apart other local processes or other users of the same machine.
 - Claude Code calls read the operator's user-level settings, including hooks. Settings inside the target repository are not read.

@@ -1,25 +1,35 @@
 # Development timeline
 
-Aegis was started by NovumOrbis in June 2026 and developed alone, with AI coding tools, until active development stopped in early November 2026. Its first commit, of 15 June, already brings in earlier work: its change log lists internal stages up to 1.0.0, dated 14 June. This page follows that work in phases. Each phase names the problem of the time, what was built, how it was checked and what changed later; the commit titles in *italics* are the corresponding commits of this repository's curated history (see [git-history.md](git-history.md) for how that history was made). Dates are those of the original commits.
+Aegis was started by NovumOrbis in June 2026 and developed alone, with AI coding tools, until active development stopped in early November 2026. This page follows the project month by month, June to November. For each month it answers six questions: what problem was being worked on, what was built, what evidence shows it, what problems were found, why the work changed direction or a part was closed, and how that shaped the next month.
 
-Written in November 2026 from the private Git history, the design records in [docs/adr/](../adr/README.md) and the November audit records. It is a retrospective, not a contemporary log.
+Written in November 2026 from the private Git history, the design records in [docs/adr/](../adr/README.md) and the November audit records. As a whole it is a retrospective, not a contemporary log; the labels below say which single statements are not.
 
-| Phase | Dates | In one line | Source files / test files at the end¹ |
+## How to read the labels
+
+Every claim carries one of three labels.
+
+| Label | Meaning | How to check it |
+|---|---|---|
+| **[Contemporaneous record]** | A document or commit message written at the time (a design record, an ADR, a change-log entry, a commit message) says it | Read the cited file in this repository or the commit message in the curated history; private records are named only by short hash, date and subject |
+| **[Git-verifiable]** | Derivable from the Git history itself: a date, a file, a test count, a module count, a diff | `git log`, `git show`, `git ls-tree`; [git-history.md](git-history.md) has the month-to-commit table |
+| **[Later interpretation]** | A reading written in November 2026: a reason, a motive, a judgement about what a step meant | Treat as the author's reconstruction. Where a month's records are silent about a motive, the text says "not established" |
+
+Commit hashes are of two kinds: titles in *italics* and plain 7-character hashes are commits of the curated public history (the 89 commits of this repository: 84 curated up to 11 November and five made on 15 November); a hash introduced with "private" is an original commit of the private development repository, given only with its date and a short subject. Dates are those of the original commits ([git-history.md](git-history.md) explains how the curated commits carry them). A milestone commit stands for 1 to 30 original commits, so the counts below are not a measure of activity or quality.
+
+## The year at a glance
+
+| Month | Arc | Curated commits | Source / test files at month end¹ |
 |---|---|---|---|
-| 1 | 15–16 June | A Claude Code plugin: plan, schedule, audit, learn | 16 / 24 |
-| 2 | 16–30 June | A standalone engine and a graph-native run model | 54 / 104 |
-| 3 | 1–19 July | Dashboard productisation, a serve API, then architecture governance | 57 / 113 |
-| 4 | 19 July – 11 August | The S1 security programme and executor identity | 73 / 147 |
-| 5 | 11 August – 6 September | Authority for planning, assignment, review and verification; the pre-alpha | 93 / 191 |
-| 6 | 17 September – 2 October | Human governance and artifact-bound verification | 109 / 231 |
-| 7 | 12–31 October | Truthful reporting and several native harnesses | 130 / 271 |
-| 8 | 1–11 November | Stop, archive preparation, two audits, publication | 130 / 270 |
+| June | A Claude Code plugin, then a standalone engine: PolicyGate, dashboard, canvas prototype, autonomy levels, memory, editable DAG, graph-native run model | 11 | 54 / 104 (30 June) |
+| July | Graph API and productisation, a serve API and mixture-of-agents, then architecture records (ADR-001, ADR-002) | 5 | 57 / 113 (19 July) |
+| August | The S1 security programme, executor identity, plan approval, deterministic assignment, reviewer authority, verification convergence, agent-invocation boundary | 14 | 87 / 181 (28 August) |
+| September | Human governance (ADR-007), operator sessions, gated tasks, review bound to declared artifact snapshots | 6 | 107 / 227 (30 September) |
+| October | Pre-alpha surface closed, truthful reporting, first real governed runs, Codex and DeepSeek workers, delegation, `4.0.0-preview.1` | 9 | 130 / 266 (31 October) |
+| November | Stop, archive preparation, two source audits, publication, this history, and the 15 November correctness pass | 39 | 130 / 270 (11 November) |
 
-¹ Non-test `.ts` files and `*.test.ts` files anywhere under `src/`, subdirectories included, at the last commit of the phase.
+¹ Non-test `.ts` files and `*.test.ts` files under `src/`, at the last curated commit of the month. [Git-verifiable]
 
-Until 2 October the work landed on the private main line. The October work (phase 7) was done on a development branch and never merged back; it reached publication through the 31 October export, and this history follows it there.
-
-The phase numbers 1 to 8 on this page belong to this retrospective. The design records use "Phase 0", "Phase 1" and so on for stages of the private programme of the time (for example the "Phase 0" of ADR-002 and ADR-004 falls into phase 4 here); the two numberings are unrelated.
+The curated messages state 242 original first-parent commits from the first commit to the developer preview: 11 in June, 19 in July, 120 in August, 47 in September and 45 in October. [Git-verifiable; the count of 242 also matches the private development branch]
 
 ## Where the ideas came from
 
@@ -27,84 +37,149 @@ The overall design is the owner's own: a strong planner that settles the goal wi
 
 | Part of the design | First appears in the code or records |
 |---|---|
-| Plan Agent, DAG decomposition, deterministic scheduling, three-layer audit, HMAC audit log, pattern store, cost ledger, approval gates | 15 June 2026, the first commit (which already consolidates earlier work) |
-| Policy gate with model choice by risk and task type; local dashboard; checkpoint store and resume | 20 June |
-| Multi-agent execution and the first project canvas | 21 June |
-| Autonomy levels, Spec Agent | 23 June |
-| Provider registry, experience memory, editable DAG | 27 June |
-| Graph-native runtime with human gates | 29 June |
-| AMI as a separate model-intelligence project | First named in a private architecture-baseline record of 5 September; no code interface was built |
-| Re-planning from results across rounds; work beyond software | Described by the owner as part of the original design; no record in the repository describes them in more detail, and neither was built |
+| Plan Agent, DAG decomposition, deterministic scheduling, three-layer audit, HMAC audit log, pattern store, cost ledger, approval gates | 15 June 2026, the first commit (which already consolidates earlier work) [Git-verifiable] |
+| Policy gate with model choice by risk and task type, including automatic fan-out rules for large tasks; local dashboard; checkpoint store | 20 June [Git-verifiable] |
+| Multi-agent execution and the first project canvas (a read-only overview) | 21 June [Git-verifiable] |
+| Autonomy levels, Spec Agent, checkpoint resume | 23 June [Git-verifiable] |
+| Provider registry, experience memory, editable DAG | 27 June [Git-verifiable] |
+| Graph-native runtime with human gates | 29 June [Git-verifiable] |
+| AMI as a separate model-intelligence project | A code comment of 15 August reserves the model-information contract (`ModelIntelligenceSource`) for a future AMI source; a private architecture-baseline record of 5 September describes AMI as a separate project. No AMI source was built here [Contemporaneous record] |
+| Re-planning from results across rounds; work beyond software | Described by the owner as part of the original design; no record in the repository describes them in more detail, and neither was built. Not verifiable from Git |
 
-The June README also listed six engineering principles and credited them to existing open-source projects: "trust nothing, verify everything", a fresh reviewer on re-audit and cross-model adversarial review (Metaswarm); deterministic scheduling and an HMAC-chained audit log (Bernstein); a three-layer quality check (patterns published by wshobson). Those credits are kept in that first commit. The projects named in the README under "Why development stopped" are cited in versions of early November 2026, as context for the decision to stop; they are not sources of the design.
+The June README listed six engineering principles and credited them to existing open-source projects (trust nothing and verify everything, a fresh reviewer on re-audit, cross-model adversarial review; deterministic scheduling and an HMAC-chained audit log; a three-layer quality check). Those credits are kept in the first commit. [Contemporaneous record] The projects named in the README under "Why development stopped" are cited in versions of early November 2026 as context for the decision to stop; they are not sources of the design. [Later interpretation]
 
-## Phase 1 — a Claude Code plugin (15–16 June)
+## June 2026 — plugin, standalone engine, canvas prototype, autonomy, memory
 
-**Problem.** One agent working through a whole project drifts, loses instructions in long contexts and checks its own work. The first idea was to put a planner, a deterministic scheduler and an audit trail around Claude Code's own sub-agents.
+**Problem.** One agent working through a whole project drifts, loses instructions in long contexts and checks its own work. The first idea was to put a planner, a deterministic scheduler and an audit trail around Claude Code's own sub-agents; a plugin driven from a chat session cannot hold policy, supervise several projects or outlive the session. [Later interpretation]
 
-**Built.** *Import the Aegis Claude Code plugin with its planning, scheduling and audit core* (15 June) holds the core of almost everything that followed: a plugin manifest, a Plan Agent definition (`agents/plan-agent.md`), four skills (`/aegis:orchestrate`, `audit-report`, `replay`, `learn`) and a CLI bridge the skills shell out to; DAG decomposition, a deterministic wave scheduler and a sub-agent bridge over `claude -p`; a zero-LLM static audit, an LLM judge and a consistency checker; remediation decisions, approval gates, a cost ledger, replay, quality scoring, a pattern store and a strategy adapter; and an append-only JSONL audit log chained with HMAC (key from the environment or a per-directory key file, never a built-in default). The next day *Wire the audit pipeline into the bridge* ran the three audit layers after every node and added token tracking and pattern extraction, and *Harden audit and delivery paths* tightened the audit log and the delivery paths, with tests.
+**Built** (curated hash, private hash, date, content; every row [Git-verifiable], pairs matched by date and subject):
 
-**Checked by.** Unit tests (Vitest) from the first commit: 15 test files, 24 a day later.
+| Date | Curated | Private | What |
+|---|---|---|---|
+| 15 Jun | *Import the Aegis Claude Code plugin…* `be31088` | P-03 (project foundation) | Plugin manifest, Plan Agent definition, four skills, CLI bridge; DAG decomposition, deterministic wave scheduler, sub-agent bridge over `claude -p`; zero-LLM static audit, LLM judge, consistency checker; remediation decisions, approval gates, cost ledger, replay, quality scoring, pattern store, strategy adapter; HMAC-chained JSONL audit log |
+| 16 Jun | `c81d1ff`, `7f37b09` | P-04, P-05 | Audit pipeline wired into the bridge after every node; usage tracking and pattern extraction; audit and delivery hardening |
+| 20 Jun | *Add the policy gate…* `23aae21`, `ab1794a` | P-01, P-06 | PolicyGate (concurrency ceiling, model by risk and task type, automatic `parallel-split` and `debate` strategies), local dashboard over the audit log, checkpoint store, an Omnigent executor; monitoring and replay views |
+| 21 Jun | `020f41c` | P-07 | Multi-agent execution; "canvas" as a read-only overview of executions |
+| 22 Jun | `1af20f0` | P-02 | Model tiering; a git worktree for each execution (not for each node) |
+| 23 Jun | `f9bf5a4` | P-08 | Autonomy levels, Socratic Spec Agent, checkpoint resume API |
+| 27 Jun | `d160d4f` | P-09 | Provider registry (several executors), two-layer experience memory, an editable DAG (add, delete and edit tasks and dependencies in a plan's review phase, saved to a global plan file) |
+| 29 Jun | `a1459f7` | P-10 | Graph-native runtime: `PlanGraph`, `RunRecord`, run state machine with human gates |
+| 30 Jun | `5f9370d` | P-11 | Spec-confirmation and failure-state stabilisation |
 
-**Later.** The plugin form was dropped from the public snapshot in October (the code stayed a CLI and a dashboard); the four skills and the Plan Agent file remain in the early commits of this history.
+**Evidence.** The design records [policy-gate-and-model-selection](../design/policy-gate-and-model-selection.md) and [orchestration-runtime](../design/orchestration-runtime.md) [Contemporaneous record]. Test files grew from 15 to 104 and modules from 15 to 54 in the month [Git-verifiable]. The editor's server contract was covered by HTTP tests (nine, and from 29 June eight more); no test, screenshot or note of June or July exercised it in a browser, so it is a functional prototype, not a validated feature [Git-verifiable; the absence of a browser record is a statement about the records seen].
 
-## Phase 2 — a standalone engine and a graph-native run model (16–30 June)
+**Problems found, and what became of them.**
+- The "canvas" of 21 June was only an overview. The editor of 27 June wrote a global plan file that the run-scoped runtime of 29 June never read, so from 29 June it edited a plan no `aegis run` executed. [Git-verifiable]
+- The PolicyGate's fan-out rules (an implementation task estimated above 8,000 tokens became two parallel workers in one directory; a review task at risk L3 or higher became a three-round debate on one model) were not shown in the approved plan and not counted against the concurrency ceiling. They stayed until 15 November (see November). [Git-verifiable for their existence; the 15 November change log and known-limitations text state the effect: Contemporaneous record]
+- Isolation, autonomy levels and checkpoint resume were built as prototypes and never carried into the run runtime. Why not: motive not established. [Git-verifiable for the absence]
 
-**Problem.** A plugin that drives sub-agents from a chat session cannot hold policy, supervise several projects or survive a closed session.
+**Effect on the next month.** June is the widest the architecture ever was ([architecture-evolution.md](architecture-evolution.md), stages A and B). Almost every later step narrows or secures something built here; the graph-native run model stayed the spine of the published tree. [Later interpretation]
 
-**Built**, one commit per step: a deterministic **PolicyGate** that caps concurrency and picks a model from task type and risk, together with a local **dashboard** over the audit log and a **checkpoint store** with resume (*Add the policy gate, risk controls and a local dashboard*, 20 June, with the design record [policy-gate-and-model-selection](../design/policy-gate-and-model-selection.md)); dashboard monitoring and replay views; **multi-agent execution** and a first **project canvas** (21 June); model tiering and per-node **git worktree isolation** (22 June); three **autonomy levels** (`full`, `guarded`, `manual` in the code; the owner's vision calls them Auto, Review Plan and Manual) and the Socratic **Spec Agent** (23 June); a provider registry with several executors, **experience memory** and an **editable DAG** (27 June); and finally the **graph-native runtime**: `PlanGraph`, `RunRecord` and a run state machine with human gates (*Add graph-native orchestration runtime and dashboard lifecycle*, 29 June, design record [orchestration-runtime](../design/orchestration-runtime.md)).
+## July 2026 — Graph API, serve API, mixture-of-agents, architecture records
 
-**Checked by.** Unit tests grew from 24 to 104 files in two weeks.
+**Problem.** The dashboard had to become a product surface, and a runtime that served requests needed an authority model. By mid-month the question had changed from "which features" to "what evidence would let a feature be trusted". [Later interpretation]
 
-**Later.** This is the phase in which most of the original vision had a first implementation. Several of these parts were switched off or narrowed in August and September once their authority could not be shown (see Phase 4 and [engineering-decisions.md](engineering-decisions.md)).
+**Built.**
+- 2 July *Productise the dashboard and add provider settings* `573b373` (private P-12). [Git-verifiable]
+- 4 July *Harden the graph API and dashboard request handling* `8dd0421` (private P-13): a server-only Graph API with version check and active-run lock, and a 1,057-line test file. The page never called it. [Git-verifiable]
+- 7–8 July *Add the mixture-of-agents node strategy* `f971824` (private P-14, plus a metadata normalisation commit) and *Add an OpenAI-compatible serve API…* `59ee539` (private P-15, P-16). [Git-verifiable]
+- 12–19 July *Write the canonical architecture and Phase 0 closure records (ADR-001, ADR-002)* `33d1ea9` (12 original commits; private P-17 ADR-001, 12 July; P-18 ADR-002 first draft, 13 July). [Git-verifiable; the ADR texts: Contemporaneous record, see [docs/adr/](../adr/README.md)]
 
-## Phase 3 — productisation, a serve API, architecture governance (1–19 July)
+**Explored on branches that were not merged**, so absent from the curated history: learned model routing (private P-19, 7 July), recursive-orchestration schema and bridge (P-20, P-21, 11 July), external architecture research (P-22, 11 July), "irreversible" architecture-freeze and enforcement designs (P-23, P-24, 12 July), crash-recovery and retry-accounting designs (P-25, P-26, 12–13 July), a first round of execution-id and output-path hardening (P-27 to P-28, 14 July) and a local deployment bootstrap (P-29, 16 July). [Git-verifiable]
 
-**Built.** Dashboard productisation and provider settings; graph-API request hardening; a **mixture-of-agents** node strategy; an **OpenAI-compatible serve API** (7–8 July). Then, from 11 to 19 July, the main line received almost no code and a set of architecture records instead: **ADR-001** (canonical architecture, one identifier authority, the split between evidence memory and preference memory) and **ADR-002** (the evidence a Phase 0 closure must produce, including kill-point crash-recovery tests). *Write the canonical architecture and Phase 0 closure records* collects that period.
+**Evidence.** ADR-001 (one identifier authority, the split between evidence memory and preference memory) and ADR-002 (the evidence a Phase 0 closure must produce, including kill-point crash-recovery tests). [Contemporaneous record] A 4 July end-to-end walk-through stopped before any model call because no API key was present; its report says it is not a go or no-go ([real-harness-experiments](real-harness-experiments.md), entry 7). [Contemporaneous record] The July records set evidence bars rather than proving anything. [Later interpretation]
 
-**Explored on branches that were not merged:** learned model routing (7 July), a recursive-orchestration bridge (11 July), an "irreversible" architecture freeze with skill-governance, plan-review and memory-protocol designs (12 July), runtime-invariant enforcement (12 July), external architecture research (11 July).
+**Problems found.** The serve API and mixture-of-agents were features with no stated authority model, and the Graph API had no UI. ADR-004's six revisions are dated 19–31 July in its own revision table, but the private repository holds the file only from 1 August (private P-30, "Revision 6"); the earlier revisions are not Git-verifiable. [Contemporaneous record for the table; Git-verifiable for the first commit]
 
-**Checked by.** An end-to-end walk-through on 4 July stopped before any model call because no API key was present ([real-harness-experiments](real-harness-experiments.md), entry 7). The July records set evidence bars rather than proving anything.
+**Why changed or closed.** Mixture-of-agents was hard-disabled on 8 August, the serve launcher was closed on 6 September, learned routing was never merged. Motives are given only by the commit subjects and are not established beyond them. [Git-verifiable]
 
-**Later.** MoA was disabled in August and the serve launcher was closed on 6 September; learned routing was never merged. The architecture records shaped the identifiers, the memory split and the evidence discipline of everything that followed.
+**Effect on the next month.** The July records fixed the vocabulary of the S1 programme: threat boundary, evidence, closure. Feature work nearly stopped on the main line after 11 July; August follows from that. [Later interpretation]
 
-## Phase 4 — the S1 security programme and executor identity (19 July – 11 August)
+## August 2026 — security and authorization governance, executor identity, feature convergence
 
-**Problem.** The fixes of this phase name what was wrong with the earlier code: authority was mostly implied. Audit repair was not truthful about what it changed, output paths were guarded lexically, workspace cleanup was a forced recursive delete, deliverables were recognised by file name, and policy-decision resolution could fall back to a default.
+**Problem.** The fixes of the month name what was wrong with the earlier code: authority was mostly implied. Audit repair was not truthful about what it changed, output paths were guarded lexically, workspace cleanup was a forced recursive delete, deliverables were recognised by file name, and policy-decision resolution could fall back to a default. [Contemporaneous record: the S1 commit subjects of 1 August]
 
-**Built.** A threat boundary first — **ADR-004**, cooperative same-user local filesystem, controls C1–C20 and test obligations T1–T17, drafted in six revisions between 19 and 31 July (per its revision table) and landed on 1 August — then the implementation, landed on 1 August as about fifty commits: *S1: make audit, policy, output and cleanup authority fail closed*; *S1: workspace authority, scoped outputs, platform capability record*; *S1: close fresh-review findings*. On 2 August a separate round of reviews with Codex proposed eleven security fixes on their own branches (path hijacking in the browser opener, plan-bypassing node execution, unauthenticated dashboard control events, untrusted learned patterns, MoA and checkpoint bypasses, a null-origin CSRF); in the same days the main line gained authenticated serve and dashboard mutation routes, one-time approval challenges and, on 8 August, a **frozen demo capability profile** that hard-disables MoA, checkpoint resume and learned-pattern reuse (*Bind project policy and executor identity; hard-disable unsafe features*). **Executor identity** (canonical path plus SHA-256, checked again before spawn; **ADR-006**) followed on 10 August.
+**Built.**
+- **S1 (1 August)**, about fifty original commits landing together under the threat boundary of **ADR-004** (cooperative same-user local filesystem, controls C1–C20, test obligations T1–T17): *S1: make audit, policy, output and cleanup authority fail closed* `bf9c826` (private tip P-31), *…workspace authority, scoped outputs, platform capability record* `e63b5d8` (P-32, a 42-unit traceability matrix), *…close fresh-review findings* `79a0ab4` (P-33). [Git-verifiable]
+- **2 August** *Security corrective: authenticate serve and dashboard mutation routes* `361aa0d` (private P-34; Bearer auth P-35): every write route needs same-origin, a credential and a request header. A separate round of reviews with Codex proposed eleven fixes on their own branches the same day (path hijacking in the browser opener, plan-bypassing node execution, unauthenticated control events, untrusted learned patterns, MoA and checkpoint bypasses, a null-origin CSRF). [Git-verifiable]
+- **3–11 August** *Bind project policy and executor identity; hard-disable unsafe features* `d6643ab` (P-36): a frozen demo capability profile that hard-disables MoA, checkpoint resume and learned-pattern reuse, fail-closed audit integrity. Executor identity (canonical path plus SHA-256, checked again before spawn), **ADR-006**: *Bind executor identity to execution decisions (ADR-006)* `155ca08` (P-37; ADR-006 text P-38, 10 August). *Add recursive orchestration contracts* `e8d5629` (P-39): validation without a run path. [Git-verifiable]
+- **14–16 August** *Add the plan approval gate* `f0facba` (P-40), *Add contract-based deterministic assignment engine* `a7e0305` (P-41), *Govern reviewer authority and persist verification evidence* `2708023` (P-42). [Git-verifiable]
+- **23–28 August** converged verification projections with historical-compatibility tests `28cb995` (P-43); a readiness doctor and an alpha pass over product claims `8797cc8` (P-44; narrowing commit P-45, 25 August); a governed agent-invocation boundary routing the Spec Agent, the Plan Agent and the Audit Judge through one Claude Code adapter `331e5e0` (P-46). [Git-verifiable]
 
-**Checked by.** A traceability matrix of 42 units, mutation testing of the guards, fault injection for unsupported platform paths, and a fresh-context review whose findings were closed on the same day. Test files grew from 113 to 147.
+**Evidence.** ADR-004 and ADR-006 [Contemporaneous record]. A traceability matrix, mutation testing of the guards, fault injection for unsupported platform paths and a fresh-context review closed on the same day (S1 commit messages) [Contemporaneous record]. Test files grew from 113 to 181 and modules from 57 to 87 [Git-verifiable]. The same-user race between verification and `execve` was accepted as a documented residual and never claimed closed (ADR-006). [Contemporaneous record]
 
-**Later.** The same-user race between verification and `execve` was accepted as a documented residual, never claimed as closed (ADR-006).
+**Problems found.** A 23 August private commit message calls the global plan file a process-global file with no run identity, a disconnected governance surface. The editor became inoperative on 2 August (its page sends no request header) and its controls were removed on 25–26 August; no record shows the breakage as intended or noticed in the interval. [Contemporaneous record; Git-verifiable] Checkpoint resume and the hidden fan-out rules could bypass approval and audit paths. [Later interpretation; the checkpoint wording rests on a commit subject only]
 
-## Phase 5 — authority for planning, assignment, review and verification (11 August – 6 September)
+**Why changed or closed.** A feature that could not be shown to respect the authority model was disabled in code rather than left half-guarded: MoA, checkpoint resume, execution resume and learned-pattern reuse by constants (8–9 August); an approved decision cannot carry a non-Claude executor (25 August, private P-45). Motives beyond the commit subjects are not established. [Git-verifiable; the principle: Later interpretation, see R-9 in [engineering-decisions.md](engineering-decisions.md)]
 
-**Built.** Contracts for **recursive orchestration** with validation but no run path (11 August, still contracts only today); a **plan approval gate** (14–15 August); a contract-based, **deterministic assignment engine** with recorded reasons, bound into the PolicyGate (15–16 August); **governed reviewer authority**, persisted verification evidence and a judge separated from the candidate scorer (16 August); converged verification projections with historical-compatibility tests (23–24 August); a local **readiness doctor** and an alpha pass over product claims (25–26 August); a governed **agent-invocation boundary** that routes the Spec Agent, the Plan Agent and the Audit Judge through one Claude Code adapter with provenance (26–28 August); and enforcement of planner, capability and workspace authority with a converged dashboard live state (31 August – 6 September). On 5 September the product and alpha architecture baseline was frozen: one harness (Claude Code), one governed pass. The `0.6.0-prealpha.1` label, planned since August, was applied on 1 October.
+**Effect on the next month.** One harness (Claude Code) remained the only reachable executor, and authority records (decision, executor identity, verification state) became the primitives September's human governance wraps. The 5 September baseline freezing "one harness, one governed pass" is this month's end state. [Contemporaneous record for the baseline; Later interpretation for the link]
 
-**Checked by.** Test files grew from 147 to 191.
+## September 2026 — plan approval as human governance, dashboard, artifact verification
 
-## Phase 6 — human governance and artifact-bound verification (17 September – 2 October)
+**Problem.** Approval, cancellation and acceptance existed as CLI paths, and the dashboard had to become a control surface without inventing authority of its own. A plan approval gate already existed from 15 August; September makes it, with cancellation and acceptance, one recorded primitive shared by CLI and dashboard. [Git-verifiable]
 
-**Problem.** Approval, cancellation and acceptance existed as CLI paths, and the dashboard had to become a control surface without inventing authority of its own.
+**Built.**
+- 6 September *Enforce planner, capability and workspace authority; converge dashboard live state* `1f044bf` (private P-47): the orchestrate skill leaves the plugin manifest and the serve launcher is closed ("not a supported Public Alpha execution entrypoint"). [Git-verifiable]
+- 17–22 September *Complete human governance (ADR-007): approval, cancellation, acceptance* `b338c2b` (P-48): unified approval and dispatch ownership (P-49, 17 September), admission-blocking auditable cancellation, dashboard governance controls, attribution provenance, evidence-bound acceptance, `aegis governance-status`; **ADR-007** with parity rules R1–R7 and packages G0–G7. [Git-verifiable; ADR text: Contemporaneous record]
+- 22–28 September *Spec replies, browser run creation and operator sessions* `9166729` (P-50), including the fix that finally gave the Spec Agent its prompt and output schema (P-51, 22 September); a test-toolchain migration for dependency advisories `e060de2` (P-52); gated tasks bound to plan approval and explicit repository targeting `741e621` (P-53). [Git-verifiable]
+- **30 September** *Bind review to declared artifact snapshots* `90af45f` (P-54, P-55): for an implement node of a version 3 plan the LLM Judge reviews the exact bytes of the node's approved declared artifacts instead of the worker's response. [Git-verifiable]
 
-**Built.** **ADR-007** (human governance UX, parity rules R1–R7: one core primitive per governance record, shared by CLI and dashboard) and its packages G0–G7: unified approval and dispatch ownership, admission-blocking auditable cancellation, dashboard governance controls, attribution provenance, evidence-bound acceptance records, `aegis governance-status` (*Complete human governance (ADR-007)*, 22 September). Then spec replies and confirmation from the CLI and the dashboard, browser run creation that survives restarts, operator sessions (24 September); a test-toolchain migration for dependency advisories (25 September); gated tasks bound to plan approval and explicit repository targeting (27–28 September); **review bound to snapshots of the declared artifacts** rather than to the worker's response (30 September); and a closed pre-alpha release surface (1–2 October).
+**Evidence.** ADR-007 [Contemporaneous record]; cross-process tests for admission and cancellation, and a real headless-browser acceptance run against fixture-generated state with a negative control (no model) [Contemporaneous record]. Test files grew from 181 to 227 and modules from 87 to 107 [Git-verifiable]. A real-host spec-refinement run answered in prose because the model had received neither prompt nor schema; a commit message and change-log entry say so and nothing else about the run is recorded ([real-harness-experiments](real-harness-experiments.md), entry 6). [Contemporaneous record]
 
-**Checked by.** Cross-process tests for admission and cancellation; test files grew from 191 to 231. A real-host spec-refinement run in September answered in prose because the model had received neither the prompt nor the schema; it was fixed on 22 September ([real-harness-experiments](real-harness-experiments.md), entry 6).
+**Problems found.** The label "ADR-007" was used twice: an unmerged branch used it on 12 August for a recursive-identity record (private P-56), and the human-governance ADR-007 entered Git on 17 September. Only the second is in this repository. [Git-verifiable] Review bound to the worker's response proved too weak a subject; "the worker response is a claim, not evidence" became the rule for implement nodes with declared artifacts. [Later interpretation of the 30 September commits]
 
-## Phase 7 — truthful reporting and several native harnesses (12–31 October)
+**Why changed or closed.** Autonomy flags were refused by `aegis run` from 25 September (private P-57: no effect on governed execution); why they were never carried into the run runtime is not established. [Git-verifiable]
 
-**Built.** An interactive DAG inspector (12–13 October); verification, completion and cost claims scoped to recorded evidence (14–17 October); a **tool ledger** of the tool calls a worker's own transcript reports, read-side model identity, and an offline tool-action end-to-end test through spawned `aegis` processes (21–25 October). Then other harnesses: a text-only **Codex** worker behind a verified model catalogue, a **DeepSeek** worker over ACP (`dsh`), execution profiles and multi-harness handoff (25–26 October); governed **harness-initiated delegation** through an `aegis_delegate` MCP tool, with Codex and DeepSeek children confined to read-only text profiles (26–28 October); tool-less text nodes confined by default and an output-contract gate (29 October); and the `4.0.0-preview.1` developer preview with a deterministic public-export tool (29–31 October).
+**Effect on the next month.** The September primitives are the surface that October's pre-alpha closure and truthfulness work narrowed.
 
-**Checked by.** Offline tests (test files 231 to 271), and the only real-harness runs of the multi-harness code with a record of their own: one captured Claude Code 2.1.201 session in which a delegation to DeepSeek failed, six one-off text delegations between Claude, Codex and DeepSeek, one seven-task text chain that completed after three failed attempts with a stub planner and reviewer, and two `dsh` text runs used to admit the DeepSeek profile, known only from a short statement ([real-harness-experiments](real-harness-experiments.md), entries 1–4). All of them ran on working trees of that time, not on the code of the final snapshot.
+## October 2026 — real harness experiments, Codex and DeepSeek, cross-harness delegation, 4.0.0 preview
 
-## Phase 8 — stop, archive, audit, publish (1–11 November)
+**Problem.** The product claimed more than it could show, and other harnesses were becoming credible workers. October first closes claims to evidence, then opens the harness boundary. [Later interpretation]
 
-**Decision.** Work was paused at the end of October (preservation drafts are dated 31 October) and active development was stopped in early November; [README](../../README.md#why-development-stopped) gives the reasons. The goal changed from building a product to leaving a readable, honest research record.
+**Built.**
+- 1–2 October *Define and close the pre-alpha release surface* `5319cf7` (private P-58, P-59): plan and graph write routes answer HTTP 410; the `0.6.0-prealpha.1` label is applied. [Git-verifiable]
+- 12–17 October, on a development branch that was never merged back to the main line: the interactive DAG inspector `096a82a` (P-60, 13 October); verification, completion and cost claims scoped to evidence `f05901a` (P-61, 17 October). [Git-verifiable]
+- 21–25 October *Record worker tool evidence and model identity; offline tool-action e2e* `8725bc9` (P-62). [Git-verifiable]
+- 25–29 October *Add Codex and DeepSeek workers behind verified profiles* `50a911a` (P-63); *Add governed harness-initiated delegation across Claude, Codex and DeepSeek* `ba5945c` (P-64), an `aegis_delegate` MCP tool with children confined to read-only text profiles; *Confine tool-less text nodes by default; R3 output contract gate* `8d9a7fe` (P-65). [Git-verifiable]
+- 29–31 October *Prepare the 4.0.0-preview.1 developer preview* `a5c1c02` (P-66) and *Cut the v4.0.0-preview.1 public-source snapshot* `4c91502` (P-67), the latter made by a deterministic export tool. [Git-verifiable]
 
-**Done.** The developer-preview tree was exported as a public-source snapshot (*Cut the v4.0.0-preview.1 public-source snapshot*, 31 October). Archive preparation from 1 to 6 November narrowed the public documents, corrected wording across the project, added an isolated offline test harness with a hash-pinned test plan, and ended with an AI-assisted pre-publication review in a separate context, not a third-party review (*Prepare the archive publication candidate*). On 10 and 11 November two source audits ran: the first read the whole tree; the second re-checked every finding in separate contexts, fixed a bounded set of defects with regression tests (one commit per finding, from *fix(runtime): record an explicit UNVERIFIED audit record…* to *fix(dashboard): answer malformed percent-escapes…*, and follow-up fixes on 11 November), restored reference documents and ran the complete offline suite for the first time. A documentation close-out restored the design records and summarised the historical harness experiments. Private pointers were removed for publication, and this history was assembled.
+**Evidence, real and not real.** Real-model use of the period is recorded only in [real-harness-experiments](real-harness-experiments.md), which grades each record. In short: on 12 October one real planning call and a human rejection (entry 8); on 13 October one complete governed run on a toy repository with real Claude Code processes, workers requested as a Sonnet-class model and the review model as an Opus-class model, 30 audit events with a valid chain, and the toy project's five tests passing when the operator ran them afterwards (entry 9); on 27–29 October one failed Claude Code to DeepSeek delegation (entry 1), six one-off text delegations (entry 2), a seven-task text chain whose planner and reviewer were deterministic stubs and whose approval was a script (entry 3), and two `dsh` text runs known only from commit statements (entry 4). Everything else of October, including the end-to-end tests through spawned `aegis` processes and the delegation and chain tests in the tree (test files 227 to 266), is offline against stand-ins and is not real-model success. [Contemporaneous record, graded on that page]
 
-**Checked by.** The complete offline suite without the four browser files, against stand-ins: 266 test files, 5,678 cases, 5,676 passed, 0 failed, 2 skipped after the fixes; a repeat at the documentation close-out gave 5,675 passed and 1 failed (a dashboard test that depends on the host's default browser), see [BUILD.md](../../BUILD.md) and [ARCHIVE_TEST_MATRIX.md](../../ARCHIVE_TEST_MATRIX.md). No real-model run of the final tree.
+**Problems found.** The 13 October run's own findings: the cost summary omitted the planning and review calls, the token total was recorded as zero, the approver is recorded as unknown, and a review accepted an unverifiable claim about `git status`. The 12 October rejection exposed a review claimed for a never-executed run (fixed 13 October). The R3 erratum of 29 October withdrew the reading of simulated reviews as Opus reviews. [Contemporaneous record]
+
+**Why changed or closed.** The 29–30 October commits show simulated Judge reports as simulated everywhere, and the preview document set was narrowed. Work was paused at the end of the month (preservation drafts dated 31 October); the reasons are in the README under "Why development stopped". [Contemporaneous record; the stop decision as a cause: Later interpretation]
+
+**Effect on the next month.** The `4.0.0-preview.1` tree is the one published; November audits it.
+
+## November 2026 — historical audit, public curation, correctness fixes, final convergence
+
+**Problem.** Leave a readable, honest research record of a stopped project, and find out what the code actually does. [Later interpretation]
+
+**Done.**
+- 1–6 November archive preparation outside Git (a narrower document set, project-wide wording corrections, an isolated offline test harness with a hash-pinned test plan, an AI-assisted pre-publication review in a separate context, not a third-party review): *Prepare the archive publication candidate* `9d3c7db`, committed 10 November. [Contemporaneous record: its commit message]
+- 10–11 November two source audits. The first read the whole tree; the second re-checked every finding in separate contexts and fixed a bounded set of defects with regression tests, one commit per finding: *fix(runtime): record an explicit UNVERIFIED audit record…* `ce518e1`; the DeepSeek delegation-title and ACP-message bounds `b7ba4e2`, `d2c29df`; the audit-log stale-lock refusal `b8cacac`; cancellation under the lifecycle lock `cd0da0b`; short writes `2e5e15f`; prototype-key node ids `7edfb4f`; read-tool denials for the no-tool roles `3200d60`; dashboard cookie and percent-escape fixes `622a249`, `9075eab`; and follow-ups on 11 November. [Git-verifiable]
+- 11 November documentation close-out and publication: restored references and ADRs `99ac3ad`, experiments summary `35b6fdb`, private pointers removed `6182bf3`, unused D3 modules and dead write handlers removed `e903837`, `cd359b6`, this history `144f009`, README and limitations revision `bbd8e2d`. [Git-verifiable]
+- **15 November correctness pass.** A bounded pass against the 15 November review was made first on the `0.6.0-prealpha.1` code line of the private development repository. Its change log and known-limitations text record: **A1** one worker per DAG node (the hidden `parallel-split` and `debate` rules removed, a plan that annotates a multi-worker strategy rejected before approval, a governed dispatch of one refused before any spawn; independent DAG nodes still run in parallel); **A2** `aegis verify-chain --recover-torn-tail` keeps an unterminated, unparsable final audit-log fragment as key-authenticated evidence, truncates exactly those bytes and chains an `AUDIT_TAIL_RECOVERED` event, never re-signing the chain; **A3** `aegis run` reports execution, verification and acceptance separately and exits with status 3 when a run completed but is not verified (completed is not verified, and neither is accepted); **A5** a timed-out or over-limit Claude CLI worker is terminated (SIGTERM, then SIGKILL after 5 seconds) before its failure is recorded, descendant processes untracked; **A6** a failed static check projects `UNVERIFIED` (`precondition_failed_static`) instead of `SKIPPED`; **A17** worker output is decoded as one UTF-8 stream so a multi-byte character split across chunks is not corrupted. [Contemporaneous record: change log and documents of 15 November in an uncommitted working tree of the private line. **Not Git-verifiable on the 0.6.0 line:** no commit of this pass exists in the private history] The same fixes were then ported into this `4.0.0-preview.1` tree on 15 November, file by file (a three-way adaptation, not a merge or cherry-pick of the 0.6.0 line); in this tree A5 and A17 live in `runClaudeCli` in `src/subagent-bridge.ts` rather than in a separate `claude-cli-process` module. The port and the consolidation are committed in this repository on 15 November 2026: `f1b3bde` (the six fixes), `506397a` (convergence on one main line and removals), `e98ac12` (function splits) and `fa90f46` (failed-run exit status, `--open` test, multi-worker strategies removed), then one documentation commit. [Git-verifiable]
+
+**Evidence.** The offline suite without the four browser files, against stand-ins: 266 test files, 5,678 cases, 5,676 passed, 0 failed, 2 skipped after the November fixes; a repeat at the close-out had one host-dependent failure (see [BUILD.md](../../BUILD.md) and [ARCHIVE_TEST_MATRIX.md](../../ARCHIVE_TEST_MATRIX.md)). [Contemporaneous record] After the 15 November remediation and consolidation: 258 files, 5,547 cases, 5,545 passed, 0 failed, 2 skipped. [Contemporaneous record, for the tree of `fa90f46`] No real-model run of the final tree exists. The 15 November pass was not independently re-audited as a whole on the 0.6.0 line. Its port into this tree was re-tested with the full offline suite and reviewed separately (see BUILD.md). The five critical concerns reported for the v4 line stand as recorded in [KNOWN_LIMITATIONS.md](../../KNOWN_LIMITATIONS.md): one narrowed, one reduced, one by design (now visible as exit status 3), two unchanged. [Contemporaneous record]
+
+**Problems found.** The audits' findings concentrate where the design is weakest: file locking and short writes, an execution id minted outside the lifecycle lock, a recovery path that restored tasks without an audit record, a dashboard cookie issued to a non-loopback host. The 15 November review added the six items above; no source seen for this page says what its other numbered items (A4, A7 to A16) are, so nothing is claimed about them. [Git-verifiable for the November commits; the rest: not established]
+
+**Why changed or closed.** The audits fixed what could be fixed with a regression test and recorded the rest as limits. The 15 November pass was made on the private code line rather than the snapshot, so the two lines now differ on these points. [Later interpretation]
+
+**Effect.** This is the end of the record. The curated history reconstructed from the private line stops at `bbd8e2d` (11 November); the five commits of 15 November were made directly in this repository with their real date and carry the ported fixes, the consolidation and this documentation.
+
+## Corrections to earlier accounts, and open points
+
+Differences between what an earlier reading said and what the sources show. [Git-verifiable unless noted]
+
+1. *Graph runtime in July.* The graph-native runtime is of 29 June (`a1459f7`), not July. July brought the Graph API (4 July).
+2. *Plan approval in September.* The plan approval gate is of 14–15 August (`f0facba`). September added the unified human-governance primitive, cancellation and acceptance (ADR-007).
+3. *Parallel strategies in July.* The automatic `parallel-split` and `debate` strategies exist from 20–22 June; July added mixture-of-agents (7 July). MoA was disabled on 8 August; the other two were removed on 15 November.
+4. *"Until 2 October the work landed on the private main line".* The private reference named `main` stops at 6 September; the September and early-October work lives on integration and corrective branches, and the remote main reference reaches 2 October and then 31 October. The October development branch was never merged back. The sentence is a simplification.
+5. *ADR-004 revisions.* The revision dates 19–31 July are in the ADR text; Git has the file from 1 August.
+6. *ADR number 007* was used for two different records (12 August and 17 September).
+7. *Not verifiable here:* the private November audit commits (they live in a separate private audit branch not examined for this page; the curated commits `ce518e1` to `bbd8e2d` are the only Git evidence), the numbered items A4 and A7 to A16 of the 15 November review, and any recollection of the owner that Git does not record.
 
 ## Not in this history
 

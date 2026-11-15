@@ -1,11 +1,15 @@
 # Historical real-harness experiments
 
-This page summarises what the private development records say about runs of Aegis against **real** agent harnesses and models. It was compiled in November 2026 from the private Git history and from the status, evidence-index and erratum pages written during development. No harness or model was run to write it, and nothing was added to the records.
+This page summarises what the private development records say about runs of Aegis against **real** agent harnesses and models. It was compiled in November 2026 from the private Git history and from the status, evidence-index and erratum pages written during development, and extended on 15 November 2026 with entries 8 and 9 from private run records that the first compilation had not used. No harness or model was run to write it, and nothing was added to the records.
+
+Statement kinds, as defined in [git-history.md](git-history.md): what a run record, an erratum or a commit message of the time says is a **[Contemporaneous record]**; a date, a commit or a file that Git shows is **[Git-verifiable]**; the grading below, the "inferred" dates and every sentence about what a run does or does not show are a **[Later interpretation]** of November 2026. A run counts as real-model use only where a source records that a real harness and model were called. Offline tests, stand-in transports and deterministic stubs are never counted as real-model success, whatever their names say. Where the records do not give a model identity, version, cost or approver, this page says so rather than filling it in.
+
+By month (see [development-timeline.md](development-timeline.md)): July, one blocked attempt (entry 7); September, one failed spec-refinement round (entry 6); October, entries 8 and 9 (12 and 13 October) and entries 1 to 4 (27 to 29 October); no real-model run in June, August or November. Entry 5 has no date.
 
 Read it with three limits in mind:
 
 1. **Every run below is historical.** Each was made on the source tree of its time, most of them on uncommitted working trees in October 2026. None was made on the code in this repository.
-2. **The current snapshot was tested offline only.** The fixes of November 2026 and the complete test run recorded in [`../../BUILD.md`](../../BUILD.md) used stand-ins for every harness, the planner and the reviewer. No real-model acceptance of the current tree was carried out, and this page is not a substitute for one.
+2. **The current snapshot was tested offline only.** The fixes of November 2026, the 15 November correctness pass on the private code line (one worker per node, torn-tail recovery, exit status 3, time-out termination, UNVERIFIED for a failed static check, UTF-8 decoding) and the complete test run recorded in [`../../BUILD.md`](../../BUILD.md) used stand-ins for every harness, the planner and the reviewer. No real-model acceptance of the current tree was carried out, and this page is not a substitute for one.
 3. **The raw records are not here.** The run bundles (drivers, protocol traces, audit events, outputs) and the original Git history are held privately; the history in this repository is a curated rebuild without them ([git-history.md](git-history.md)). A reader of this repository cannot check any entry on this page.
 
 ## How strong each record is
@@ -27,6 +31,8 @@ Read it with three limits in mind:
 | 5 | Before October 2026 | "One end-to-end run of the supported flow on a real host, with a real Claude Code CLI", reviewed internally | Claude Code; version, model, task and outcome not recorded | Not recorded | Statement only |
 | 6 | September 2026 | A spec-refinement run in which the model answered in prose because it had received neither the prompt nor the output schema | Claude Code; version and model not recorded | **Failure**, later fixed | Statement only |
 | 7 | 4 July 2026 | An end-to-end walk-through of an early direct-API version | None: the run stopped because no API key was present | **Blocked. No model was called** | Detailed record (of a blocked attempt) |
+| 8 | 12 October 2026 | A governed run stopped at plan approval, then rejected by a person in the dashboard | Claude Code as planner (one real planning call); no worker ran | **Rejected, as intended.** The rejection exposed a display defect, corrected the next day | Raw record seen (in the review of 15 November 2026) |
+| 9 | 13 October 2026 | "C1-R1": one complete governed run on a toy repository, on a committed tree of a private corrective branch | Claude Code 2.1.201; planner and both workers requested as `claude-sonnet-4-6`, review model requested as `claude-opus-4-8` | **Completed.** One worker edited a source file and its test, a second task reviewed read-only, the review model returned passing verdicts for both, the consistency check passed; 30 audit events with a valid chain. Approval was given in the dashboard | Raw record seen (in the review of 15 November 2026) |
 
 Dates marked "inferred" come from commit dates and the date of the erratum; the records carry no per-run timestamp.
 
@@ -83,7 +89,7 @@ Commit messages of that day say the DeepSeek text profile was admitted "by expli
 
 A status page of the development line, written on 1 October 2026, says that one end-to-end run of the then-supported flow was performed on a real host with a real Claude Code CLI and reviewed internally, before verification was bound to captured files, and that it "is not published as public evidence". Nothing else is recorded: no date, version, model, task or outcome. The same page gives the pilot status as not established from repository evidence.
 
-This sentence does not contradict the README's statement that no real end-to-end software task is on record. There is no record of a run in which real models planned, edited code, were reviewed and passed project checks; this entry is a claim that some run took place on a much earlier tree, with nothing to show what it did.
+This entry is a claim that some run took place on a much earlier tree, with nothing to show what it did. The one end-to-end run that has a record is entry 9.
 
 ### 6. Spec refinement on a real host (September 2026)
 
@@ -93,14 +99,37 @@ A commit message and a change-log entry say that a real model answered a clarifi
 
 A verification report for an early direct-API version records a clean install, build and test, a dashboard start, and a run that stopped at once because no API key was set. The report says the model-backed steps were blocked and that it is not a go or no-go. A companion investigation analyses a reported "review call returns 403" symptom from static reading and says the live response could not be captured. Neither is evidence of a completed real run.
 
+### 8. Plan and human rejection (12 October 2026)
+
+Source tree: a commit on a private corrective branch of 12 October (P-72, "polish DAG navigation and mobile layout"). [Git-verifiable]
+
+A governed run was started on a real host, one real planning call produced a plan, and the run stopped at the approval gate. A person then rejected the plan in the dashboard, and nothing was executed. The rejection showed that the overview page claimed a review for a run that had never executed; that defect was corrected on 13 October. An earlier attempt on the same day was stopped on purpose before the goal was submitted, because submitting it would have caused a planning call that had not been authorised.
+
+### 9. C1-R1: one complete governed run (13 October 2026)
+
+Source tree: private P-73 (13 October, "prevent false review claims on pre-execution aborts"), the same change that the curated history carries in *Make the dashboard DAG inspector interactive* `096a82a`. [Git-verifiable]
+
+This is the only record of a governed run that went from goal to completion with real components. It ran on a committed tree of a private corrective branch, in a clean clone, against a toy repository, with a call budget written down in advance and a process monitor.
+
+- A real planning call returned a two-task plan. The plan was approved in the dashboard; the operator states that a person gave the approval, and the audit record binds it to the plan hash and the policy decision.
+- The first worker, granted Read, Write and Edit, changed one source file and its test. The second, granted Read only, reviewed the result.
+- The review model returned a passing verdict for each task: for the first on the captured declared files, for the second on the response only. The consistency check passed and `EXECUTION_COMPLETED` was written. The audit chain of 30 events verified.
+- The operator ran the toy repository's tests after the run and all five passed. That was not an Aegis project check.
+
+The record lists its own open findings, and they limit what the run shows. The cost summary left out the planning call and both review calls and was written before the reviews ran. The run's total token count was recorded as zero. The approver is recorded as unknown with a shared credential, so the log cannot prove which person approved. The review task claimed to have checked `git status`, which it had no tool to do, and the review model accepted that claim with a high score. The quality score reported the top grade although one task was verified on its response only.
+
+It is one run of one small task, with no baseline and no repetition. It shows that the governed path could complete with real components on that tree. It does not show that the result was good because of Aegis, and it says nothing about the current tree.
+
+**Raw records of entries 2 and 3.** The review of 15 November 2026 located the raw bundles of the R2 and R3 runs in private storage and found that their file manifest verifies. The protocol traces were not read line by line, so the grades above are unchanged.
+
 ## What none of these records show
 
 - A run in which a real planner and a real reviewer worked together with Codex or DeepSeek workers.
-- A real run through plan approval by a human.
-- A real run that edited code, was reviewed and passed project checks.
+- A real run whose human approver can be proven from the record. Entry 9 records an approval given in the dashboard by an actor the log does not identify.
+- A real run that passed project checks run by Aegis (in entry 9 the tests were run by the operator afterwards), or more than one real run that edited code.
 - Which model answered any call, or what any call cost.
 - Read/write profiles for Codex or DeepSeek on a real harness.
-- Anything about the code after 31 October 2026, including every fix of November 2026: the role tool denials, the DeepSeek delegation title rule, the recovery record, the audit-log and dashboard fixes.
+- Anything about the code after 31 October 2026, including every fix of November 2026 and the 15 November correctness pass: the role tool denials, the DeepSeek delegation title rule, the recovery record, the audit-log and dashboard fixes.
 
 ## Things that are not real-harness evidence
 
