@@ -122,15 +122,6 @@ function readOnlyLog(events: AuditEvent[]): AuditLogType {
   } as unknown as AuditLogType;
 }
 
-function durableLog(events: AuditEvent[], path: string): AuditLog {
-  const log = new AuditLog(path, "p4-learning-secret");
-  for (const entry of events) {
-    const { event: eventName, execution_id: executionId, hmac: _hmac, seq: _seq, ts: _ts, ...fields } = entry;
-    log.append(eventName, executionId, fields);
-  }
-  return log;
-}
-
 describe("P4-H Authority-1 learning eligibility matrix", () => {
   it.each([
     ["VERIFIED", true],
@@ -293,28 +284,6 @@ describe("P4-H split-pattern learning admission", () => {
   });
 });
 
-describe("P4-H whole-pattern learning admission", () => {
-  it.each(["VERIFIED", "SKIPPED"] as const)("admits %s through SubAgentBridge.completeExecution", async (state) => {
-    const executionId = `exec_bridge_${state.toLowerCase()}`;
-    const log = durableLog(
-      learningEvents(state, executionId).slice(0, -1),
-      join(ROOT, `${executionId}.audit.jsonl`),
-    );
-    const store = new PatternStore(join(ROOT, `${executionId}.patterns.jsonl`));
-    const bridge = new SubAgentBridge(executionId, {
-      outputDir: join(ROOT, "outputs", executionId),
-      executor: async () => "unused",
-      auditLog: log,
-      patternStore: store,
-      plan: PLAN,
-    });
-
-    const result = await bridge.completeExecution(executionId);
-    expect(result.learned).toBe(true);
-    expect(store.getLearnedPatterns()).toHaveLength(1);
-  });
-});
-
 describe("P4-H historical learning preservation", () => {
   it("leaves existing patterns and memories byte-identical while rejecting new learning", async () => {
     const existingExecutionId = "exec_existing";
@@ -344,17 +313,8 @@ describe("P4-H historical learning preservation", () => {
       const { event: eventName, execution_id: _executionId, hmac: _hmac, seq: _seq, ts: _ts, ...fields } = entry;
       auditLog.append(eventName, executionId, fields);
     }
-    const bridge = new SubAgentBridge(executionId, {
-      outputDir: join(ROOT, "outputs", executionId),
-      executor: async () => "unused",
-      auditLog,
-      patternStore,
-      plan: PLAN,
-    });
-    const result = await bridge.completeExecution(executionId);
     const memoryResult = await extractMemoryFromExecution(executionId, auditLog, PLAN, ctx);
 
-    expect(result.learned).toBe(false);
     expect(memoryResult.projectCandidates.successPatterns).toEqual([]);
     expect(readFileSync(patternPath, "utf8")).toBe(patternsBefore);
     expect(readFileSync(memoryPath, "utf8")).toBe(memoryBefore);

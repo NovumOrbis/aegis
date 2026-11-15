@@ -464,7 +464,7 @@ function computeOverallScore(scores: QualityScores, nodeCount: number): number {
   );
 }
 
-function badgeFromScore(score: number, state: VerificationState): QualityBadge {
+export function badgeFromScore(score: number, state: VerificationState): QualityBadge {
   const maxBadge = badgeEligibility(state).maxBadge;
   if (score >= BADGE_THRESHOLDS.Platinum && maxBadge === "Platinum") return "Platinum";
   if (score >= BADGE_THRESHOLDS.Gold && (maxBadge === "Platinum" || maxBadge === "Gold")) return "Gold";

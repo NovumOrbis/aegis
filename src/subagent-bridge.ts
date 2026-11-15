@@ -36,13 +36,11 @@ import {
 import { remediate, type RemediationDecision } from "./remediation.js";
 import { CostLedger } from "./cost-ledger.js";
 import { loadAuthoritativeWorkerSource } from "./worker-authority-source.js";
-import { scoreExecution, BADGE_THRESHOLDS, type QualityScore } from "./quality-scorer.js";
-import { extractPattern, isPatternExtractionEligible } from "./pattern-extractor.js";
-import { PatternStore, extractKeywords, type SaveResult, type SplitPattern } from "./pattern-store.js";
+import { scoreExecution, BADGE_THRESHOLDS } from "./quality-scorer.js";
+import { PatternStore, extractKeywords, type SplitPattern } from "./pattern-store.js";
 import { isLearningEligible } from "./verification-state.js";
 import { scoreAlignment } from "./alignment-scorer.js";
-import { adaptStrategy, applyAdaptedStrategy, type AdaptedStrategy } from "./strategy-adapter.js";
-import { assertCapabilityEnabled, isCapabilityEnabled } from "./capability-profile.js";
+import { assertCapabilityEnabled } from "./capability-profile.js";
 import type { NodeType, DAGPlan, DAGNode } from "./decomposer.js";
 import type { PolicyDecision, NodePolicy } from "./policy-gate.js";
 import {
@@ -61,7 +59,7 @@ import {
   type NodePolicyResolution,
 } from "./policy-decision-guard.js";
 import { capabilityEnvelopeForNode, validateExecutionCapabilityFeasibility } from "./planner-feasibility.js";
-import { resolveModel } from "./model-selection.js";
+import { resolveModel, DEFAULT_MODEL_IDS } from "./model-selection.js";
 import {
   type NodeExecutionPlan,
   type SubTaskSpec,
@@ -81,7 +79,6 @@ import {
   CancellationAdmissionBlockedError,
   appendInvocationAdmission,
   appendInvocationSettlement,
-  appendRunTerminal,
   ensureCoverageAnchor,
 } from "./cancellation.js";
 
@@ -246,9 +243,8 @@ export interface BridgeOptions {
    */
   ledger?: CostLedger;
   /**
-   * Pattern store for the P4 learning loop. When provided alongside a `plan`,
-   * completeExecution() distils and saves a reusable pattern from Gold-or-better
-   * runs. When omitted, no learning occurs.
+   * Pattern store for split-pattern learning (maybeSaveSplitPattern). When
+   * omitted, no learning occurs.
    */
   patternStore?: PatternStore;
   /**
@@ -293,18 +289,6 @@ export interface ResumeResult {
   completed: boolean;
   /** Present only when `completed` is false. */
   checkpointPath?: string | undefined;
-}
-
-/** Result of finalising an execution and (optionally) learning from it. */
-export interface CompleteExecutionResult {
-  executionId: string;
-  score: QualityScore;
-  /** True when a pattern was extracted and saved (run was Gold-or-better). */
-  learned: boolean;
-  /** How the pattern store handled the save, when learning occurred. */
-  action?: SaveResult["action"] | undefined;
-  /** True when a sub-Gold run reset a matching pattern's adaptation streak (P4 guard). */
-  adaptationReset?: boolean;
 }
 
 /**
@@ -995,7 +979,7 @@ function resolveTokens(raw: string | ExecutorResult): ResolvedTokens {
 const MODEL_TIERS: ReadonlyArray<"opus" | "sonnet" | "haiku"> = ["opus", "sonnet", "haiku"];
 
 /** Map a concrete model id to its abstract tier name. */
-function tierOf(model: string): "opus" | "sonnet" | "haiku" {
+export function tierOf(model: string): "opus" | "sonnet" | "haiku" {
   if (model.includes("opus"))   return "opus";
   if (model.includes("haiku"))  return "haiku";
   return "sonnet";
@@ -1006,7 +990,7 @@ function tierOf(model: string): "opus" | "sonnet" | "haiku" {
  * model_hint wins (floored/clamped by existing resolveModel/policy path);
  * otherwise rotate ["sonnet","haiku"][index%2].
  */
-function resolveProposerModel(
+export function resolveProposerModel(
   sub: SubTaskSpec,
   index: number,
   nodePolicy: NodePolicy | undefined,
@@ -1016,8 +1000,7 @@ function resolveProposerModel(
     const { model } = resolveModel({ preferredModel: sub.model_hint }, nodePolicy, bridgeModel);
     return model;
   }
-  const rotation = index % 2 === 0 ? "claude-sonnet-4-6" : "claude-haiku-4-5-20251001";
-  return rotation;
+  return index % 2 === 0 ? DEFAULT_MODEL_IDS.sonnet : DEFAULT_MODEL_IDS.haiku;
 }
 
 /**
@@ -1025,19 +1008,14 @@ function resolveProposerModel(
  * Returns the first tier in ["opus","sonnet","haiku"] not present in proposerModels.
  * Throws when all tiers are covered — plan validation should have caught this first.
  */
-function resolveAggregatorModel(
+export function resolveAggregatorModel(
   proposerModels: string[],
   tierMap?: Partial<Record<"opus" | "sonnet" | "haiku", string>>
 ): string {
   const usedTiers = new Set(proposerModels.map(tierOf));
-  const defaults: Record<"opus" | "sonnet" | "haiku", string> = {
-    opus:   "claude-opus-4-8",
-    sonnet: "claude-sonnet-4-6",
-    haiku:  "claude-haiku-4-5-20251001",
-  };
   for (const tier of MODEL_TIERS) {
     if (!usedTiers.has(tier)) {
-      return tierMap?.[tier] ?? defaults[tier];
+      return tierMap?.[tier] ?? DEFAULT_MODEL_IDS[tier];
     }
   }
   // Defense-in-depth: plan validation already rejects this case at build time.
@@ -2311,99 +2289,6 @@ export class SubAgentBridge {
   }
 
   /**
-   * Prepare an execution (P4 strategy adaptation). Before any node runs, look up
-   * the best matching learned pattern; if it is trusted enough, apply its
-   * adapted strategy to the plan in place (downgrade approval levels, set agent
-   * hints) and log STRATEGY_ADAPTED. Returns the applied strategy, or null when
-   * no adaptation applies (no plan/store, no match, or insufficient reuse).
-   */
-  async startExecution(executionId: string): Promise<AdaptedStrategy | null> {
-    if (!isCapabilityEnabled("learnedPatternReuse")) return null;
-    if (!this.plan || !this.patternStore) return null;
-
-    const strategy = adaptStrategy(this.plan.goal, this.plan, this.patternStore);
-    if (!strategy) return null;
-
-    applyAdaptedStrategy(this.plan, strategy);
-
-    this.auditLog?.append("STRATEGY_ADAPTED", executionId, {
-      pattern_id: strategy.patternId,
-      similarity: strategy.similarity,
-      reuse_count: strategy.reuseCount,
-      quality_score: strategy.qualityScore,
-      approval_overrides: strategy.approvalOverrides,
-      agent_preferences: strategy.agentPreferences,
-      reason: strategy.reason,
-    });
-
-    return strategy;
-  }
-
-  /**
-   * Finalise an execution: write EXECUTION_COMPLETED, then run the P4 learning
-   * loop. If the run scores Gold or better (≥ BADGE_THRESHOLDS.Gold) and a plan
-   * and pattern store are configured, distil a reusable pattern and save it
-   * (dedup keeps a single entry per similar task). Below Gold, the store is
-   * left untouched so low-quality runs don't pollute it.
-   */
-  async completeExecution(executionId: string): Promise<CompleteExecutionResult> {
-    const log = this.auditLog;
-    if (!log) {
-      throw new Error("completeExecution requires an audit log");
-    }
-
-    // Aggregate totals from the per-node events for the EXECUTION_COMPLETED record.
-    const events = log.read(executionId);
-    let totalTokens = 0;
-    let nodesCompleted = 0;
-    let nodesFailed = 0;
-    for (const event of events) {
-      if (event.event === "NODE_COMPLETED") {
-        nodesCompleted++;
-        totalTokens += (event as typeof event & { tokens_used?: number }).tokens_used ?? 0;
-      } else if (event.event === "NODE_FAILED") {
-        nodesFailed++;
-      }
-    }
-    const durationSeconds = events.length > 0
-      ? Math.round((new Date(events[events.length - 1]!.ts).getTime() - new Date(events[0]!.ts).getTime()) / 1000)
-      : 0;
-
-    const terminal = appendRunTerminal(log, "EXECUTION_COMPLETED", executionId, {
-      total_tokens: totalTokens,
-      duration_seconds: durationSeconds,
-      nodes_completed: nodesCompleted,
-      nodes_failed: nodesFailed,
-    });
-
-    const score = scoreExecution(executionId, log);
-    if (terminal === null) return { executionId, score, learned: false };
-
-    // P4: learn from Gold-or-better runs only.
-    if (
-      isPatternExtractionEligible(score) &&
-      this.plan &&
-      this.patternStore
-    ) {
-      const pattern = extractPattern(executionId, log, this.plan);
-      const result = this.patternStore.save(pattern);
-      return { executionId, score, learned: true, action: result.action };
-    }
-
-    // Convergence guard: a sub-Gold run on a matching task resets its adaptation
-    // streak so any previously-applied approval downgrade reverts (P4).
-    let adaptationReset = false;
-    if (this.plan && this.patternStore) {
-      const existing = this.patternStore.findLearnedPattern(this.plan.goal);
-      if (existing && existing.pattern.reuseCount > 0) {
-        adaptationReset = this.patternStore.resetAdaptation(this.plan.goal);
-      }
-    }
-
-    return { executionId, score, learned: false, adaptationReset };
-  }
-
-  /**
    * Three-layer post-node audit (P5): Static → LLM Judge → Consistency.
    * Each layer gates the next; the first failure writes AUDIT_FAIL and resolves
    * a remediation decision. Passing layers write AUDIT_PASS tagged by layer.
@@ -2684,10 +2569,4 @@ export class SubAgentBridge {
     // publishes atomically (C10).
     return this.outputScope.writeLeaf(nodeId, output);
   }
-}
-
-// ─── Convenience factory ─────────────────────────────────────────────────────
-
-export function createBridge(executionId: string, options?: BridgeOptions): SubAgentBridge {
-  return new SubAgentBridge(executionId, options);
 }

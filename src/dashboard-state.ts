@@ -5,6 +5,8 @@
  * toSseMessages(event, prevState, nextState) — produces SSE patches from a single new event.
  */
 
+import { badgeFromScore } from "./quality-scorer.js";
+import { inferModelTier } from "./model-intelligence/catalog.js";
 import { projectToolActivity, reconcileToolActivity, type InvocationIndex, type ToolActivityView } from "./tool-activity.js";
 export { buildInvocationIndex, type InvocationIndex } from "./tool-activity.js";
 import type { AuditEvent, CostCoverage, RiskLevel } from "./audit-log.js";
@@ -13,7 +15,6 @@ import type { PolicyDecision, NodePolicy, ModelSource, ModelTier } from "./polic
 import { computeParallelGroups, type NodeReplayState } from "./replay-engine.js";
 import {
   applyVerificationCap,
-  badgeEligibility,
   deriveExecutionVerification,
   deriveNodeVerification,
   countAuditEvents,
@@ -389,11 +390,7 @@ function blankNodeState(nodeId: string): DashboardNodeState {
 
 /** Infer a model tier from a concrete model id (e.g. "claude-opus-4-8" → "opus"). */
 function inferTier(model: string): string {
-  const l = (model ?? "").toLowerCase();
-  if (l.includes("opus")) return "opus";
-  if (l.includes("sonnet")) return "sonnet";
-  if (l.includes("haiku")) return "haiku";
-  return "";
+  return inferModelTier(model) ?? "";
 }
 
 /** Compute estimated cost in USD from token counts and tiers used across nodes. */
@@ -567,14 +564,6 @@ function authorityForNode(
     nodeId,
     events: events as readonly VerificationEvidence[],
   });
-}
-
-function badgeFromScore(score: number, state: VerificationState): QualityBadgeState["badge"] {
-  const maxBadge = badgeEligibility(state).maxBadge;
-  if (score >= 90 && maxBadge === "Platinum") return "Platinum";
-  if (score >= 75 && (maxBadge === "Platinum" || maxBadge === "Gold")) return "Gold";
-  if (score >= 60) return "Silver";
-  return "Bronze";
 }
 
 function capBadgeState(

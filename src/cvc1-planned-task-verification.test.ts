@@ -36,8 +36,6 @@ import { buildDashboardState } from "./dashboard-state.js";
 import { scoreExecution } from "./quality-scorer.js";
 import { isPatternExtractionEligible } from "./pattern-extractor.js";
 import { extractMemoryFromExecution } from "./memory-agent.js";
-import { PatternStore } from "./pattern-store.js";
-import { SubAgentBridge } from "./subagent-bridge.js";
 import { contextForProject, ensureProjectDirs, saveProjectConfig } from "./project-context.js";
 import { createRun, patchRun, rebuildRun, rebuildRunReadOnly } from "./run-store.js";
 import type { DAGPlan } from "./decomposer.js";
@@ -297,20 +295,12 @@ describe("CVC-1 · core — a planned task that never completed is owed and unea
       .toMatchObject({ state: "UNVERIFIED", reasonCode: "planned_task_not_completed" });
   });
 
-  it("N8. an incomplete planned execution is never learned (memory, bridge, canvas)", async () => {
+  it("N8. an incomplete planned execution is never learned (memory, canvas)", async () => {
     const log = signedLog([{ raw: c1r1({ n2: "missing", terminal: false }), as: EXEC }]);
     const root = tempRoot();
     const memory = await extractMemoryFromExecution(EXEC, log, DAG, contextForProject("cvc1", root));
     expect(memory.projectCandidates.successPatterns).toEqual([]);
 
-    const store = new PatternStore(join(root, "patterns.jsonl"));
-    const bridge = new SubAgentBridge(EXEC, {
-      outputDir: join(root, "outputs"), executor: async () => "unused", auditLog: log, patternStore: store, plan: DAG,
-    });
-    const result = await bridge.completeExecution(EXEC);
-    expect(result.learned).toBe(false);
-    expect(result.score.verificationState).toBe("UNVERIFIED");
-    expect(store.getLearnedPatterns()).toHaveLength(0);
 
     expect(buildCanvasState(toEvents(c1r1({ n2: "missing" })), "cvc1").patternsLearned).toBe(0);
   });
@@ -436,19 +426,11 @@ describe("CVC-1 · positive — complete runs and legacy evidence are unchanged"
     ])).toMatchObject({ state: "VERIFIED", reasonCode: "verified_pass" });
   });
 
-  it("P7. a genuinely successful execution stays learnable (memory, bridge)", async () => {
+  it("P7. a genuinely successful execution stays learnable (memory)", async () => {
     const log = signedLog([{ raw: c1r1({ terminal: false }), as: EXEC }]);
     const root = tempRoot();
     const memory = await extractMemoryFromExecution(EXEC, log, DAG, contextForProject("cvc1", root));
     expect(memory.projectCandidates.successPatterns).toHaveLength(1);
-    const store = new PatternStore(join(root, "patterns.jsonl"));
-    const bridge = new SubAgentBridge(EXEC, {
-      outputDir: join(root, "outputs"), executor: async () => "unused", auditLog: log, patternStore: store, plan: DAG,
-    });
-    const result = await bridge.completeExecution(EXEC);
-    expect(result.score.verificationState).toBe("VERIFIED");
-    expect(result.learned).toBe(true);
-    expect(store.getLearnedPatterns()).toHaveLength(1);
   });
 
   it("P8. an unrelated execution in the same log never changes the target's verdict", () => {

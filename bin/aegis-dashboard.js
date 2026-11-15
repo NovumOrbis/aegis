@@ -2648,6 +2648,187 @@ function dispatchGraphApi(graphApi, req, res, method, pathname, parsedUrl) {
   return false;
 }
 
+// ─── Helpers shared by detail and canvas mode ─────────────────────────────────
+// Only code whose two former copies were identical (or differed solely by
+// captured mode variables) lives here. Mode-specific semantics (approval and
+// challenge project binding, client sets, idle conditions) stay in each mode.
+
+/** The output text contributed by a single event (for live streaming). */
+function eventOutputChunk(ev) {
+  if (typeof ev.output === "string" && ev.output) return ev.output;
+  if (typeof ev.output_preview === "string" && ev.output_preview) return ev.output_preview;
+  if (ev.event === "NODE_FAILED" && typeof ev.error === "string" && ev.error) return `[error] ${ev.error}`;
+  return "";
+}
+
+/**
+ * A node's output chunks from the events seen so far. Output text is carried by
+ * `output` (full) or `output_preview` (first 200 chars); a NODE_FAILED event
+ * additionally contributes its error as a terminal chunk.
+ */
+function outputChunksForNode(events, nodeId) {
+  const chunks = [];
+  for (const ev of events) {
+    if (ev.node_id !== nodeId) continue;
+    const text = typeof ev.output === "string" && ev.output
+      ? ev.output
+      : (typeof ev.output_preview === "string" ? ev.output_preview : "");
+    if (text) chunks.push(text);
+    if (ev.event === "NODE_FAILED" && typeof ev.error === "string" && ev.error) {
+      chunks.push(`[error] ${ev.error}`);
+    }
+  }
+  return chunks;
+}
+
+/** Write one SSE message to every client in a set, dropping clients that fail. */
+function writeSseToSet(set, msg) {
+  if (!set || set.size === 0) return;
+  const frame = formatSseMessage(msg, undefined);
+  for (const client of set) {
+    try { client.write(frame); } catch { set.delete(client); }
+  }
+}
+
+/** GET /api/capabilities → frozen demo capability profile. */
+function handleCapabilitiesApi(engine, req, res) {
+  if (denyIfCrossOrigin(req, res)) return;
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ capabilities: engine.capabilityReport() }));
+}
+
+/**
+ * Open a per-node output SSE stream (v4.5): replay buffered output, then a
+ * status frame, then keep the stream registered under `key` in `clientsMap`.
+ */
+function openNodeOutputStream(req, res, { nodeId, node, chunks, clientsMap, key }) {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  res.flushHeaders?.();
+
+  for (const chunk of chunks) {
+    res.write(formatSseMessage({ type: "node-output", nodeId, chunk }, undefined));
+  }
+  res.write(formatSseMessage({
+    type: "node-status",
+    nodeId,
+    status: node ? node.status : "UNKNOWN",
+    paused: node ? node.paused : false,
+  }, undefined));
+
+  let set = clientsMap.get(key);
+  if (!set) { set = new Set(); clientsMap.set(key, set); }
+  set.add(res);
+
+  req.on("close", () => {
+    const s = clientsMap.get(key);
+    if (s) { s.delete(res); if (s.size === 0) clientsMap.delete(key); }
+  });
+}
+
+/**
+ * v4.6: GET /api/execution/:id/checkpoints and POST /api/execution/:id/resume.
+ * Resume appends EXECUTION_RESUMED via a *fresh* AuditLog instance, which
+ * re-reads seq/prevHash from disk so the dashboard-initiated write correctly
+ * continues the orchestrator's HMAC chain.
+ *
+ * Mode differences are injected, not unified:
+ *   - resolveExecution(decodedId) → { executionId, checkpointList } | null
+ *   - notFoundBody(decodedId)     → the 404 body for an unknown execution
+ *   - auditLogPath                → the log the resume event is appended to
+ */
+function createExecutionCheckpointApi({ engine, AuditLog, auditLogPath, resolveExecution, notFoundBody }) {
+  return function handleExecutionCheckpointApi(req, res, method, id, sub) {
+    if (method === "POST") {
+      if (denyIfMutationBoundaryFails(req, res)) return;
+    } else {
+      if (denyIfCrossOrigin(req, res)) return;
+    }
+    const decodedId = decodePathSegment(id);
+    const exec = resolveExecution(decodedId);
+    if (!exec) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(notFoundBody(decodedId)));
+      return;
+    }
+    const execId = exec.executionId;
+
+    if (method === "GET" && sub === "checkpoints") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ executionId: execId, checkpoints: exec.checkpointList }));
+      return;
+    }
+
+    if (method === "POST" && sub === "resume") {
+      readBodyCapped(req, res, (body) => {
+        if (!engine.isCapabilityEnabled("executionResume")) {
+          sendCapabilityDisabled(res, "executionResume", "dashboard execution resume");
+          return;
+        }
+
+        let parsed;
+        try {
+          parsed = JSON.parse(body || "{}");
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_json" }));
+          return;
+        }
+
+        const cp = exec.checkpointList.find((c) => c.checkpointId === parsed.checkpoint_id);
+        if (!cp) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "checkpoint_not_found" }));
+          return;
+        }
+
+        let fresh;
+        try {
+          fresh = new AuditLog(auditLogPath);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "audit_log_unavailable", message: err?.message ?? String(err) }));
+          return;
+        }
+
+        // Idempotency (fix M4): a double-click (or a retried request) must not
+        // append a second EXECUTION_RESUMED for the same checkpoint.
+        const alreadyResumed = fresh
+          .read(execId)
+          .some((e) => e.event === "EXECUTION_RESUMED" && e["checkpoint_id"] === cp.checkpointId);
+        if (alreadyResumed) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "already_resumed", checkpointId: cp.checkpointId }));
+          return;
+        }
+
+        const appended = fresh.append("EXECUTION_RESUMED", execId, {
+          checkpoint_id: cp.checkpointId,
+          nodes_completed: cp.nodesCompleted,
+          source: "dashboard",
+        });
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          executionId: execId,
+          checkpointId: cp.checkpointId,
+          nodesCompleted: cp.nodesCompleted,
+          seq: appended.seq,
+        }));
+      });
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not_found" }));
+  };
+}
+
 // ─── DETAIL mode (v3.1, unchanged behaviour) ─────────────────────────────────
 async function runDetailMode(engine) {
   const {
@@ -2766,35 +2947,11 @@ async function runDetailMode(engine) {
    * a NODE_FAILED event contributes its error as a terminal chunk.
    */
   function collectNodeOutput(nodeId) {
-    const chunks = [];
-    for (const ev of events) {
-      if (ev.node_id !== nodeId) continue;
-      const text = typeof ev.output === "string" && ev.output
-        ? ev.output
-        : (typeof ev.output_preview === "string" ? ev.output_preview : "");
-      if (text) chunks.push(text);
-      if (ev.event === "NODE_FAILED" && typeof ev.error === "string" && ev.error) {
-        chunks.push(`[error] ${ev.error}`);
-      }
-    }
-    return chunks;
-  }
-
-  /** The output text contributed by a single new event (for live streaming). */
-  function eventOutputChunk(ev) {
-    if (typeof ev.output === "string" && ev.output) return ev.output;
-    if (typeof ev.output_preview === "string" && ev.output_preview) return ev.output_preview;
-    if (ev.event === "NODE_FAILED" && typeof ev.error === "string" && ev.error) return `[error] ${ev.error}`;
-    return "";
+    return outputChunksForNode(events, nodeId);
   }
 
   function broadcastNodeOutput(nodeId, msg) {
-    const set = nodeOutputClients.get(nodeId);
-    if (!set || set.size === 0) return;
-    const frame = formatSseMessage(msg, undefined);
-    for (const client of set) {
-      try { client.write(frame); } catch { set.delete(client); }
-    }
+    writeSseToSet(nodeOutputClients.get(nodeId), msg);
   }
 
 
@@ -2968,94 +3125,17 @@ async function runDetailMode(engine) {
     checkBrowserIdle();
   }
 
-  // ── v4.6: GET/POST handlers for execution-level checkpoint listing + resume.
-  // Resume appends EXECUTION_RESUMED via a *fresh* AuditLog instance, which
-  // re-reads seq/prevHash from disk so the dashboard-initiated write correctly
-  // continues the orchestrator's HMAC chain.
-  function handleExecutionCheckpointApi(req, res, method, id, sub) {
-    if (method === "POST") {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-    } else {
-      if (denyIfCrossOrigin(req, res)) return;
-    }
-    const decodedId = decodePathSegment(id);
-    if (decodedId !== executionId) {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "execution_not_found" }));
-      return;
-    }
-
-    if (method === "GET" && sub === "checkpoints") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ executionId, checkpoints: state.checkpointList }));
-      return;
-    }
-
-    if (method === "POST" && sub === "resume") {
-      readBodyCapped(req, res, (body) => {
-        if (!engine.isCapabilityEnabled("executionResume")) {
-          sendCapabilityDisabled(res, "executionResume", "dashboard execution resume");
-          return;
-        }
-
-        let parsed;
-        try {
-          parsed = JSON.parse(body || "{}");
-        } catch {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_json" }));
-          return;
-        }
-
-        const checkpointId = parsed.checkpoint_id;
-        const cp = state.checkpointList.find((c) => c.checkpointId === checkpointId);
-        if (!cp) {
-          res.writeHead(404, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "checkpoint_not_found" }));
-          return;
-        }
-
-        let fresh;
-        try {
-          fresh = new AuditLog(AUDIT_LOG_PATH);
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "audit_log_unavailable", message: err?.message ?? String(err) }));
-          return;
-        }
-
-        // Idempotency (fix M4): a double-click (or a retried request) must not
-        // append a second EXECUTION_RESUMED for the same checkpoint.
-        const alreadyResumed = fresh
-          .read(executionId)
-          .some((e) => e.event === "EXECUTION_RESUMED" && e["checkpoint_id"] === cp.checkpointId);
-        if (alreadyResumed) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "already_resumed", checkpointId: cp.checkpointId }));
-          return;
-        }
-
-        const appended = fresh.append("EXECUTION_RESUMED", executionId, {
-          checkpoint_id: cp.checkpointId,
-          nodes_completed: cp.nodesCompleted,
-          source: "dashboard",
-        });
-
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          ok: true,
-          executionId,
-          checkpointId: cp.checkpointId,
-          nodesCompleted: cp.nodesCompleted,
-          seq: appended.seq,
-        }));
-      });
-      return;
-    }
-
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "not_found" }));
-  }
+  // ── v4.6: execution-level checkpoint listing + resume (detail mode is bound
+  // to one execution, so only that id resolves). ──
+  const handleExecutionCheckpointApi = createExecutionCheckpointApi({
+    engine,
+    AuditLog,
+    auditLogPath: AUDIT_LOG_PATH,
+    resolveExecution: (decodedId) => (decodedId === executionId
+      ? { executionId, checkpointList: state.checkpointList }
+      : null),
+    notFoundBody: () => ({ error: "execution_not_found" }),
+  });
 
   // ── v4.9: GET /api/plan (internal diagnostic): the plan and its file mtime.
   // The former DAG-editor writes (POST /api/plan, POST /api/plan/validate) are
@@ -3123,9 +3203,7 @@ async function runDetailMode(engine) {
 
     // ── GET /api/capabilities → frozen demo capability profile ──
     if (method === "GET" && pathname === "/api/capabilities") {
-      if (denyIfCrossOrigin(req, res)) return;
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ capabilities: engine.capabilityReport() }));
+      handleCapabilitiesApi(engine, req, res);
       return;
     }
 
@@ -3529,33 +3607,12 @@ async function runDetailMode(engine) {
         res.end(JSON.stringify({ error: "invalid_node_id" }));
         return;
       }
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-        "X-Accel-Buffering": "no",
-      });
-      res.flushHeaders?.();
-
-      // Replay buffered output, then a status frame, then keep the stream open.
-      const node = state.nodes[nodeId];
-      for (const chunk of collectNodeOutput(nodeId)) {
-        res.write(formatSseMessage({ type: "node-output", nodeId, chunk }, undefined));
-      }
-      res.write(formatSseMessage({
-        type: "node-status",
+      openNodeOutputStream(req, res, {
         nodeId,
-        status: node ? node.status : "UNKNOWN",
-        paused: node ? node.paused : false,
-      }, undefined));
-
-      let set = nodeOutputClients.get(nodeId);
-      if (!set) { set = new Set(); nodeOutputClients.set(nodeId, set); }
-      set.add(res);
-
-      req.on("close", () => {
-        const s = nodeOutputClients.get(nodeId);
-        if (s) { s.delete(res); if (s.size === 0) nodeOutputClients.delete(nodeId); }
+        node: state.nodes[nodeId],
+        chunks: collectNodeOutput(nodeId),
+        clientsMap: nodeOutputClients,
+        key: nodeId,
       });
       return;
     }
@@ -3667,25 +3724,7 @@ async function runCanvasMode(engine) {
   const outKey = (execId, nodeId) => `${execId}\0${nodeId}`;
 
   function collectNodeOutput(execId, nodeId) {
-    const chunks = [];
-    for (const ev of executionsMap.get(execId) ?? []) {
-      if (ev.node_id !== nodeId) continue;
-      const text = typeof ev.output === "string" && ev.output
-        ? ev.output
-        : (typeof ev.output_preview === "string" ? ev.output_preview : "");
-      if (text) chunks.push(text);
-      if (ev.event === "NODE_FAILED" && typeof ev.error === "string" && ev.error) {
-        chunks.push(`[error] ${ev.error}`);
-      }
-    }
-    return chunks;
-  }
-
-  function eventOutputChunk(ev) {
-    if (typeof ev.output === "string" && ev.output) return ev.output;
-    if (typeof ev.output_preview === "string" && ev.output_preview) return ev.output_preview;
-    if (ev.event === "NODE_FAILED" && typeof ev.error === "string" && ev.error) return `[error] ${ev.error}`;
-    return "";
+    return outputChunksForNode(executionsMap.get(execId) ?? [], nodeId);
   }
 
   /** Display-only phase for a denial body. Never an authority input (ADR-007 R2). */
@@ -3697,12 +3736,7 @@ async function runCanvasMode(engine) {
   }
 
   function broadcastNodeOutput(execId, nodeId, msg) {
-    const set = nodeOutputClients.get(outKey(execId, nodeId));
-    if (!set || set.size === 0) return;
-    const frame = formatSseMessage(msg, undefined);
-    for (const client of set) {
-      try { client.write(frame); } catch { set.delete(client); }
-    }
+    writeSseToSet(nodeOutputClients.get(outKey(execId, nodeId)), msg);
   }
 
   let browserIdleTimer = null;
@@ -3879,7 +3913,8 @@ async function runCanvasMode(engine) {
   function onNewEvents(newEvents) {
     for (const event of newEvents) {
       const execId = event.execution_id;
-      if (!execId) continue;
+      // Audit-log maintenance records (torn-tail recovery) belong to no run.
+      if (!execId || execId === engine.AUDIT_MAINTENANCE_EXECUTION_ID) continue;
 
       const isNewExecution = !knownExecIds.has(execId);
       knownExecIds.add(execId);
@@ -3954,95 +3989,21 @@ async function runCanvasMode(engine) {
     checkBrowserIdle();
   }
 
-  // ── v4.6: GET/POST handlers for execution-level checkpoint listing + resume,
-  // scoped by the :id path segment (canvas mode serves many executions, so
-  // there is no implicit execution id).
-  function handleExecutionCheckpointApi(req, res, method, id, sub) {
-    if (method === "POST") {
-      if (denyIfMutationBoundaryFails(req, res)) return;
-    } else {
-      if (denyIfCrossOrigin(req, res)) return;
-    }
-    const execId = decodePathSegment(id);
-    const group = executionsMap.get(execId);
-    if (!group) {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "execution_not_found", executionId: execId }));
-      return;
-    }
-
-    if (method === "GET" && sub === "checkpoints") {
+  // ── v4.6: execution-level checkpoint listing + resume, scoped by the :id
+  // path segment (canvas mode serves many executions, so there is no implicit
+  // execution id). ──
+  const handleExecutionCheckpointApi = createExecutionCheckpointApi({
+    engine,
+    AuditLog,
+    auditLogPath: AUDIT_LOG_PATH,
+    resolveExecution: (execId) => {
+      const group = executionsMap.get(execId);
+      if (!group) return null;
       const ds = detailState.get(execId) ?? buildDashboardState(group, { executionId: execId });
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ executionId: execId, checkpoints: ds.checkpointList }));
-      return;
-    }
-
-    if (method === "POST" && sub === "resume") {
-      readBodyCapped(req, res, (body) => {
-        if (!engine.isCapabilityEnabled("executionResume")) {
-          sendCapabilityDisabled(res, "executionResume", "dashboard execution resume");
-          return;
-        }
-
-        let parsed;
-        try {
-          parsed = JSON.parse(body || "{}");
-        } catch {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_json" }));
-          return;
-        }
-
-        const ds = detailState.get(execId) ?? buildDashboardState(group, { executionId: execId });
-        const cp = ds.checkpointList.find((c) => c.checkpointId === parsed.checkpoint_id);
-        if (!cp) {
-          res.writeHead(404, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "checkpoint_not_found" }));
-          return;
-        }
-
-        let fresh;
-        try {
-          fresh = new AuditLog(AUDIT_LOG_PATH);
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "audit_log_unavailable", message: err?.message ?? String(err) }));
-          return;
-        }
-
-        // Idempotency (fix M4): a double-click (or a retried request) must not
-        // append a second EXECUTION_RESUMED for the same checkpoint.
-        const alreadyResumed = fresh
-          .read(execId)
-          .some((e) => e.event === "EXECUTION_RESUMED" && e["checkpoint_id"] === cp.checkpointId);
-        if (alreadyResumed) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "already_resumed", checkpointId: cp.checkpointId }));
-          return;
-        }
-
-        const appended = fresh.append("EXECUTION_RESUMED", execId, {
-          checkpoint_id: cp.checkpointId,
-          nodes_completed: cp.nodesCompleted,
-          source: "dashboard",
-        });
-
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          ok: true,
-          executionId: execId,
-          checkpointId: cp.checkpointId,
-          nodesCompleted: cp.nodesCompleted,
-          seq: appended.seq,
-        }));
-      });
-      return;
-    }
-
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "not_found" }));
-  }
+      return { executionId: execId, checkpointList: ds.checkpointList };
+    },
+    notFoundBody: (execId) => ({ error: "execution_not_found", executionId: execId }),
+  });
 
   const tailer = new LogTailer(AUDIT_LOG_PATH, undefined, onNewEvents);
   tailer.start();
@@ -4080,9 +4041,7 @@ async function runCanvasMode(engine) {
 
     // ── GET /api/capabilities → frozen demo capability profile ──
     if (method === "GET" && pathname === "/api/capabilities") {
-      if (denyIfCrossOrigin(req, res)) return;
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ capabilities: engine.capabilityReport() }));
+      handleCapabilitiesApi(engine, req, res);
       return;
     }
 
@@ -4609,34 +4568,13 @@ async function runCanvasMode(engine) {
         res.end(JSON.stringify({ error: "missing_exec", hint: "append ?exec=<execution_id>" }));
         return;
       }
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-        "X-Accel-Buffering": "no",
-      });
-      res.flushHeaders?.();
-
       const ds = detailState.get(execId);
-      const node = ds ? ds.nodes[nodeId] : undefined;
-      for (const chunk of collectNodeOutput(execId, nodeId)) {
-        res.write(formatSseMessage({ type: "node-output", nodeId, chunk }, undefined));
-      }
-      res.write(formatSseMessage({
-        type: "node-status",
+      openNodeOutputStream(req, res, {
         nodeId,
-        status: node ? node.status : "UNKNOWN",
-        paused: node ? node.paused : false,
-      }, undefined));
-
-      const key = outKey(execId, nodeId);
-      let set = nodeOutputClients.get(key);
-      if (!set) { set = new Set(); nodeOutputClients.set(key, set); }
-      set.add(res);
-
-      req.on("close", () => {
-        const s = nodeOutputClients.get(key);
-        if (s) { s.delete(res); if (s.size === 0) nodeOutputClients.delete(key); }
+        node: ds ? ds.nodes[nodeId] : undefined,
+        chunks: collectNodeOutput(execId, nodeId),
+        clientsMap: nodeOutputClients,
+        key: outKey(execId, nodeId),
       });
       return;
     }

@@ -132,15 +132,14 @@ describe("resolveModelForProvider", () => {
     expect(resolveModelForProvider("opus", "nonsense")).toBeNull();
   });
 
-  it("does not reconcile the provider haiku spelling with the static catalog id", () => {
+  it("resolves the anthropic haiku tier to the exact static catalog id (single source)", () => {
     const providerId = resolveModelForProvider("haiku", "anthropic")?.id;
     const catalogId = STATIC_CATALOG_SOURCE.models().find(
       (model) => model.tier === "haiku",
     )?.modelId;
 
-    expect(providerId).toBe("claude-haiku-4-5");
+    expect(providerId).toBe(CANONICAL_MODEL_IDS.haiku);
     expect(catalogId).toBe(CANONICAL_MODEL_IDS.haiku);
-    expect(providerId).not.toBe(catalogId);
   });
 });
 

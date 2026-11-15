@@ -7,11 +7,13 @@
  * reduces a single execution's events into a DashboardState.
  */
 
+import { inferModelTier } from "./model-intelligence/catalog.js";
+import { badgeFromScore, BADGE_THRESHOLDS } from "./quality-scorer.js";
 import type { AuditEvent, CostCoverage, RiskLevel } from "./audit-log.js";
+import { AUDIT_MAINTENANCE_EXECUTION_ID } from "./audit-log.js";
 import { computeCostCoverage } from "./cost-summary.js";
 import {
   applyVerificationCap,
-  badgeEligibility,
   deriveExecutionVerification,
   deriveVerificationScope,
   isLearningEligible,
@@ -142,16 +144,6 @@ const DEFAULT_RATE_PER_1K = 0.003;
 // ─── Quality scoring (mirrors quality-scorer.ts scoreExecution, but operates
 // on an already-grouped events array instead of an AuditLog instance) ─────────
 
-const GOLD_THRESHOLD = 75;
-
-function badgeFromScore(score: number, state: VerificationState): string {
-  const maxBadge = badgeEligibility(state).maxBadge;
-  if (score >= 90 && maxBadge === "Platinum") return "Platinum";
-  if (score >= 75 && (maxBadge === "Platinum" || maxBadge === "Gold")) return "Gold";
-  if (score >= 60) return "Silver";
-  return "Bronze";
-}
-
 function authorityForEvents(events: readonly AuditEvent[]) {
   return deriveExecutionVerification({
     events: events as readonly VerificationEvidence[],
@@ -233,11 +225,7 @@ function num(e: Ev, key: string): number {
 
 /** Infer a model tier from a concrete model id (e.g. "claude-opus-4-8" → "opus"). */
 function tierOf(model: string): string {
-  const l = (model ?? "").toLowerCase();
-  if (l.includes("opus")) return "opus";
-  if (l.includes("sonnet")) return "sonnet";
-  if (l.includes("haiku")) return "haiku";
-  return model || "unknown";
+  return inferModelTier(model) ?? (model || "unknown");
 }
 
 // ─── Grouping ─────────────────────────────────────────────────────────────────
@@ -246,7 +234,8 @@ function groupByExecution(events: AuditEvent[]): Map<string, AuditEvent[]> {
   const groups = new Map<string, AuditEvent[]>();
   for (const event of events) {
     const execId = event.execution_id;
-    if (!execId) continue;
+    // Audit-log maintenance records (torn-tail recovery) belong to no run.
+    if (!execId || execId === AUDIT_MAINTENANCE_EXECUTION_ID) continue;
     const group = groups.get(execId);
     if (group) {
       group.push(event);
@@ -473,7 +462,7 @@ export function buildCanvasState(events: AuditEvent[], projectName: string): Can
   // reducer stays pure/no-I/O): a completed run at Gold-or-better with
   // Authority-1 learning eligibility is the durable-learning condition.
   const patternsLearned = completed.filter(
-    (e) => e.qualityScore >= GOLD_THRESHOLD && isLearningEligible(e.verificationState),
+    (e) => e.qualityScore >= BADGE_THRESHOLDS.Gold && isLearningEligible(e.verificationState),
   ).length;
 
   // "Active" means not yet settled — a run held at its plan gate is active

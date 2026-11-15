@@ -79,7 +79,7 @@ function governedBridge(
 }
 
 describe("P4-E duplicate authority closure", () => {
-  it("cross-model debate rounds use the already-resolved node identity", async () => {
+  it("a caller-supplied debate plan cannot add workers: one call, on the already-resolved node identity", async () => {
     const calls: string[] = [];
     const executor: AgentExecutor = async (_prompt, _tools, model) => {
       calls.push(model);

@@ -3446,7 +3446,15 @@ export function getRunState(ctx: ProjectContext, runId: string): RunState {
     nodes,
     pendingGates,
     ...(run.status === "completed" && run.executionId !== undefined
-      ? { outcome: deriveRunOutcome(auditEvents, run.executionId, graph) }
+      ? {
+          outcome: deriveRunOutcome(
+            run.executionId === cached.executionId
+              ? auditEvents
+              : newReadOnlyAuditLog(ctx.auditLogPath).read(run.executionId),
+            run.executionId,
+            graph,
+          ),
+        }
       : {}),
   };
 }

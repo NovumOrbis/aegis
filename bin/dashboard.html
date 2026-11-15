@@ -2355,7 +2355,8 @@ function narrate(e, st_){
     case 'AUDIT_FAIL':     if(isSimulatedAudit(e)) return `Simulated review (test transport — no model invoked) reported a rejection of <b>${esc(nm(e.node_id))}</b>; not a model verdict`;
                            return `${esc(L[e.audit_layer]||e.audit_layer)} <b>rejected</b> <b>${esc(nm(e.node_id))}</b>${e.reason?` — ${esc(e.reason)}`:''}`;
     case 'AUDIT_UNVERIFIED': return `${esc(L[e.audit_layer]||e.audit_layer)} could not produce a verified verdict for <b>${esc(nm(e.node_id))}</b>${e.reason_code?` — ${esc(e.reason_code)}`:''}`;
-    case 'AUDIT_SKIPPED': return `${esc(L[e.audit_layer]||e.audit_layer)} was not required for <b>${esc(nm(e.node_id))}</b>${e.reason_code?` — ${esc(e.reason_code)}`:''}`;
+    case 'AUDIT_SKIPPED': if(e.reason_code==='precondition_failed_static') return `${esc(L[e.audit_layer]||e.audit_layer)} was not run on <b>${esc(nm(e.node_id))}</b> because its static check failed — the task is unverified`;
+                          return `${esc(L[e.audit_layer]||e.audit_layer)} was not required for <b>${esc(nm(e.node_id))}</b>${e.reason_code?` — ${esc(e.reason_code)}`:''}`;
     case 'NODE_FAILED':    return `<b>${esc(nm(e.node_id))}</b> failed${e.error?` — ${esc(e.error)}`:''}`;
     case 'NODE_BLOCKED': {
       const by = e.blocked_by ? ` because <b>${esc(nm(e.blocked_by))}</b> did not finish` : '';
@@ -6382,9 +6383,9 @@ function motionForEvent(e){
  * re-checks once the snapshot lands).
  */
 async function loadCheckpoints(execId){
-  const url = app.mode==='canvas'
-    ? withProject(`/api/execution/${encodeURIComponent(execId)}/checkpoints`)
-    : '/api/checkpoints';
+  // Both server modes serve the run-scoped route (detail mode answers only
+  // for its single bound execution id).
+  const url = withProject(`/api/execution/${encodeURIComponent(execId)}/checkpoints`);
   const b = await jget(url);
   if(app.runId !== execId) return;                    // the operator moved on
   const fromApi = b && (b.checkpoints || b.checkpointList);

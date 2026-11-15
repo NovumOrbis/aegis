@@ -5,6 +5,7 @@
  * After that first call, all scheduling is deterministic (P2 principle).
  */
 
+import { inferModelTier } from "./model-intelligence/catalog.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname } from "path";
 import type { NodeExecutionPlan, SubTaskSpec, SubAgentRole } from "./node-execution-plan.js";
@@ -218,10 +219,11 @@ function validateExecutionPlan(nodeId: string, plan: NodeExecutionAnnotation): s
 
 /** Map a model hint string to a tier name (for moa P6 validation). */
 function tierOfHint(hint: string | undefined, index: number): "opus" | "sonnet" | "haiku" {
-  if (hint !== undefined) {
-    if (hint.includes("opus"))   return "opus";
-    if (hint.includes("haiku"))  return "haiku";
-    if (hint.includes("sonnet")) return "sonnet";
+  // Hints were always matched case-sensitively; keep that (a mixed-case hint
+  // is not a tier match and falls through to the MoA rotation).
+  if (hint !== undefined && hint === hint.toLowerCase()) {
+    const tier = inferModelTier(hint);
+    if (tier !== undefined) return tier;
   }
   // Default MoA rotation matches the runtime: ["sonnet","haiku"][index%2]
   return index % 2 === 0 ? "sonnet" : "haiku";

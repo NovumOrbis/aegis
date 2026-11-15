@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, rmSync, readFileSync } from "fs";
-import { SubAgentBridge, createBridge, isExecutorAvailable, type BridgeOptions, type AgentExecutor } from "./subagent-bridge.js";
+import { SubAgentBridge, isExecutorAvailable, type BridgeOptions, type AgentExecutor } from "./subagent-bridge.js";
 
 const EXEC_ID = "exec_test123";
 const OUTPUT_DIR = ".aegis/outputs/exec_test123";
@@ -198,16 +198,11 @@ describe("audit log event writing", () => {
   });
 });
 
-// ─── createBridge factory ─────────────────────────────────────────────────────
+// ─── getOutputPath ────────────────────────────────────────────────────────────
 
-describe("createBridge", () => {
-  it("creates a SubAgentBridge instance", () => {
-    const bridge = createBridge(EXEC_ID, { executor: makeExecutor("output") });
-    expect(bridge).toBeInstanceOf(SubAgentBridge);
-  });
-
-  it("getOutputPath returns expected path", () => {
-    const bridge = createBridge(EXEC_ID, { executor: makeExecutor("output") });
+describe("SubAgentBridge.getOutputPath", () => {
+  it("returns expected path", () => {
+    const bridge = new SubAgentBridge(EXEC_ID, { executor: makeExecutor("output") });
     expect(bridge.getOutputPath("n1")).toMatch(/n1\.txt$/);
   });
 });

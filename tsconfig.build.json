@@ -3,6 +3,9 @@
   "exclude": [
     "node_modules",
     "dist",
-    "src/**/*.test.ts"
+    "src/**/*.test.ts",
+    "src/test-support/**",
+    "src/test-authority-fixtures.ts",
+    "src/test-audit-fixtures.ts"
   ]
 }

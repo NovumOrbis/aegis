@@ -5,7 +5,7 @@
  * calls or Claude CLI. All external I/O is injected.
  *
  * Scenario 1: 3-agent parallel code review (DAG scheduling + full audit)
- * Scenario 2: L4 approval flow (approval gate + timeout behavior)
+ * Scenario 2: (removed: approval-gate.ts had no production caller)
  * Scenario 3: 5× same task learning loop (pattern store + strategy adapter)
  * Scenario 4: Fault injection → auto-remediation → human fallback
  */
@@ -17,7 +17,6 @@ import { Scheduler } from "./scheduler.js";
 import { runStaticAudit } from "./static-audit.js";
 import { checkConsistency } from "./consistency-checker.js";
 import { remediate } from "./remediation.js";
-import { checkApprovalGate, isApproved } from "./approval-gate.js";
 import { PatternStore } from "./pattern-store.js";
 import { StrategyAdapter } from "./strategy-adapter.js";
 import { QualityScorer } from "./quality-scorer.js";
@@ -150,81 +149,6 @@ describe("Scenario 1 — parallel code review", () => {
     sched.markStarted("n4");
     sched.markCompleted("n4");
     expect(sched.isComplete()).toBe(true);
-  });
-});
-
-// ─── Scenario 2: L4 approval flow ────────────────────────────────────────────
-//
-// Verify:
-//   - L1 auto-approves without calling prompter
-//   - L2 auto-approves, writes SCHEDULE_DECISION to log
-//   - L3 approves on "approve", timeout → downgrade
-//   - L4 approves on "CONFIRM L4", timeout → always pause (not degrade)
-
-describe("Scenario 2 — approval flow", () => {
-  const EXEC_ID = "e2e_s2";
-
-  it("L1 auto-approves without prompting user", async () => {
-    let prompted = false;
-    const prompter = async (_: string) => { prompted = true; return ""; };
-    const outcome = await checkApprovalGate("L1", "trivial fix", prompter);
-    expect(isApproved(outcome)).toBe(true);
-    expect(prompted).toBe(false);
-  });
-
-  it("L2 auto-approves and logs to audit log", async () => {
-    const log = makeAuditLog();
-    const outcome = await checkApprovalGate("L2", "add endpoint", async () => "", {
-      auditLog: log,
-      executionId: EXEC_ID,
-    });
-    expect(isApproved(outcome)).toBe(true);
-    const events = readEvents(AUDIT_PATH);
-    expect(events.some(e => e["event"] === "SCHEDULE_DECISION")).toBe(true);
-  });
-
-  it("L3 approves when user types 'approve'", async () => {
-    const prompter = async (_: string) => "approve";
-    const outcome = await checkApprovalGate("L3", "schema migration", prompter, { timeoutMs: 10_000 });
-    expect(isApproved(outcome)).toBe(true);
-  });
-
-  it("L3 rejects when user types 'reject'", async () => {
-    const prompter = async (_: string) => "reject";
-    const outcome = await checkApprovalGate("L3", "schema migration", prompter, { timeoutMs: 10_000 });
-    expect(outcome).toBe("rejected");
-    expect(isApproved(outcome)).toBe(false);
-  });
-
-  it("L3 timeout → downgrade (default strategy)", async () => {
-    const prompter = async (_: string) => new Promise<string>(res => setTimeout(() => res(""), 200));
-    const outcome = await checkApprovalGate("L3", "schema migration", prompter, {
-      timeoutMs: 50,
-      onL3Timeout: "downgrade",
-    });
-    expect(outcome).toBe("timeout_degraded");
-    expect(isApproved(outcome)).toBe(true); // degraded = still approved
-  });
-
-  it("L4 approves only on 'CONFIRM L4'", async () => {
-    const prompter = async (_: string) => "CONFIRM L4";
-    const outcome = await checkApprovalGate("L4", "prod deployment", prompter, { timeoutMs: 10_000 });
-    expect(isApproved(outcome)).toBe(true);
-  });
-
-  it("L4 rejected if user types wrong phrase", async () => {
-    const prompter = async (_: string) => "confirm";  // wrong — must be exact
-    const outcome = await checkApprovalGate("L4", "prod deployment", prompter, { timeoutMs: 10_000 });
-    expect(outcome).toBe("rejected");
-  });
-
-  it("L4 timeout → always pause, never degrade", async () => {
-    const prompter = async (_: string) => new Promise<string>(res => setTimeout(() => res(""), 200));
-    const outcome = await checkApprovalGate("L4", "prod deployment", prompter, {
-      timeoutMs: 50,
-    });
-    expect(outcome).toBe("timeout_paused");
-    expect(isApproved(outcome)).toBe(false); // L4 never auto-approves
   });
 });
 

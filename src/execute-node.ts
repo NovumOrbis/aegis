@@ -23,24 +23,20 @@
 
 import {
   SubAgentBridge,
-  isExecutorAvailable,
-  makeClaudeCliExecutor,
   claudeCliToolEnvelope,
   type AgentExecutor,
   type SubAgentSpec,
   type SubAgentResult,
   type AuditJudge,
 } from "./subagent-bridge.js";
-import { makeClaudeApiExecutor } from "./claude-api-executor.js";
 import { ClaudeCodeAdapter, roleContextManifestDigest } from "./claude-code-adapter.js";
 import { getAlphaHarnessAdapterRegistry, HarnessAdapterRegistry } from "./harness-adapter.js";
 import { workspaceForNode } from "./worktree-manager.js";
 import { buildNodeExecutionPlan } from "./node-execution-plan.js";
 import { resolveNodeModel } from "./model-tiering.js";
-import { resolveHarnessWithFallback, getExecutorForHarness } from "./harness-registry.js";
+import { resolveHarnessWithFallback } from "./harness-registry.js";
 import { getProviderForHarness, resolveModelForProvider, type ModelTier } from "./provider-registry.js";
 import { DEFAULT_MODEL_IDS } from "./model-selection.js";
-import { resolveAnthropicKey, resolveAnthropicBaseUrl } from "./env-config.js";
 import { computeCost } from "./pricing.js";
 import { buildNodeContext, readDependencyOutput } from "./node-context.js";
 import { omnigentConfigFromEnv } from "./omnigent-executor.js";
@@ -202,9 +198,8 @@ export interface ExecuteNodeParams {
   /** Override Omnigent liveness (defaults to OMNIGENT_SERVER_URL presence). */
   omnigentActive?: boolean;
   /**
-   * Test seam for the executor preflight check. Defaults to isExecutorAvailable
-   * (a real `which claude` lookup). Only consulted when no `executor` stub is
-   * supplied and the resolved harness is "claude".
+   * Test seam for the executor preflight check (executeNodeForTest only, when no
+   * executor or factory is supplied). Refused under enforcement.
    */
   executorAvailabilityCheck?: () => Promise<boolean>;
   // ── Policy enforcement (security fix C1/C3) ──
@@ -660,57 +655,6 @@ function assertExecutorIdentity(
     });
     throw new Error(`execute-node: executor_mismatch — derived executor "${executorKind}" does not match approved "${decision.executor}"`);
   }
-}
-
-/**
- * Smart executor selection (v5.0): try multiple strategies in order.
- * 1. If AEGIS_EXECUTOR env var is set, use claudeCliExecutor with that path.
- * 2. If claude CLI is available on PATH, use claudeCliExecutor.
- * 3. If ANTHROPIC_API_KEY is set, use claudeApiExecutor (direct API).
- * 4. Otherwise throw with actionable error message.
- */
-async function resolveExecutor(
-  concreteModel: string,
-  availabilityCheck: () => Promise<boolean> = isExecutorAvailable
-): Promise<{ executor: AgentExecutor; executorType: string }> {
-  // Check for explicit AEGIS_EXECUTOR env var override
-  if (process.env.AEGIS_EXECUTOR) {
-    return {
-      executor: makeClaudeCliExecutor(),
-      executorType: "cli",
-    };
-  }
-
-  // Try claude CLI
-  const cliAvailable = await availabilityCheck();
-  if (cliAvailable) {
-    return {
-      executor: makeClaudeCliExecutor(),
-      executorType: "cli",
-    };
-  }
-
-  // Fall back to Claude API if ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) is set
-  const anthropicKey = resolveAnthropicKey();
-  if (anthropicKey) {
-    const apiExecutor = await makeClaudeApiExecutor({
-      model: concreteModel,
-      apiKey: anthropicKey,
-      baseUrl: resolveAnthropicBaseUrl(),
-    });
-    return {
-      executor: apiExecutor,
-      executorType: "api",
-    };
-  }
-
-  // No executor available
-  throw new Error(
-    "claude CLI not found on PATH, and no fallback is configured. Either:\n" +
-    "  1. Install Claude Code CLI (`npm install -g @anthropic-ai/claude-code`)\n" +
-    "  2. Set ANTHROPIC_API_KEY environment variable to use the Claude API directly\n" +
-    "  3. Set AEGIS_EXECUTOR to the path of the claude binary"
-  );
 }
 
 /**
@@ -1239,8 +1183,9 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
     // ── ENFORCED CONSTRUCTION (P0-B2 Issues 1 & 2) ──────────────────────────
     // The executor is CONSTRUCTED from the approved identity. It is never
     // supplied, never produced by a caller factory, and never selected from the
-    // environment or from machine state: `resolveExecutor`, `AEGIS_EXECUTOR`,
-    // the `which claude` probe and the API fallback are all unreachable here, so
+    // environment or from machine state: `AEGIS_EXECUTOR` is read only at
+    // decision capture (decision-store.ts), and no `which claude` probe or API
+    // fallback exists on this path (they were removed), so
     // an approved local CLI can no longer become an API call (A-S6) and no
     // factory output can move the approved path.
     //
@@ -1580,38 +1525,19 @@ async function executeNodeInternal(params: ExecuteNodeParams): Promise<ExecuteNo
   if (!executorOverride && enforcedIdentity === undefined && params.executorFactory) {
     executorOverride = params.executorFactory(workspaceCwd);
     executorType = "cli"; // executorFactory is CLI-based
-  } else if (!executorOverride && enforcedIdentity === undefined && harness !== "claude") {
-    // CS-04 §4: provider-backed harness — use endpoint from decision (enforcement path)
-    // or fall back to null (unenforced path uses registry defaults).
-    const harnessEndpoint = endpoint ?? null;
-    executorOverride = await getExecutorForHarness(harness, concreteModel, harnessEndpoint);
-    executorType = `${harness || "openai-compat"}`;
-  } else if (!executorOverride && enforcedIdentity === undefined && harness === "claude") {
-    // Smart selection: try CLI first, fall back to API. UNENFORCED PATH ONLY —
-    // the enforced path above constructs from the approved identity instead.
-    try {
-      let resolvedExecutor: AgentExecutor | undefined;
-      if (workspaceCwd) {
-        // When a workspace cwd is set, always use a cwd-bound CLI executor.
-        resolvedExecutor = makeClaudeCliExecutor({ cwd: workspaceCwd });
-        executorType = "cli";
-      } else {
-        // Otherwise, use the smart resolver (CLI → API fallback).
-        const resolved = await resolveExecutor(concreteModel, params.executorAvailabilityCheck);
-        resolvedExecutor = resolved.executor;
-        executorType = resolved.executorType;
-      }
-      executorOverride = resolvedExecutor;
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      auditLog.append("NODE_FAILED", executionId, {
-        node_id: node.id,
-        node_name: node.name,
-        error,
-        reason: "executor_unavailable",
-      });
-      throw new Error(`execute-node: node ${node.id} failed: ${error}`);
-    }
+  }
+  // Fail closed: the enforced path always constructs its executor from the
+  // approved identity above, and the only ungoverned entry (executeNodeForTest)
+  // requires an injected executor or factory. There is no environment/CLI/API
+  // fallback, so reaching here without an executor is a refusal, never a spawn.
+  if (!executorOverride) {
+    auditLog.append("NODE_FAILED", executionId, {
+      node_id: node.id,
+      node_name: node.name,
+      error: "no approved or injected executor is available",
+      reason: "executor_unavailable",
+    });
+    throw new Error(`execute-node: node ${node.id} failed: no approved or injected executor is available`);
   }
 
   // 4. Spawn through the bridge. No auditLog is given to the bridge — this module

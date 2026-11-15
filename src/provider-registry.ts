@@ -9,6 +9,8 @@
  * supplied by the caller) — never from an LLM decision (P2).
  */
 
+import { CANONICAL_DEFAULT_MODEL_IDS, CANONICAL_MODEL_PRICING } from "./model-intelligence/catalog.js";
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export type ApiCompatibility = "anthropic" | "openai-compat";
@@ -46,11 +48,13 @@ export const PROVIDER_REGISTRY: Record<string, ModelProvider> = {
     name: "Anthropic",
     apiCompatibility: "anthropic",
     baseUrl: "",
-    models: [
-      { id: "claude-opus-4-8", tier: "opus", inputCostPer1M: 15.0, outputCostPer1M: 75.0, contextWindow: 200_000 },
-      { id: "claude-sonnet-4-6", tier: "sonnet", inputCostPer1M: 3.0, outputCostPer1M: 15.0, contextWindow: 200_000 },
-      { id: "claude-haiku-4-5", tier: "haiku", inputCostPer1M: 0.8, outputCostPer1M: 4.0, contextWindow: 200_000 },
-    ],
+    models: (["opus", "sonnet", "haiku"] as const).map((tier): ModelSpec => {
+      // One source: ids and prices come from the static catalog, not a literal table.
+      const id = CANONICAL_DEFAULT_MODEL_IDS[tier];
+      const price = CANONICAL_MODEL_PRICING.find((p) => p.model === id);
+      if (!price) throw new Error(`provider-registry: catalog has no pricing for ${id}`);
+      return { id, tier, inputCostPer1M: price.inputCostPer1M, outputCostPer1M: price.outputCostPer1M, contextWindow: 200_000 };
+    }),
     available: true,
   },
   openai: {

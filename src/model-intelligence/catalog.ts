@@ -100,6 +100,20 @@ export const CANONICAL_NODE_TYPE_TIER: Readonly<Record<string, string>> = Object
   audit: "opus",
 } as const);
 
+/**
+ * Canonical substring tier inference for a model id or hint (opus > sonnet >
+ * haiku precedence, case-insensitive). Returns undefined when no tier word is
+ * present. dashboard-state, canvas-state and decomposer derive their local
+ * fallbacks from this one helper instead of keeping private copies.
+ */
+export function inferModelTier(model: string | undefined | null): ModelTier | undefined {
+  const l = (model ?? "").toLowerCase();
+  if (l.includes("opus")) return "opus";
+  if (l.includes("sonnet")) return "sonnet";
+  if (l.includes("haiku")) return "haiku";
+  return undefined;
+}
+
 // ─── Model records ────────────────────────────────────────────────────────────
 //
 // costPer1M values are the authoritative source; pricing.ts derives MODEL_PRICING

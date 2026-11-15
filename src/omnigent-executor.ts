@@ -111,8 +111,8 @@ export function omnigentConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Omn
  * Build an `AgentExecutor` backed by Omnigent. The returned function POSTs the
  * sub-agent call to `/api/sessions`, reads the newline-delimited JSON stream,
  * accumulates `text` chunks, surfaces `done` token usage, and throws on `error`,
- * an unreachable server, or a timeout — it never silently falls back, so the
- * caller (`resolveExecutor`, §15.6) keeps the fallback decision.
+ * an unreachable server, or a timeout — it never silently falls back. Its only
+ * caller is the flag-gated `aegis resume --budget` path, which is disabled.
  */
 export function createOmnigentExecutor(config: OmnigentConfig): AgentExecutor {
   const timeout = config.timeout > 0 ? config.timeout : DEFAULT_OMNIGENT_TIMEOUT;

@@ -754,9 +754,9 @@ async function cmdDashboard(_engine, args, ctx) {
 /**
  * serve [--port 8088] — legacy compatibility command, unavailable in Public Alpha.
  *
- * The implementation remains in src/serve-handler.ts for compatibility and
- * focused handler tests. The supported CLI must never enter that execution
- * path because its approval contract differs from the canonical run flow.
+ * The former handler (src/serve-handler.ts) was removed as unreachable. The
+ * supported CLI must never enter an execution path whose approval contract
+ * differs from the canonical run flow, so this command fails closed.
  */
 async function cmdServe(_engine, args, ctx) {
   void _engine;
