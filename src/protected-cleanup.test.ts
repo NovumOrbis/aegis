@@ -157,6 +157,22 @@ describe("stepwise protected cleanup (Security work D)", () => {
       expect(() => resolveCleanupTarget(homedir(), homedir())).toThrow(/protected location/);
     });
 
+    it("refuses the home directory when HOME names it through a symlink", () => {
+      const realHome = join(dir, "real-home");
+      const linkedHome = join(dir, "linked-home");
+      mkdirSync(realHome);
+      symlinkSync(realHome, linkedHome);
+      const saved = process.env["HOME"];
+      process.env["HOME"] = linkedHome;
+      try {
+        expect(homedir()).toBe(linkedHome);
+        expect(() => resolveCleanupTarget(linkedHome, linkedHome)).toThrow(/protected location/);
+        expect(() => resolveCleanupTarget(realHome, realHome)).toThrow(/protected location/);
+      } finally {
+        if (saved === undefined) delete process.env["HOME"]; else process.env["HOME"] = saved;
+      }
+    });
+
     it("refuses a target that cannot be resolved", () => {
       expect(() => resolveCleanupTarget(join(dir, "no-such-path"), approvedRoot))
         .toThrow(CleanupRefusedError);

@@ -246,6 +246,8 @@ export function acpToolAllowed(call: Record<string, unknown>, policy: AcpToolPol
 
 export interface AcpTurnResult {
   readonly output: string;
+  /** Present when the child's process did not close within the confirmation window after the turn ended. */
+  readonly exitUnconfirmed?: true;
 }
 
 /**
@@ -538,7 +540,7 @@ export function runAcpTextTurn(
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        void terminate().then(() => resolvePromise({ output: message }));
+        void terminate().then((exitConfirmed) => resolvePromise(exitConfirmed ? { output: message } : { output: message, exitUnconfirmed: true }));
       },
       (error: unknown) => {
         fail(error instanceof AcpFailure ? error : new AcpFailure("HARNESS_INVOCATION_FAILED", error instanceof Error ? error.message : String(error)));
@@ -691,7 +693,7 @@ export class DeepseekAcpAdapter implements HarnessAdapter {
       invokedModel = launchArgsBindModel(pinned) ? authority.model_id_bound : null;
     }
     const nativeKinds = profile === "text_consult" ? undefined : DSH_PROFILES[profile].acpToolKinds;
-    let turn: { output: string };
+    let turn: AcpTurnResult;
     try {
       turn = await runAcpTextTurn(authority.approved_executor, args, {
         protocolVersion: pinned.acpProtocolVersion,
@@ -732,6 +734,7 @@ export class DeepseekAcpAdapter implements HarnessAdapter {
       model_id_invoked: invokedModel,
       completion_status: "completed",
       output: turn.output,
+      ...(turn.exitUnconfirmed === true ? { process_exit: "unknown" as const } : {}),
       tool_activity: toolActivityFor(request),
     };
   }

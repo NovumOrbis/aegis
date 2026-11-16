@@ -4328,7 +4328,7 @@ function targetDirectoryLine(g){
              : 'Target directory';
   const where = t.path
     ? `<code>${esc(t.path)}</code>${t.status!=='ok'?` <span class="chip mono">${esc(t.status)}</span>`:''}`
-    : 'not recorded — workers run in the directory <code>aegis run</code> or the dashboard was started from';
+    : 'not recorded — a run with no target directory is refused before any worker starts';
   return `<p class="t-meta target-dir" id="run-target-directory">${esc(lead)}: ${where}. Edited in place. ${CHANGE_SET_GUIDANCE_HTML}</p>`;
 }
 
@@ -6029,7 +6029,7 @@ function projectTargetRail(){
     <span class="t-cap">Target directory</span>
     <span class="t-meta">${p.workingDirectory
       ? `<code>${esc(p.workingDirectory)}</code>${p.workingDirectoryStatus && p.workingDirectoryStatus!=='ok'?` (${esc(p.workingDirectoryStatus)})`:''} — edited in place`
-      : 'None configured — runs edit the directory Aegis was started from. Use <code>aegis project init &lt;name&gt; --working-dir &lt;path&gt;</code>.'}</span>
+      : 'None configured — a run is refused until one is named. Use <code>aegis project init &lt;name&gt; --working-dir &lt;path&gt;</code>.'}</span>
   </div>`;
 }
 /** Value used in the project <select>; mirrors the baseline's option values. */

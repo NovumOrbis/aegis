@@ -324,6 +324,22 @@ describe("runAcpTextTurn", () => {
       expect(terminationOf(f)).toBe("confirmed");
     });
 
+    it("AEG-003: an answer from a child that does not exit is returned with its exit stated unconfirmed", async () => {
+      fixture.lingerFor(30);
+      const result = await runAcpTextTurn(identity(), [], turn);
+      const pid = fixture.lastPid();
+      try {
+        expect(result.output.length).toBeGreaterThan(0);
+        expect(result.exitUnconfirmed).toBe(true);
+      } finally {
+        if (pid !== null) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+      }
+    }, 15000);
+
+    it("AEG-003: an answer from a child that exits when its input closes carries no unconfirmed-exit mark", async () => {
+      expect((await runAcpTextTurn(identity(), [], turn)).exitUnconfirmed).toBeUndefined();
+    });
+
     it("a stop that is already requested spawns nothing", async () => {
       const controller = new AbortController();
       controller.abort();

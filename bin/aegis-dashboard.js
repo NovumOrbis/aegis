@@ -45,6 +45,7 @@ import { fileURLToPath } from "url";
 import path from "path";
 import { execFile, spawn } from "child_process";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
+import { StringDecoder } from "string_decoder";
 
 // ─── ESM __dirname equivalent ────────────────────────────────────────────────
 const __filename = fileURLToPath(import.meta.url);
@@ -477,12 +478,17 @@ const MAX_BODY = 1_048_576;
  * buffering an unbounded amount of attacker-controlled data in memory.
  */
 function readBodyCapped(req, res, onBody) {
+  // Decode across chunk boundaries: a multi-byte character split between two
+  // chunks must not turn into replacement characters. The cap counts bytes.
+  const decoder = new StringDecoder("utf8");
   let body = "";
+  let bytes = 0;
   let tooLarge = false;
   req.on("data", (chunk) => {
     if (tooLarge) return;
-    body += chunk;
-    if (body.length > MAX_BODY) {
+    bytes += chunk.length;
+    body += decoder.write(chunk);
+    if (bytes > MAX_BODY) {
       tooLarge = true;
       res.writeHead(413, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "payload_too_large", maxBytes: MAX_BODY }));
@@ -491,8 +497,19 @@ function readBodyCapped(req, res, onBody) {
   });
   req.on("end", () => {
     if (tooLarge) return;
-    onBody(body);
+    onBody(body + decoder.end());
   });
+}
+
+/**
+ * Parse a request body that must be a JSON object. Throws for anything else,
+ * `null` and arrays included, so a caller's `catch` answers 400 before it reads
+ * a field.
+ */
+function parseJsonObject(text) {
+  const parsed = JSON.parse(text);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new SyntaxError("request body is not a JSON object");
+  return parsed;
 }
 
 // ─── CLI argument parsing ─────────────────────────────────────────────────────
@@ -2781,7 +2798,7 @@ function createExecutionCheckpointApi({ engine, AuditLog, auditLogPath, resolveE
 
         let parsed;
         try {
-          parsed = JSON.parse(body || "{}");
+          parsed = parseJsonObject(body || "{}");
         } catch {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "invalid_json" }));
@@ -3424,7 +3441,7 @@ function detailChallengeRoute(rt, req, res) {
   if (denyIfMutationBoundaryFails(req, res)) return;
   readBodyCapped(req, res, (body) => {
     let parsed;
-    try { parsed = JSON.parse(body); } catch {
+    try { parsed = parseJsonObject(body); } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "invalid_json" }));
       return;
@@ -3471,7 +3488,7 @@ function detailApproveRoute(rt, req, res) {
   readBodyCapped(req, res, (body) => {
     let parsed;
     try {
-      parsed = JSON.parse(body);
+      parsed = parseJsonObject(body);
     } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "invalid_json" }));
@@ -4459,7 +4476,7 @@ function canvasChallengeRoute(rt, req, res, parsedUrl, challengeRouteMatch) {
   }
   readBodyCapped(req, res, (body) => {
     let parsed;
-    try { parsed = JSON.parse(body); } catch {
+    try { parsed = parseJsonObject(body); } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "invalid_json" }));
       return;
@@ -4505,7 +4522,7 @@ function canvasApproveRoute(rt, req, res, parsedUrl) {
   readBodyCapped(req, res, (body) => {
     let parsed;
     try {
-      parsed = JSON.parse(body);
+      parsed = parseJsonObject(body);
     } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "invalid_json" }));

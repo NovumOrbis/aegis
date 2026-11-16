@@ -54,7 +54,7 @@ function grantWith(overrides: Partial<DelegationGrant> = {}): DelegationGrant {
   };
 }
 
-type Invoke = (request: AgentInvocation, authority: WorkerDispatchAuthority | undefined, options: HarnessInvokeOptions | undefined) => Promise<{ output: string }>;
+type Invoke = (request: AgentInvocation, authority: WorkerDispatchAuthority | undefined, options: HarnessInvokeOptions | undefined) => Promise<{ output: string; process_exit?: "unknown" }>;
 
 describe("delegation host", () => {
   let dir: string;
@@ -169,6 +169,13 @@ describe("delegation host", () => {
     expect(await ask(host)).toMatchObject({ ok: false, code: "limit_exceeded" });
     expect(invoke).toHaveBeenCalledTimes(2);
     expect(named("INVOCATION_SETTLED").map((e) => [e.business_outcome, e.resource_outcome])).toEqual([["failed", "unknown"], ["completed", "exited_and_closed"]]);
+  });
+
+  it("AEG-003: a child answer whose process exit the adapter did not see settles with an unknown resource outcome", async () => {
+    invoke.mockResolvedValueOnce({ output: "ANSWER, PROCESS STILL RUNNING", process_exit: "unknown" });
+    const host = createDelegationHost(context());
+    expect(await ask(host)).toMatchObject({ ok: true, result: "ANSWER, PROCESS STILL RUNNING" });
+    expect(named("INVOCATION_SETTLED")[0]).toMatchObject({ business_outcome: "completed", resource_outcome: "unknown" });
   });
 
   it("a result above the limit is an error to the parent, not a silent truncation", async () => {

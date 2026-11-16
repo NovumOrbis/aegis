@@ -236,7 +236,7 @@ function targetDirectoryCheck(checks: DoctorCheck[], ctx: ProjectContext): void 
       checks.push({
         id: "target-directory",
         status: "WARN",
-        summary: `Project "${ctx.name}" names no target working directory. Workers would run in the current directory of the process that runs the run (\`aegis run\`, or the dashboard that started it) and edit it in place.`,
+        summary: `Project "${ctx.name}" names no target working directory. A run is refused before any worker starts until one is named.`,
         action: `Name your target repository explicitly: \`${initHint}\`.`,
       });
       return;
@@ -244,7 +244,7 @@ function targetDirectoryCheck(checks: DoctorCheck[], ctx: ProjectContext): void 
       checks.push({
         id: "target-directory",
         status: "WARN",
-        summary: `Target working directory "${target.path}" is stored as a relative path (older project init); a run resolves it against the current directory of the process that starts it.`,
+        summary: `Target working directory "${target.path}" is stored as a relative path (older project init); a run is refused until it is an absolute path.`,
         action: `Re-initialize the project with an absolute target: \`${initHint}\`.`,
       });
       return;

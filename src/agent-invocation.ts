@@ -455,6 +455,11 @@ export interface AgentInvocationResult {
   readonly provider_reported_model_id?: string;
   readonly completion_status: "completed";
   readonly output: string;
+  /**
+   * Set to "unknown" by an adapter that returned an answer but did not see its
+   * child process close. Absent means the adapter observed the close.
+   */
+  readonly process_exit?: "unknown";
   readonly token_data?: {
     readonly input_tokens?: number;
     readonly output_tokens?: number;

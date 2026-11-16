@@ -10,7 +10,8 @@
  * Per call it appends one line to `calls.log`, stores the argv (NUL-separated)
  * in `argv.<n>`, copies the file named by a `-c model_catalog_json="<path>"`
  * argument to `catalog.<n>` (the startup catalog it was handed), then optionally sleeps `sleep` seconds, prints `out`
- * verbatim and exits with the code in `exit` (default 0). The response
+ * verbatim and exits with the code in `exit` (default 0). With `ignore_sigterm`
+ * present it ignores SIGTERM and writes its process id to `pid`. The response
  * directory is compiled in because the approved child environment strips
  * `AEGIS_*` variables.
  */
@@ -30,6 +31,10 @@ export interface NativeCodexFixture {
   exitWith(code: number): void;
   /** Sleep this many seconds before printing. */
   sleepFor(seconds: number): void;
+  /** Ignore SIGTERM and record the process id on every call. */
+  ignoreSigterm(): void;
+  /** The process id recorded by the last call made after {@link ignoreSigterm}; null if none. */
+  lastPid(): number | null;
   /** Number of calls so far. */
   callCount(): number;
   /** The argv (without argv[0]) of call `index` (0-based). */
@@ -39,7 +44,8 @@ export interface NativeCodexFixture {
   cleanup(): void;
 }
 
-const SOURCE = String.raw`#include <stdio.h>
+const SOURCE = String.raw`#include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -47,6 +53,13 @@ const SOURCE = String.raw`#include <stdio.h>
 int main(int argc, char **argv) {
   char path[4096];
   int n = 0;
+  snprintf(path, sizeof(path), "%s/ignore_sigterm", FIXTURE_DIR);
+  if (access(path, F_OK) == 0) {
+    signal(SIGTERM, SIG_IGN);
+    snprintf(path, sizeof(path), "%s/pid", FIXTURE_DIR);
+    FILE *pf = fopen(path, "w");
+    if (pf != NULL) { fprintf(pf, "%d", (int)getpid()); fclose(pf); }
+  }
   snprintf(path, sizeof(path), "%s/calls.log", FIXTURE_DIR);
   FILE *log = fopen(path, "r");
   if (log != NULL) { int c; while ((c = fgetc(log)) != EOF) if (c == '\n') n++; fclose(log); }
@@ -120,6 +133,13 @@ export function createNativeCodexFixture(prefix = "aegis-native-codex-fixture-")
     },
     sleepFor(seconds) {
       writeFileSync(join(dir, "sleep"), String(seconds), "utf8");
+    },
+    ignoreSigterm() {
+      writeFileSync(join(dir, "ignore_sigterm"), "1", "utf8");
+    },
+    lastPid() {
+      const file = join(dir, "pid");
+      return existsSync(file) ? Number(readFileSync(file, "utf8")) : null;
     },
     callCount() {
       const log = join(dir, "calls.log");

@@ -64,6 +64,44 @@ describe("runCodexCli — real spawn of the approved fixture", () => {
     await expect(runCodexCli(identity, ["exec"], realpathSync(tmpdir()), 300)).rejects.toThrow(/timed out/);
     expect(Date.now() - started).toBeLessThan(4000);
   });
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  it("AEG-002: a timed-out child that ignores SIGTERM is gone when the failure is reported", async () => {
+    fx = createNativeCodexFixture();
+    fx.ignoreSigterm();
+    fx.sleepFor(30);
+    const identity = resolveLocalExecutorIdentity({ command: fx.executable });
+    const error = await runCodexCli(identity, ["exec"], realpathSync(tmpdir()), 500).then(() => null, (e: unknown) => e);
+    const pid = fx.lastPid();
+    try {
+      expect(String((error as Error).message)).toMatch(/timed out after 500ms$/);
+      expect(terminationOf(error)).toBe("confirmed");
+      expect(pid).not.toBeNull();
+      expect(alive(pid!)).toBe(false);
+    } finally {
+      if (pid !== null && alive(pid)) process.kill(pid, "SIGKILL");
+    }
+  }, 15000);
+  it("AEG-002: a child stopped for exceeding the output limit is gone when the failure is reported", async () => {
+    fx = createNativeCodexFixture();
+    fx.ignoreSigterm();
+    fx.respondRaw("x".repeat(2 * 1024 * 1024));
+    const identity = resolveLocalExecutorIdentity({ command: fx.executable });
+    const error = await runCodexCli(identity, ["exec"], realpathSync(tmpdir()), 20000).then(() => null, (e: unknown) => e);
+    expect(String((error as Error).message)).toMatch(/output exceeded maxBuffer$/);
+    expect(terminationOf(error)).toBe("confirmed");
+    const pid = fx.lastPid();
+    expect(pid).not.toBeNull();
+    expect(alive(pid!)).toBe(false);
+  }, 30000);
+  it("AEG-002: a time-out on a child that exits on SIGTERM is still reported promptly, with a confirmed exit", async () => {
+    fx = createNativeCodexFixture();
+    fx.sleepFor(5);
+    const identity = resolveLocalExecutorIdentity({ command: fx.executable });
+    const started = Date.now();
+    const error = await runCodexCli(identity, ["exec"], realpathSync(tmpdir()), 300).then(() => null, (e: unknown) => e);
+    expect(Date.now() - started).toBeLessThan(1200);
+    expect(terminationOf(error)).toBe("confirmed");
+  });
   it("refuses to spawn an executable whose bytes changed after approval", async () => {
     fx = createNativeCodexFixture();
     const identity = resolveLocalExecutorIdentity({ command: fx.executable });

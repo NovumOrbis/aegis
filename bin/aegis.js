@@ -1696,7 +1696,7 @@ async function cmdProject(engine, args) {
       out({
         ...summary,
         note: summary.workingDirectory === null
-          ? "No target working directory is configured: workers run in the current directory of the process that runs the run (`aegis run`, or the dashboard that started it). Use `aegis project init <name> --working-dir <path>` to name your target repository."
+          ? "No target working directory is configured: a run is refused before any worker starts until one is named. Use `aegis project init <name> --working-dir <path>` to name your target repository."
           : "Runs edit this directory in place. Inspect the complete change set there: `git diff` (tracked), `git diff --cached` (staged), and `git status --untracked-files=all` (untracked).",
       });
       return;

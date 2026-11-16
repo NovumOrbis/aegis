@@ -402,7 +402,8 @@ export function createDelegationHost(ctx: DelegationHostContext): DelegationHost
       const result = await ctx.registry.invoke(request_, ctx.workerAuthority, { signal: controller.signal, textChild: true });
       invokedModel = result.model_id_invoked;
       const bytes = Buffer.byteLength(result.output, "utf8");
-      resource = "exited_and_closed";
+      // An answer is not proof of exit: an adapter that did not see the child close says so.
+      resource = result.process_exit === "unknown" ? "unknown" : "exited_and_closed";
       if (bytes > DELEGATION_MAX_RESULT_BYTES) {
         reply = { ok: false, code: "child_result_too_large", message: `the child's result is ${bytes} bytes, above the ${DELEGATION_MAX_RESULT_BYTES}-byte limit` };
         processResult = { kind: "adapter_returned", ok: false, reason: "result_too_large" };

@@ -427,9 +427,8 @@ export function canonicalTargetWorkingDirectory(input: unknown, aegisRoot: strin
 
 /**
  * `ok` — an existing directory; `not_configured` — the project names no target
- * (workers then run in the current directory of the process executing the
- * run); `not_absolute` — a relative value stored by an older `project init`,
- * resolved against that process's current directory when a run starts;
+ * (a run is refused before any worker starts); `not_absolute` — a relative
+ * value stored by an older `project init` (a run is refused likewise);
  * `missing` / `not_a_directory` — a run bound to it fails closed
  * (`workspace_missing`) before any worker starts.
  */

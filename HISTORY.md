@@ -99,3 +99,14 @@ Four corrections from a review of `114049d`, committed as `77f929d`. Each has re
 - **Node output and projects.** `GET /api/node/:id/output` resolves the selected project like the other execution reads, and the page sends the project; before, a request for another project could replay the startup project's output.
 - **Unverified label.** The page shows a judge layer as unverified when the core holds it `UNVERIFIED`, even if the raw event is `AUDIT_PASS`. Records from before verification states existed are shown as before.
 
+## 16 November 2026 review corrections, second set
+
+Six more corrections from the same review, and one found while running the suite. Each has regression cases (15 in all, in eight existing test files) and was exercised offline only.
+
+- **Codex time-out.** On time-out or output overflow the Codex child is sent SIGTERM, then SIGKILL after 1 second, and the failure is reported only after it exited, or says that its exit was not confirmed after 3 seconds. Before, one SIGTERM was sent and the failure reported at once. The stop-request path already worked this way; the three paths now share it.
+- **DeepSeek exit after an answer.** When the ACP child has answered but has not exited within the confirmation window, a delegated call settles with the resource outcome `unknown`; before, it was recorded as `exited_and_closed`. The child is not sent SIGKILL.
+- **Request bodies.** The dashboard decodes a request body across chunk boundaries, so a multi-byte character split between two chunks is no longer replaced; the 1 MB cap counts bytes. A body that is JSON but not an object (`null`, an array, a number) gets a 400 on the approval and challenge routes; before, `null` left the request without a response.
+- **`aegis project migrate`.** The command refuses a flat layout that holds run records, graphs, decisions, specs or workspaces, and changes nothing; it does not relocate them, and before it moved the rest and left them unreachable. A layout with only the older files migrates as before.
+- **Target directory wording.** `aegis project current`, `aegis doctor` and the dashboard said that with no target directory workers run in the current directory. A run is refused in that case; the text now says so. Two README sentences about the removed split workers are gone.
+- **Home directory guard.** The cleanup guard compares the home directory in both its named and its resolved form, so a home reached through a symlink is refused too.
+

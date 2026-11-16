@@ -204,6 +204,35 @@ describe("Dashboard spec reply (canvas mode)", () => {
       .toEqual(["Busy professionals; SQLite."]);
   }, 30000);
 
+  it("AEG-004: an answer whose multi-byte characters are split across request chunks is stored unchanged", async () => {
+    const root = freshRoot();
+    const { executionId } = createRefiningRun(root);
+    const server = await startDashboard(root, ["--canvas"], ASKING);
+    const opening = await request(server.url + specPath(executionId, "spec"));
+    const first = await post(server, specPath(executionId, "spec-reply"), { turn_id: opening.json.spec.turnId });
+    expect(first.status, first.body).toBe(200);
+
+    const answer = "你好，München 🌍";
+    const bytes = Buffer.from(JSON.stringify({ turn_id: first.json.spec.turnId, answer }), "utf8");
+    // Cut inside the first CJK character and inside the emoji: three chunks, two torn characters.
+    const cutA = bytes.indexOf(Buffer.from("你", "utf8")) + 1;
+    const cutB = bytes.indexOf(Buffer.from("🌍", "utf8")) + 2;
+    const u = new URL(server.url + specPath(executionId, "spec-reply"));
+    const reply = await new Promise<Resp>((resolve, reject) => {
+      const req = http.request({ hostname: u.hostname, port: Number(u.port), path: u.pathname + u.search, method: "POST", headers: { ...MUTATION_HEADERS, "Content-Length": String(bytes.length) } }, (res) => {
+        let body = "";
+        res.on("data", (c) => { body += c; });
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body, json: JSON.parse(body) }));
+      });
+      req.on("error", reject);
+      req.setNoDelay(true);
+      req.write(bytes.subarray(0, cutA));
+      setTimeout(() => { req.write(bytes.subarray(cutA, cutB)); setTimeout(() => req.end(bytes.subarray(cutB)), 150); }, 150);
+    });
+    expect(reply.status, reply.body).toBe(200);
+    expect(specFiles(root, executionId).transcript.filter((e) => e.role === "user").map((e) => e.content)).toEqual([answer]);
+  }, 30000);
+
   it("refuses an answer for a stale question with 409 and advances nothing", async () => {
     const root = freshRoot();
     const { executionId } = createRefiningRun(root);

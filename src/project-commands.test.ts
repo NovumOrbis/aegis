@@ -212,6 +212,20 @@ describe("cmdProjectMigrate", () => {
     expect(loadGlobalConfig(ROOT).activeProject).toBe("default");
   });
 
+  it.each(["runs", "graphs", "decisions"])("AEG-005: refuses a flat layout that holds %s and changes nothing", (dirName) => {
+    seedFlatLayout();
+    mkdirSync(join(ROOT, dirName), { recursive: true });
+    writeFileSync(join(ROOT, dirName, "run_1.json"), "{}", "utf8");
+    const before = readFileSync(join(ROOT, "audit-log.jsonl"), "utf8");
+
+    expect(() => cmdProjectMigrate(ROOT)).toThrow(new RegExp(`does not relocate \\(${dirName}\\)`));
+
+    expect(existsSync(join(ROOT, "projects"))).toBe(false);
+    expect(readFileSync(join(ROOT, "audit-log.jsonl"), "utf8")).toBe(before);
+    expect(existsSync(join(ROOT, "audit-log.jsonl.bak"))).toBe(false);
+    expect(existsSync(join(ROOT, dirName, "run_1.json"))).toBe(true);
+  });
+
   it("is idempotent — a second call is a no-op once migrated", () => {
     seedFlatLayout();
     cmdProjectMigrate(ROOT);

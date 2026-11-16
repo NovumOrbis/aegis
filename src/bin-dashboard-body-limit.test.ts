@@ -173,6 +173,7 @@ async function httpRequest(
       }
     );
     req.on("error", reject);
+    req.setTimeout(4000, () => req.destroy(new Error("no response within 4s")));
     if (options.body) req.write(options.body);
     req.end();
   });
@@ -217,6 +218,38 @@ describe("aegis-dashboard POST body size cap (fix M5)", () => {
       body: JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go", challengeId }),
     });
     expect(resp.status).toBe(200);
+  });
+
+  it("AEG-011: detail mode answers 400 to a body that is JSON but not an object", async () => {
+    server = await spawnServer(TEST_EXEC_ID);
+    for (const path of ["/approve", "/challenge"]) {
+      for (const body of ["null", "[]", "7"]) {
+        const resp = await httpRequest(server.url + path, { method: "POST", body });
+        expect(resp.status, `${path} ${body}`).toBe(400);
+        expect((resp.json as Record<string, unknown>).error, `${path} ${body}`).toBe("invalid_json");
+      }
+    }
+    expect((await httpRequest(server.url + "/healthz")).status).toBe(200);
+  }, 30000);
+
+  it("AEG-011: canvas mode answers 400 to a body that is JSON but not an object", async () => {
+    server = await spawnCanvas();
+    for (const path of ["/approve"]) {
+      for (const body of ["null", "[]"]) {
+        const resp = await httpRequest(server.url + path, { method: "POST", body });
+        expect(resp.status, `${path} ${body}`).toBe(400);
+        expect((resp.json as Record<string, unknown>).error, `${path} ${body}`).toBe("invalid_json");
+      }
+    }
+  }, 30000);
+
+  it("AEG-004: the 1MB cap counts bytes, so a body under 1M characters but over 1MB of UTF-8 is refused", async () => {
+    server = await spawnServer(TEST_EXEC_ID);
+    const body = JSON.stringify({ executionId: TEST_EXEC_ID, decision: "go", pad: "\u4f60".repeat(400_000) });
+    expect(body.length).toBeLessThan(1_048_576);
+    expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(1_048_576);
+    const resp = await httpRequest(server.url + "/approve", { method: "POST", body }).catch(() => ({ status: 413, json: null }));
+    expect(resp.status).toBe(413);
   });
 
   it("canvas mode: POST /approve with a body over 1MB returns 413", async () => {

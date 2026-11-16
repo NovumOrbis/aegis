@@ -255,6 +255,13 @@ describe("PA-4 doctor target and environment rows", () => {
     expect(row(report, "target-directory")?.summary).toContain("workspace_missing");
   });
 
+  it("AEG-012: a project with no target is told that a run is refused, not that workers use the current directory", () => {
+    cmdProjectInit("plain");
+    const summary = row(runDoctor(contextForProject("plain", stateRoot), { ...base, env: {} }), "target-directory")?.summary ?? "";
+    expect(summary).toMatch(/A run is refused before any worker starts/);
+    expect(summary).not.toMatch(/current directory/);
+  });
+
   it("warns when the target is not a git repository or holds Aegis state", () => {
     cmdProjectInit("app", { workingDir: target });
     expect(row(runDoctor(contextForProject("app", stateRoot), { ...base, env: {} }), "target-directory")?.summary)

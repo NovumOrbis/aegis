@@ -16,7 +16,8 @@
  * becomes the request id) or a method-not-found error when none is scripted. A
  * client notification gets no answer. `exit_on` names a method on which the
  * process exits (code in `exit`, default 3) instead of answering; `sleep`
- * delays the `session/prompt` answer. The response directory is compiled in
+ * delays the `session/prompt` answer; `linger` makes it ignore SIGTERM, write its
+ * process id to `pid` and stay alive that many seconds after stdin closes. The response directory is compiled in
  * because the approved child environment strips `AEGIS_*` variables.
  */
 import { spawnSync } from "node:child_process";
@@ -37,6 +38,10 @@ export interface NativeDeepseekFixture {
   exitOn(method: AcpFixtureMethod, code?: number): void;
   /** Sleep this many seconds before answering `session/prompt`. */
   sleepFor(seconds: number): void;
+  /** Ignore SIGTERM and stay alive this many seconds after stdin closes; records the process id. */
+  lingerFor(seconds: number): void;
+  /** The process id recorded by the last call made after {@link lingerFor}; null if none. */
+  lastPid(): number | null;
   callCount(): number;
   /** The argv (without argv[0]) of call `index` (0-based). */
   argv(index: number): string[];
@@ -51,6 +56,7 @@ export interface NativeDeepseekFixture {
 export const ACP_ID = "@ID@";
 
 const SOURCE = String.raw`#define _GNU_SOURCE
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,6 +88,16 @@ static void emit(const char *text, long id) {
 int main(int argc, char **argv) {
   char path[4096];
   int n = 0;
+  int linger = 0;
+  snprintf(path, sizeof(path), "%s/linger", FIXTURE_DIR);
+  char *lg = slurp(path, NULL);
+  if (lg != NULL && atoi(lg) > 0) {
+    linger = atoi(lg);
+    signal(SIGTERM, SIG_IGN);
+    snprintf(path, sizeof(path), "%s/pid", FIXTURE_DIR);
+    FILE *pf = fopen(path, "w");
+    if (pf != NULL) { fprintf(pf, "%d", (int)getpid()); fclose(pf); }
+  }
   snprintf(path, sizeof(path), "%s/calls.log", FIXTURE_DIR);
   FILE *log = fopen(path, "r");
   if (log != NULL) { int c; while ((c = fgetc(log)) != EOF) if (c == '\n') n++; fclose(log); }
@@ -139,6 +155,7 @@ int main(int argc, char **argv) {
       emit(response, id);
     }
   }
+  if (linger > 0) sleep((unsigned)linger);
   return 0;
 }
 `;
@@ -179,6 +196,13 @@ export function createNativeDeepseekFixture(prefix = "aegis-native-deepseek-fixt
     },
     sleepFor(seconds) {
       writeFileSync(join(dir, "sleep"), String(seconds), "utf8");
+    },
+    lingerFor(seconds) {
+      writeFileSync(join(dir, "linger"), String(seconds), "utf8");
+    },
+    lastPid() {
+      const file = join(dir, "pid");
+      return existsSync(file) ? Number(readFileSync(file, "utf8")) : null;
     },
     callCount() {
       const log = join(dir, "calls.log");

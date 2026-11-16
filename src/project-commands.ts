@@ -199,6 +199,9 @@ const FLAT_DIRS: Array<[string, (ctx: ProjectContext) => string]> = [
   ["approvals", (ctx) => ctx.approvalsDir],
 ];
 
+/** Flat-layout state the migration does not relocate; its presence refuses the migration. */
+const UNMIGRATED_STATE_DIRS = ["runs", "graphs", "decisions", "specs", "workspaces"];
+
 /**
  * Relocate a flat `.aegis/` layout into `projects/default/`. Each flat file
  * or directory is copied to its new project-scoped path, then the original
@@ -207,6 +210,21 @@ const FLAT_DIRS: Array<[string, (ctx: ProjectContext) => string]> = [
  */
 export function cmdProjectMigrate(aegisRoot: string = getAegisRoot()): void {
   if (!isLegacyLayout(aegisRoot)) return;
+
+  // This migration moves the pre-v4 files only. Run records, their graphs,
+  // decisions, specs and workspaces carry absolute bindings to the flat layout
+  // and are not relocated; moving the rest would leave them unreachable from the
+  // new project. Refuse before anything is copied or renamed.
+  const unmigrated = UNMIGRATED_STATE_DIRS.filter((dirName) => {
+    const dir = join(aegisRoot, dirName);
+    return existsSync(dir) && readdirSync(dir).length > 0;
+  });
+  if (unmigrated.length > 0) {
+    throw new Error(
+      `Aegis: this flat .aegis/ layout holds state that \`project migrate\` does not relocate (${unmigrated.join(", ")}). ` +
+      "Nothing was changed. Keep using the flat layout for these runs, or start a new project with `aegis project init <name> --working-dir <path>`."
+    );
+  }
 
   const ctx = contextForProject("default", aegisRoot);
   ensureProjectDirs(ctx);

@@ -143,7 +143,12 @@ export type CleanupOutcome =
  */
 function assertNotForbiddenTarget(physical: string): void {
   const { root } = parse(physical);
-  const forbidden = new Set<string>([root, resolve(homedir()), resolve(homedir(), "..")]);
+  // The target is a physical path, so the home directory is compared in both
+  // forms: as named, and resolved (a home reached through a symlink).
+  const home = resolve(homedir());
+  let physicalHome = home;
+  try { physicalHome = realpathSync(home); } catch { /* unreadable home: the named form still applies */ }
+  const forbidden = new Set<string>([root, home, resolve(home, ".."), physicalHome, resolve(physicalHome, "..")]);
   if (forbidden.has(physical)) {
     throw new CleanupRefusedError(
       `refusing cleanup: ${physical} is a protected location`,

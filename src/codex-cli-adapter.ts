@@ -246,27 +246,34 @@ export function runCodexCli(
     let stderrBytes = 0;
     let settled = false;
     const finish = (fn: () => void): void => { if (!settled) { settled = true; clearTimeout(timer); fn(); } };
-    const timer = setTimeout(() => finish(() => { child.kill(); rejectPromise(new Error(`codex CLI timed out after ${timeoutMs}ms`)); }), timeoutMs);
+    /**
+     * Stop the child and reject only once its exit is known: SIGTERM, SIGKILL after 1s, and after
+     * 3s without a close the failure says the exit was not confirmed. Used by every path that gives
+     * up on a running child (time-out, output limit, stop request), so a failure is never reported
+     * while the process is silently left running.
+     */
+    const stopAndReject = (reason: string): void => finish(() => {
+      child.kill();
+      const escalate = setTimeout(() => child.kill("SIGKILL"), 1000);
+      const unconfirmed = setTimeout(() => {
+        clearTimeout(escalate);
+        rejectPromise(markTermination(new Error(`${reason}; its exit was not confirmed`), "unknown"));
+      }, 3000);
+      child.once("close", () => {
+        clearTimeout(escalate);
+        clearTimeout(unconfirmed);
+        rejectPromise(markTermination(new Error(reason), "confirmed"));
+      });
+    });
+    const timer = setTimeout(() => stopAndReject(`codex CLI timed out after ${timeoutMs}ms`), timeoutMs);
     if (signal !== undefined) {
-      signal.addEventListener("abort", () => finish(() => {
-        child.kill();
-        const escalate = setTimeout(() => child.kill("SIGKILL"), 1000);
-        const unconfirmed = setTimeout(() => {
-          clearTimeout(escalate);
-          rejectPromise(markTermination(new Error("codex CLI was stopped by Aegis request; its exit was not confirmed"), "unknown"));
-        }, 3000);
-        child.once("close", () => {
-          clearTimeout(escalate);
-          clearTimeout(unconfirmed);
-          rejectPromise(markTermination(new Error("codex CLI was stopped by Aegis request"), "confirmed"));
-        });
-      }), { once: true });
+      signal.addEventListener("abort", () => stopAndReject("codex CLI was stopped by Aegis request"), { once: true });
     }
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
       stdout += chunk;
       if (Buffer.byteLength(stdout, "utf8") + stderrBytes > CODEX_MAX_OUTPUT_BYTES) {
-        finish(() => { child.kill(); rejectPromise(new Error("codex CLI output exceeded maxBuffer")); });
+        stopAndReject("codex CLI output exceeded maxBuffer");
       }
     });
     // stderr may carry prompt or file content; only its size is kept.
