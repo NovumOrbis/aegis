@@ -71,14 +71,44 @@ describe("empty_dependency", () => {
 // ─── Contradiction detection ──────────────────────────────────────────────────
 
 describe("contradiction", () => {
-  it("detects pass/fail contradiction between two nodes", () => {
+  // A keyword contradiction is a hint for a reader. It is reported under
+  // `advisories` and never fails the check (AEG-009).
+  it("reports a pass/fail keyword contradiction between two nodes as an advisory", () => {
     const outputs = makeOutputs({
       n3: "No issues found. All tests pass. LGTM.",
       n4: "3 tests failed: test_auth, test_login, test_jwt",
     });
     const result = checkConsistency(outputs, PLAN);
-    const contradictions = result.issues.filter(i => i.type === "contradiction");
-    expect(contradictions.length).toBeGreaterThan(0);
+    expect((result.advisories ?? []).filter(i => i.type === "contradiction").length).toBeGreaterThan(0);
+    expect(result.issues.filter(i => i.type === "contradiction")).toHaveLength(0);
+  });
+
+  it("AEG-009: \"0 failed\" beside \"passed\" does not fail the check", () => {
+    const outputs = makeOutputs({
+      n1: "Research complete. All 20 tests passed. No errors in the requirements.",
+      n2: "Implementation complete. All 20 tests passed, 0 failed.",
+    });
+    const result = checkConsistency(outputs, PLAN);
+    expect(result.passed).toBe(true);
+    expect(result.issues).toEqual([]);
+  });
+
+  it("AEG-009: a structural issue still fails the check when an advisory is also present", () => {
+    const outputs = makeOutputs({
+      n1: "short",
+      n2: "Implementation passed every check and the result is documented here.",
+      n4: "The run failed one unrelated lint rule; details are in the notes.",
+    });
+    const result = checkConsistency(outputs, PLAN);
+    expect(result.passed).toBe(false);
+    expect(result.issues.map(i => i.type)).toContain("empty_dependency");
+    expect(result.issues.map(i => i.type)).not.toContain("contradiction");
+    expect((result.advisories ?? []).map(i => i.type)).toContain("contradiction");
+  });
+
+  it("AEG-009: a result without advisories carries no advisories key", () => {
+    const result = checkConsistency(makeOutputs({ n1: "Research complete and written up in full detail." }), PLAN);
+    expect("advisories" in result).toBe(false);
   });
 
   it("does not flag consistent outputs", () => {
@@ -88,16 +118,17 @@ describe("contradiction", () => {
     });
     const result = checkConsistency(outputs, PLAN);
     expect(result.issues.filter(i => i.type === "contradiction")).toHaveLength(0);
+    expect((result.advisories ?? []).filter(i => i.type === "contradiction")).toHaveLength(0);
   });
 
-  it("detects no-errors vs errors contradiction", () => {
+  it("reports a no-errors vs errors keyword contradiction as an advisory", () => {
     const outputs = makeOutputs({
       n2: "Updated auth.ts. No errors encountered.",
       n4: "2 errors found during testing.",
     });
     const result = checkConsistency(outputs, PLAN);
-    const contradictions = result.issues.filter(i => i.type === "contradiction");
-    expect(contradictions.length).toBeGreaterThan(0);
+    expect((result.advisories ?? []).filter(i => i.type === "contradiction").length).toBeGreaterThan(0);
+    expect(result.issues.filter(i => i.type === "contradiction")).toHaveLength(0);
   });
 });
 

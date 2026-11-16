@@ -65,9 +65,9 @@ describe("loadPolicyConfig — v4.2 fields", () => {
     expect(cfg.modelOverrides).toEqual({ review: "opus" });
   });
 
-  it("rejects a non-array allowedModels", () => {
+  it("rejects the policy file for a non-array allowedModels", () => {
     writePolicy({ allowedModels: "opus" });
-    expect(loadPolicyConfig(configPath, dir).allowedModels).toBeUndefined();
+    expect(() => loadPolicyConfig(configPath, dir)).toThrow(/invalid security field allowedModels /);
   });
 });
 

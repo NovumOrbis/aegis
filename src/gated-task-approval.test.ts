@@ -196,7 +196,8 @@ describe("PA-2 canonical gated-task derivation (one source)", () => {
   it("derives hard-floor, L4-destructive and policy reasons in canonical order with a stable digest", async () => {
     const r = await runToGate(plan("Clean up", [
       node("n2", "Remove legacy files", "delete the legacy/ directory files", "implement", "L4", ["fileRead", "fileWrite"]),
-      node("n1", "Rotate the API key", "Update the API key loading in src/config.ts", "implement", "L2", ["fileRead", "fileWrite"]),
+      // Two unordered implement tasks may not declare the same file (AEG-008), so n1 names its own.
+      { ...node("n1", "Rotate the API key", "Update the API key loading in src/config.ts", "implement", "L2", ["fileRead", "fileWrite"]), artifacts: ["src/config.ts"] },
     ]));
     const source = loadAuthoritativeWorkerSource({ projectContext: r.ctx, runId: r.runId }, r.executionId);
     if (!source.ok) throw new Error(source.reason);

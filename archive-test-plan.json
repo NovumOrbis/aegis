@@ -1554,7 +1554,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "ee24dbbd7ff3c2753b406cc618062dcbc2dfa7bac5077a904fe909ffdead3e3b",
+      "sha256": "180e3853657d5cabf7085b44b19333b3146cb968825e66583cd7d99fbe538cf8",
       "stage2_2_attempt": {
         "not_started": 13
       },
@@ -2704,7 +2704,7 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "c731d3eb3c70541aee0616a7afec368a5924ba4216f9af45098ad202ea7f6aee",
+      "sha256": "d651ce13b40d12e88dbeb1c5c407f40ecb0307d4be19ee39c20b1a4bf8eaecd3",
       "stage2_2_attempt": {
         "failed": 28
       },
@@ -3280,7 +3280,7 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "f58e98d3ad6202abe45ab6d9d72cced8013fc27ffb1c4e8cf1b8926c6680372d",
+      "sha256": "c4d3b30d9bed6ab5e8f266227b4b784f6dc8b5fbead64a291a5d625f503947bc",
       "stage2_2_attempt": {
         "failed": 28,
         "passed": 15
@@ -3477,7 +3477,7 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "c7362345d17cf970f2e430a19ecbda751312c62770e5258f8ab33aeb9f489bea",
+      "sha256": "4243acac5cc08bab02f14d9f6b90a8901bf6140507711b35c9f4561ebb193a17",
       "stage2_2_attempt": {
         "passed": 23
       },
@@ -3954,7 +3954,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "32aa7d46a51cddf7c1533f2ba5f50199ac51279c694239be950450dbf191c448",
+      "sha256": "baa56934d650663e1906c6ff27e9128cd2b6f62f5c54589a4874684f6e85c487",
       "stage2_2_attempt": {
         "not_started": 12
       },
@@ -3973,7 +3973,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "ad716c146ed47baece2d25cb61daea66d66baf9d3576f84d0a4338c18ecc9fc5",
+      "sha256": "74db80a9376f7a86f32658fe59454489bd3bcb0264c9aa2c29b424578449f07d",
       "stage2_2_attempt": {
         "passed": 61
       },
@@ -5085,5 +5085,6 @@
   "legacy_cleanup_note": "16 November 2026 legacy cleanup: removed with their only subjects (the unused Claude API and OpenAI-compatible HTTP executors, and the compile-time-disabled SubAgentBridge.resumeFromCheckpoint): src/checkpoint-resume.test.ts, src/claude-api-executor.test.ts, src/openai-executor.test.ts. sha256 values updated for src/corrective-security.test.ts, src/harness-registry.test.ts, src/semantic-integrity-round2.test.ts (cases for the removed code deleted); recorded results predate these edits.",
   "timeout_budget_note": "16 November 2026: src/bin-spec-reply.test.ts gives its case \"CLI confirmation refuses premature states without writes, then confirms exactly once\" a per-test budget of 20 s. The case runs twelve CLI processes in sequence (about 1.5 s on an idle host, up to 5.2 s measured under load) and had timed out once at the 5 s default. No assertion changed; its sha256 is updated.",
   "review_fixes_note": "16 November 2026, after an external review: four test files gained twelve regression cases, three each (src/policy-gate-selection.test.ts, src/policy-gate.test.ts, src/final-product-experience.test.ts, src/bin-dashboard-project-resolution.test.ts). No existing assertion changed; src/dashboard-dag-interaction.test.ts only loads two more page helpers into its harness and its sha256 is updated too. Their sha256 values are updated; the cases counts and recorded run results in their rows are those of the earlier complete run and do not include the new cases.",
-  "review_fixes_note_2": "16 November 2026, second set of review corrections: eight test files gained fifteen regression cases (src/codex-cli-adapter.test.ts 3, src/deepseek-acp-adapter.test.ts 2, src/delegation.test.ts 1, src/bin-dashboard-body-limit.test.ts 3, src/bin-dashboard-spec-reply.test.ts 1, src/project-commands.test.ts 3 from one parameterised case, src/pa4-private-alpha-onboarding.test.ts 1, src/protected-cleanup.test.ts 1). No existing assertion changed; src/bin-dashboard-body-limit.test.ts also gives its HTTP helper a 4-second response time-out. Two fixtures under src/test-support gained opt-in options. Their sha256 values are updated; the cases counts and recorded run results in their rows are those of the earlier complete run and do not include the new cases."
+  "review_fixes_note_2": "16 November 2026, second set of review corrections: eight test files gained fifteen regression cases (src/codex-cli-adapter.test.ts 3, src/deepseek-acp-adapter.test.ts 2, src/delegation.test.ts 1, src/bin-dashboard-body-limit.test.ts 3, src/bin-dashboard-spec-reply.test.ts 1, src/project-commands.test.ts 3 from one parameterised case, src/pa4-private-alpha-onboarding.test.ts 1, src/protected-cleanup.test.ts 1). No existing assertion changed; src/bin-dashboard-body-limit.test.ts also gives its HTTP helper a 4-second response time-out. Two fixtures under src/test-support gained opt-in options. Their sha256 values are updated; the cases counts and recorded run results in their rows are those of the earlier complete run and do not include the new cases.",
+  "review_fixes_note_3": "16 November 2026, final contract corrections: the suite grew by 27 cases in four test files (src/consistency-checker.test.ts +3, src/orchestration-runtime.test.ts +1, src/pa8-artifact-verification.test.ts +5, src/policy-gate.test.ts +18). Assertions were changed where the contract they pinned was changed on purpose: two cases in src/consistency-checker.test.ts now expect a keyword contradiction under advisories; one case in src/orchestration-runtime.test.ts now triggers the consistency failure with a structural finding; three cases added to src/policy-gate.test.ts by the first set (a malformed capability read as a denial) were replaced by cases that expect the policy file to be rejected; one case in src/policy-gate-selection.test.ts now expects a rejection where it expected the field to be dropped. One fixture in src/gated-task-approval.test.ts declared the same file for two unordered implement tasks and now gives one of them its own file; no assertion there changed. Their sha256 values are updated; the cases counts and recorded run results in their rows are those of the earlier complete run."
 }

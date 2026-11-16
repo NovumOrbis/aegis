@@ -1474,6 +1474,7 @@ export class SubAgentBridge {
           node_id: spec.nodeId,
           audit_layer: "consistency",
           issues: consistency.issues,
+          ...(consistency.advisories !== undefined ? { advisories: consistency.advisories } : {}),
           remediation_action: remediation.action,
           remediation_reason: remediation.reason,
         });
@@ -1483,6 +1484,7 @@ export class SubAgentBridge {
         node_id: spec.nodeId,
         audit_layer: "consistency",
         issues: [],
+        ...(consistency.advisories !== undefined ? { advisories: consistency.advisories } : {}),
       });
     }
 

@@ -460,14 +460,23 @@ function nodeTypeAllows(nodeType: string, capability: Capability): boolean {
 const HARNESS_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 const VALID_MODEL_TIERS: ModelTier[] = ["haiku", "sonnet", "opus"];
 const VALID_RISKS_FOR_TIER_MAP = ["L1", "L2", "L3"] as const;
+const POLICY_CAPABILITY_KEYS = ["fileWrite", "shell", "network", "gitOps"] as const satisfies readonly Capability[];
 
 function warnInvalid(reason: string): void {
   process.stderr.write(`[aegis] policy: ignoring invalid config — ${reason}, using defaults\n`);
 }
 
-/** A malformed tightening field is not ignored: it is applied as a denial. */
-function warnDenied(reason: string, denied: string): void {
-  process.stderr.write(`[aegis] policy: invalid config — ${reason}; ${denied} is denied\n`);
+/**
+ * An explicitly supplied security constraint that is malformed rejects the
+ * whole policy file. Dropping it would leave the permissive default in force
+ * while the operator believes the constraint applies. `field` is the path of
+ * the offending value inside the policy document.
+ */
+function rejectSecurityField(field: string, requirement: string, got: unknown): never {
+  throw new PolicyIntegrityError(
+    "policy_malformed",
+    `policy_malformed: invalid security field ${field} — ${requirement} (got ${JSON.stringify(got)}); the policy file is rejected`,
+  );
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -507,7 +516,7 @@ function isSafeProviderBaseUrl(raw: string): boolean {
 
 /**
  * Thrown by `loadPolicyConfig` and `evaluatePolicy` when a policy file is
- * unreadable, has a bad signature, or contains malformed JSON. Callers on
+ * unreadable, has a bad signature, contains malformed JSON, or carries an invalid security constraint. Callers on
  * the enforcement path must never silently discard or override this error.
  */
 export class PolicyIntegrityError extends Error {
@@ -635,7 +644,8 @@ export type PolicyLoadRejection =
  *  4. Read bytes → compute sha256 before any parse
  *  5. If .sig present: verify → policy_signature_invalid on failure
  *  6. Parse JSON → policy_malformed on failure
- *  7. Sanitize → return { config, policySource }
+ *  7. Sanitize → policy_malformed on an invalid security constraint; otherwise
+ *     return { config, policySource }
  *
  * Returns `{ config, policySource }` on success, or a typed rejection.
  */
@@ -732,8 +742,17 @@ export function loadPolicyForDecision(
     };
   }
 
-  // 7. Sanitize (field-level drops with warnings, unchanged)
-  const config = sanitizePolicyConfig(parsed);
+  // 7. Sanitize. Ordinary fields are dropped with a warning; a malformed
+  //    security constraint rejects the file (fail closed).
+  let config: PolicyConfig;
+  try {
+    config = sanitizePolicyConfig(parsed);
+  } catch (err) {
+    if (err instanceof PolicyIntegrityError && err.code === "policy_malformed") {
+      return { error: `${err.message.replace(/^policy_malformed: /, "")} in policy file ${resolvedPath}`, code: "policy_malformed" };
+    }
+    throw err;
+  }
 
   return {
     config,
@@ -746,7 +765,12 @@ export function loadPolicyForDecision(
   };
 }
 
-/** Validate and coerce a parsed policy document into a PolicyConfig, dropping invalid fields. */
+/**
+ * Validate and coerce a parsed policy document into a PolicyConfig. An invalid
+ * ordinary field is dropped with a warning. An invalid security constraint
+ * (capabilities, allowedHarnesses, allowedModels, requireApprovalForTypes,
+ * prePlanRiskFloor or its alias) throws `PolicyIntegrityError("policy_malformed")`.
+ */
 function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
   if (!isPlainObject(parsed)) {
     warnInvalid(`policy file is not a JSON object (got ${JSON.stringify(parsed)})`);
@@ -782,13 +806,16 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
     }
   }
 
-  if ("prePlanRiskFloor" in raw || "pre_plan_risk_floor" in raw) {
-    const v = raw.prePlanRiskFloor ?? raw.pre_plan_risk_floor;
-    if (v === "L2" || v === "L3" || v === "L4") {
-      config.prePlanRiskFloor = v;
-    } else {
-      warnInvalid(`prePlanRiskFloor must be "L2" | "L3" | "L4" (got ${JSON.stringify(v)})`);
+  // Security constraint: each spelling that is present must be valid, and the
+  // two must agree when both are given.
+  for (const key of ["prePlanRiskFloor", "pre_plan_risk_floor"] as const) {
+    if (!(key in raw)) continue;
+    const v = raw[key];
+    if (v !== "L2" && v !== "L3" && v !== "L4") rejectSecurityField(key, 'must be "L2" | "L3" | "L4"', v);
+    if (config.prePlanRiskFloor !== undefined && config.prePlanRiskFloor !== v) {
+      rejectSecurityField(key, `must equal prePlanRiskFloor (${JSON.stringify(config.prePlanRiskFloor)}) when both spellings are given`, v);
     }
+    config.prePlanRiskFloor = v;
   }
 
   if ("executor" in raw) {
@@ -863,35 +890,32 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
     }
   }
 
+  // Security constraint: a capability entry can only tighten. A malformed block
+  // or entry, or a capability name Aegis does not know, rejects the file.
   if ("capabilities" in raw) {
     const v = raw.capabilities;
-    if (isPlainObject(v)) {
-      const caps: Partial<Record<Capability, boolean>> = {};
-      for (const key of ["fileWrite", "shell", "network", "gitOps"] as Capability[]) {
-        if (!(key in v)) continue;
-        const cv = v[key];
-        if (typeof cv === "boolean") caps[key] = cv;
-        else {
-          // A capability entry can only tighten. A malformed one must not fall
-          // back to the permissive default, so it is read as a denial.
-          caps[key] = false;
-          warnDenied(`capabilities.${key} must be a boolean (got ${JSON.stringify(cv)})`, `capabilities.${key}`);
-        }
-      }
-      if (Object.keys(caps).length > 0) config.capabilities = caps;
-    } else {
-      config.capabilities = { fileWrite: false, shell: false, network: false, gitOps: false };
-      warnDenied(`capabilities must be an object (got ${JSON.stringify(v)})`, "every capability");
+    if (!isPlainObject(v)) rejectSecurityField("capabilities", "must be an object", v);
+    const known: readonly string[] = POLICY_CAPABILITY_KEYS;
+    const caps: Partial<Record<Capability, boolean>> = {};
+    for (const [key, cv] of Object.entries(v)) {
+      if (!known.includes(key)) rejectSecurityField(`capabilities.${key}`, `is not a capability (expected ${POLICY_CAPABILITY_KEYS.join(" | ")})`, cv);
+      if (typeof cv !== "boolean") rejectSecurityField(`capabilities.${key}`, "must be a boolean", cv);
+      caps[key as Capability] = cv;
     }
+    if (Object.keys(caps).length > 0) config.capabilities = caps;
   }
 
+  // Security constraint: a node type that does not exist would never match.
   if ("requireApprovalForTypes" in raw) {
     const v = raw.requireApprovalForTypes;
-    if (Array.isArray(v) && v.every((x) => typeof x === "string")) {
-      config.requireApprovalForTypes = v;
-    } else {
-      warnInvalid(`requireApprovalForTypes must be an array of strings (got ${JSON.stringify(v)})`);
-    }
+    if (!Array.isArray(v)) rejectSecurityField("requireApprovalForTypes", "must be an array of node types", v);
+    const nodeTypes: readonly string[] = GOVERNED_NODE_TYPES;
+    v.forEach((entry, index) => {
+      if (typeof entry !== "string" || !nodeTypes.includes(entry)) {
+        rejectSecurityField(`requireApprovalForTypes[${index}]`, `must be one of ${GOVERNED_NODE_TYPES.join(" | ")}`, entry);
+      }
+    });
+    config.requireApprovalForTypes = v as string[];
   }
 
   if ("modelTierMap" in raw) {
@@ -982,22 +1006,27 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
     }
   }
 
+  // Security constraints: an allow-list that cannot be read must not become "no list".
   if ("allowedModels" in raw) {
     const v = raw.allowedModels;
-    if (Array.isArray(v) && v.every((x) => x === "haiku" || x === "sonnet" || x === "opus")) {
-      config.allowedModels = v as string[];
-    } else {
-      warnInvalid(`allowedModels must be an array of "haiku" | "sonnet" | "opus" (got ${JSON.stringify(v)})`);
-    }
+    if (!Array.isArray(v)) rejectSecurityField("allowedModels", 'must be an array of "haiku" | "sonnet" | "opus"', v);
+    v.forEach((entry, index) => {
+      if (entry !== "haiku" && entry !== "sonnet" && entry !== "opus") {
+        rejectSecurityField(`allowedModels[${index}]`, 'must be "haiku" | "sonnet" | "opus"', entry);
+      }
+    });
+    config.allowedModels = v as string[];
   }
 
   if ("allowedHarnesses" in raw) {
     const v = raw.allowedHarnesses;
-    if (Array.isArray(v) && v.every((x) => typeof x === "string" && HARNESS_RE.test(x))) {
-      config.allowedHarnesses = v as string[];
-    } else {
-      warnInvalid(`allowedHarnesses must be an array of harness ids (got ${JSON.stringify(v)})`);
-    }
+    if (!Array.isArray(v)) rejectSecurityField("allowedHarnesses", "must be an array of harness ids", v);
+    v.forEach((entry, index) => {
+      if (typeof entry !== "string" || !HARNESS_RE.test(entry)) {
+        rejectSecurityField(`allowedHarnesses[${index}]`, "must match /^[a-zA-Z0-9_-]{1,32}$/", entry);
+      }
+    });
+    config.allowedHarnesses = v as string[];
   }
 
   // v4.4 autonomy block. Presence of the key engages the layer; a malformed

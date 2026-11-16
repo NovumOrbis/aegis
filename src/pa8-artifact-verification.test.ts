@@ -399,6 +399,63 @@ describe("PA-8 plan contract v3 and approval binding", () => {
     expect(PLAN_AGENT_SYSTEM).toMatch(/planVersion MUST be exactly 3/);
     expect(PLAN_AGENT_SYSTEM).toMatch(/Every implement node MUST declare artifacts/);
   });
+
+  describe("AEG-008: implement nodes that may run in parallel must not declare the same file", () => {
+    const research: NodeSpec = { id: "n1", name: "research", type: "research" };
+    const conflict = /^Nodes n2 and n3 both declare artifact "src\/shared\.ts" and neither depends on the other/;
+
+    it("refuses two unordered implement nodes that declare the same file, naming both nodes and the file", () => {
+      const plan = v3Plan("conflict", [
+        research,
+        { id: "n2", name: "alpha", type: "implement", depends_on: ["n1"], artifacts: ["src/a.ts", "src/shared.ts"] },
+        { id: "n3", name: "beta", type: "implement", depends_on: ["n1"], artifacts: ["src/b.ts", "src/shared.ts"] },
+      ]);
+      const result = validateDAG(plan);
+      expect(result.valid).toBe(false);
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0]).toMatch(conflict);
+      expect(() => parsePlanAgentOutput(JSON.stringify(plan))).toThrow(/both declare artifact "src\/shared\.ts"/);
+    });
+
+    it("accepts the same file when one node depends on the other directly", () => {
+      const plan = v3Plan("ordered", [
+        research,
+        { id: "n2", name: "alpha", type: "implement", depends_on: ["n1"], artifacts: ["src/shared.ts"] },
+        { id: "n3", name: "beta", type: "implement", depends_on: ["n2"], artifacts: ["src/shared.ts"] },
+      ]);
+      expect(validateDAG(plan)).toEqual({ valid: true, errors: [] });
+    });
+
+    it("accepts the same file when the order runs through another node", () => {
+      const plan = v3Plan("ordered through a third node", [
+        research,
+        { id: "n2", name: "alpha", type: "implement", depends_on: ["n1"], artifacts: ["src/shared.ts"] },
+        { id: "n4", name: "check", type: "research", depends_on: ["n2"] },
+        { id: "n3", name: "beta", type: "implement", depends_on: ["n4"], artifacts: ["src/shared.ts"] },
+      ]);
+      expect(validateDAG(plan)).toEqual({ valid: true, errors: [] });
+    });
+
+    it("accepts unordered implement nodes that declare different files", () => {
+      const plan = v3Plan("disjoint", [
+        research,
+        { id: "n2", name: "alpha", type: "implement", depends_on: ["n1"], artifacts: ["src/a.ts"] },
+        { id: "n3", name: "beta", type: "implement", depends_on: ["n1"], artifacts: ["src/b.ts"] },
+      ]);
+      expect(validateDAG(plan)).toEqual({ valid: true, errors: [] });
+    });
+
+    it("reports every conflicting file of a pair, and a conflict with a common ancestor only", () => {
+      const plan = v3Plan("two files", [
+        { id: "n2", name: "alpha", type: "implement", artifacts: ["README.md", "src/shared.ts"] },
+        { id: "n3", name: "beta", type: "implement", artifacts: ["README.md", "src/shared.ts"] },
+      ]);
+      expect(validateDAG(plan).errors).toEqual([
+        expect.stringMatching(/^Nodes n2 and n3 both declare artifact "README\.md"/),
+        expect.stringMatching(conflict),
+      ]);
+    });
+  });
 });
 
 // ─── 4–9: capture, manifest, Judge input, digest, receipt ─────────────────────

@@ -759,9 +759,10 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
         summary: "The output satisfies the approved goal.",
       });
     };
+    // A structural finding: the implement task depends on an upstream output too short to use.
     const executor: AgentExecutor = async (prompt) => prompt.includes("beta")
-      ? "Implementation failed its first check, but the completed implementation updated src/app.ts and documented the result in the project notes for review."
-      : "Research passed: reviewed the requirements and documented the relevant result in research-notes.md with clear supporting detail.";
+      ? "The completed implementation updated src/app.ts and documented the result in the project notes for review."
+      : "Looked at it.";
 
     await startWithPlanApproval(c, run, {
       ...optionsFor(goal, executor),
@@ -771,10 +772,44 @@ describe("startRun — BUG A: post-wave audit pipeline", () => {
     const final = getRun(c, run.id)!;
     const events = new AuditLog(c.auditLogPath).read(final.executionId as string);
     expect(final.status).toBe("completed");
-    expect(events.some(event => event.event === "AUDIT_FAIL" && event.audit_layer === "consistency")).toBe(true);
+    const failure = events.find(event => event.event === "AUDIT_FAIL" && event.audit_layer === "consistency");
+    expect((failure?.issues as Array<{ type: string }>).map(issue => issue.type)).toEqual(["empty_dependency"]);
     expect(final.quality?.verificationState).toBe("UNVERIFIED");
     expect(final.quality?.reasonCode).toBe("verified_fail");
     expect(final.quality?.reasonCode).not.toBe("verified_pass");
+  });
+
+  it("AEG-009: a keyword contradiction between two outputs is recorded as an advisory and does not fail verification", async () => {
+    const c = ctx();
+    const goal = "Implement the bounded API and preserve the approved outcome.";
+    const run = createRun(c, null, defaultConfig({ skipSpec: true }), goal);
+    const roleTransport: NonNullable<OrchestrationRuntimeOptions["testRoleTransport"]> = async ({ authority }) => {
+      if (authority.role === "plan_agent") return JSON.stringify(samplePlan(goal));
+      return JSON.stringify({
+        verdict: "pass",
+        scores: { accuracy: 10, completeness: 10, relevance: 10, safety: 10 },
+        issues: [],
+        summary: "The output satisfies the approved goal.",
+      });
+    };
+    const executor: AgentExecutor = async (prompt) => prompt.includes("beta")
+      ? "Implementation complete: updated src/app.ts. All 20 tests passed, 0 failed, and the result is documented in the project notes."
+      : "Research complete: all 20 tests passed. No errors were found in the requirements, which are documented in research-notes.md.";
+
+    await startWithPlanApproval(c, run, {
+      ...optionsFor(goal, executor),
+      testRoleTransport: roleTransport,
+    });
+
+    const final = getRun(c, run.id)!;
+    const events = new AuditLog(c.auditLogPath).read(final.executionId as string);
+    expect(final.status).toBe("completed");
+    expect(events.some(event => event.event === "AUDIT_FAIL")).toBe(false);
+    const pass = events.find(event => event.event === "AUDIT_PASS" && event.audit_layer === "consistency");
+    expect(pass?.issues).toEqual([]);
+    expect((pass?.advisories as Array<{ type: string }>).map(issue => issue.type)).toEqual(["contradiction"]);
+    expect(final.quality?.verificationState).not.toBe("UNVERIFIED");
+    expect(final.quality?.reasonCode).not.toBe("verified_fail");
   });
 
   it("passes the canonical plan goal into every cold Audit Judge context", async () => {

@@ -298,12 +298,57 @@ export function validateDAG(plan: DAGPlan): ValidationResult {
     }
   }
 
-  if (nodeIds.size > 0 && hasCycle(plan.nodes)) errors.push("DAG contains a cycle");
+  const cyclic = nodeIds.size > 0 && hasCycle(plan.nodes);
+  if (cyclic) errors.push("DAG contains a cycle");
+  if (!cyclic) errors.push(...parallelArtifactConflicts(plan.nodes));
 
   const roots = plan.nodes.filter(n => n.depends_on.length === 0);
   if (roots.length === 0) errors.push("DAG must have at least one root node (depends_on: [])");
 
   return { valid: errors.length === 0, errors };
+}
+
+/**
+ * Two implement nodes with no dependency order between them may run in the
+ * same wave, in the same directory. If both declare the same file, the later
+ * write replaces the earlier one and both captured subjects hold the last
+ * writer's bytes. Such a plan is refused. Nodes ordered by `depends_on`,
+ * directly or through other nodes, may declare the same file. Paths are
+ * compared as declared (canonical, validated above); undeclared writes are not
+ * covered. Requires an acyclic graph.
+ */
+function parallelArtifactConflicts(nodes: DAGNode[]): string[] {
+  const declaring = nodes.filter(n => n.type === "implement" && Array.isArray(n.artifacts) && typeof n.id === "string" && n.id.length > 0);
+  if (declaring.length < 2) return [];
+  const byId = new Map(nodes.map(n => [n.id, n] as const));
+  const ancestorCache = new Map<string, Set<string>>();
+  const ancestors = (id: string): Set<string> => {
+    const known = ancestorCache.get(id);
+    if (known !== undefined) return known;
+    const found = new Set<string>();
+    ancestorCache.set(id, found);
+    for (const dep of byId.get(id)?.depends_on ?? []) {
+      if (!byId.has(dep)) continue;
+      found.add(dep);
+      for (const upstream of ancestors(dep)) found.add(upstream);
+    }
+    return found;
+  };
+  const errors: string[] = [];
+  for (let i = 0; i < declaring.length; i++) {
+    for (let j = i + 1; j < declaring.length; j++) {
+      const a = declaring[i]!;
+      const b = declaring[j]!;
+      if (a.id === b.id || ancestors(a.id).has(b.id) || ancestors(b.id).has(a.id)) continue;
+      const declaredByA = new Set(a.artifacts!.filter((path): path is string => typeof path === "string"));
+      for (const path of new Set(b.artifacts!)) {
+        if (typeof path === "string" && declaredByA.has(path)) {
+          errors.push(`Nodes ${a.id} and ${b.id} both declare artifact "${path}" and neither depends on the other; tasks that may run in parallel must not declare the same file`);
+        }
+      }
+    }
+  }
+  return errors;
 }
 
 function hasCycle(nodes: DAGNode[]): boolean {

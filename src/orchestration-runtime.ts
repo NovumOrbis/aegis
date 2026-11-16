@@ -2402,14 +2402,17 @@ function runConsistencyLayer(pc: PostWaveAuditContext, outputs: NodeOutput[]): v
         node_id: "*",
         audit_layer: "consistency",
         issues: consistency.issues,
+        ...(consistency.advisories !== undefined ? { advisories: consistency.advisories } : {}),
         remediation_action: remediation.action,
         remediation_reason: remediation.reason,
       });
     } else {
+      // Advisories are recorded for a reader and are not a finding: the layer passed.
       log.append("AUDIT_PASS", executionId, {
         node_id: "*",
         audit_layer: "consistency",
         issues: [],
+        ...(consistency.advisories !== undefined ? { advisories: consistency.advisories } : {}),
       });
     }
   }

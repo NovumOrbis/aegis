@@ -67,6 +67,7 @@ Rules:
 - No cycles in depends_on
 - All depends_on references must be valid node IDs in this plan
 - Prefer parallel nodes where possible (depends_on: [])
+- Two implement nodes may declare the same file only when one depends on the other, directly or through other nodes. A plan in which two implement nodes with no dependency order declare the same file is rejected; order them with depends_on or give each its own files
 - risk_level: L1=trivial/single-file, L2=low/<5 files reversible, L3=medium/multi-module, L4=high/deploy/secrets
 
 Return only the JSON object accepted by the supplied schema. Do not return Markdown, code fences, explanatory prose, or implementation text outside that object.`;

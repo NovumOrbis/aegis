@@ -184,10 +184,14 @@ list the pinned harness, the policy contradicts itself and PolicyGate refuses to
 evaluate it, naming the node, the harness and the list. Nothing is clamped in
 that case.
 
-A malformed entry under `capabilities` (anything but `true` or `false`) is read
-as `false` for that capability, and a `capabilities` value that is not an
-object denies all four. Either way a line on stderr names the denied field.
-Other malformed fields are still dropped with a stderr warning.
+A malformed security constraint rejects the whole policy file
+(`policy_malformed`), and the message names the field. This covers
+`capabilities` (an object of the four known capability names with boolean
+values), `allowedHarnesses`, `allowedModels`, `requireApprovalForTypes` (known
+node types only) and `prePlanRiskFloor` with its alias `pre_plan_risk_floor`
+(which must agree when both are given). No run is planned from a rejected file.
+Other malformed fields are still dropped with a stderr warning, and a field
+that is absent keeps its default.
 
 Optional delegation (absent means no delegation exists):
 

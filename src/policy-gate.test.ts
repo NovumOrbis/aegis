@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
-import { evaluatePolicy, loadPolicyConfig, POLICY_DEFAULTS, riskCap } from "./policy-gate.js";
+import { evaluatePolicy, loadPolicyConfig, loadPolicyForDecision, PolicyIntegrityError, POLICY_DEFAULTS, riskCap } from "./policy-gate.js";
 import { PatternStore } from "./pattern-store.js";
 import type { DAGPlan } from "./decomposer.js";
 
@@ -135,39 +135,80 @@ describe("evaluatePolicy — policy file tightening", () => {
     expect(decision.nodes["n2"]!.allowShell).toBe(false);
   });
 
-  // AEG-006: a malformed tightening entry is a denial, never the permissive default.
-  it("reads a non-boolean capability entry as a denial, not as the default grant", () => {
+  // AEG-006, tightened: a malformed security constraint rejects the whole policy
+  // file with the field path. It is neither dropped (permissive default) nor read
+  // as a denial.
+  const rejected = (policy: unknown): string => {
     const policyPath = join(TMP, "policy.json");
-    const base = evaluatePolicy(plan(), undefined, join(TMP, "absent.json")).nodes["n2"]!;
-    expect(base.allowFileWrite).toBe(true);
-    writeFileSync(policyPath, JSON.stringify({ capabilities: { fileWrite: "false" } }), "utf8");
-    const n2 = evaluatePolicy(plan(), undefined, policyPath).nodes["n2"]!;
-    expect(n2.allowFileWrite).toBe(false);
-    expect(n2.provenance.fileWrite).toBe("policy_file");
-    // Only the malformed entry is denied; a capability the file does not name keeps its baseline.
-    expect([n2.allowShell, n2.allowNetwork, n2.allowGitOps]).toEqual([base.allowShell, base.allowNetwork, base.allowGitOps]);
-    expect(loadPolicyConfig(policyPath, TMP).capabilities).toEqual({ fileWrite: false });
-  });
-
-  it("reads a non-object capabilities block as a denial of every capability", () => {
-    const policyPath = join(TMP, "policy.json");
-    for (const bad of ["none", null, ["shell"], 0]) {
-      writeFileSync(policyPath, JSON.stringify({ capabilities: bad }), "utf8");
-      const n2 = evaluatePolicy(plan(), undefined, policyPath).nodes["n2"]!;
-      expect([n2.allowFileWrite, n2.allowShell, n2.allowNetwork, n2.allowGitOps]).toEqual([false, false, false, false]);
+    writeFileSync(policyPath, JSON.stringify(policy), "utf8");
+    let message = "";
+    try { loadPolicyConfig(policyPath, TMP); } catch (error) {
+      expect(error).toBeInstanceOf(PolicyIntegrityError);
+      expect((error as PolicyIntegrityError).code).toBe("policy_malformed");
+      message = (error as Error).message;
     }
+    // The enforcement path refuses too: no decision is produced from such a file.
+    expect(() => evaluatePolicy(plan(), undefined, policyPath)).toThrow(PolicyIntegrityError);
+    return message;
+  };
+
+  it.each([
+    ["a non-boolean capability", { capabilities: { fileWrite: "false" } }, "capabilities.fileWrite"],
+    ["a numeric capability", { capabilities: { shell: 1 } }, "capabilities.shell"],
+    ["an unknown capability name", { capabilities: { shel: false } }, "capabilities.shel"],
+    ["a string capabilities block", { capabilities: "none" }, "capabilities"],
+    ["a null capabilities block", { capabilities: null }, "capabilities"],
+    ["an array capabilities block", { capabilities: ["shell"] }, "capabilities"],
+    ["a non-array allowedHarnesses", { allowedHarnesses: "claude" }, "allowedHarnesses"],
+    ["a malformed harness id", { allowedHarnesses: ["claude", "co dex"] }, "allowedHarnesses[1]"],
+    ["a non-array allowedModels", { allowedModels: "opus" }, "allowedModels"],
+    ["an unknown model tier", { allowedModels: ["sonnet", "gpt"] }, "allowedModels[1]"],
+    ["a non-array requireApprovalForTypes", { requireApprovalForTypes: "implement" }, "requireApprovalForTypes"],
+    ["an unknown node type", { requireApprovalForTypes: ["implement", "implment"] }, "requireApprovalForTypes[1]"],
+    ["a non-string node type", { requireApprovalForTypes: [7] }, "requireApprovalForTypes[0]"],
+    ["an invalid prePlanRiskFloor", { prePlanRiskFloor: "L9" }, "prePlanRiskFloor"],
+    ["an L1 prePlanRiskFloor", { prePlanRiskFloor: "L1" }, "prePlanRiskFloor"],
+    ["an invalid pre_plan_risk_floor alias", { pre_plan_risk_floor: 3 }, "pre_plan_risk_floor"],
+    ["two spellings of the risk floor that disagree", { prePlanRiskFloor: "L2", pre_plan_risk_floor: "L4" }, "pre_plan_risk_floor"],
+  ])("rejects the policy file for %s and names the field", (_name, policy, field) => {
+    const message = rejected(policy);
+    expect(message).toContain(`invalid security field ${field} `);
+    expect(message).toContain("the policy file is rejected");
   });
 
-  it("names the denied field on stderr instead of saying defaults are used", () => {
+  it("an invalid security field is refused even beside valid ones: nothing from the file is applied", () => {
+    expect(rejected({ maxConcurrency: 2, capabilities: { shell: false, network: "no" } })).toContain("capabilities.network");
+  });
+
+  it("valid and absent security fields keep their meaning", () => {
     const policyPath = join(TMP, "policy.json");
-    writeFileSync(policyPath, JSON.stringify({ capabilities: { shell: 1 } }), "utf8");
-    const seen: string[] = [];
-    const orig = process.stderr.write.bind(process.stderr);
-    process.stderr.write = ((chunk: unknown) => { seen.push(String(chunk)); return true; }) as typeof process.stderr.write;
-    try { loadPolicyConfig(policyPath, TMP); } finally { process.stderr.write = orig; }
-    const line = seen.find((s) => s.includes("capabilities.shell"))!;
-    expect(line).toContain("capabilities.shell is denied");
-    expect(line).not.toContain("using defaults");
+    writeFileSync(policyPath, JSON.stringify({
+      capabilities: { shell: false }, allowedHarnesses: ["claude"], allowedModels: ["sonnet", "opus"],
+      requireApprovalForTypes: ["implement"], pre_plan_risk_floor: "L3",
+    }), "utf8");
+    expect(loadPolicyConfig(policyPath, TMP)).toEqual({
+      capabilities: { shell: false }, allowedHarnesses: ["claude"], allowedModels: ["sonnet", "opus"],
+      requireApprovalForTypes: ["implement"], prePlanRiskFloor: "L3",
+    });
+    writeFileSync(policyPath, JSON.stringify({ prePlanRiskFloor: "L2", pre_plan_risk_floor: "L2", capabilities: {}, allowedHarnesses: [] }), "utf8");
+    expect(loadPolicyConfig(policyPath, TMP)).toEqual({ prePlanRiskFloor: "L2", allowedHarnesses: [] });
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: 2 }), "utf8");
+    expect(loadPolicyConfig(policyPath, TMP)).toEqual({ maxConcurrency: 2 });
+  });
+
+  it("an invalid ordinary field is still dropped with a warning, not a rejection", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ maxConcurrency: -5, modelStrategy: "bogus", capabilities: { shell: false } }), "utf8");
+    expect(loadPolicyConfig(policyPath, TMP)).toEqual({ capabilities: { shell: false } });
+  });
+
+  it("the decision-time loader returns policy_malformed with the field path", () => {
+    const root = realpathSync(TMP);
+    const policyPath = join(root, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ allowedHarnesses: "claude" }), "utf8");
+    const result = loadPolicyForDecision(policyPath, root);
+    expect(result).toMatchObject({ code: "policy_malformed" });
+    expect((result as { error: string }).error).toContain("invalid security field allowedHarnesses ");
   });
 
   it("cannot loosen a capability the baseline withholds (gitOps stays false at L2)", () => {

@@ -22,8 +22,16 @@ export interface ConsistencyIssue {
 }
 
 export interface ConsistencyResult {
+  /** True when no structural issue was found. Advisories never change it. */
   passed: boolean;
+  /** Structural findings; any one fails the check. */
   issues: ConsistencyIssue[];
+  /**
+   * Non-blocking notes for a reader. A `contradiction` is one: it comes from
+   * keyword patterns that do not understand negation or quantity ("0 failed"),
+   * so it is a prompt to look, never a verdict. Present only when non-empty.
+   */
+  advisories?: ConsistencyIssue[];
 }
 
 export interface NodeOutput {
@@ -39,6 +47,7 @@ export function checkConsistency(
 ): ConsistencyResult {
   const outputMap = new Map(outputs.map(o => [o.nodeId, o.output]));
   const issues: ConsistencyIssue[] = [];
+  const advisories: ConsistencyIssue[] = [];
 
   for (const node of plan.nodes) {
     const nodeOutput = outputMap.get(node.id);
@@ -63,7 +72,7 @@ export function checkConsistency(
     }
   }
 
-  // Check 2: contradiction detection among all node pairs
+  // Check 2: keyword contradiction hints among all node pairs (advisory only)
   const outputList = outputs.filter(o => outputMap.has(o.nodeId));
   for (let i = 0; i < outputList.length; i++) {
     for (let j = i + 1; j < outputList.length; j++) {
@@ -71,7 +80,7 @@ export function checkConsistency(
       const b = outputList[j]!;
       const contradiction = findContradiction(a.output, b.output);
       if (contradiction !== null) {
-        issues.push({
+        advisories.push({
           type: "contradiction",
           nodeIds: [a.nodeId, b.nodeId],
           description: contradiction,
@@ -95,7 +104,7 @@ export function checkConsistency(
     }
   }
 
-  return { passed: issues.length === 0, issues };
+  return { passed: issues.length === 0, issues, ...(advisories.length > 0 ? { advisories } : {}) };
 }
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
