@@ -90,3 +90,12 @@ A read-only survey of the remaining legacy modules was followed by a bounded rem
 - **Kept on purpose:** PolicyGate, the assignment engine, the model catalog and tiering primitives, the harness adapter registry, `worktree-manager` (behind `aegis workspace`), the read side of the checkpoint store, the pattern store (behind legacy CLI commands) and the provider registry (pricing, display, validation). The provider and Omnigent routes that PolicyGate can still approve but execution always refuses are recorded in KNOWN_LIMITATIONS.md instead of being removed, because they are part of the persisted decision and policy formats.
 - **Test time budget (separate commit):** `src/bin-spec-reply.test.ts` › "CLI confirmation refuses premature states without writes, then confirms exactly once" spawns the CLI twelve times in sequence, with no sleep or polling. It took about 1.5 s on an idle host and up to 5.2 s under load, past the 5 s default. It now has a 20 s budget of its own; its assertions, including exactly one `SPEC_CONFIRMED`, are unchanged.
 
+## 16 November 2026 review corrections
+
+Four corrections from a review of `114049d`, committed as `77f929d`. Each has regression cases (12 in all, in four existing test files) and was exercised offline only.
+
+- **Harness allow-list.** `allowedHarnesses` is checked against the final harness of every node. A policy that pins `harness` to one its own allow-list excludes is refused; before, the pin won silently. A hint outside the list still falls back to `claude`.
+- **Malformed capabilities.** A non-boolean entry under policy `capabilities` is read as a denial of that capability, and a non-object `capabilities` denies all four; before, the entry was dropped and the permissive default stayed. Other malformed policy fields are handled as before.
+- **Node output and projects.** `GET /api/node/:id/output` resolves the selected project like the other execution reads, and the page sends the project; before, a request for another project could replay the startup project's output.
+- **Unverified label.** The page shows a judge layer as unverified when the core holds it `UNVERIFIED`, even if the raw event is `AUDIT_PASS`. Records from before verification states existed are shown as before.
+
