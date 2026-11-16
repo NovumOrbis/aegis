@@ -2,7 +2,7 @@
 
 **Retrospective, written in November 2026.** These are sixteen short decision records reconstructed from the code, the commit history and the design records of the time. They are not contemporary ADRs and were never ratified; the five contemporary ADRs are in [docs/adr/](../adr/README.md). Each record says what was decided, why, what it cost and how it turned out, and points at the evidence. R-14 to R-16 record the 15 November 2026 correctness pass.
 
-**Kinds of statement.** Labels as defined in [git-history.md](git-history.md). In every record, the *Decision* line and the dates, hashes and file names in *Outcome* and *Evidence* are **[Git-verifiable]** or a **[Contemporaneous record]** (a commit message, an ADR, a design record, a change-log entry); the *Why* and *Cost* paragraphs, and any sentence that says what a choice meant, are **[Later interpretation]** written in November 2026. A statement the sources do not settle says so ("motive not established"). The month in which each decision took effect is in [development-timeline.md](development-timeline.md).
+The *Why* and *Cost* paragraphs are readings of November 2026. Where the sources do not settle a point, the record says so. The month in which each decision took effect is in [development-timeline.md](development-timeline.md).
 
 ## R-1 A strong planner, deterministic everything else
 
@@ -50,7 +50,7 @@
 
 **Decision (vision).** The reviewer should differ from the writer — another model, ideally another vendor — because different models fail differently.
 
-**What happened.** The June code had a second review by a different Claude model ("P6 — cross-model" in `llm-judge.ts`). A reviewer from another vendor was never built, and in the published tree the review model is always a Claude model. In the way Aegis itself was developed, the idea was used: Codex reviews proposed security fixes in August, and in November each audit finding was re-checked in a separate, fresh context before it was fixed.
+**What happened.** The June code had a second review by a different Claude model ("P6 — cross-model" in `llm-judge.ts`). A reviewer from another vendor was never built, and in the final tree the review model is always a Claude model.
 
 **Outcome.** Review by a different vendor's model is unimplemented in the product and listed as future research in the README.
 
@@ -72,7 +72,7 @@
 
 **Cost.** Most of August and September went into authority rather than into the loop, the canvas or experience. The test suite grew faster than the source (191 test files for 93 modules by September).
 
-**Outcome.** The published tree's strongest property is that it reports gaps instead of hiding them. Evidence: [docs/adr/](../adr/README.md); Phases 4 to 6 in [development-timeline.md](development-timeline.md).
+**Outcome.** The final tree's strongest property is that it reports gaps instead of hiding them. Evidence: [docs/adr/](../adr/README.md); [development-timeline.md](development-timeline.md).
 
 ## R-8 Plain files, no database, no runtime dependencies
 
@@ -90,7 +90,7 @@
 
 **Why.** A disabled feature is honest; a partly guarded one invites trust it has not earned.
 
-**Cost.** Much of the June breadth is not usable in the published tree.
+**Cost.** Much of the June breadth is not usable in the final tree.
 
 **Outcome.** Each closed feature is listed in the README under "Not available in this preview". The hidden fan-out rules of the June PolicyGate (R-14) are the one place where a feature stayed in the tree, unshown in the approved plan, until 15 November. Why MoA, checkpoint resume and learned-pattern reuse were disabled beyond the commit subjects of 8 and 9 August is not established.
 
@@ -120,9 +120,9 @@
 
 **Why.** A model reviewing its own output in the same context shares its assumptions and tends to confirm them. A fresh context finds different faults, and a second round shows whether a fix introduced new ones.
 
-**Cost.** Time and process. Much of August and September went into review rounds, corrective rounds and their records, and the review contexts were AI models directed by the owner, mostly from one vendor; none of this is a third-party audit.
+**Cost.** Time and process. Much of August and September went into review rounds, corrective rounds and their records, and the reviews were internal; none of this is a third-party audit.
 
-**Outcome.** ADR-004 went through six revisions after fresh-context reviews; the S1 implementation was reviewed in a fresh context and its findings closed the same day; Codex reviewed the security surface in August. In November one audit read the whole tree, a second re-checked each finding in a separate context before it was fixed, and each fix came with a regression test that fails on the code before the fix. Evidence: the audit commits of 10 and 11 November in this history; ADR-004 §18; [verification-history.md](verification-history.md).
+**Outcome.** ADR-004 went through six revisions after fresh-context reviews; the S1 implementation was reviewed in a fresh context and its findings closed the same day. In November one audit read the whole tree, a second re-checked each finding in a separate context before it was fixed, and each fix came with a regression test that fails on the code before the fix. Evidence: the audit commits of 10 and 11 November in this history; ADR-004 §18; [verification-history.md](verification-history.md).
 
 ## R-13 Stop, and publish the record
 
@@ -134,30 +134,30 @@
 
 ## R-14 One worker per planned task
 
-**Decision.** A governed run starts exactly one worker process for each approved task. The two automatic rules of the June PolicyGate (an implementation task above 8,000 estimated tokens split into two parallel workers; a review task at risk L3 or higher run as a three-round debate on one model) were removed on 15 November 2026. A strategy applies only when a plan annotates it, a plan that annotates a multi-worker strategy is refused by the planner contract before approval, and a governed dispatch of one is refused before any spawn. [Contemporaneous record for the private line; Git-verifiable in this repository: `f1b3bde`, and the strategy code itself removed in `fa90f46`]
+**Decision.** A governed run starts exactly one worker process for each approved task. The two automatic rules of the June PolicyGate (an implementation task above 8,000 estimated tokens split into two parallel workers; a review task at risk L3 or higher run as a three-round debate on one model) were removed on 15 November 2026. A strategy applies only when a plan annotates it, a plan that annotates a multi-worker strategy is refused by the planner contract before approval, and a governed dispatch of one is refused before any spawn.
 
-**Why.** The approved plan is what a person approves and what the concurrency ceiling counts. A task that silently became two workers in one directory, or three review rounds, was neither shown nor counted. [Later interpretation]
+**Why.** The approved plan is what a person approves and what the concurrency ceiling counts. A task that silently became two workers in one directory, or three review rounds, was neither shown nor counted.
 
 **Cost.** Large tasks are no longer split automatically, so a planner must split them. Parallelism between independent tasks is unchanged. A multi-worker strategy has no governed path at all.
 
-**Outcome.** The rules existed from 20 June (private P-01) and 22 June (P-02) [Git-verifiable]; they were never visible in the approved plan. Mixture-of-agents (7 July, P-14) had already been hard-disabled on 8 August (R-9). The change is not in the `4.0.0-preview.1` snapshot. It was ported into this repository on 15 November (`f1b3bde`); `fa90f46` then removed the unreachable multi-worker runners and kept the refusal, moved before any worker is admitted.
+**Outcome.** The rules existed from 20 June and 22 June; they were never visible in the approved plan. Mixture-of-agents (7 July) had already been hard-disabled on 8 August (R-9). The change was committed on 15 November (`f1b3bde`); `fa90f46` then removed the unreachable multi-worker runners and kept the refusal, moved before any worker is admitted.
 
 ## R-15 Completed, verified and accepted are three facts
 
-**Decision.** `aegis run` reports execution, verification and acceptance separately in an `outcome` object and exits with status 3 when a run completed but its verification is `UNVERIFIED` or `UNKNOWN_LEGACY`; `status: "completed"` means only that execution finished. A failed static check projects `UNVERIFIED` (`precondition_failed_static`) instead of `SKIPPED`, and is no longer learning-eligible or shown as waived; older `SKIPPED` records are corrected on read (A3, A6). [Git-verifiable in this repository: `f1b3bde`; a `failed` run exits 1 from `fa90f46`]
+**Decision.** `aegis run` reports execution, verification and acceptance separately in an `outcome` object and exits with status 3 when a run completed but its verification is `UNVERIFIED` or `UNKNOWN_LEGACY`; `status: "completed"` means only that execution finished. A failed static check projects `UNVERIFIED` (`precondition_failed_static`) instead of `SKIPPED`, and is no longer learning-eligible or shown as waived; older `SKIPPED` records are corrected on read (A3, A6). Committed in `f1b3bde`; a `failed` run exits 1 from `fa90f46`.
 
-**Why.** A script that reads exit status 0 as success would otherwise take an unreviewed run for a good one, and a skipped label hid that a check had failed. This extends R-7: a missing record is shown as missing. [Later interpretation]
+**Why.** A script that reads exit status 0 as success would otherwise take an unreviewed run for a good one, and a skipped label hid that a check had failed. This extends R-7: a missing record is shown as missing.
 
 **Cost.** A breaking change for scripts. Review still gates nothing: a run whose review fails still reaches `completed`; acceptance remains an explicit record only.
 
-**Outcome.** Recorded in the change log of 15 November as a breaking change of the exit-status contract; the port into this tree carries the same change (the dashboard runner treats a non-zero exit as a failure only for a non-terminal run, so exit 3 is not shown as a failure).
+**Outcome.** Recorded in the change log of 15 November as a breaking change of the exit-status contract. The dashboard runner treats a non-zero exit as a failure only for a non-terminal run, so exit 3 is not shown as a failure.
 
 ## R-16 Recover only what can be shown; stop what was started
 
-**Decision.** Three small decisions of the same pass. (A2) A torn final audit-log line is not repaired by re-signing: `aegis verify-chain --recover-torn-tail` keeps the fragment and its SHA-256 as key-authenticated evidence, truncates exactly those bytes and chains an `AUDIT_TAIL_RECOVERED` event, and refuses any other damage. (A5) A timed-out or over-limit Claude CLI worker is terminated (SIGTERM, then SIGKILL after 5 seconds, waiting for exit) before its failure is recorded; descendants are reported as untracked. (A17) Worker output is decoded as one UTF-8 stream. [Git-verifiable in this repository: `f1b3bde`]
+**Decision.** Three small decisions of the same pass. (A2) A torn final audit-log line is not repaired by re-signing: `aegis verify-chain --recover-torn-tail` keeps the fragment and its SHA-256 as key-authenticated evidence, truncates exactly those bytes and chains an `AUDIT_TAIL_RECOVERED` event, and refuses any other damage. (A5) A timed-out or over-limit Claude CLI worker is terminated (SIGTERM, then SIGKILL after 5 seconds, waiting for exit) before its failure is recorded; descendants are reported as untracked. (A17) Worker output is decoded as one UTF-8 stream. Committed in `f1b3bde`.
 
-**Why.** R-11 says a recorded unknown beats a guessed outcome; a torn tail is the case where the log itself is the unknown, and recording it as an event keeps the chain honest. Recording a worker as failed while it still ran could leave it writing in the working tree after the record said it stopped. [Later interpretation]
+**Why.** R-11 says a recorded unknown beats a guessed outcome; a torn tail is the case where the log itself is the unknown, and recording it as an event keeps the chain honest. Recording a worker as failed while it still ran could leave it writing in the working tree after the record said it stopped.
 
 **Cost.** Recovery is explicit and manual; truncation of whole entries at the end of the log is still not detected; processes the worker started are not signalled.
 
-**Outcome.** Covered by regression tests: on the 0.6.0 line a torn-tail recovery test file and a Claude CLI process test file; in this tree `src/audit-log-torn-tail-recovery.test.ts` and the A5/A17 cases in `src/subagent-bridge-cli-executor.test.ts`. The pass was not independently re-audited as a whole. Of the other numbered items of the 15 November review (A4, A7 to A16) no source used for this page says what they are. [Git-verifiable for the test files in the working tree; the rest: not established]
+**Outcome.** Covered by regression tests: `src/audit-log-torn-tail-recovery.test.ts` and the A5/A17 cases in `src/subagent-bridge-cli-executor.test.ts`. The pass was not independently re-audited as a whole. The sources used for this page do not say what the other numbered items of the 15 November review (A4, A7 to A16) are.

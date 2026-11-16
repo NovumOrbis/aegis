@@ -1,19 +1,16 @@
 > **Historical record — partly implemented.**
-> Written 2026-08-10 during private development of Aegis (August 2026, Phase 0 executor-identity work, ahead of the 0.6 pre-alpha and v4.0.0-preview line). Reproduced from the development history as it stood in the v4.0.0-preview.1 source snapshot; the text below the line is the original, with only the edits listed here.
-> It records what was decided at the time. It is not a description of the current code, not a roadmap, and not a claim that the current snapshot was verified against it. Aegis is an experimental reference implementation whose active development has stopped.
+> Written 2026-08-10 during development of Aegis (Phase 0 executor-identity work). It records what was decided at the time; it does not describe the current code and is not a roadmap.
 >
-> **Differences from the current tree** (checked against the source on 2026-11-11, by reading code, not by running it):
+> **Differences from the current tree** (checked by reading the source on 2026-11-11, not by running it):
 > - The local half of the design exists: a canonical absolute path plus SHA-256 content digest, taken from a descriptor opened with `O_RDONLY | O_NOFOLLOW` and checked as a regular file (`src/executor-identity.ts:365-440`, `resolveLocalExecutorIdentity` line 532, `verifyLocalExecutorIdentity` line 770); identity is captured at approval (`src/decision-store.ts`) and re-verified before each spawn in the Claude CLI bridge (`src/subagent-bridge.ts:475-488`). Node still has no `fexecve`, so the residual R4-LOCAL remains by construction. The Codex and DeepSeek ACP spawn paths were not checked for the same pre-spawn verification.
-> - Status wording is inconsistent inside the snapshot: this text says RATIFIED, while source comments still call R4-LOCAL a candidate boundary with ratification pending (`src/executor-identity.ts:24-26`, `src/subagent-bridge.ts:470-471`, `src/decision-store.ts:111`). A comment at `src/execute-node.ts:1250` also says pre-spawn re-verification is not yet in place, which the bridge code above contradicts. The ratification described is an act of the private process and is not evidenced in this repository.
-> - §3's recommended `remoteExecutors: false` was not added to `DEMO_CAPABILITIES` (`src/capability-profile.ts:7-12`), as the ratification record itself says. Remote or provider-bound executors are instead refused when a decision is made executable (`src/decision-store.ts:121-132`). That check also treats Codex and DeepSeek ACP harnesses as local executors, which the text does not discuss.
+> - Status wording is inconsistent inside the snapshot: this text says RATIFIED, while source comments still call R4-LOCAL a candidate boundary with ratification pending (`src/executor-identity.ts:24-26`, `src/subagent-bridge.ts:470-471`, `src/decision-store.ts:111`). A comment at `src/execute-node.ts:1250` also says pre-spawn re-verification is not yet in place, which the bridge code above contradicts.
+> - §3's recommended `remoteExecutors: false` was not added to `DEMO_CAPABILITIES` (`src/capability-profile.ts:7-12`). Remote or provider-bound executors are instead refused when a decision is made executable (`src/decision-store.ts:121-132`). That check also treats Codex and DeepSeek ACP harnesses as local executors, which the text does not discuss.
 > - D3 names darwin and linux as the supported set. The code has no explicit allowlist; it fails closed where `O_NOFOLLOW` is unavailable (win32, `src/executor-identity.ts:330-345`) and compares a `platform-arch` token (line 129).
-> - The matrix identifiers B2-A6 and B2-A21 do not appear in the tests, which use their own names (e.g. `EI4-6`, `EI7-2` in `src/executor-identity.test.ts`). The engineering design document, the PKG-C* work packages, the HD-B2-* decisions and the P6 review are private and not in this repository.
+> - The matrix identifiers B2-A6 and B2-A21 do not appear in the tests, which use their own names (e.g. `EI4-6`, `EI7-2` in `src/executor-identity.test.ts`).
 >
-> **Decision status today:** The bounded-residual reasoning (a same-UID race between verification and `execve` is accepted and documented, never claimed eliminated) matches the retained code, but the process steps that made it binding were private, and Aegis makes no claim of exact-image execution guarantees.
+> **Decision status today:** The bounded-residual reasoning (a same-UID race between verification and `execve` is accepted and documented, never claimed eliminated) matches the retained code. Aegis makes no claim of exact-image execution guarantees.
 >
-> **Edits made for publication:** when the public snapshot was prepared, two private commit identifiers (authoring and ratification baselines; three places) were replaced with descriptions. No technical content changed; apart from these edits the text below the line is the original.
->
-> References in the text to documents, pull requests, branches or review rounds that are not in this repository point at private development records.
+> This copy was edited for publication (private commit identifiers replaced with descriptions), so the ratification described in its text does not apply to it.
 
 ---
 

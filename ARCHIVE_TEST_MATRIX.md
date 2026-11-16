@@ -22,14 +22,14 @@ The sections after this one are the record of the earlier preparation rounds (St
 - The suite now has 270 test files and 5,717 registered cases (previously 266 and 5,682): four regression files (10 cases) and 25 further cases in existing files were added; none was removed or skipped. Four existing assertions were changed because the contract they pinned was changed on purpose; HISTORY.md describes the document-contract changes; the commits of the November audit in this repository's history explain the others.
 - The four browser files (39 cases) are not part of the isolated run. In one unplanned run during the November work they executed against a local Chrome: 33 cases passed and 6 timed out (the first three cases of `browser-live-convergence` and of `f8-rendered-task-panel`). That observation was not repeated and has no before-the-fixes comparison, so browser behaviour remains unqualified.
 - The selected core group of `scripts/archive-tests.mjs` now holds 803 cases (previously 802) because one regression case was added to a file in that group.
-- Test files changed by the November 2026 fixes carry `pre_remediation_sha256` in the plan next to their current hash. Thirteen test files later had comment-only edits when private references were removed for publication; their current hashes were updated, and the recorded results were measured before those comment edits (`public_text_cleanup_note` in the plan).
+- Test files changed by the November 2026 fixes carry `pre_remediation_sha256` in the plan next to their current hash. Thirteen test files later had comment-only edits; their current hashes were updated, and the recorded results were measured before those comment edits (`public_text_cleanup_note` in the plan).
 - These results are about Aegis's own control logic against stand-ins. They do not qualify any model, harness, browser or security property.
 
 ## Scope and interpretation
 
 All **266 test files / 5,682 registered cases** remain in the source candidate. No historical source, meaningful assertion, original skip condition or default full-suite configuration was removed to manufacture a pass. The only test change is C3-T3: all retained JavaScript launchers are discovered and checked against `testExecutorTransport`; package-declared entrypoints must be covered, and the excluded `bin/aegis-serve.js` must remain absent. The runtime forwarding guard and the remaining executor injection/identity tests are unchanged.
 
-Two original optional historical audit-log cases belong to the historical category even though they live in core-component files. They remain opt-in through `AEGIS_C1R1_LOG` and `AEGIS_WP1A_C1R1_AUDIT_COPY`. The real private logs are not shipped or supplied.
+Two original optional historical audit-log cases belong to the historical category even though they live in core-component files. They remain opt-in through `AEGIS_C1R1_LOG` and `AEGIS_WP1A_C1R1_AUDIT_COPY`. The logs they read are not included.
 
 | Case scope | Cases | Meaning |
 |---|---:|---|

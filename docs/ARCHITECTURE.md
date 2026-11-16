@@ -2,7 +2,7 @@
 
 Aegis is an experimental reference implementation of a governed multi-agent
 orchestration loop. Active development has stopped; this repository is a
-curated source snapshot. This document describes how the code in the snapshot
+source snapshot. This document describes how the code in the snapshot
 is structured. It is not a roadmap, a support statement or a production-readiness
 claim; the shorter root [`../ARCHITECTURE.md`](../ARCHITECTURE.md) and the
 limitations in [`known-limitations.md`](known-limitations.md) and

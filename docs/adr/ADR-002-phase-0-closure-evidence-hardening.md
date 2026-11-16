@@ -1,19 +1,15 @@
 > **Historical record — process record.**
-> Written 2026-07-13 during private development of Aegis (July 2026 architecture-governance stage, Phase 0 closure criteria). Reproduced from the development history as it stood in the v4.0.0-preview.1 source snapshot; the text below the line is the original, with only the edits listed here.
-> It records what was decided at the time. It is not a description of the current code, not a roadmap, and not a claim that the current snapshot was verified against it. Aegis is an experimental reference implementation whose active development has stopped.
+> Written 2026-07-13 during development of Aegis, to set the evidence required before Phase 0 criteria could be called closed. It records what was decided at the time; it does not describe the current code and is not a roadmap.
 >
-> **Differences from the current tree** (checked against the source on 2026-11-11, by reading code, not by running it):
+> **Differences from the current tree** (checked by reading the source on 2026-11-11, not by running it):
 > - The crash-recovery mechanism whose evidence bar Decision 2 sets (recovery coordinator, kill points K1–K9/K11, `RECOVERY_STARTED` / `RECOVERY_COMPLETED` events, a recovery-authored K8 `NODE_COMPLETED`) is not in the current source: no such event types exist in `src/audit-log.ts`, and there is no recovery coordinator. The current behaviour is simpler: a run with a `NODE_STARTED` and no terminal event is aborted fail-closed and not re-run (`src/orchestration-runtime.ts:2809-2822`); there is no supported checkpoint resume or retry (`README.md`, `KNOWN_LIMITATIONS.md`).
 > - Parent/child run events exist only as an audit schema without producers (`src/audit-log.ts:140-147`); the recursive-orchestration recovery the text assumes was never wired in this snapshot.
 > - For the four P0-B2 bypass classes of Decision 1: an enforced run refuses an injected executor or `executorFactory` (`src/execute-node.ts:536-548`) and constructs the executor from an approved identity that binds a canonical path and a SHA-256 content digest (`src/executor-identity.ts`). The Issue 4 deferral route the text describes is dealt with in [ADR-006](ADR-006-p0-b2-executor-identity-residual-boundary.md), not here.
 > - The audit-append machinery mentioned for K10 (`reseedFromTail`) exists (`src/audit-log.ts:1614`).
-> - The documents the text depends on (closure audit protocol, B2 design, Crash Recovery and Retry Accounting candidates, W2.7 gap audit) and all P6 review and `origin/main` evidence are private and absent. No Phase 0 closure evidence exists in this repository.
 >
 > **Decision status today:** It set the evidence required to declare three Phase 0 criteria closed; it implemented nothing, and none of those criteria is claimed closed here. The mechanisms it points at (crash recovery, retry accounting) were not built in this snapshot.
 >
-> **Edits made for publication:** when the public snapshot was prepared, four private commit identifiers were removed (the closure-protocol citation in Context, and the three places that pin the Crash Recovery and Retry Accounting candidates to a revision). No technical content changed; apart from these edits the text below the line is the original.
->
-> References in the text to documents, pull requests, branches or review rounds that are not in this repository point at private development records.
+> This copy was edited for publication (private commit identifiers removed), so the ratification described in its text does not apply to it.
 
 ---
 

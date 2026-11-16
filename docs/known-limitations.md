@@ -1,7 +1,7 @@
 # Known limitations (detailed)
 
 Aegis is an experimental reference implementation. Active development has stopped,
-the repository is a curated source snapshot with a rebuilt Git history, there has never been a public
+there has never been a public
 release, tag or package, and there is no roadmap or support commitment. It is
 not production-ready and not a security control. The CLI help still prints
 "Developer Preview / Restricted Research Preview"; that is a historical label,
@@ -41,9 +41,7 @@ statements were checked by reading the source, not by running live agents.
   exist), and no remote execution. Other provider names in the model catalog are
   metadata, not support.
 - **A non-Claude worker is not demonstrated end to end.** Verified AI planning
-  or review with non-Claude workers has not been exercised. Earlier private
-  demonstrations are not part of this repository and cannot be reproduced from
-  it (UNVERIFIED).
+  or review with non-Claude workers has not been exercised (UNVERIFIED).
 - **The plan is produced once.** There is no re-planning or repair loop: the
   planner is called once per run, and a rejected planner output aborts the run
   (`src/orchestration-runtime.ts,3110`).

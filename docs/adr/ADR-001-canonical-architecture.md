@@ -1,19 +1,16 @@
 > **Historical record — partly implemented.**
-> Written 2026-07-12 during private development of Aegis (July 2026 architecture-governance stage, before the 0.6 pre-alpha and the v4.0.0-preview line were cut). Reproduced from the development history as it stood in the v4.0.0-preview.1 source snapshot; the text below the line is the original, with only the edits listed here.
-> It records what was decided at the time. It is not a description of the current code, not a roadmap, and not a claim that the current snapshot was verified against it. Aegis is an experimental reference implementation whose active development has stopped.
+> Written 2026-07-12 during development of Aegis. It records what was decided at the time; it does not describe the current code and is not a roadmap.
 >
-> **Differences from the current tree** (checked against the source on 2026-11-11, by reading code, not by running it):
-> - The "implementation contracts" of §3 (`src/memory-layers.ts`, `src/memory-extractor.ts`, `src/skill-policy.ts`, `src/skill-registry.ts`, `src/plan-verifier.ts`, `src/invariant-checker.ts`, the 194 contract tests, `L2_MIN_SUPPORT`, `MINIMUM_BAR`, `assertInvariants`) lived on a private, unmerged branch. None of these files exists in the current tree. The evidence-memory L0–L3 hierarchy of §2 was never part of this snapshot.
+> **Differences from the current tree** (checked by reading the source on 2026-11-11, not by running it):
+> - The "implementation contracts" of §3 (`src/memory-layers.ts`, `src/memory-extractor.ts`, `src/skill-policy.ts`, `src/skill-registry.ts`, `src/plan-verifier.ts`, `src/invariant-checker.ts`, the 194 contract tests, `L2_MIN_SUPPORT`, `MINIMUM_BAR`, `assertInvariants`) never reached this tree. None of these files exists here. The evidence-memory L0–L3 hierarchy of §2 was never part of this snapshot.
 > - The preference-memory subsystem of §2 does exist: `src/memory-store.ts` (path `memory/project-memory.json`, line 23), `src/memory-agent.ts`, `src/memory-context.ts` (untrusted-data delimiters, around line 60), `ProjectMemory` in `src/memory-types.ts:37`. Today it is only reachable through the legacy `aegis memory` commands; `aegis run` does not read memory (`docs/ARCHITECTURE.md`, memory rows).
 > - The suggestion funnel and stage-4 skill-policy parameter of §3 and §6 are absent: `evaluatePolicyWithConfig` (`src/policy-gate.ts:1398`) takes no `suggestions` or `skillPolicies` parameter, and no `POLICY_SUGGESTION_EVALUATED` event exists. `modelStrategy` accepts only intelligent, cost-optimized, quality-first and fixed (`src/policy-gate.ts:932-936`); the `"learned"` strategy of §6 is not present (`"learned"` survives only as a `ModelSource` label, line 84), and learned pattern reuse is a compile-time `false` (`src/capability-profile.ts`).
-> - The identifier scheme of §1 (P0-B1…, P1-1.1a…, `W2.x`) is not used in the current documentation; it appears only in a few source comments. The Phase 0 closure checklist of §4, the branch gates of §5 and §6 and Appendix A (branch names, test baseline of 1990 tests) describe a private repository on 2026-07-12. They record Phase 0 as OPEN; this snapshot makes no claim that it was ever closed.
-> - Most documents the text cites or supersedes (architecture-freeze design, phase documents, `docs/verification/*`, `CLAUDE.md`, `docs/ROADMAP.md`) are not in this repository. `docs/ARCHITECTURE.md` exists, but it is a later, separately checked reference and is not claimed to be authoritative under §7.
+> - The identifier scheme of §1 (P0-B1…, P1-1.1a…, `W2.x`) is not used in the current documentation; it appears only in a few source comments. The Phase 0 closure checklist of §4, the branch gates of §5 and §6 and Appendix A (test baseline of 1990 tests) describe the state on 2026-07-12. They record Phase 0 as OPEN; it is not claimed closed here.
+> - `docs/ARCHITECTURE.md` in this repository is a later document and is not one of the authorities that §7 ranks.
 >
-> **Decision status today:** The memory split (§2) is reflected in the retained legacy memory code; the rest (identifier registry, enforcement-branch gates, Phase 0 checklist, single-authority rule) governed a private development process and is not in force for this snapshot.
+> **Decision status today:** The memory split (§2) is reflected in the retained legacy memory code; the rest (identifier registry, enforcement-branch gates, Phase 0 checklist, single-authority rule) governed the development process of the time and is not in force.
 >
-> **Edits made for publication:** the author line (an internal agent name replaced with the neutral placeholder `[agent]`); and, when the public snapshot was prepared, private commit identifiers were removed and the names of private development branches and one pull-request number were replaced with short descriptions (the Supersedes table, §1, §3 to §6, Appendix A and Appendix B). No technical content changed; apart from these edits the text below the line is the original.
->
-> References in the text to documents, pull requests, branches or review rounds that are not in this repository point at private development records.
+> This copy was edited for publication (the author line and private identifiers replaced with placeholders or short descriptions), so the approval described in its text does not apply to it.
 
 ---
 
