@@ -199,6 +199,9 @@ describe("aegis CLI: spec-reply", () => {
     expect(r.stderr).toContain("SPEC_NOT_REFINING");
   });
 
+  // Twelve sequential CLI processes (plus the role fixture for each reply):
+  // about 1.5 s on an idle host, measured up to 5.2 s under load, which the
+  // 5 s default does not cover. The budget is per test; no assertion changes.
   it("CLI confirmation refuses premature states without writes, then confirms exactly once", () => {
     const { executionId } = createRefiningRun();
     for (const stub of [undefined, ASKING, JSON.stringify({ phase: "converged", spec: { refinedGoal: "Todo", openQuestions: ["Auth?"] } })]) {
@@ -220,7 +223,7 @@ describe("aegis CLI: spec-reply", () => {
     expect(runCli(["spec-confirm", executionId]).code).toBe(1);
     expect(auditLog()).toBe(before);
     expect(events(executionId).filter(e => e === "SPEC_CONFIRMED")).toHaveLength(1);
-  });
+  }, 20_000);
 
   it("CLI asks at most five times and reports exhaustion without another admission", () => {
     const { executionId } = createRefiningRun();

@@ -14,7 +14,7 @@ Every claim carries one of three labels.
 | **[Git-verifiable]** | Derivable from the Git history itself: a date, a file, a test count, a module count, a diff | `git log`, `git show`, `git ls-tree`; [git-history.md](git-history.md) has the month-to-commit table |
 | **[Later interpretation]** | A reading written in November 2026: a reason, a motive, a judgement about what a step meant | Treat as the author's reconstruction. Where a month's records are silent about a motive, the text says "not established" |
 
-Commit hashes are of two kinds: titles in *italics* and plain 7-character hashes are commits of the curated public history (the 90 commits of this repository: 84 curated up to 11 November, five made on 15 November and one on 16 November); a hash introduced with "private" is an original commit of the private development repository, given only with its date and a short subject. Dates are those of the original commits ([git-history.md](git-history.md) explains how the curated commits carry them). A milestone commit stands for 1 to 30 original commits, so the counts below are not a measure of activity or quality.
+Commit hashes are of two kinds: titles in *italics* and plain 7-character hashes are commits of the curated public history (the 91 commits of this repository: 84 curated up to 11 November, five made on 15 November and two on 16 November); a hash introduced with "private" is an original commit of the private development repository, given only with its date and a short subject. Dates are those of the original commits ([git-history.md](git-history.md) explains how the curated commits carry them). A milestone commit stands for 1 to 30 original commits, so the counts below are not a measure of activity or quality.
 
 ## The year at a glance
 
@@ -167,7 +167,7 @@ The June README listed six engineering principles and credited them to existing 
 
 **Why changed or closed.** The audits fixed what could be fixed with a regression test and recorded the rest as limits. The 15 November pass was made on the private code line rather than the snapshot, so the two lines now differ on these points. [Later interpretation]
 
-**Effect.** This is the end of the record. The curated history reconstructed from the private line stops at `bbd8e2d` (11 November); the five commits of 15 November and the one of 16 November were made directly in this repository with their real dates and carry the ported fixes, the consolidation, a legacy cleanup and this documentation.
+**Effect.** This is the end of the record. The curated history reconstructed from the private line stops at `bbd8e2d` (11 November); the five commits of 15 November and the two of 16 November were made directly in this repository with their real dates and carry the ported fixes, the consolidation, a legacy cleanup, a per-test time budget for one CLI test and this documentation.
 
 ## Corrections to earlier accounts, and open points
 
