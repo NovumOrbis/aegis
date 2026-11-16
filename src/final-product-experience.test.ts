@@ -304,6 +304,54 @@ describe("FPX-VERIFY-03 — per-layer states follow the core, from real projecti
     expect(e.waivedN).toBe(1);
   });
 
+  // AEG-013: the judge layer keeps the raw AUDIT_PASS (passed:true) next to the
+  // core's verification state. The page must follow the state, not the raw pass.
+  const passRecord = (flags: { identityDivergent?: boolean; declaredArtifacts?: boolean } = {}) =>
+    buildDashboardState([
+      ev("PLAN_CREATED", 1, { plan_hash: "a".repeat(64), nodes: ["n1"], node_count: 1,
+        plan_version: flags.declaredArtifacts ? 3 : 2,
+        ...(flags.declaredArtifacts ? { node_types: { n1: "implement" }, artifact_scope: { n1: ["src/example.ts"] } } : {}) }),
+      ev("NODE_STARTED", 2, { node_id: "n1" }),
+      ev("NODE_COMPLETED", 3, { node_id: "n1", output: "Completed response", tokens_used: 10 }),
+      ev("AUDIT_PASS", 4, { node_id: "n1", audit_layer: "static" }),
+      ev("AUDIT_PASS", 5, { node_id: "n1", audit_layer: "llm_judge",
+        required_layers: ["static", "llm_judge", "consistency"],
+        verification_state: "VERIFIED", verification_reason_code: "verified_pass",
+        reviewer_model: "claude-opus-4-8",
+        ...(flags.identityDivergent ? { identity_divergence: true } : {}) }),
+      ev("AUDIT_PASS", 6, { node_id: "n1", audit_layer: "consistency" }),
+      ev("EXECUTION_COMPLETED", 7, {}),
+    ], { executionId: "exec_fpx_0001", badge: { score: 100, badge: "Platinum", dimensions: {} } as never });
+
+  it("a recorded pass the core holds VERIFIED still reads 'response verified'", () => {
+    const h = verificationHarness();
+    const st = passRecord();
+    const n1 = (st.nodes as Record<string, { audit: Record<string, { passed: boolean; verificationState: string }> }>)["n1"]!;
+    expect(n1.audit["llm_judge"]!.verificationState).toBe("VERIFIED");
+    expect(h.taskState(n1, st).w).toBe("Done · response verified");
+    expect(h.runEvidence(st).label).toBe("Every task checked and accepted");
+  });
+
+  for (const [name, flags] of [
+    ["reviewer identity divergence", { identityDivergent: true }],
+    ["a planVersion 3 implement node with no artifact subject", { declaredArtifacts: true }],
+  ] as const) {
+    it(`a recorded pass the core holds UNVERIFIED (${name}) is never shown as verified`, () => {
+      const h = verificationHarness();
+      const st = passRecord(flags);
+      const n1 = (st.nodes as Record<string, { audit: Record<string, { passed: boolean; verificationState: string }> }>)["n1"]!;
+      // The contradictory record the page receives: raw pass, core UNVERIFIED.
+      expect(n1.audit["llm_judge"]!.passed).toBe(true);
+      expect(n1.audit["llm_judge"]!.verificationState).toBe("UNVERIFIED");
+      const e = h.evidenceOf(n1, st);
+      expect(e.rows.find((r) => r.key === "llm_judge")!.state).toBe("unverified");
+      expect(e.standing).toBe("unverified");
+      expect(e.failedN).toBe(0);
+      expect(h.taskState(n1, st).w).toBe("Done · verification incomplete");
+      expect(h.runEvidence(st).label).not.toBe("Every task checked and accepted");
+    });
+  }
+
   it("the two runs never produce the same task-level wording", () => {
     const h = verificationHarness();
     const u = h.taskState((unverifiedRun().nodes as Record<string, unknown>)["n1"], unverifiedRun());

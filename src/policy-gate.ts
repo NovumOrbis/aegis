@@ -163,7 +163,12 @@ export interface PolicyConfig {
   harnessPreferences?: Record<string, string>;
   /** Hard allow-list of models; a resolved model outside it is clamped to the nearest allowed. */
   allowedModels?: string[];
-  /** Hard allow-list of harnesses; a resolved harness outside it falls back to "claude". Default ["claude"]. */
+  /**
+   * Hard allow-list of harnesses, checked against the final harness of every
+   * node. A hint-derived harness outside it falls back to "claude"; an explicit
+   * `harness` outside it is a conflict and the policy evaluation is refused.
+   * Absent means no list.
+   */
   allowedHarnesses?: string[];
   /**
    * NEW (v4.4): the autonomy dial. When present, shouldPause() re-derives each
@@ -458,6 +463,11 @@ const VALID_RISKS_FOR_TIER_MAP = ["L1", "L2", "L3"] as const;
 
 function warnInvalid(reason: string): void {
   process.stderr.write(`[aegis] policy: ignoring invalid config — ${reason}, using defaults\n`);
+}
+
+/** A malformed tightening field is not ignored: it is applied as a denial. */
+function warnDenied(reason: string, denied: string): void {
+  process.stderr.write(`[aegis] policy: invalid config — ${reason}; ${denied} is denied\n`);
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -861,11 +871,17 @@ function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
         if (!(key in v)) continue;
         const cv = v[key];
         if (typeof cv === "boolean") caps[key] = cv;
-        else warnInvalid(`capabilities.${key} must be a boolean (got ${JSON.stringify(cv)})`);
+        else {
+          // A capability entry can only tighten. A malformed one must not fall
+          // back to the permissive default, so it is read as a denial.
+          caps[key] = false;
+          warnDenied(`capabilities.${key} must be a boolean (got ${JSON.stringify(cv)})`, `capabilities.${key}`);
+        }
       }
       if (Object.keys(caps).length > 0) config.capabilities = caps;
     } else {
-      warnInvalid(`capabilities must be an object (got ${JSON.stringify(v)})`);
+      config.capabilities = { fileWrite: false, shell: false, network: false, gitOps: false };
+      warnDenied(`capabilities must be an object (got ${JSON.stringify(v)})`, "every capability");
     }
   }
 
@@ -1788,7 +1804,8 @@ function evaluateNode(
   }
 
   // Harness selection (§15.7 + v4.2 §D.3 + CS-04): an explicit policy override
-  // wins for any risk; otherwise a per-node harness_hint (or harnessPreferences)
+  // wins for any risk (but not over allowedHarnesses, checked below);
+  // otherwise a per-node harness_hint (or harnessPreferences)
   // resolves through the registry with a claude fallback; L4 nodes default to
   // the most-trusted "claude" harness when nothing else is set.
   // CS-04: the chain ALWAYS terminates at DEFAULT_HARNESS — harness is MANDATORY.
@@ -1814,8 +1831,8 @@ function evaluateNode(
     if (harness === undefined && config.providerStrategy && node.risk_level !== "L4") {
       harness = selectHarnessByProviderStrategy(config.providerStrategy, detectAvailableProviders());
     }
-    // Clamp a hint-derived harness to an explicit allow-list (never clamps the
-    // operator's deliberate config.harness override above).
+    // Clamp a hint-derived harness to an explicit allow-list. An explicit
+    // config.harness is never clamped: a conflict with the list is refused below.
     if (harness !== undefined && config.allowedHarnesses && !config.allowedHarnesses.includes(harness)) {
       harness = config.allowedHarnesses.includes("claude") ? "claude" : config.allowedHarnesses[0];
     }
@@ -1825,6 +1842,15 @@ function evaluateNode(
   }
   // CS-04 mandatory: ALWAYS terminate at DEFAULT_HARNESS ("claude").
   if (harness === undefined) harness = DEFAULT_HARNESS;
+
+  // allowedHarnesses is a hard constraint on the FINAL harness, whichever branch
+  // chose it. A policy that pins a harness its own allow-list excludes is
+  // contradictory: refuse it rather than pick a side.
+  if (config.allowedHarnesses && !config.allowedHarnesses.includes(harness)) {
+    throw new Error(
+      `policy-gate: node "${node.id}" resolves to harness "${harness}", which policy allowedHarnesses ${JSON.stringify(config.allowedHarnesses)} does not list`
+    );
+  }
 
   // Text-only local worker harnesses (Codex Worker MVP, DeepSeek Harness): admitted
   // only where a no-tool worker is a complete grant — never for L4, never for a

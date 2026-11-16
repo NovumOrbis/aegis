@@ -1545,6 +1545,10 @@ function evidenceOf(n, view){
       // recorded rejection is shown and the classification is left as reported.
       if(lr.verificationState === 'SKIPPED' && lr.passed === false){ state = 'fail'; conflict = true; }
       else if(lr.verificationState === 'SKIPPED') state = 'waived';
+      // The core's verification state is the verdict; a raw AUDIT_PASS is only
+      // the recorded review event. A pass the core holds UNVERIFIED (identity
+      // divergence, missing artifact subject) is never shown as a passed review.
+      else if(key==='llm_judge' && lr.passed === true && lr.verificationState === 'UNVERIFIED') state = 'unverified';
       else state = lr.passed === true ? 'pass' : lr.passed === false ? 'fail' : 'unverified';
       // A report from the injected test transport is a simulated review: it never counts as a passed (or rejected)
       // model review, whatever the raw event says.
@@ -6418,7 +6422,7 @@ function connectOutput(nodeId){
   app.outputMode = outputModeFor(app.run && app.run.nodes[nodeId]); app.outputDone = false; app.outputUnavailable = false;
   const path = `/api/node/${encodeURIComponent(nodeId)}/output`;
   const url = app.mode==='canvas' && app.runId
-    ? `${path}?exec=${encodeURIComponent(app.runId)}` : path;
+    ? withProject(`${path}?exec=${encodeURIComponent(app.runId)}`) : path;
   let es;
   try{ es = new EventSource(url); }catch{ app.outputDone = true; app.outputUnavailable = true; return; }
   outES = es;

@@ -3897,12 +3897,6 @@ function canvasOutKey(execId, nodeId) {
   return `${execId}\0${nodeId}`;
 }
 
-/** Canvas mode: the output chunks seen so far for one node of one execution. */
-function canvasCollectNodeOutput(rt, execId, nodeId) {
-  const { executionsMap } = rt;
-  return outputChunksForNode(executionsMap.get(execId) ?? [], nodeId);
-}
-
 /** Display-only phase for a denial body. Never an authority input (ADR-007 R2). */
 function canvasDisplayPhase(rt, selection, execId, execEvents) {
   const { detailState, engine } = rt;
@@ -4705,7 +4699,7 @@ function canvasApproveRoute(rt, req, res, parsedUrl) {
 
 /** Canvas mode: GET /api/node/:id/output per-node output stream. */
 function canvasNodeOutputRoute(rt, req, res, parsedUrl, pathname) {
-  const { detailState, nodeOutputClients } = rt;
+  const { detailState, nodeOutputClients, engine } = rt;
   if (denyIfCrossOrigin(req, res)) return;
   const nodeId = decodePathSegment(pathname.slice("/api/node/".length, -"/output".length));
   if (nodeId === null) {
@@ -4719,13 +4713,21 @@ function canvasNodeOutputRoute(rt, req, res, parsedUrl, pathname) {
     res.end(JSON.stringify({ error: "missing_exec", hint: "append ?exec=<execution_id>" }));
     return;
   }
-  const ds = detailState.get(execId);
+  // The output belongs to the selected project, like every other execution
+  // read. Only the startup project is tailed, so another project gets the
+  // recorded output from its own log and a subscriber key no broadcast uses.
+  const selection = resolveCanvasProject(rt, parsedUrl, res);
+  if (!selection) return;
+  const events = canvasExecutionEvents(rt, selection, execId);
+  const ds = selection.active
+    ? detailState.get(execId)
+    : events.length > 0 ? engine.buildDashboardState(events, { executionId: execId }) : undefined;
   openNodeOutputStream(req, res, {
     nodeId,
     node: ds ? ds.nodes[nodeId] : undefined,
-    chunks: canvasCollectNodeOutput(rt, execId, nodeId),
+    chunks: outputChunksForNode(events, nodeId),
     clientsMap: nodeOutputClients,
-    key: canvasOutKey(execId, nodeId),
+    key: selection.active ? canvasOutKey(execId, nodeId) : `${selection.name}\0${canvasOutKey(execId, nodeId)}`,
   });
   return;
 }

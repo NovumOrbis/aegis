@@ -178,6 +178,17 @@ the assigned harness is visible only in the persisted policy decision that you
 approve (`src/policy-gate.ts`). An unknown hint produces a decomposer
 warning only (`src/decomposer.ts:282-283`).
 
+A policy may instead pin one harness for every node with `harness`. The
+allow-list also binds that pin: if `allowedHarnesses` is present and does not
+list the pinned harness, the policy contradicts itself and PolicyGate refuses to
+evaluate it, naming the node, the harness and the list. Nothing is clamped in
+that case.
+
+A malformed entry under `capabilities` (anything but `true` or `false`) is read
+as `false` for that capability, and a `capabilities` value that is not an
+object denies all four. Either way a line on stderr names the denied field.
+Other malformed fields are still dropped with a stderr warning.
+
 Optional delegation (absent means no delegation exists):
 
 ```json

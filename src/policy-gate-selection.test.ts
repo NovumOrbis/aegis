@@ -148,4 +148,24 @@ describe("evaluatePolicy — harness selection", () => {
       else process.env.OMNIGENT_SERVER_URL = prev;
     }
   });
+
+  // AEG-001: allowedHarnesses binds the final harness, so an explicit pin that
+  // its own allow-list excludes is a contradictory policy and is refused.
+  it("refuses an explicit harness that the same policy's allow-list excludes", () => {
+    for (const pinned of ["codex", "deepseek-acp", "openai"]) {
+      writePolicy({ harness: pinned, allowedHarnesses: ["claude"], codexModel: "gpt-6-luna", deepseekModel: "deepseek-flash" });
+      expect(() => evaluatePolicy(plan([node({ type: "research", risk_level: "L1" })]), undefined, configPath))
+        .toThrow(new RegExp(`resolves to harness "${pinned}", which policy allowedHarnesses \\["claude"\\] does not list`));
+    }
+  });
+
+  it("accepts an explicit harness that the allow-list names", () => {
+    writePolicy({ harness: "claude", allowedHarnesses: ["claude", "codex"] });
+    expect(evaluatePolicy(plan([node()]), undefined, configPath).nodes.n1!.harness).toBe("claude");
+  });
+
+  it("refuses a policy whose allow-list excludes every harness a node resolves to", () => {
+    writePolicy({ allowedHarnesses: [] });
+    expect(() => evaluatePolicy(plan([node()]), undefined, configPath)).toThrow(/allowedHarnesses \[\] does not list/);
+  });
 });

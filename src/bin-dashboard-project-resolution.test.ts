@@ -22,13 +22,14 @@
  */
 
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ChildProcess, execFileSync, spawn } from "child_process";
 import { randomBytes } from "crypto";
 import { createNativeRoleFixture, type NativeRoleFixture } from "./test-support/native-role-fixture.js";
 import { registerTestTarget } from "./test-support/test-target.js";
+import { AuditLog } from "./audit-log.js";
 
 const SERVER_BIN = join(__dirname, "../bin/aegis-dashboard.js");
 const CLI_BIN = join(__dirname, "../bin/aegis.js");
@@ -272,5 +273,108 @@ describe("BUG 6: missing ?project= on a failed run lookup gets a helpful error",
     const resp = await httpRequest(server.url + "/api/run/run_does_not_exist?project=some_project");
     expect(resp.status).toBe(404);
     expect((resp.json as Record<string, unknown>).error).toBe("run_not_found");
+  });
+});
+
+// AEG-007: a node's output is read from the SELECTED project, like every other
+// execution read. Two projects hold the same execution id and node id; before
+// the fix the stream for Beta replayed the startup project's (Alpha's) output.
+describe("AEG-007: GET /api/node/:id/output resolves against the selected project", () => {
+  const EXEC = "exec_shared_fixture";
+  let child: ChildProcess | null = null;
+  let tmpDir: string | null = null;
+
+  afterEach(() => {
+    try { child?.kill("SIGKILL"); } catch { /* ignore */ }
+    child = null;
+    if (tmpDir) { try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ } }
+    tmpDir = null;
+  });
+
+  /** Two projects with one completed node each; the server starts on Alpha. */
+  async function startTwoProjectServer(): Promise<string> {
+    tmpDir = mkdtempSync(join(tmpdir(), "aegis-nodeout-test-"));
+    const state = join(tmpDir, ".aegis");
+    const dirs: Record<string, string> = {};
+    for (const project of ["Alpha", "Beta"]) {
+      const dir = join(state, "projects", project);
+      dirs[project] = dir;
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "project.json"), JSON.stringify({ name: project, createdAt: new Date().toISOString(), workingDirectory: tmpDir }));
+      writeFileSync(join(dir, "keyfile"), HMAC_SECRET, { mode: 0o600 });
+      const log = new AuditLog(join(dir, "audit-log.jsonl"), HMAC_SECRET);
+      log.append("PLAN_CREATED", EXEC, { goal: `${project} goal`, risk_level: "L1", node_count: 1, nodes: ["n1"], approved_by: "human" });
+      log.append("NODE_STARTED", EXEC, { node_id: "n1", node_name: "Fixture", node_type: "research", model: "fixture" });
+      log.append("NODE_COMPLETED", EXEC, { node_id: "n1", status: "completed", tokens_used: 0, output_preview: `${project.toUpperCase()}_OUTPUT` });
+    }
+    writeFileSync(join(state, "aegis.json"), JSON.stringify({ activeProject: "Alpha", projects: { Alpha: {}, Beta: {} } }));
+    const spawned = spawn(process.execPath, [SERVER_BIN, "--canvas", "--no-open"], {
+      cwd: tmpDir,
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin", AEGIS_ROOT: state, AEGIS_PROJECT: "Alpha", AEGIS_PROJECT_NAME: "Alpha",
+        AEGIS_AUDIT_LOG: join(dirs["Alpha"]!, "audit-log.jsonl"), AEGIS_APPROVALS_DIR: join(dirs["Alpha"]!, "approvals"),
+        AEGIS_DECISIONS_DIR: join(dirs["Alpha"]!, "decisions"), AEGIS_HMAC_SECRET: HMAC_SECRET, AEGIS_DASHBOARD_TOKEN: PROJ_RES_TOKEN,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child = spawned;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("server startup timed out")), STARTUP_TIMEOUT_MS);
+      let stdout = "";
+      spawned.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString();
+        for (const line of stdout.split("\n")) {
+          try { const info = JSON.parse(line); if (info.url) { clearTimeout(timer); resolve(new URL(info.url).origin); return; } } catch { /* non-JSON line */ }
+        }
+      });
+      spawned.on("error", (err) => { clearTimeout(timer); reject(err); });
+    });
+  }
+
+  /** Read one output stream up to its node-status frame (the end of the replay). */
+  async function replayFrames(url: string): Promise<{ status: number; frames: string }> {
+    const resp = await fetch(url, { signal: AbortSignal.timeout(4000) });
+    if (!resp.body || resp.status !== 200) return { status: resp.status, frames: await resp.text() };
+    const reader = resp.body.getReader();
+    let frames = "";
+    while (!frames.includes("node-status")) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      frames += new TextDecoder().decode(value);
+    }
+    await reader.cancel();
+    return { status: resp.status, frames };
+  }
+
+  it("serves each project its own recorded output for the same execution and node ids", async () => {
+    const base = await startTwoProjectServer();
+    const out = `${base}/api/node/n1/output?exec=${EXEC}`;
+
+    const beta = await replayFrames(`${out}&project=Beta`);
+    expect(beta.status).toBe(200);
+    expect(beta.frames).toContain("BETA_OUTPUT");
+    expect(beta.frames).not.toContain("ALPHA_OUTPUT");
+    expect(beta.frames).toContain('"status":"COMPLETED"');
+
+    for (const url of [out, `${out}&project=Alpha`]) {
+      const alpha = await replayFrames(url);
+      expect(alpha.frames).toContain("ALPHA_OUTPUT");
+      expect(alpha.frames).not.toContain("BETA_OUTPUT");
+      expect(alpha.frames).toContain('"status":"COMPLETED"');
+    }
+  });
+
+  it("refuses an invalid project name instead of falling back to the startup project", async () => {
+    const base = await startTwoProjectServer();
+    const resp = await fetch(`${base}/api/node/n1/output?exec=${EXEC}&project=..%2Fx`, { signal: AbortSignal.timeout(4000) });
+    expect(resp.status).toBe(400);
+    expect(await resp.text()).not.toContain("ALPHA_OUTPUT");
+  });
+
+  it("the page asks for the output of the project it has selected", () => {
+    const html = readFileSync(join(__dirname, "../bin/dashboard.html"), "utf8");
+    const start = html.indexOf("function connectOutput(");
+    const body = html.slice(start, html.indexOf("\n}\n", start));
+    expect(body).toContain("withProject(`${path}?exec=${encodeURIComponent(app.runId)}`)");
   });
 });

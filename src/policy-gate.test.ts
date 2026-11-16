@@ -135,6 +135,41 @@ describe("evaluatePolicy — policy file tightening", () => {
     expect(decision.nodes["n2"]!.allowShell).toBe(false);
   });
 
+  // AEG-006: a malformed tightening entry is a denial, never the permissive default.
+  it("reads a non-boolean capability entry as a denial, not as the default grant", () => {
+    const policyPath = join(TMP, "policy.json");
+    const base = evaluatePolicy(plan(), undefined, join(TMP, "absent.json")).nodes["n2"]!;
+    expect(base.allowFileWrite).toBe(true);
+    writeFileSync(policyPath, JSON.stringify({ capabilities: { fileWrite: "false" } }), "utf8");
+    const n2 = evaluatePolicy(plan(), undefined, policyPath).nodes["n2"]!;
+    expect(n2.allowFileWrite).toBe(false);
+    expect(n2.provenance.fileWrite).toBe("policy_file");
+    // Only the malformed entry is denied; a capability the file does not name keeps its baseline.
+    expect([n2.allowShell, n2.allowNetwork, n2.allowGitOps]).toEqual([base.allowShell, base.allowNetwork, base.allowGitOps]);
+    expect(loadPolicyConfig(policyPath, TMP).capabilities).toEqual({ fileWrite: false });
+  });
+
+  it("reads a non-object capabilities block as a denial of every capability", () => {
+    const policyPath = join(TMP, "policy.json");
+    for (const bad of ["none", null, ["shell"], 0]) {
+      writeFileSync(policyPath, JSON.stringify({ capabilities: bad }), "utf8");
+      const n2 = evaluatePolicy(plan(), undefined, policyPath).nodes["n2"]!;
+      expect([n2.allowFileWrite, n2.allowShell, n2.allowNetwork, n2.allowGitOps]).toEqual([false, false, false, false]);
+    }
+  });
+
+  it("names the denied field on stderr instead of saying defaults are used", () => {
+    const policyPath = join(TMP, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ capabilities: { shell: 1 } }), "utf8");
+    const seen: string[] = [];
+    const orig = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: unknown) => { seen.push(String(chunk)); return true; }) as typeof process.stderr.write;
+    try { loadPolicyConfig(policyPath, TMP); } finally { process.stderr.write = orig; }
+    const line = seen.find((s) => s.includes("capabilities.shell"))!;
+    expect(line).toContain("capabilities.shell is denied");
+    expect(line).not.toContain("using defaults");
+  });
+
   it("cannot loosen a capability the baseline withholds (gitOps stays false at L2)", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify({ capabilities: { gitOps: true } }), "utf8");

@@ -928,7 +928,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "f35b1d5e3a50af2a9b5bf12f15fb09b206112457f7cdadf9b39eebf860240399",
+      "sha256": "89816e7e2d1e08a16c18674146aacf255a6df6ac385edfda6f25b8218290b3ab",
       "stage2_2_attempt": {
         "not_started": 6
       },
@@ -1687,7 +1687,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "10ae1087a2fc8a443ddd9e53fef86a7b69af11a237a35a8736f205f9d108d0ff",
+      "sha256": "d29f41b6d29f5e5b43ed57fec7724cc5ffa1148b60a857217ebd8094b8ae8d9a",
       "stage2_2_attempt": {
         "passed": 57
       },
@@ -2530,7 +2530,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "9c3d641a27ea29c766ba73ff896cfa0f0f87d8a4ee31f17aa9b8badecd126af0",
+      "sha256": "c94cad955f6afb264ba4fea03b380a0853b6a4c90cb3bd5cb2b923add07e0e9f",
       "stage2_2_attempt": {
         "passed": 36
       },
@@ -3954,7 +3954,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "4aae5bb70a770a407525bf85e12077adc743a4b2d9fe49eaddebf2fae8e16356",
+      "sha256": "32aa7d46a51cddf7c1533f2ba5f50199ac51279c694239be950450dbf191c448",
       "stage2_2_attempt": {
         "not_started": 12
       },
@@ -3973,7 +3973,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "6e3ec25706ad45e38fc9ca4baef49bb76d12e9099e9253193efcc3fe212b8404",
+      "sha256": "ad716c146ed47baece2d25cb61daea66d66baf9d3576f84d0a4338c18ecc9fc5",
       "stage2_2_attempt": {
         "passed": 61
       },
@@ -5083,5 +5083,6 @@
   "consolidation_note": "15 November 2026 remediation port and consolidation: removed files src/approval-gate.test.ts, src/serve-handler-cs01.test.ts, src/serve-handler.test.ts, src/subagent-bridge-learning.test.ts, src/subagent-bridge-strategy.test.ts (their only subjects, serve-handler, approval-gate and SubAgentBridge.startExecution/completeExecution, were removed as unreachable from production); the historical-serve group was removed with them. Rows added for test files that did not exist when the matrix was generated: src/audit-log-torn-tail-recovery.test.ts, src/state-projection-parity.test.ts, src/subagent-bridge-moa-model-tables.test.ts. sha256 values were updated for 19 edited test files; results recorded in stage2_*, stage2_3_fresh and remediation_full_run predate these edits.",
   "final_cleanup_note": "15 November 2026 final cleanup: removed with the multi-worker strategy implementations: src/alignment-scorer.test.ts, src/merge-agent.test.ts, src/scope-validator.test.ts, src/subagent-bridge-moa-model-tables.test.ts, src/subagent-bridge-multiagent.test.ts, src/subagent-bridge-split-pattern.test.ts. sha256 values updated for src/bin-dashboard-idle-shutdown.test.ts, src/checkpoint-resume.test.ts, src/corrective-security.test.ts, src/execute-node-enforcement.test.ts, src/execute-node.test.ts, src/moa-node.test.ts, src/node-execution-plan.test.ts, src/orchestration-runtime.test.ts, src/p4-authority-closure.test.ts, src/p4-learning-eligibility.test.ts, src/state-projection-parity.test.ts, src/subagent-bridge-policy.test.ts; recorded results predate these edits.",
   "legacy_cleanup_note": "16 November 2026 legacy cleanup: removed with their only subjects (the unused Claude API and OpenAI-compatible HTTP executors, and the compile-time-disabled SubAgentBridge.resumeFromCheckpoint): src/checkpoint-resume.test.ts, src/claude-api-executor.test.ts, src/openai-executor.test.ts. sha256 values updated for src/corrective-security.test.ts, src/harness-registry.test.ts, src/semantic-integrity-round2.test.ts (cases for the removed code deleted); recorded results predate these edits.",
-  "timeout_budget_note": "16 November 2026: src/bin-spec-reply.test.ts gives its case \"CLI confirmation refuses premature states without writes, then confirms exactly once\" a per-test budget of 20 s. The case runs twelve CLI processes in sequence (about 1.5 s on an idle host, up to 5.2 s measured under load) and had timed out once at the 5 s default. No assertion changed; its sha256 is updated."
+  "timeout_budget_note": "16 November 2026: src/bin-spec-reply.test.ts gives its case \"CLI confirmation refuses premature states without writes, then confirms exactly once\" a per-test budget of 20 s. The case runs twelve CLI processes in sequence (about 1.5 s on an idle host, up to 5.2 s measured under load) and had timed out once at the 5 s default. No assertion changed; its sha256 is updated.",
+  "review_fixes_note": "16 November 2026, after an external review: four test files gained twelve regression cases, three each (src/policy-gate-selection.test.ts, src/policy-gate.test.ts, src/final-product-experience.test.ts, src/bin-dashboard-project-resolution.test.ts). No existing assertion changed; src/dashboard-dag-interaction.test.ts only loads two more page helpers into its harness and its sha256 is updated too. Their sha256 values are updated; the cases counts and recorded run results in their rows are those of the earlier complete run and do not include the new cases."
 }

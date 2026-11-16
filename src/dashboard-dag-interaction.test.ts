@@ -251,6 +251,9 @@ function outputHarness(nodes: Record<string, unknown>): OutputHarness {
     "let dagFocus = null; const detailIsSheet = () => false;   // side-panel layout; the sheet case is tested separately",
     constSource("OUTPUT_ERROR_PREFIX"),
     constSource("outputModeFor"),
+    // connectOutput scopes its URL to the selected project.
+    fnSource("projParam"),
+    fnSource("withProject"),
     fnSource("connectOutput"),
     lineFnSource("closeOutputStream"),
     fnSource("disconnectOutput"),
