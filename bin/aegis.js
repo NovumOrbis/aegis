@@ -1789,6 +1789,7 @@ async function cmdWorkspace(engine, args, ctx) {
         checkout_root: wctx.checkoutRoot,
         is_git_worktree: wctx.isGitWorktree,
         authority_root_identity: encodeWorkspaceIdentity(wctx.authorityRootIdentity),
+        authority_root_generation: wctx.authorityRootGeneration,
         authority_parent_identity: encodeWorkspaceIdentity(wctx.authorityParentIdentity),
         platform_capability_record: wctx.platformCapabilityRecord,
         status: wctx.status,
@@ -1864,6 +1865,9 @@ async function cmdWorkspace(engine, args, ctx) {
           isGitWorktree: !!ev.is_git_worktree,
           status: "ready",
           authorityRootIdentity: decodeWorkspaceIdentity(ev.authority_root_identity),
+          ...(typeof ev.authority_root_generation === "string"
+            ? { authorityRootGeneration: ev.authority_root_generation }
+            : {}),
           authorityParentIdentity: decodeWorkspaceIdentity(ev.authority_parent_identity),
           approvedRoot: ctx.workspacesDir,
           ...(ev.base_branch ? { baseBranch: ev.base_branch } : {}),

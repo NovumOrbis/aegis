@@ -54,7 +54,19 @@
  * subtree opaquely.
  */
 
-import { readdirSync, realpathSync, rmdirSync, unlinkSync } from "fs";
+import { createHash, randomBytes } from "crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmdirSync,
+  unlinkSync,
+  writeSync,
+} from "fs";
 import { homedir } from "os";
 import { dirname, join, parse, resolve, sep } from "path";
 import {
@@ -93,6 +105,83 @@ export interface CleanupOwnership {
    * so a replaced or foreign directory is never deleted.
    */
   expectedTargetIdentity?: IdentitySnapshot;
+  /**
+   * SHA-256 of the generation token Aegis wrote into the workspace root when
+   * it created it (`writeWorkspaceGeneration`). Device, inode, mode and owner
+   * do not survive as an identity across a delete and re-create: a filesystem
+   * may hand the same numbers to the replacement directory. Cleanup therefore
+   * also requires the root to still hold this token, and refuses when the
+   * record carries none (a record made before the token existed).
+   */
+  expectedGeneration?: string;
+}
+
+/** File inside a workspace root that holds its generation token. */
+export const WORKSPACE_GENERATION_NAME = ".aegis-workspace.generation";
+const GENERATION_TOKEN_BYTES = 32;
+const GENERATION_DIGEST = /^[0-9a-f]{64}$/;
+
+/**
+ * Exclusively create the generation marker in a workspace root Aegis has just
+ * created, and return the digest to record with the workspace.
+ */
+export function writeWorkspaceGeneration(root: string): string {
+  const token = randomBytes(GENERATION_TOKEN_BYTES).toString("hex");
+  const fd = openSync(
+    join(root, WORKSPACE_GENERATION_NAME),
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600
+  );
+  try {
+    writeSync(fd, token);
+  } finally {
+    closeSync(fd);
+  }
+  return createHash("sha256").update(token).digest("hex");
+}
+
+/**
+ * Prove the directory at `root` is the generation the record describes: it
+ * must hold a regular, unlinked-to marker file whose content hashes to the
+ * recorded digest. Anything else refuses. A directory re-created at the same
+ * path does not hold the token, whatever inode number it was given.
+ *
+ * Limit: this proves the directory holds the token, not how it got there. A
+ * replacement into which someone copied the marker file is accepted.
+ */
+export function assertWorkspaceGeneration(root: string, expected: string | undefined): void {
+  const fail = (message: string): never => {
+    throw new CleanupRefusedError(message, "ownership_unverified", root);
+  };
+  if (expected === undefined) {
+    return fail(
+      "workspace root generation is unproven: the workspace record carries no generation token; " +
+        "remove the directory manually after inspecting it"
+    );
+  }
+  if (!GENERATION_DIGEST.test(expected)) {
+    return fail("workspace root generation is unproven: the recorded generation token is malformed");
+  }
+  // From here the record is sound, so a failed proof is a statement about the
+  // directory: it is not the one the record describes.
+  const refuse = (why: string): never =>
+    fail(`workspace root is not the object recorded for this execution: its generation is unproven: ${why}`);
+  let fd: number;
+  try {
+    fd = openSync(join(root, WORKSPACE_GENERATION_NAME), constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (err) {
+    return refuse(`generation marker cannot be opened (${(err as NodeJS.ErrnoException).code ?? String(err)})`);
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1 || st.size !== GENERATION_TOKEN_BYTES * 2) {
+      return refuse("generation marker is not the regular file Aegis wrote");
+    }
+    const actual = createHash("sha256").update(readFileSync(fd)).digest("hex");
+    if (actual !== expected) return refuse("generation marker does not match the recorded token");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** One object the cleanup removed, with the identity it was entitled to touch. */
@@ -279,6 +368,7 @@ export function captureCleanupAuthority(
       target
     );
   }
+  assertWorkspaceGeneration(targetInspection.physicalRoot, ownership.expectedGeneration);
   requireFilesystemCapabilities(approvedInspection.physicalRoot, "protected-cleanup", [
     "lstat_dev_ino", "symlink_detection", "ownership_permission",
   ]);
@@ -376,6 +466,14 @@ function postOrderEntries(root: string, rootIdentity: IdentitySnapshot): Capture
       );
     }
 
+    if (dir === root) {
+      // The generation marker goes last, so a cleanup that stops part-way
+      // leaves a root that can still be proven and cleaned on a later attempt.
+      names = [
+        ...names.filter(name => name !== WORKSPACE_GENERATION_NAME),
+        ...names.filter(name => name === WORKSPACE_GENERATION_NAME),
+      ];
+    }
     for (const name of names) {
       const child = join(dir, name);
       const leaf = observeIdentity(child);

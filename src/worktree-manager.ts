@@ -35,10 +35,13 @@ import {
   type IdentitySnapshot,
 } from "./output-paths.js";
 import {
+  assertWorkspaceGeneration,
   captureCleanupAuthority,
   protectedCleanup,
   revalidateCleanupAuthority,
   revalidateCleanupParentAuthority,
+  writeWorkspaceGeneration,
+  WORKSPACE_GENERATION_NAME,
   type CleanupAuthoritySnapshot,
   type CleanupOutcome,
 } from "./protected-cleanup.js";
@@ -82,6 +85,13 @@ export interface WorktreeContext {
    * Cleanup refuses to touch anything that is not this exact object.
    */
   authorityRootIdentity?: IdentitySnapshot;
+  /**
+   * Digest of the generation token written into the authority root at
+   * creation. Cleanup refuses a root that does not hold the token, so a
+   * directory re-created at the same path is retained even when the
+   * filesystem gave it the same inode number.
+   */
+  authorityRootGeneration?: string;
   /** Parent generation of the authority root at capture (§3 def. 8). */
   authorityParentIdentity?: IdentitySnapshot;
   /** The approved workspaces domain every cleanup target must stay inside. */
@@ -352,6 +362,7 @@ export function createWorktree(
     );
   }
   const lockPath = acquireWorkspaceLock(authorityRoot);
+  const authorityRootGeneration = writeWorkspaceGeneration(authorityRoot);
 
   // ── 4. still the same object, still empty ───────────────────────────────
   assertAuthorityRootUnchangedAndEmpty(authorityRoot, authorityRootIdentity);
@@ -364,6 +375,7 @@ export function createWorktree(
     isGitWorktree: false,
     approvedRoot,
     authorityRootIdentity,
+    authorityRootGeneration,
     authorityParentIdentity,
     lockPath,
     platformCapabilityRecord,
@@ -409,6 +421,7 @@ export function createWorktree(
     gitFailed ?? postInvocationContradiction(
       authorityRoot,
       authorityRootIdentity,
+      authorityRootGeneration,
       authorityParentIdentity,
       inspection,
       checkoutRoot
@@ -447,7 +460,9 @@ function assertAuthorityRootUnchangedAndEmpty(
       `createWorktree: authority root ${authorityRoot} was replaced between creation and capture`
     );
   }
-  const entries = readdirSync(authorityRoot).filter(e => e !== WORKSPACE_LOCK_NAME);
+  const entries = readdirSync(authorityRoot).filter(
+    e => e !== WORKSPACE_LOCK_NAME && e !== WORKSPACE_GENERATION_NAME
+  );
   if (entries.length > 0) {
     throw new Error(
       `createWorktree: authority root ${authorityRoot} is not empty (${entries.join(", ")})`
@@ -465,6 +480,7 @@ function assertAuthorityRootUnchangedAndEmpty(
 function postInvocationContradiction(
   authorityRoot: string,
   capturedRoot: IdentitySnapshot,
+  capturedGeneration: string,
   capturedParent: IdentitySnapshot,
   capturedChain: AnchorChainInspection,
   checkoutRoot: string
@@ -472,7 +488,7 @@ function postInvocationContradiction(
   const rootNow = observeIdentity(authorityRoot);
   if (rootNow === null) return `workspace authority root ${authorityRoot} disappeared`;
   if (rootNow.type === "symlink") return `workspace authority root ${authorityRoot} became a symlink`;
-  if (!sameObject(rootNow, capturedRoot)) {
+  if (!sameObject(rootNow, capturedRoot) || !holdsGeneration(authorityRoot, capturedGeneration)) {
     return `workspace authority root ${authorityRoot} was replaced during the Git sub-operation`;
   }
 
@@ -527,7 +543,8 @@ function postInvocationContradiction(
  */
 function postGitCleanupState(
   authority: CleanupAuthoritySnapshot,
-  authorityRoot: string
+  authorityRoot: string,
+  generation: string | undefined
 ): { contradiction: string | null; removed: boolean } {
   try {
     revalidateCleanupParentAuthority(authority);
@@ -555,13 +572,29 @@ function postGitCleanupState(
       removed: false,
     };
   }
-  if (!sameObject(rootNow, authority.rootIdentity)) {
+  if (!sameObject(rootNow, authority.rootIdentity) ||
+      !holdsGeneration(authority.target.physicalRoot, generation)) {
     return {
       contradiction: `workspace authority root ${authorityRoot} was replaced during the Git sub-operation`,
       removed: false,
     };
   }
   return { contradiction: null, removed: false };
+}
+
+/**
+ * True when the directory still holds the generation token written at
+ * creation. A directory removed and re-created at the same path may be given
+ * the same device and inode, so the identity comparison alone cannot show a
+ * replacement; the missing token does.
+ */
+function holdsGeneration(root: string, generation: string | undefined): boolean {
+  try {
+    assertWorkspaceGeneration(root, generation);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Cooperative per-workspace lock (C12). Hygiene, never a security boundary. */
@@ -612,6 +645,7 @@ export function cleanupWorktree(
     approvedRoot,
     executionId: ctx.executionId,
     ...(ctx.authorityRootIdentity ? { expectedTargetIdentity: ctx.authorityRootIdentity } : {}),
+    ...(ctx.authorityRootGeneration ? { expectedGeneration: ctx.authorityRootGeneration } : {}),
   };
 
   // The audit boundary must carry the exact authority-root identity. Without
@@ -684,7 +718,7 @@ export function cleanupWorktree(
     // on a contradictory postcondition destroyed a branch whose workspace had
     // already been replaced underneath the operation. Nothing else may run
     // until this checkpoint passes.
-    const postGit = postGitCleanupState(authority, ctx.workspaceAuthorityRoot);
+    const postGit = postGitCleanupState(authority, ctx.workspaceAuthorityRoot, ctx.authorityRootGeneration);
     if (postGit.contradiction !== null) {
       const now = new Date().toISOString();
       return {

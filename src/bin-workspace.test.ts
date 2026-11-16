@@ -189,6 +189,28 @@ describe("aegis CLI: workspace create/list/clean", () => {
     expect(existsSync(created.workspace_authority_root)).toBe(true);
   });
 
+  it("clean retains a workspace whose signed record has no generation token, with a clear reason", () => {
+    const created = runCli(["workspace", "create", "exec_wsgen1", "--target", target], env);
+    const root = JSON.parse(created.stdout).workspace_authority_root as string;
+    writeFileSync(join(root, "deliverable.txt"), "KEEP");
+    // Re-sign the creation record the way a record made before the token
+    // existed looks: complete identity, no authority_root_generation.
+    const log = new AuditLog(logPath, SECRET);
+    const original = log.read("exec_wsgen1").find(event => event.event === "WORKSPACE_CREATED")!;
+    const { ts: _ts, event: _event, execution_id: _id, seq: _seq, hmac: _hmac, prev_hmac: _prev,
+      authority_root_generation: generation, ...payload } = original as unknown as Record<string, unknown>;
+    expect(generation).toMatch(/^[0-9a-f]{64}$/);
+    log.append("WORKSPACE_CREATED" as EventType, "exec_wsgen1", payload);
+
+    const r = runCli(["workspace", "clean", "exec_wsgen1", "--force", "--target", target], env);
+    expect(r.code).toBe(0);
+    const out = JSON.parse(r.stdout);
+    expect(out.cleaned).toBe(false);
+    expect(out.outcome).toBe("retained");
+    expect(out.reason).toMatch(/carries no generation token; remove the directory manually/);
+    expect(readFileSync(join(root, "deliverable.txt"), "utf8")).toBe("KEEP");
+  });
+
   it("create --in-place does not create a workspace", () => {
     const r = runCli(["workspace", "create", "exec_ws6", "--in-place"], env);
     expect(r.code).toBe(0);

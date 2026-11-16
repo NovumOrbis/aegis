@@ -400,6 +400,16 @@
       }
     },
     {
+      "file": "src/audit-log-lock-handover.test.ts",
+      "cases": 7,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "bf2d4055abd3e7e55923d3c8612d97aa1a7209176b1f59388132b3a53ebf1432"
+    },
+    {
       "file": "src/audit-log-stolen-lock.test.ts",
       "cases": 1,
       "scope": "CORE_COMPONENT",
@@ -1313,7 +1323,7 @@
       "scope_evidence": "README.md: Not available in this preview; HISTORY.md; retained test source (not waived)",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "6fe45b8a4cdae86e9d6f620a9a66206b4fae2d51dd52d0ffa5520df11d50115d",
+      "sha256": "fe85727c9b090500ddef8088a7b68a601c24d8d1b7fb2c47746eeb12b556dc10",
       "stage2_2_attempt": {
         "not_started": 18
       },
@@ -1357,6 +1367,16 @@
       "remediation_full_run": {
         "not_run": "browser environment (starts a real Chrome); outside the isolated offline run"
       }
+    },
+    {
+      "file": "src/build-path-with-space.test.ts",
+      "cases": 1,
+      "scope": "CORE_COMPONENT",
+      "scope_rule": "retained local workflow/inspection/evidence/component regression",
+      "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
+      "safety_sensitive": false,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "09608900f218e848c1b79a91c39938159b94d78a2e0b2b9b675830e73a9a87f7"
     },
     {
       "file": "src/cancellation-execution-id-race.test.ts",
@@ -3853,7 +3873,7 @@
       "scope_evidence": "test environment discovery/skip rules and source header; no live provider qualification",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "b935fabf48f94e9ac871be96f4aa32cf886bc3df9d2c858a25dc156705fbd092",
+      "sha256": "ef20fad6659e79b3ab55576743a44497efc1c85dfb9c1ed4b818eb95c9346661",
       "stage2_2_attempt": {
         "not_started": 22
       },
@@ -4167,7 +4187,7 @@
       "scope_evidence": "README.md retained runtime boundaries; ARCHITECTURE.md; test source",
       "safety_sensitive": false,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "d2868e15c76784a314c3526ba4e0cc42a8ec45b075fae161420ceeba3e0d9b53",
+      "sha256": "f8c8e2066a0ee44ff416160376f9cc9238a82827ddcd52dbcf434f112da3b80d",
       "stage2_2_attempt": {
         "not_started": 27
       },
@@ -4948,7 +4968,7 @@
       "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
       "safety_sensitive": true,
       "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
-      "sha256": "d63f415370c115cce9d5be792f78ce73e30e6355ae1b44d5dc748b1fc588b3de",
+      "sha256": "1ecaf555b3ef5bc1e767759564dc251f2559ef77bb1999db9b717bed94d8e9bc",
       "stage2_2_attempt": {
         "not_started": 22
       },
@@ -4960,6 +4980,16 @@
         "failed": 0,
         "skipped": 0
       }
+    },
+    {
+      "file": "src/workspace-generation.test.ts",
+      "cases": 11,
+      "scope": "CORE_SELECTED",
+      "scope_rule": "explicit acceptance set: authority/approval/target/Judge/audit and material failure contexts",
+      "scope_evidence": "SECURITY.md; ARCHITECTURE.md; KNOWN_LIMITATIONS.md; selected test assertions",
+      "safety_sensitive": true,
+      "safety_disposition": "assertions remain meaningful even for historical components; no risk waiver",
+      "sha256": "70178b6189ede3f69ed0a74dd7a752caaff65c0e363ca859d4146c14f7d14bdd"
     },
     {
       "file": "src/worktree-manager.test.ts",
@@ -5087,5 +5117,6 @@
   "review_fixes_note": "16 November 2026, after an external review: four test files gained twelve regression cases, three each (src/policy-gate-selection.test.ts, src/policy-gate.test.ts, src/final-product-experience.test.ts, src/bin-dashboard-project-resolution.test.ts). No existing assertion changed; src/dashboard-dag-interaction.test.ts only loads two more page helpers into its harness and its sha256 is updated too. Their sha256 values are updated; the cases counts and recorded run results in their rows are those of the earlier complete run and do not include the new cases.",
   "review_fixes_note_2": "16 November 2026, second set of review corrections: eight test files gained fifteen regression cases (src/codex-cli-adapter.test.ts 3, src/deepseek-acp-adapter.test.ts 2, src/delegation.test.ts 1, src/bin-dashboard-body-limit.test.ts 3, src/bin-dashboard-spec-reply.test.ts 1, src/project-commands.test.ts 3 from one parameterised case, src/pa4-private-alpha-onboarding.test.ts 1, src/protected-cleanup.test.ts 1). No existing assertion changed; src/bin-dashboard-body-limit.test.ts also gives its HTTP helper a 4-second response time-out. Two fixtures under src/test-support gained opt-in options. Their sha256 values are updated; the cases counts and recorded run results in their rows are those of the earlier complete run and do not include the new cases.",
   "review_fixes_note_3": "16 November 2026, final contract corrections: the suite grew by 27 cases in four test files (src/consistency-checker.test.ts +3, src/orchestration-runtime.test.ts +1, src/pa8-artifact-verification.test.ts +5, src/policy-gate.test.ts +18). Assertions were changed where the contract they pinned was changed on purpose: two cases in src/consistency-checker.test.ts now expect a keyword contradiction under advisories; one case in src/orchestration-runtime.test.ts now triggers the consistency failure with a structural finding; three cases added to src/policy-gate.test.ts by the first set (a malformed capability read as a denial) were replaced by cases that expect the policy file to be rejected; one case in src/policy-gate-selection.test.ts now expects a rejection where it expected the field to be dropped. One fixture in src/gated-task-approval.test.ts declared the same file for two unordered implement tasks and now gives one of them its own file; no assertion there changed. Their sha256 values are updated; the cases counts and recorded run results in their rows are those of the earlier complete run.",
-  "review_fixes_note_4": "16 November 2026, policy root value: src/policy-gate.test.ts gained six cases (now 88). One case in src/policy-gate-security.test.ts now expects a non-object policy root to be rejected where it expected an empty policy, because that contract was changed on purpose. Their sha256 values are updated; the cases counts and recorded run results in their rows are those of the earlier complete run."
+  "review_fixes_note_4": "16 November 2026, policy root value: src/policy-gate.test.ts gained six cases (now 88). One case in src/policy-gate-security.test.ts now expects a non-object policy root to be rejected where it expected an empty policy, because that contract was changed on purpose. Their sha256 values are updated; the cases counts and recorded run results in their rows are those of the earlier complete run.",
+  "review_fixes_note_5": "16 November 2026, post-audit disposition: three test files were added (src/workspace-generation.test.ts, 11 cases; src/audit-log-lock-handover.test.ts, 7 cases; src/build-path-with-space.test.ts, 1 case) and src/bin-workspace.test.ts gained one case. No existing assertion changed. Three files changed only in their set-up, because a workspace root must now hold the generation marker written at creation before cleanup will remove it: src/protected-cleanup.test.ts and src/platform-capabilities-production.test.ts write the marker into the directory they build by hand, and one case in src/workspace-authority.test.ts removes the marker along with the lock before it swaps the directory. Their sha256 values are updated; the cases counts and recorded run results in the rows of the four changed files are those of the earlier complete run. The three new rows carry no recorded run."
 }

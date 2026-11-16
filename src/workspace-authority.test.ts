@@ -32,6 +32,7 @@ import {
   type ShellRunner,
 } from "./worktree-manager.js";
 import { observeIdentity, sameObject } from "./output-paths.js";
+import { WORKSPACE_GENERATION_NAME } from "./protected-cleanup.js";
 import { InvalidExecutionIdError } from "./execution-id.js";
 
 const EXEC = "exec_ws000001";
@@ -242,6 +243,7 @@ describe("workspace authority-root / checkout split (B2-007, decision 2)", () =>
           const authority = dirname(target);
           // Swap the authority root for a different directory object.
           rmSync(join(authority, WORKSPACE_LOCK_NAME), { force: true });
+          rmSync(join(authority, WORKSPACE_GENERATION_NAME), { force: true });
           rmdirSync(authority);
           mkdirSync(authority, { recursive: true });
           mkdirSync(target, { recursive: true });

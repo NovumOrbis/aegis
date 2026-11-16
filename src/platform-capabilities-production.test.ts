@@ -28,7 +28,7 @@ const { join } = await import("path");
 const { atomicWriteFile } = await import("./atomic-file.js");
 const { AuditLog } = await import("./audit-log.js");
 const { observeIdentity } = await import("./output-paths.js");
-const { protectedCleanup } = await import("./protected-cleanup.js");
+const { protectedCleanup, writeWorkspaceGeneration } = await import("./protected-cleanup.js");
 const { createWorktree } = await import("./worktree-manager.js");
 
 const WORKSPACE_REQUIRED = [
@@ -100,12 +100,14 @@ describe("§7 unsupported rows fail through production entrypoints", () => {
       const target = join(dir, "workspaces", "exec_cleanup", "n1");
       mkdirSync(target, { recursive: true });
       writeFileSync(join(target, "keep.txt"), "KEEP", "utf8");
+      const expectedGeneration = writeWorkspaceGeneration(target);
       const identity = observeIdentity(target)!;
       fault.name = name;
       const result = protectedCleanup(target, {
         approvedRoot: join(dir, "workspaces"),
         executionId: "exec_cleanup",
         expectedTargetIdentity: identity,
+        expectedGeneration,
       });
       expect(result.status).toBe("retained");
       if (result.status === "retained") expect(result.reason).toContain(name);

@@ -59,7 +59,7 @@ import { dirname, join } from "path";
 import { requireFilesystemCapabilities } from "./platform-capability-enforcement.js";
 import { ensureProtectedParent, exclusiveCreateFile } from "./atomic-file.js";
 import { inspectPersistedLeaf, securePersistedSnapshot } from "./persisted-append.js";
-import { observeIdentity, sameObject, type IdentitySnapshot } from "./output-paths.js";
+import { observeIdentity, type IdentitySnapshot } from "./output-paths.js";
 import {
   ACCEPTANCE_RECORDED_EVENT,
   assertAcceptanceAppendBinding,
@@ -1955,7 +1955,7 @@ export class AuditLog {
     try {
       first = this.readBoundLock(domain, lock, identity);
     } catch (err) {
-      if (this.peerChangedRegularLock(domain, lock, identity, err)) return;
+      if (this.peerChangedRegularLock(domain, lock, err)) return;
       throw err;
     }
     const ageMs = Date.now() - first.mtimeMs;
@@ -1972,7 +1972,7 @@ export class AuditLog {
     try {
       final = this.readBoundLock(domain, lock, identity);
     } catch (err) {
-      if (this.peerChangedRegularLock(domain, lock, identity, err)) return;
+      if (this.peerChangedRegularLock(domain, lock, err)) return;
       throw err;
     }
     if (final.content !== content || final.mtimeMs !== first.mtimeMs) return;
@@ -1980,7 +1980,7 @@ export class AuditLog {
       assertAuditLeaf(domain, lock, identity, "stale audit append lock");
       unlinkSync(lock);
     } catch (err) {
-      if (this.peerChangedRegularLock(domain, lock, identity, err)) return;
+      if (this.peerChangedRegularLock(domain, lock, err)) return;
       throw err;
     }
   }
@@ -2034,13 +2034,25 @@ export class AuditLog {
 
   /**
    * Cooperative peers legitimately remove and recreate the regular lock while
-   * a waiter observes it. Treat only that exact leaf transition as contention;
+   * a waiter observes it. Treat only that leaf transition as contention;
    * parent changes, links, and non-files remain hard authority failures.
+   *
+   * This is called only for a lock this process does NOT hold, after a bound
+   * read of it failed with an identity contradiction or ENOENT. Every bound
+   * read compares the leaf against an identity observed moments earlier, so
+   * such a failure already proves the leaf changed in between. What is at the
+   * path now cannot be told apart from the earlier lock by device and inode:
+   * a filesystem may give the next peer's lock the number the released one
+   * had (observed on overlayfs), and requiring a different identity turned
+   * that ordinary handover into a refused append. A regular file at the path
+   * therefore counts as a peer's lock and the waiter retries. The retry is
+   * bounded by the acquisition deadline, acquires nothing by itself (only an
+   * exclusive create does) and re-observes the leaf from scratch. Permission
+   * and I/O errors are not transitions and are rethrown by the caller.
    */
   private peerChangedRegularLock(
     domain: AuditDomainSnapshot,
     lock: string,
-    expected: IdentitySnapshot,
     error: unknown
   ): boolean {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -2048,9 +2060,7 @@ export class AuditLog {
     // This throws (and therefore refuses) if any captured parent changed.
     revalidateAuditDomain(domain);
     const current = observeIdentity(lock);
-    if (current === null) return true;
-    if (current.type === "file" && !sameObject(current, expected)) return true;
-    return false;
+    return current === null || current.type === "file";
   }
 
   /**

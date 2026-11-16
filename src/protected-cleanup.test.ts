@@ -27,6 +27,8 @@ import {
   protectedCleanup,
   resolveCleanupTarget,
   CleanupRefusedError,
+  writeWorkspaceGeneration,
+  WORKSPACE_GENERATION_NAME,
   type CleanupOwnership,
 } from "./protected-cleanup.js";
 import { observeIdentity, type IdentitySnapshot } from "./output-paths.js";
@@ -38,6 +40,8 @@ describe("stepwise protected cleanup (Security work D)", () => {
   let approvedRoot: string;
   let workspace: string;
   let outside: string;
+  /** Digest of the generation token the workspace root holds, as creation records it. */
+  let generation: string;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "aegis-cleanup-"));
@@ -45,6 +49,7 @@ describe("stepwise protected cleanup (Security work D)", () => {
     workspace = join(approvedRoot, EXEC);
     outside = join(dir, "precious");
     mkdirSync(workspace, { recursive: true, mode: 0o700 });
+    generation = writeWorkspaceGeneration(workspace);
     mkdirSync(outside, { recursive: true, mode: 0o700 });
     writeFileSync(join(outside, "do-not-delete.txt"), "PRECIOUS");
   });
@@ -68,7 +73,7 @@ describe("stepwise protected cleanup (Security work D)", () => {
 
   function ownership(over: { expectedTargetIdentity?: IdentitySnapshot | undefined } = {}) {
     const captured = observeIdentity(workspace);
-    const base: CleanupOwnership = { approvedRoot, executionId: EXEC };
+    const base: CleanupOwnership = { approvedRoot, executionId: EXEC, expectedGeneration: generation };
     const identity = "expectedTargetIdentity" in over ? over.expectedTargetIdentity : captured;
     return identity ? { ...base, expectedTargetIdentity: identity } : base;
   }
