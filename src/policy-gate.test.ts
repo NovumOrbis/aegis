@@ -202,6 +202,37 @@ describe("evaluatePolicy — policy file tightening", () => {
     expect(loadPolicyConfig(policyPath, TMP)).toEqual({ capabilities: { shell: false } });
   });
 
+  it.each([["null", null], ["an array", ["shell"]], ["a string", "strict"], ["a number", 0], ["a boolean", false]])(
+    "rejects a policy file whose root is %s in both loaders, and no decision is made from it",
+    (_name, root) => {
+      const dir = realpathSync(TMP);
+      const policyPath = join(dir, "policy.json");
+      writeFileSync(policyPath, JSON.stringify(root), "utf8");
+      let thrown: unknown;
+      try { loadPolicyConfig(policyPath, dir); } catch (error) { thrown = error; }
+      expect(thrown).toBeInstanceOf(PolicyIntegrityError);
+      expect((thrown as PolicyIntegrityError).code).toBe("policy_malformed");
+      expect((thrown as Error).message).toContain("the policy document must be a JSON object");
+      const forDecision = loadPolicyForDecision(policyPath, dir);
+      expect(forDecision).toMatchObject({ code: "policy_malformed" });
+      expect((forDecision as { error: string }).error).toContain("the policy document must be a JSON object");
+      expect("config" in forDecision).toBe(false);
+      expect(() => evaluatePolicy(plan(), undefined, policyPath)).toThrow(PolicyIntegrityError);
+    },
+  );
+
+  it("an absent policy file and an empty object keep the default meaning in both loaders", () => {
+    const dir = realpathSync(TMP);
+    const absent = join(dir, "absent.json");
+    expect(loadPolicyConfig(absent, dir)).toEqual({});
+    expect(loadPolicyForDecision(absent, dir)).toMatchObject({ config: {}, policySource: { present: false } });
+    const policyPath = join(dir, "policy.json");
+    writeFileSync(policyPath, "{}", "utf8");
+    expect(loadPolicyConfig(policyPath, dir)).toEqual({});
+    expect(loadPolicyForDecision(policyPath, dir)).toMatchObject({ config: {}, policySource: { present: true } });
+    expect(evaluatePolicy(plan(), undefined, policyPath).nodes["n2"]).toEqual(evaluatePolicy(plan(), undefined, absent).nodes["n2"]);
+  });
+
   it("the decision-time loader returns policy_malformed with the field path", () => {
     const root = realpathSync(TMP);
     const policyPath = join(root, "policy.json");

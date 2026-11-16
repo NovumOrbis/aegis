@@ -102,11 +102,10 @@ describe("F01 — policy config schema validation", () => {
     expect(() => loadPolicyConfig(policyPath, TMP)).toThrow("policy_malformed");
   });
 
-  it("rejects a non-object policy file (e.g. a bare JSON array) and falls back to defaults", () => {
+  it("rejects a non-object policy file (e.g. a bare JSON array) instead of falling back to defaults", () => {
     const policyPath = join(TMP, "policy.json");
     writeFileSync(policyPath, JSON.stringify(["not", "an", "object"]), "utf8");
-    const config = loadPolicyConfig(policyPath, TMP);
-    expect(config).toEqual({});
+    expect(() => loadPolicyConfig(policyPath, TMP)).toThrow(/policy_malformed: the policy document must be a JSON object/);
   });
 
   it("logs a warning to stderr when a field is rejected", () => {

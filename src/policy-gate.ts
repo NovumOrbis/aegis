@@ -767,14 +767,19 @@ export function loadPolicyForDecision(
 
 /**
  * Validate and coerce a parsed policy document into a PolicyConfig. An invalid
- * ordinary field is dropped with a warning. An invalid security constraint
+ * ordinary field is dropped with a warning. A root value that is not an object,
+ * or an invalid security constraint
  * (capabilities, allowedHarnesses, allowedModels, requireApprovalForTypes,
  * prePlanRiskFloor or its alias) throws `PolicyIntegrityError("policy_malformed")`.
  */
 function sanitizePolicyConfig(parsed: unknown): PolicyConfig {
+  // A policy file that exists must be a JSON object. Any other root value is
+  // rejected: reading it as "no policy" would run on the permissive defaults.
   if (!isPlainObject(parsed)) {
-    warnInvalid(`policy file is not a JSON object (got ${JSON.stringify(parsed)})`);
-    return {};
+    throw new PolicyIntegrityError(
+      "policy_malformed",
+      `policy_malformed: the policy document must be a JSON object (got ${JSON.stringify(parsed)}); the policy file is rejected`,
+    );
   }
   const raw = parsed;
   const config: PolicyConfig = {};

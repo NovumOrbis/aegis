@@ -184,7 +184,9 @@ list the pinned harness, the policy contradicts itself and PolicyGate refuses to
 evaluate it, naming the node, the harness and the list. Nothing is clamped in
 that case.
 
-A malformed security constraint rejects the whole policy file
+A policy file whose root is not a JSON object (`null`, an array, a string, a
+number) is rejected as `policy_malformed`; an absent file still means the
+defaults. A malformed security constraint rejects the whole policy file
 (`policy_malformed`), and the message names the field. This covers
 `capabilities` (an object of the four known capability names with boolean
 values), `allowedHarnesses`, `allowedModels`, `requireApprovalForTypes` (known
