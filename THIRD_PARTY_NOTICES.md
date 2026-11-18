@@ -4,6 +4,8 @@ The current tree contains no third-party source code. Packages installed by `npm
 
 ## Earlier versions: D3
 
+From 27 June to 4 July 2026 the dashboard loaded D3 7.9.0 from the cdnjs CDN when it was opened. Those commits contain no D3 code; opening such an old dashboard fetches that script over the network.
+
 From 4 July to 11 November 2026, `bin/dashboard.html` embedded minified code from three D3 modules, each under the ISC license with the notice below:
 
 - d3-selection 3.0.0: https://github.com/d3/d3-selection/tree/v3.0.0

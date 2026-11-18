@@ -2043,6 +2043,7 @@ const USAGE = `aegis <command> [args] [--project <name>]
 aegis --version
 
 Aegis ${packageVersion()} — Developer Preview / Restricted Research Preview.
+Verified on macOS only. Linux and native Windows are not supported (README, "Build and inspect").
 
 Supported workflow:
   project init <name>             create a new project (--working-dir <existing target repo>, --description); a run needs a registered target

@@ -2,7 +2,11 @@
 
 The current result is under [November 2026 complete offline run](#november-2026-complete-offline-run). The Stage 2.2 and Stage 2.3 sections before it are kept as the historical record of earlier preparation rounds.
 
-Node.js 20 or newer is declared; npm and registry access or a prepared cache are needed. From a disposable copy:
+Node.js 20 or newer is declared; npm and registry access or a prepared cache are needed. Everything recorded in this file was run on macOS unless a paragraph says otherwise. macOS is the only verified platform; Linux was tried once (see "Linux overlayfs" below) and is not supported; native Windows is not supported and nothing here was run on it. The isolated harness stops on Windows, and on any host without `/usr/bin/true`, before it starts a test. `.gitattributes` keeps every file LF on checkout so that the test-source hashes in `archive-test-plan.json` match on a Windows checkout too; that makes the hashes comparable and does not make the tests runnable there. See [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md#platforms).
+
+The package has no runtime dependencies. On 18 November 2026 `npm audit --omit=dev` reported no advisory and `npm audit` reported advisories against 11 development packages (3 high, 8 moderate; the count depends on the npm version and the day). They concern the test and lint tools, which are installed only by `npm ci`; nothing was upgraded.
+
+From a disposable copy:
 
 ```sh
 npm ci --ignore-scripts

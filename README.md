@@ -459,7 +459,13 @@ The implementation answers none of these fully. It records one attempt, with its
 
 ## Build and inspect
 
-The source declares Node.js 20 or newer. It was type-checked, linted, built and tested on macOS with Node.js 22.22.0. No other platform was tried.
+The source declares Node.js 20 or newer. That Node.js runs on a platform does not mean Aegis runs there.
+
+| Platform | Status |
+|---|---|
+| macOS | The only verified platform. Type-checked, linted, built and tested on macOS 15 (arm64) with Node.js 22.22.0 |
+| Linux | Not supported. The offline suite was run there once, on overlayfs, and three cases failed ([BUILD.md](BUILD.md)). No model or agent CLI was run on Linux |
+| Windows (native) | Not supported and never run. Aegis opens executables, the audit log, state files and outputs only with `O_NOFOLLOW`, which Node.js does not provide on Windows; it refuses instead of opening them another way. Those refusals are intended, not faults to work around. [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md#platforms) lists further Windows defects that are not fixed |
 
 ```sh
 npm ci --ignore-scripts
@@ -480,7 +486,7 @@ node bin/aegis.js project current
 
 Aegis keeps its state in `./.aegis` of the directory you run it from, or in `AEGIS_ROOT`. Keep that outside the target repository.
 
-Offline tests. Use the isolated harness, in a disposable copy, with a short private temporary directory exported as `TMPDIR` (macOS limits Unix socket paths to about 100 bytes):
+Offline tests. Use the isolated harness, in a disposable copy, with a short private temporary directory exported as `TMPDIR` (macOS limits Unix socket paths to about 100 bytes). The harness refuses a copy that already holds Aegis state, so do not run it in the directory where you ran `project init` above unless `AEGIS_ROOT` pointed elsewhere:
 
 ```sh
 node scripts/archive-tests.mjs core

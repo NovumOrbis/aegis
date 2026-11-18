@@ -1,0 +1,4 @@
+# Keep every text file as LF in the working tree on every platform. Test
+# sources are checked against SHA-256 values in archive-test-plan.json, and a
+# CRLF checkout would change their bytes. All tracked files are text.
+* text=auto eol=lf
