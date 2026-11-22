@@ -56,6 +56,8 @@ npm install -g @anthropic-ai/claude-code
 claude          # log in interactively once; `aegis doctor` reports credential-auth: NOT_PROVABLE
 ```
 
+The `claude` that Aegis resolves on `PATH` must be a native executable. Aegis refuses a file that begins with `#!` (`UNSUPPORTED_EXECUTOR_FORMAT`, `src/executor-identity.ts`), and the launcher of an npm global install is typically such a script. In that case `aegis doctor` reports the CLI as not discoverable and advises installing it, although it is installed; use a native Claude Code binary instead.
+
 Aegis resolves and hashes the `claude` binary at approval. To pin a specific
 one, export `AEGIS_EXECUTOR=/absolute/path/to/claude` before approving
 (`src/decision-store.ts:215-222`). The variable is selection input at capture
@@ -205,7 +207,7 @@ Optional delegation (absent means no delegation exists):
 needs its own verified record above. `nodeTypes` lists the node types whose
 workers may call `aegis_delegate`. `maxPerInvocation` defaults to 2 (ceiling
 5); `timeoutMs` defaults to 120000 (range 1000-600000). A malformed block is
-ignored with a warning (`src/delegation-grant.ts:101-125`). The grant is part of
+ignored with a warning (`parseDelegationPolicy` in `src/delegation-grant.ts`). The grant is part of
 the plan you approve.
 
 ## 6. Safe text-only execution

@@ -2,6 +2,8 @@
 
 An architecture decision record (ADR) here is a short document that states one decision, its context and its consequences at the time it was taken. The records below were written during the development of Aegis between June and September 2026. They show how the design and its trade-offs changed and can be read next to the code.
 
+The records were written in the development repository. Some refer to files, branches, evidence directories or review artefacts that were not carried into this public archive; such a reference cannot be followed from here.
+
 They do not describe this snapshot. For what the code does today, read [`../ARCHITECTURE.md`](../ARCHITECTURE.md), [`../harnesses.md`](../harnesses.md) and [`../../KNOWN_LIMITATIONS.md`](../../KNOWN_LIMITATIONS.md). Where a record and the code differ, the code is what exists. Each file starts with a note that says where the current code differs from it, checked by reading the source in November 2026, not by running it. Version numbers, phases and future work named in the records are plans of their time, not commitments.
 
 These are historical records of a single-developer project, edited for publication (private pointers removed). A hash-bound ratification described inside a record therefore does not apply to the copy here, and no outside party reviewed or certified them. Identifiers such as P0-B1, S1 or G7 are internal work-package labels.
@@ -28,4 +30,4 @@ ADR-003 and ADR-005 are not included. Source comments that cite them refer to re
 
 ## Retrospective records
 
-Thirteen short decision records written in November 2026, after development stopped, are in [../history/engineering-decisions.md](../history/engineering-decisions.md). They are retrospective and are not part of the contemporary set above.
+Sixteen short decision records written in November 2026, after development stopped, are in [../history/engineering-decisions.md](../history/engineering-decisions.md). They are retrospective and are not part of the contemporary set above.

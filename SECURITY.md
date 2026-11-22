@@ -14,6 +14,7 @@ Specific limits of the local controls:
 - Claude Code calls read the operator's user-level settings, including hooks. Settings inside the target repository are not read.
 - An unsigned `policy.json` is accepted; a policy file can add commands (project checks) that Aegis will run after the plan's work. Treat write access to the Aegis state directory as equivalent to approving commands.
 - The planner, spec and review calls are asked to run without tools through explicit CLI denials; enforcement by the third-party CLI was not checked on a real CLI.
+- Further limits found by reading the source in November 2026 are listed in KNOWN_LIMITATIONS.md under "Found by reading the source in the reviews of 18 to 22 November 2026": the legacy approval ledger, the empty-key read path, environment variables that redirect the policy file and the audit log, project checks, personal memory outside the state root, and unescaped fields in the dashboard.
 
 ## Child environment and reporting
 
