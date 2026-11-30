@@ -33,6 +33,7 @@ The overall design is the owner's own: a strong planner that settles the goal wi
 | Graph-native runtime with human gates | 29 June |
 | AMI as a separate model-intelligence project | A code comment of 15 August reserves the model-information contract (`ModelIntelligenceSource`) for a future AMI source; an architecture-baseline record of 5 September describes AMI as a separate project. No AMI source was built here |
 | Re-planning from results across rounds; work beyond software | Described by the owner as part of the original design; no record describes them in more detail, and neither was built |
+| Allocating model capability to the task as a matter of resource efficiency and sustainability, beyond cost | Model choice by risk and task type is in the code from 20 June. The wider motive (sensible use of computing resources, environmental impact) is the owner's statement of 30 November 2026; no record of the time states it, and nothing was measured |
 
 The June README listed six engineering principles and credited them to existing open-source projects (trust nothing and verify everything, a fresh reviewer on re-audit, cross-model adversarial review; deterministic scheduling and an HMAC-chained audit log; a three-layer quality check). Those credits are kept in the first commit. The projects named in the README under "Why development stopped" are cited in versions of early November 2026 as context for the decision to stop; they are not sources of the design.
 

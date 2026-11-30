@@ -1,6 +1,6 @@
 # History
 
-Independently developed over several months in 2026, Aegis originally envisioned multi-agent, multi-model and multi-harness work with human decisions and independent evidence. The Claude Code-only 0.6 pre-alpha was a stage-specific single-harness MVP. The v4 preview continued the broader multi-harness direction with limited experimental workers. Active development stopped in November 2026 as model autonomy and native harness capabilities improved, architectures converged, and maintenance and verification costs remained high. The repository is kept as an experimental reference implementation. See the README for related independent projects.
+Independently developed over several months in 2026, Aegis originally envisioned multi-agent, multi-model and multi-harness work with human decisions and independent evidence. The Claude Code-only 0.6 pre-alpha was a stage-specific single-harness MVP. The v4 preview continued the broader multi-harness direction with limited experimental workers. Active development stopped in early November 2026. The owner's stated reason is that orchestration which once needed a separate layer was becoming part of the vendors' own agent products, so that building one independently became less necessary, while the cost of adapting to and validating several harnesses remained. It is not a judgement that multi-agent orchestration lost its value. The repository is kept as an experimental reference implementation. See the README for related independent projects.
 
 ## Engineering history
 

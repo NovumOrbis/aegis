@@ -32,7 +32,7 @@ The *Why* and *Cost* paragraphs are readings of November 2026. Where the sources
 
 **Cost.** An edit to a running graph is an act of authority. Once plan approval became a recorded, bound decision (August), an edit after approval would have bypassed it.
 
-**Outcome.** The editable DAG of June was turned read-only; its write routes answer HTTP 410. Watching and governance stayed (multi-project view, run creation, approval, cancellation). The single-round graph and the cross-round feedback loop were meant to look like one picture; only the single round exists. Evidence: Stages B and D in [architecture-evolution.md](architecture-evolution.md).
+**Outcome.** The editable DAG of June did not survive; in stages, set out in the clarification below, its saving stopped working, its controls were removed and its write routes came to answer HTTP 410. Watching and governance stayed (multi-project view, run creation, approval, cancellation). The single-round graph and the cross-round feedback loop were meant to look like one picture; only the single round exists. Evidence: Stages B and D in [architecture-evolution.md](architecture-evolution.md).
 
 **Clarification, 15 November 2026.** A review of the Git history gives the sequence in more detail. The editor arrived on 27 June (commit `d160d4f`): in a plan's review phase a person could add, delete and edit tasks and dependencies and save, and the server validated the result and wrote a global plan file. From 29 June runs executed a plan graph of their own, which the editor never wrote. On 2 August the dashboard's write routes were put behind an authenticated request boundary that the editor's page did not satisfy, so saving stopped working, and the controls were gone by 26 August. ADR-007 (September) records that plan editing must not be offered as a governance surface because the file it edited carried no run identity. The write routes have answered HTTP 410 since the start of October. The reason given under "Cost" above, that an edit after approval would bypass the approval, is this retrospective's reading; no record of the time states it, and the editor only ever allowed edits before execution.
 
@@ -56,7 +56,7 @@ The *Why* and *Cost* paragraphs are readings of November 2026. Where the sources
 
 ## R-6 Two memories, kept apart
 
-**Decision.** Evidence memory (what happened, from the audit log) and preference or experience memory (what worked, which models did well) are separate systems; experience must not silently become authority (ADR-001, July).
+**Decision.** Evidence memory (traceable records of what happened, and the statistics that can be recomputed from them, such as success rates and how models performed) and preference memory (qualitative conventions, project preferences and context from experience) are separate systems with no migration path between them. What is learned may suggest and must not silently become authority: it enters policy only as a suggestion the gate evaluates (ADR-001, July).
 
 **Why.** Learned patterns that steer planning are an attack and error surface: a poisoned or stale pattern would act with the authority of the planner.
 
@@ -98,9 +98,9 @@ The *Why* and *Cost* paragraphs are readings of November 2026. Where the sources
 
 **Decision.** Choose the model per task from its type and risk, with a floor that higher-risk tasks never go below, instead of running every task on the strongest model; record token use per task so that the trade-off between quality, time and money can be seen.
 
-**Why.** The aim was the best result at a sensible total cost, not the lowest token bill: the planner and the review justify a strong model, many small worker tasks do not. A floor keeps a cheap choice away from the tasks where a mistake costs most.
+**Why.** The aim was the best result at a sensible total cost, not the lowest token bill: the planner and the review justify a strong model, many small worker tasks do not. A floor keeps a cheap choice away from the tasks where a mistake costs most. The owner adds (statement of 30 November 2026) that the idea is capability allocation and not only saving: as models improve, fewer tasks need the strongest one, and matching model to task was meant to raise overall efficiency, use computing resources sensibly, avoid unnecessary computation and make the use of AI more sustainable, economically and environmentally. No record of the time states that wider motive.
 
-**Cost.** Rule-based choice cannot learn from outcomes, and token counts are not billing data. Whether cheaper models on simpler tasks kept the quality was never measured. A learned model router was explored on a branch in July and never merged; the external model information that AMI was meant to supply never got an interface.
+**Cost.** Rule-based choice cannot learn from outcomes, and token counts are not billing data. Whether cheaper models on simpler tasks kept the quality was never measured, and neither was energy use: a smaller model does not necessarily use less energy end to end once coordination, verification and retries are counted. The June design optimised quality points per thousand tokens, which is not quality per unit of money, since prices differ by model. The risk floor is a design assumption and a control; a more capable model is not thereby a safer one. A learned model router was explored on a branch in July and never merged; the external model information that AMI was meant to supply never got an interface.
 
 **Outcome.** The policy gate chose models by risk from 20 June; in August a deterministic assignment engine with recorded reasons and a static model catalogue took over that choice inside the policy gate, keeping the risk floor. Cost is recorded with its coverage and is never shown as billing. Evidence: `src/policy-gate.ts`, `src/assignment/engine.ts`, `src/model-intelligence/catalog.ts`, `src/cost-ledger.ts`.
 
@@ -128,7 +128,7 @@ The *Why* and *Cost* paragraphs are readings of November 2026. Where the sources
 
 **Decision.** Stop active development and publish the code, the design records and the evidence as an experimental reference implementation.
 
-**Why.** Through 2026 the harnesses and other agent systems took on more of what an outside orchestrator adds. Maintaining a separate orchestration layer, its adapters and its validation alone offered less in return than recording what was learned.
+**Why.** The owner's statement, November 2026: Aegis set out to supply, in a separate layer, task decomposition, collaboration between agents, model assignment, project management and human oversight. As models and native harnesses developed, the vendors began to build these into their own products, so that what an outside orchestrator provided was becoming part of the products themselves. For an independently developed project, building a general orchestration layer separately became less necessary, while the cost of adapting to and continuously validating several harnesses remained. The statement does not say that multi-agent orchestration lost its value, and it does not attribute the stop to stronger models alone, to a technical failure or to a security problem. No record written at the time of the pause gives a reason; this one is retrospective.
 
 **Outcome.** This repository. The reasons are in the README under "Why development stopped".
 

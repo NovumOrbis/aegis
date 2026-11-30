@@ -1,6 +1,6 @@
 # Contemporary systems (read on 15 November 2026)
 
-This page gives dated context on systems that address problems similar to those Aegis was designed for. It was compiled in November 2026 from the first-party pages listed below, all read on 15 November 2026. Products change quickly, so anything here may already be out of date. Pages that show no date are marked "undated". Nothing on this page is a comparison of results.
+This page gives dated context on systems that address problems similar to those Aegis was designed for. It was compiled in November 2026 from the first-party pages listed below, all read on 15 November 2026, except the additions marked as read on 30 November 2026. Products change quickly, so anything here may already be out of date. Pages that show no date are marked "undated". Nothing on this page is a comparison of results.
 
 ## How to read this page
 
@@ -48,6 +48,28 @@ Dates are those shown on the page itself unless marked.
 | 13 Nov 2026 | [Google Research, Antigravity /teamwork](https://research.google/blog/advancing-science-engineering-with-antigravitys-teamwork-feature/) | Partitioned contexts, fresh successor coordinators, critic and auditor agents in clean contexts, falsifiers such as Lean 4, test suites and simulators; results are vendor-reported |
 
 Undated first-party pages read: [Cursor subagents](https://cursor.com/docs/subagents) (own context window; parallel, foreground or background; optional git worktree or cloud VM; per-subagent model), [Claude Code sub-agents](https://code.claude.com/docs/en/sub-agents), [agent teams](https://code.claude.com/docs/en/agent-teams), [memory](https://code.claude.com/docs/en/memory), [agent view](https://code.claude.com/docs/en/agent-view), [Antigravity Teamwork docs](https://antigravity.google/docs/teamwork.md), [Codex subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents), [Symphony repository](https://github.com/openai/symphony), [Copilot agent management](https://docs.github.com/en/copilot/concepts/agents/cloud-agent/agent-management), [Paperclip](https://github.com/paperclipai/paperclip) and [OpenRig](https://github.com/mvschwarz/openrig).
+
+### Additions of 30 November 2026
+
+These first-party pages were read on 30 November 2026, when this page was last edited. They are not in the comparison table above, which stays as compiled on 15 November.
+
+| Date | Source | Status the page gives | What the page describes |
+|---|---|---|---|
+| 14 Jul 2025 | [Introducing Kiro](https://kiro.dev/blog/introducing-kiro/) | Preview | Amazon's agentic IDE: specs that turn a prompt into requirements, a design and tasks; agent hooks that run on file events. No coordination between agents is described |
+| 17 Nov 2025 | [Kiro general availability](https://kiro.dev/blog/general-availability/) | Generally available | A command-line tool and custom agents, each with its own context window |
+| 2 Dec 2025 | [Kiro autonomous agent](https://kiro.dev/blog/introducing-kiro-autonomous-agent/) | Preview | An agent that coordinates sub-agents for research and planning, for writing code and for verification |
+| 11 May 2026 | [Agent view in Claude Code](https://claude.com/blog/agent-view-in-claude-code) | Research preview | One screen for managing many parallel Claude Code sessions |
+| 11 Aug 2026 | [Introducing Grok Bot](https://grok.com/news/introducing-grok-bot) | Beta | xAI's agents that message each other, share context and hand work to one another, with a person for judgement calls |
+| 9 Nov 2026 | [Antigravity changelog](https://antigravity.google/changelog.md), version 2.31.0 | Not stated | A `/swarm` command that coordinates several subagents over a message board; later entries of 17 and 23 November extend it |
+
+Notes:
+
+- Who named what. In November 2026 the owner named, as products that had taken up orchestration, Claude Code's multi-agent features, Google Antigravity, Amazon Kiro, OpenAI's Codex and Symphony, Cursor, GitHub Copilot with Agent HQ, and Grok Bot. The pages, dates and status labels on this page were collected by separate research during editing; they were not cited by the owner when the work paused, and the other systems in the comparison above come from that research alone.
+- Before and after. Everything in the two tables dated up to October 2026 existed before active development of Aegis stopped; the entries of November 2026 came after.
+- The `/swarm` entries are dated after active development of Aegis had stopped in early November 2026. They are later context and were not among the reasons for stopping.
+- The Claude Code [agent teams](https://code.claude.com/docs/en/agent-teams) page still described the feature as experimental and off by default on 30 November 2026. No dated first appearance was found for it or for Claude Code sub-agents.
+- On 30 November 2026 pages on cursor.com carried a banner reading "Cursor is now Grok Build". The Cursor entries on this page keep the name the pages had when they were read.
+- The year of an "updated May 29" note on the Kiro autonomous-agent page is not shown.
 
 ## Statements this page does not support
 
