@@ -99,8 +99,10 @@ statements were checked by reading the source, not by running live agents.
   `src/orchestration-runtime.ts`). Tasks that completed before the interruption
   are not reviewed by the continuing process: each gets an explicit
   `AUDIT_UNVERIFIED` record with reason `audit_not_run_after_recovery`
-  (`recordAuditGapForRestoredNodes`), and the consistency check then covers only
-  the tasks executed after the interruption. This is the reported
+  (`recordAuditGapForRestoredNodes`), and the consistency check is then given only
+  the output of the tasks executed after the interruption; where one of them
+  depends on an earlier task it records a consistency failure for the missing
+  output (see KNOWN_LIMITATIONS.md, concern 1). This is the reported
   recovery-bypasses-audit concern: recorded, not closed.
 - **A run needs a registered target.** `aegis run` and the dashboard's New run
   are refused (`target_working_directory_required`) unless the project was

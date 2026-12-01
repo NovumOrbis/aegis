@@ -19,7 +19,7 @@ This page gives dated context on systems that address problems similar to those 
 | Planner/worker separation | Yes | Yes: one planning call | Yes: coordinator does not write code | Yes | Partial | Yes | Yes | Yes | Yes |
 | Independent agent contexts | Yes | Yes: one process and one built prompt per task | Yes | Yes | Yes | Yes | Partial | Partial | Yes |
 | Multi-model specialisation | Yes, including models of other vendors | Partial: Claude model tiers by rule, plus experimental text-only Codex and DeepSeek workers | Partial: per-subagent model | Partial | Partial | Partial | Yes: cross-vendor selectable | Yes: per-agent model and harness | Yes |
-| Parallel execution and workspace isolation | Parallel with isolation and an integration step | Parallel batches; no isolation; shared working directory | Yes: worktree or cloud VM | Partial: no worktrees stated; one worker per file | Yes | Yes | Partial | Not stated | Partial |
+| Parallel execution and workspace isolation | Parallel with isolation and an integration step | Parallel batches; no isolation; shared working directory | Yes: worktree or cloud VM | Partial: the Teamwork pages read state no worktrees and one worker per file; the product's other isolation features were not reviewed | Yes | Yes | Partial | Not stated | Partial |
 | Project dashboard or management view | Yes: one workspace over several projects, editable task graph | Local dashboard, read-only graph (an editable prototype existed June to August 2026) | Yes | Yes | Yes: agent view (research preview) | Yes | Yes | Yes | Yes |
 | Human intervention points | Clarification, plan approval, changed-scope approval, acceptance | Clarification, plan approval, cancellation, acceptance records | Partial | Yes | Yes | Yes | Yes | Yes | Yes |
 | Model routing or selection | Rule-based policy informed by external model evidence (AMI) | Rule-based by task type and risk over a static table | User | User | User, with precedence rules | User | User | User | User |
@@ -28,7 +28,7 @@ This page gives dated context on systems that address problems similar to those 
 Notes on the entries:
 
 - Claude Code agent teams are described by their own page as experimental and off by default.
-- Antigravity Teamwork documentation does not specify models; the Google Research post describes it as mostly Gemini. It is not described as multi-vendor.
+- Antigravity Teamwork documentation does not specify models, and the Google Research post describes Teamwork as mostly Gemini. That concerns Teamwork only: the product's launch page lists models of several vendors (see the dated table below), and its workspace-isolation features outside Teamwork were not reviewed for this page.
 - For Codex, the subagents page is the first-party source. The Codex app and worktrees pages were not fetched, so the isolation entry rests on the subagents page and the Symphony repository.
 
 ## Dated first appearances

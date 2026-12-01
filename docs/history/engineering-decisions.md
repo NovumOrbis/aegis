@@ -22,7 +22,7 @@ The *Why* and *Cost* paragraphs are readings of November 2026. Where the sources
 
 **Cost.** A planner has to know the files in advance; tasks that discover their scope while working do not fit. The effect on model behaviour was never measured.
 
-**Outcome.** Kept throughout (`planner-contract.ts`, `scope-validator.ts`, `artifact-scope.ts`).
+**Outcome.** Kept throughout in `planner-contract.ts` and `artifact-scope.ts`. A third module, `scope-validator.ts`, carried part of it until it was removed on 15 November 2026 as code with no supported caller ([HISTORY.md](../../HISTORY.md)).
 
 ## R-3 A DAG for execution and a canvas for people
 
@@ -100,7 +100,7 @@ The *Why* and *Cost* paragraphs are readings of November 2026. Where the sources
 
 **Why.** The aim was the best result at a sensible total cost, not the lowest token bill: the planner and the review justify a strong model, many small worker tasks do not. A floor keeps a cheap choice away from the tasks where a mistake costs most. The owner adds (statement of 30 November 2026) that the idea is capability allocation and not only saving: as models improve, fewer tasks need the strongest one, and matching model to task was meant to raise overall efficiency, use computing resources sensibly, avoid unnecessary computation and make the use of AI more sustainable, economically and environmentally. No record of the time states that wider motive.
 
-**Cost.** Rule-based choice cannot learn from outcomes, and token counts are not billing data. Whether cheaper models on simpler tasks kept the quality was never measured, and neither was energy use: a smaller model does not necessarily use less energy end to end once coordination, verification and retries are counted. The June design optimised quality points per thousand tokens, which is not quality per unit of money, since prices differ by model. The risk floor is a design assumption and a control; a more capable model is not thereby a safer one. A learned model router was explored on a branch in July and never merged; the external model information that AMI was meant to supply never got an interface.
+**Cost.** Rule-based choice cannot learn from outcomes, and token counts are not billing data. Whether cheaper models on simpler tasks kept the quality was never measured, and neither was energy use: a smaller model does not necessarily use less energy end to end once coordination, verification and retries are counted. The June design optimised quality points per thousand tokens, which is not quality per unit of money, since prices differ by model. The risk floor is a design assumption and a control; a more capable model is not thereby a safer one. A learned model router was explored on a branch in July and never merged. For the external model information that AMI was meant to supply, only the seam was built: the `ModelIntelligenceSource` interface is defined (`src/model-intelligence/types.ts`) and is implemented by a static catalogue of four models. No adapter for an AMI snapshot was written, and the two projects were not integrated.
 
 **Outcome.** The policy gate chose models by risk from 20 June; in August a deterministic assignment engine with recorded reasons and a static model catalogue took over that choice inside the policy gate, keeping the risk floor. Cost is recorded with its coverage and is never shown as billing. Evidence: `src/policy-gate.ts`, `src/assignment/engine.ts`, `src/model-intelligence/catalog.ts`, `src/cost-ledger.ts`.
 
