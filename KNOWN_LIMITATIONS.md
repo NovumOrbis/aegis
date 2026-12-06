@@ -70,6 +70,7 @@ Established by reading the source; none was exercised and none is fixed. Related
 - **`aegis run RUN_ID --autonomy` is ignored, not refused.** The refusal applies when a run is created with `--goal`; on continuing a run the option has no effect.
 - **A confirmed spec is not re-hashed.** Planning accepts a stored spec that is marked confirmed and does not recompute its hash (`src/orchestration-runtime.ts`, `src/spec-state.ts`).
 - **Dependency output is read by a plain open.** The output a task receives from the tasks it depends on is read without the no-follow flag and without a size limit before it is cut to length (`src/node-context.ts`). The output store's own read re-checks the file it opens but not the directories above it (`src/output-paths.ts`).
+- **A project check's output digest covers only what was kept.** `output_bytes` counts everything the command wrote; when the output is longer than the part that is kept, `output_truncated` is set and `output_sha256` is the digest of the kept prefix, not of the whole output (`src/project-check.ts`).
 - **An unused scoring class is inconsistent.** The `QualityScorer` class compares a 0 to 10 value with thresholds on a 0 to 100 scale. Nothing outside the tests uses it; the command line scores with a separate function.
 
 ## Platforms

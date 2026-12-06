@@ -19,7 +19,7 @@ Up to commit `1b59685` of 17 November 2026 the history has 105 reachable commits
 
 ## Dates and identity
 
-Author and commit dates come from the original work. For a milestone they are those of its last original commit on the main line. The archive-preparation baseline carries 6 November as author date (when the work was finished) and 10 November as commit date. The publication-preparation commits carry 11 November. Every commit after `bbd8e2d` carries the day it was made, 15, 16 or 17 November 2026; for `114049d` and `d8abe94` the commit time is later than the author time on the same day.
+Author and commit dates come from the original work. For a milestone they are those of its last original commit on the main line. The archive-preparation baseline carries 6 November as author date (when the work was finished) and 10 November as commit date. The publication-preparation commits carry 11 November. Every commit after `bbd8e2d` carries the day it was made: 15, 16 or 17 November 2026 up to `1b59685`, and later days, from 18 November to December 2026, for the publication close-out commits that follow it; for `114049d` and `d8abe94` the commit time is later than the author time on the same day.
 
 The commit objects up to `bbd8e2d` were created on 11 November 2026. Their dates say when the work was done, not that a commit with this structure, message or hash existed then. They are not a measure of activity either: a milestone can hide much work, and a gap is real only where the original line has one too (19 to 31 July, when the S1 work was done on branches). Four audit commits carry author dates a few minutes earlier than the commit before them, as on the original branch.
 

@@ -76,7 +76,7 @@ The picture shows the intended collaboration model, which is wider than the work
 | one workspace over several projects: where each stands, what changed (*),      |
 | what is blocked, what is waiting for a decision                                |
 +--------------------------------------------------------------------------------+
-                                      ^  |    same governance primitives as the CLI
+                                      ^  |    approval and cancellation shared with the CLI
                                       |  v
 +--------------------------------------------------------------------------------+
 | DURABLE PROJECT STATE                                                          |
@@ -112,7 +112,7 @@ Eleven ideas shaped the design, in three groups: keeping the thread (1 to 4), us
 1. **Keep the intent outside the conversation.** The goal a person agreed to should stay authoritative however many contexts the work passes through, so it has to exist as a recorded artifact that later steps are checked against and only a deliberate decision can change. The Plan Agent was to keep that artifact and rebuild its understanding from it, not from a chat window. *Snapshot:* a Spec Agent clarifies the goal in a bounded dialogue and the person confirms a spec that is recorded with its hash; a Plan Agent then plans once, and run-level approval is bound to that plan's hash. Nothing is carried from earlier runs, and the planner is never called a second time.
 2. **Plan globally, execute locally.** A strong model holds the whole goal and cuts it into a graph of small, typed tasks; each task goes to an independent worker with a fresh context built for it. Focused contexts and parallel execution are two separate benefits, and a separate process, a separate context, a different model and a separate workspace are four different kinds of independence. *Snapshot:* one planning call returns a dependency graph; each task runs as its own harness process with its own prompt, and independent tasks run together. A separate workspace does not exist: every worker edits the same target directory.
 3. **Treat every handoff as a contract.** What passes to a worker should be a bounded contract (the relevant part of the goal, the task, its constraints and inputs, what it may use and must produce), and what comes back should be an artifact with its evidence, with anything that affects the plan returned as a finding. *Snapshot:* the forward half exists. Code builds each prompt from the approved goal, labelled as authority, the task, and the recorded output of the tasks it depends on. No structured finding returns to the planner.
-4. **Give the person a place to stand: Dashboard and Canvas.** The Dashboard was to carry the continuity that human memory cannot: where a project stands, how it got there, what changed, what needs the person and what happens next. The Canvas is the task graph behind those answers, meant to be edited directly, and the Dashboard is where authority is exercised without holding any of its own. *Snapshot:* a local dashboard that can create a run, answer and confirm clarification, approve or reject a plan, cancel and record acceptance, through the same governance primitives as the command line ([ADR-007](docs/adr/ADR-007-human-governance-ux-v1.md)). **The graph is read-only.** An editable prototype existed from June to August 2026 and was removed; the full text gives its history.
+4. **Give the person a place to stand: Dashboard and Canvas.** The Dashboard was to carry the continuity that human memory cannot: where a project stands, how it got there, what changed, what needs the person and what happens next. The Canvas is the task graph behind those answers, meant to be edited directly, and the Dashboard is where authority is exercised without holding any of its own. *Snapshot:* a local dashboard that can create a run, answer and confirm clarification, approve or reject a plan and cancel through the same governance primitives as the command line ([ADR-007](docs/adr/ADR-007-human-governance-ux-v1.md)), and record acceptance, which only the dashboard can write. **The graph is read-only.** An editable prototype existed from June to August 2026 and was removed; the full text gives its history.
 
 **Using capability well**
 
@@ -243,7 +243,7 @@ The two projects were meant to meet at one narrow point. AMI would supply eviden
 | Between them | Adoption of a snapshot recorded in the audit log | Nothing. No adapter, data exchange or shared code was built in either repository |
 
 AMI has its own repository (`NovumOrbis/agent-model-intelligence`), history and licences: Apache-2.0 for its code and schemas, CC BY 4.0 for its own documentation.
-<!-- Enable this link when both repositories are public: [Agent Model Intelligence](https://github.com/NovumOrbis/agent-model-intelligence) -->
+[Agent Model Intelligence](https://github.com/NovumOrbis/agent-model-intelligence)
 
 ## How the project evolved
 

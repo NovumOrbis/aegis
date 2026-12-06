@@ -144,12 +144,18 @@ current-plan implementation tasks are under that directory's `artifacts/`
 
 `bin/aegis-dashboard.js`, started by `aegis dashboard` (default: the project-wide
 canvas; `--exec <id>` for one execution, `bin/aegis.js:714-733`), listens on
-`127.0.0.1` only (`:861`). Mutating requests pass four checks: same origin,
-per-process session token, JSON content type, and an `X-Aegis-Request: 1`
-header (`:194-202,276-314`; the token is printed once or supplied as
-`AEGIS_DASHBOARD_TOKEN`, `:205-215`). Every governance write is delegated to
-the same core writer the CLI uses; the dashboard has no authority semantics of
-its own.
+`127.0.0.1` only (`:861`). Mutating requests pass four checks: a loopback
+`Host` and, when an `Origin` header is present, a loopback `Origin` (any port;
+this is not a strict same-origin check); the per-process session token; a JSON
+content type; and the presence of an `X-Aegis-Request` header, whose value is
+not examined (`crossOriginRejection`, `denyIfMissingCustomHeader` and
+`denyIfMutationBoundaryFails` in `bin/aegis-dashboard.js`; the token is printed
+once or supplied as `AEGIS_DASHBOARD_TOKEN`). Plan approval, cancellation and
+the Spec routes go through the same core writers the CLI uses. Evaluator
+acceptance, operator feedback and owner acknowledgement are written through the
+dashboard only: the CLI reads the same projection (`governance-status`) and has
+no command that records them. All of this assumes one trusted operator on the
+machine.
 
 **Supported routes** include `POST /api/runs` (New run: exactly `goal` and a
 one-time `submission_id`, `:1277-1281`; available in canvas mode only, the
