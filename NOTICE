@@ -2,3 +2,5 @@ Aegis
 Copyright 2026 NovumOrbis.
 Project-owned code is licensed under MIT; see LICENSE.
 Earlier versions of the dashboard embedded D3 components; see THIRD_PARTY_NOTICES.md.
+
+The first nine commits of this repository's history (be31088 of 15 June 2026 through d160d4f of 27 June 2026) contain no LICENSE file, as in the original development line. NovumOrbis, as the copyright holder of the project-owned content of those commits, licenses that content under the MIT License on the same terms as the rest of this repository. This statement does not extend to third-party material, which keeps its own licence; see THIRD_PARTY_NOTICES.md.
